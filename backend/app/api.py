@@ -1796,6 +1796,8 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "focus_transition": s.focus_transition, "blocking": s.blocking,
         "transition_in": getattr(s, "transition_in", ""),
         "beat": getattr(s, "beat", ""),
+        "task": getattr(s, "task", ""),   # 镜头叙事任务（一镜一事）：establish/reveal/action/reaction/insert/transition
+        "state": getattr(s, "state", ""),  # 本镜结束时的持久状态（跨镜继承）
         "character_path": s.character_path, "subject_action": s.subject_action,
         "light": s.light, "composition": s.composition,
         "characters": json.loads(s.characters_json or "[]"),

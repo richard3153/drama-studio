@@ -127,6 +127,10 @@ def apply_continuity(shots: list[dict]) -> None:
             sh.get("blocking", ""), sh.get("action", ""), sh.get("character_path", ""))
         prev_summary = ""
         guidance = ""
+        # 跨镜持久状态账本（2026-11-29）：上一镜的"流血/湿透/攥着刀"必须在本镜维持，
+        # 否则模型会把伤好、衣服干、手里换东西——这是除脸以外最高发的漂移。
+        carried = list(sh.get("carried_state") or [])
+        state_tail = (", persistent state: " + ", ".join(carried)) if carried else ""
         if prev is not None and prev.get("scene_name") == sh.get("scene_name"):
             # 承接摘要只进英文 token：上一镜动作若为中文（CLIP/Wan 噪声）就只保留通用承接短语
             act = (prev.get("action") or "").strip()
@@ -134,7 +138,8 @@ def apply_continuity(shots: list[dict]) -> None:
             prev_summary = ("continuous scene from the previous shot"
                             + (f" ({en_act[:60]})" if en_act else "")
                             + ", same location, consistent environment, "
-                              "lighting and character appearance")
+                              "lighting and character appearance"
+                            + state_tail)
             pd, cd = prev.get("screen_direction", ""), sh.get("screen_direction", "")
             if pd and cd and pd != cd:
                 # 正向表述（H3 cfg=1 无负面通道，"do not cross" 这类否定句不生效）

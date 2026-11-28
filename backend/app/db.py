@@ -148,6 +148,8 @@ class Shot(Base):
     focus_transition: Mapped[str] = mapped_column(String(24), default="none")  # none/rack-focus/pull-focus/follow-focus
     transition_in: Mapped[str] = mapped_column(String(24), default="")  # 与上镜的转场方式：''/hard_cut/match_cut/whip_pan/object_pass/light_flash/dissolve（拆解标注，驱动转场词注入）
     beat: Mapped[str] = mapped_column(String(16), default="")  # 叙事拍点：hook/pressure/escalation/turn/peak/cliffhanger/atmosphere（留存波形，驱动张力词注入）
+    task: Mapped[str] = mapped_column(String(16), default="")  # 镜头叙事任务（一镜一事）：establish/reveal/action/reaction/insert/transition
+    state: Mapped[str] = mapped_column(String(80), default="")  # 本镜结束时的持久状态（流血/湿透/持物），供同场景下一镜继承
     blocking: Mapped[str] = mapped_column(Text, default="")             # 人物画面占位关系
     character_path: Mapped[str] = mapped_column(Text, default="")       # 人物活动轨迹（起→终）
     subject_action: Mapped[str] = mapped_column(Text, default="")
@@ -273,6 +275,8 @@ def _migrate():
             ("action_beats_json", "TEXT DEFAULT '[]'"),
             ("transition_in", "VARCHAR(24) DEFAULT ''"),
             ("beat", "VARCHAR(16) DEFAULT ''"),
+            ("task", "VARCHAR(16) DEFAULT ''"),
+            ("state", "VARCHAR(80) DEFAULT ''"),
             ("atmosphere", "TEXT DEFAULT ''"),
             ("mood_tags_json", "TEXT DEFAULT '[]'"),
             ("vfx_type", "VARCHAR(30) DEFAULT 'none'"),

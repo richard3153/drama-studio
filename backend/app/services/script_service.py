@@ -24,6 +24,7 @@ from ..style_presets import (_clean, QUALITY_SUFFIX, QUALITY_SUFFIX_ENV,
 from .model_vocab import model_tokens, predict_video_family   # 模型提示词库（组装期按预判的下游模型组词）
 from .action_vocab import detect_action, action_tokens   # 打斗词库（动作镜自动识别+编排词）
 from .vfx_vocab import detect_vfx, vfx_tokens   # 特效词库（特效镜自动识别+编排词）
+from . import golden_structure as golden   # 爆款结构库（单集节拍表/题材五幕/镜头任务/状态账本）
 
 LLM_TEMP = 0.3
 
@@ -86,6 +87,8 @@ SHOT_SCHEMA = {
         "light": "本镜头光影（英文）",
         "composition": "构图与角度，如过肩/仰视（英文）",
         "beat": "叙事拍点：hook|pressure|escalation|turn|peak|cliffhanger|atmosphere（按留存波形分配，见拆解要求）",
+        "task": "镜头叙事任务（一镜一事）：establish|reveal|action|reaction|insert|transition（必填）",
+        "state": "本镜结束时的持久状态（中文关键词即可，如 流血/湿透/攥着刀/跪地；无则空串，供跨镜继承）",
         "transition_in": "hard_cut|match_cut|whip_pan|object_pass|light_flash|dissolve（与上一镜的转场方式）",
         "atmosphere": "本镜头氛围描述（英文，如 tense pre-dawn office with cold blue shadows；无则空串）",
         "vfx_type": "none|slow_motion|time_freeze|glow|energy|explosion|lightning|rain|fog|petals|light_rays|wind|shatter|water|flashback（无特效填 none；每镜最多 2 种）",
@@ -462,14 +465,17 @@ async def generate_outline(db, task, params: dict) -> dict:
         raise RuntimeError("缺少创意输入：请在大纲输入框填写一句话描述或大纲")
     system = (
         "你是资深短剧策划。第一步用高概念公式提炼卖点：熟悉设定 + 颠覆性反差 = 高概念。"
-        "第二步按三幕剧逻辑拆分集：每集解决一个具体矛盾（小反转），结尾设强钩子。"
+        "第二步按三幕剧逻辑拆分集：每集解决一个具体矛盾（小反转），结尾设强钩子。\n"
+        + golden.outline_rules() + "\n"
         '输出 JSON：{"high_concept":"一句话卖点","characters":[{"name":"","brief":"身份+性格反差+欲望"}],'
         '"episodes":[{"idx":1,"title":"","summary":"150-300字梗概","hook":"本集结尾钩子一句话"}]}'
         "episodes 数组必须恰好包含要求的集数，一集都不能少。"
     )
+    _tpl = golden.match_template(str(params.get("genre") or ""), idea)
     prompt = (
         f"题材/风格：{params.get('genre') or '不限'}\n"
         f"全剧共 {n} 集，每集 1-2 分钟竖屏短剧。\n"
+        f"{golden.template_block(_tpl)}\n"
         f"创意/大纲：{idea}\n请输出 JSON。"
     )
 
@@ -663,6 +669,11 @@ SCRIPT_FORMAT_SYSTEM = (
     "3. 对白紧凑格式：角色名:(情绪/动作)台词内容。\n"
     "4. 重要音效用【音效】标注，屏幕文字用【字幕】标注。\n"
     "5. 画外音标(O.S.)，内心独白标(V.O.)。\n"
+    "6. 单集结构必须按秒卡点排布（爆款短剧反向解析的留存波形），"
+    "开场 3 秒即冲突、结尾停在未解释的一帧，禁止用背景铺垫或人物独白开场：\n"
+    + golden.episode_beat_plan(90) + "\n"
+    "（若本集按 60s 剪，把 pressure/turn 各压一镜、cliff 提前到 50s 即可，"
+    "但 0-3s 钩子与集尾卡点都不可省。）\n"
     "2分钟竖屏短剧约 800-1200 字，2-4 个场景，结尾必须留强钩子。直接输出剧本文本。"
 )
 
@@ -1077,13 +1088,21 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
                          "new_props": CANDIDATE_SCHEMA["props"]}, ensure_ascii=False)
     system = (
         f"你是拥有20年资历的影视导演与分镜设计师，为短剧《{project_name}》拆解分镜。\n"
-        f"{CUTTING_RULES}\n\n{RHYTHM_RULES}\n\n{TRANSITION_GUIDE}\n"
+        f"{CUTTING_RULES}\n\n{RHYTHM_RULES}\n\n{TRANSITION_GUIDE}\n\n{golden.tasks_guide()}\n"
+        f"\n{golden.episode_beat_plan(90)}\n"
         "输出 JSON，结构严格遵守：\n" + schema +
         "\n要求：\n"
         "- characters/scene/props 只能引用资产清单中的名字；清单没有的新实体放入 new_*（同样格式）\n"
         "- new_props 只列核心叙事道具（推动剧情的信物/武器）与角色连接道具（与人物强绑定的随身物），"
         "并给 category=core/bond；货架、门窗等环境陈设一律不列（它们属于场景槽位 elements）\n"
         "- scene 字段填该镜头所在场景名；\n"
+        "- **一镜一事**：每一镜的 task 必须与其内容一致——只交代空间填 establish，只让观众看清证据/信物"
+        "填 reveal 或 insert，关键台词后的听者脸填 reaction，一个完整动作回合填 action，换场专用镜填 transition；"
+        "同一镜不允许同时承担两个以上叙事任务（多任务镜头是把构图、动作、情绪挤进一张图，是人物变脸与构图崩坏的第一来源）\n"
+        "- **时间预算**：一集约 90s ≈ 12~18 镜，单镜 3~8s；hook 与 cliffhanger 段镜头短而狠（2~4s），"
+        "establish/insert 可给足 4~6s；整集不要前松后紧，也不要把 30 秒塞进一镜\n"
+        "- **状态账本**：state 只写会延续到后续镜头的持久状态（流血/湿透/衣衫破损/跪地/手里一直攥着的东西），"
+        "瞬时动作不写；同一场戏里状态变了（包扎了、换了衣服）要在该镜 state 里写明\n"
         "- subject_action/light/composition 用英文、客观具体、可视觉化，禁止抽象形容词（帅气/霸气）\n"
         "- subject_action 必须写到身体部位级（谁+身体部位+做什么+朝向），"
         "如 'she grips the pen tightly, knuckles white, eyes fixed on the contract'；"
@@ -1289,12 +1308,22 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 trans = ""
             # 决策：位移/运镜镜自动出尾帧，纯对话镜不出
             needs_end = 1 if (move in MOVING_CAMERA or path) else 0
+            task = golden.normalize_task(shot.get("task") or "")
+            if not task:   # LLM 漏填 → 按内容兜底，保证每镜都有叙事任务
+                if (shot.get("shot_size") or "") in ("远景", "全景") and not shot.get("subject_action"):
+                    task = "establish"
+                elif shot.get("dialogue"):
+                    task = "reaction"
+                else:
+                    task = "action"
             all_shots.append({
                 "idx": len(all_shots) + 1,
                 "scene_no": scene["no"], "scene_name": scene["name"],
                 "int_ext": scene["int_ext"], "tod": scene["tod"],
                 "duration": int(shot.get("duration") or 4),
                 "beat": beat,
+                "task": task,
+                "state": (shot.get("state") or "")[:80],
                 "transition_in": trans,
                 "shot_size": shot.get("shot_size", "中景"),
                 "camera": shot.get("camera", "固定"),
@@ -1410,6 +1439,7 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
     for shot in shots:
         shot["action_beats"] = split_beats(shot.get("action", ""))
         shot.setdefault("atmosphere", "")
+    golden.inherit_states(shots)   # 跨镜持久状态账本（伤/湿/手持物）→ carried_state
     apply_continuity(shots)
 
     tpl_ff, tid_ff = resolve(db, project_id, "shot_first_frame")
@@ -1471,8 +1501,11 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
             "vocab": ", ".join(x for x in (combined_shot_vocab(
                 preset, _genre, preset_kinds=_preset_kinds_for(shot)),
                 _beat_tokens(shot.get("beat")),
+                golden.task_tokens(shot.get("task"), "video"),   # 镜头叙事任务（视频完整句）
                 action_tokens(_act_level(shot), "image"),
                 _vfx_tokens(shot, "image")) if x),
+            # 叙事任务的短词（首帧/尾帧模板末尾用；action/reaction 返回空，不注水）
+            "task": golden.task_tokens(shot.get("task")),
             # 首帧/尾帧/关键帧恒走 SDXL（scene_sdxl/IPA 链路）→ 组装期就喂 SDXL 方言
             # 分镜用精简画质尾（画质词瘦身，2026-11-27）
             "quality": _q,
@@ -1630,6 +1663,8 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             continuity_guidance=sh.get("continuity_guidance", ""),
             transition_in=sh.get("transition_in", ""),
             beat=(sh.get("beat") or "").strip().lower(),
+            task=golden.normalize_task(sh.get("task") or ""),
+            state=(sh.get("state") or "")[:80],
             needs_end_frame=int(sh.get("needs_end_frame", 0)))
         # 闭环保护：同序号镜头已生成过首帧/尾帧/视频 → 继承成果引用与状态。
         # 重拆是"回退重走流程"，不是丢弃已生成的产物；提示词变了用户可手动重新生成。
@@ -1695,6 +1730,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "motion": json.loads(getattr(r, "motion_json", "") or "{}"),
             "transition_in": (getattr(r, "transition_in", "") or "").strip().lower(),
             "beat": (getattr(r, "beat", "") or "").strip().lower(),
+            "task": (getattr(r, "task", "") or "").strip().lower(),
+            "state": (getattr(r, "state", "") or "").strip(),
             "dialogue": r.dialogue or "", "sfx": r.sfx or "",
             "atmosphere": getattr(r, "atmosphere", "") or "",
             "vfx_type": getattr(r, "vfx_type", "") or "",
@@ -1706,6 +1743,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         })
     for d in dicts:
         d["action_beats"] = split_beats(d["action"])
+    golden.inherit_states(dicts)   # 跨镜持久状态账本
     apply_continuity(dicts)
 
     tpl_ff, tid_ff = resolve(db, project_id, "shot_first_frame")
@@ -1759,8 +1797,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "vocab": ", ".join(x for x in (combined_shot_vocab(
                 preset, _genre, preset_kinds=_preset_kinds_for(d)),
                 _beat_tokens(d.get("beat")),
+                golden.task_tokens(d.get("task"), "video"),
                 action_tokens(_act_level(d), "image"),
                 _vfx_tokens(d, "image")) if x),
+            "task": golden.task_tokens(d.get("task")),
             # 同上：重组装也喂 SDXL 方言（与拆解组装保持一致）+ 精简画质尾
             "quality": _q,
         }

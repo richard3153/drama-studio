@@ -56,6 +56,7 @@ SYSTEM_TEMPLATES: dict[str, tuple[str, str]] = {
         "{% if props_short %}, {{ props_short }}{% endif %}"
         "{% if action %}, {{ action }}{% endif %}"
         "{% if scene_short %}, {{ scene_short }}{% endif %}"
+        "{% if task %}, {{ task }}{% endif %}"
         "{% if framing_short %}, {{ framing_short }}{% endif %}"
         "{% if light_short %}, {{ light_short }}{% endif %}",
     ),
@@ -65,6 +66,7 @@ SYSTEM_TEMPLATES: dict[str, tuple[str, str]] = {
         "{% if props_short %}, {{ props_short }}{% endif %}"
         "{% if end_action %}, {{ end_action }}{% endif %}"
         "{% if scene_short %}, {{ scene_short }}{% endif %}"
+        "{% if task %}, {{ task }}{% endif %}"
         "{% if framing_end_short %}, {{ framing_end_short }}{% endif %}"
         "{% if light_short %}, {{ light_short }}{% endif %}",
     ),
