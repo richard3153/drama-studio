@@ -1326,6 +1326,8 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
         generate_images: true,
       })
       setMsg(`已创建：角色 ${r.character_ids.length}、场景 ${r.scene_ids.length}、道具 ${r.prop_ids.length}；图片任务 ${r.task_ids.length} 个排队中。`
+        + (r.filled_slots?.length ? `（自动补全槽位 ${r.filled_slots.length} 个：${r.filled_slots.join('、')}）` : '')
+        + (r.skipped_empty?.length ? `（提示词仍为空、未派任务：${r.skipped_empty.join('、')} —— 请到资产页「🪄 从描述重铸槽位」后再渲染）` : '')
         + (r.skipped_dup?.length ? `（同名跳过：${r.skipped_dup.join('、')} —— 脸不变原则，服饰变化请在资产页用角色板重新渲染）` : ''))
       refreshTasks()
     } finally { setBusy(false) }

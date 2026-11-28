@@ -1216,21 +1216,34 @@ def _promote_unknown(data: dict, assets: dict, scene_name: str = "") -> list[str
     warns = []
     notes = data.setdefault("_prop_notes", {"merged_ambient": [], "skipped": []})
     if scene_name:
-        known_scenes = ({s["name"] for s in assets["scenes"]}
-                        | {s.get("name", "") for s in data.get("new_scenes", [])})
-        if scene_name not in known_scenes:
+        known_scenes = ({_norm_scene_name(s["name"]) for s in assets["scenes"]}
+                        | {_norm_scene_name(s.get("name", "")) for s in data.get("new_scenes", [])})
+        sname = _norm_scene_name(scene_name)
+        if sname and sname not in known_scenes:
             data.setdefault("new_scenes", []).append(
-                {"name": scene_name, "description": "剧本新场景（拆解自动发现，需补全槽位）"})
-            warns.append(f"新场景“{scene_name}”自动进入候选")
+                {"name": sname, "description": "剧本新场景（拆解自动发现，需补全槽位）"})
+            warns.append(f"新场景「{sname}」自动进入候选")
     known_chars = ({c["name"] for c in assets["characters"]}
                    | {c.get("name", "") for c in data.get("new_characters", [])})
+    known_chars.discard("")
     for shot in data.get("shots", []):
-        for cname in shot.get("characters", []):
-            if cname not in known_chars:
-                data.setdefault("new_characters", []).append(
-                    {"name": cname, "description": "剧本新角色（拆解自动发现，需补全槽位）"})
-                known_chars.add(cname)
-                warns.append(f"新角色“{cname}”自动进入候选")
+        names = shot.get("characters") or []
+        for i, cname in enumerate(names):
+            if not isinstance(cname, str) or not cname.strip():
+                continue
+            if cname in known_chars:
+                continue
+            # 名字笔误归一：LLM 在镜头里写「李跃柱」、正文/候选里是「李铁柱」时
+            # 不能另建一个角色（会变成同一个人两份资产、两套脸）
+            alt = _near_char_name(cname, known_chars)
+            if alt:
+                names[i] = alt
+                warns.append(f"角色名「{cname}」疑为笔误，按「{alt}」处理")
+                continue
+            data.setdefault("new_characters", []).append(
+                {"name": cname, "description": "剧本新角色（拆解自动发现，需补全槽位）"})
+            known_chars.add(cname)
+            warns.append(f"新角色「{cname}」自动进入候选")
     known_props = ({p["name"] for p in assets["props"]}
                    | {p.get("name", "") for p in data.get("new_props", [])})
     # LLM 声明的环境氛围道具 → 并入场景，不独立生成
@@ -1387,11 +1400,49 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     }
 
 
+_SCENE_NO_RE = re.compile(r"^\s*\d+\s*[-\u2013\u2014_]\s*\d+\s*[-\u2013\u2014\s.\u3001]*")
+
+
+def _norm_scene_name(name: str) -> str:
+    """去掉剧本场号前缀（"1-1 公司年会大厅" / "1-1-公司年会大厅" → "公司年会大厅"）。
+
+    剧本题头本身就是 "场号 场景名"，拆解会把它当场景名，而 LLM 声明的候选又是
+    不带场号的同名场景 → 同一场景建两份资产（实测 "1-1-公司年会大厅" 与
+    "公司年会大厅" 并存，一张有槽位一张是空占位）。
+    """
+    return _SCENE_NO_RE.sub("", (name or "").strip()).strip(" -_.")
+
+
+def norm_scene_name(name: str) -> str:
+    """公开别名：confirm_candidates 建资产前必须用同一个归一，否则又会建出带场号的脏名字。"""
+    return _norm_scene_name(name)
+
+
+def _near_char_name(name: str, known: set[str]) -> str:
+    """LLM 把角色名写错一个字时（"李铁柱"/"李跃柱"）归一到已声明的名字。
+
+    只对 ≥3 字、同首字、同长度、仅差 1 字的组合生效——两字名（"王强"/"王刚"）
+    差一个字就是完全不同的角色，宁可新建也不合并。
+    """
+    if not name or name in known:
+        return ""
+    for k in known:
+        if k and len(k) == len(name) >= 3 and k[0] == name[0]:
+            if sum(1 for a, b in zip(k, name) if a != b) == 1:
+                return k
+    return ""
+
+
 def _dedup(items: list[dict]) -> list[dict]:
+    """按名字去重（场景先剥场号前缀，避免 "1-1-公司年会大厅" 与 "公司年会大厅" 并存）。"""
     seen, out = set(), []
     for it in items:
-        if it.get("name") and it["name"] not in seen:
-            seen.add(it["name"])
+        name = _norm_scene_name(it.get("name") or "") if it.get("name") else ""
+        if name:
+            if name in seen:
+                continue
+            seen.add(name)
+            it["name"] = name
             out.append(it)
     return out
 
@@ -2016,11 +2067,14 @@ async def rebuild_slots(db, task, params: dict):
     row.prompt_json = json.dumps(slots, ensure_ascii=False)
     lifelike = bool(project.lifelike) if project else True
     lfull = bool(getattr(project, "lifelike_full", 0)) if project else False
+    from ..style_presets import assemble_character_design_prompt
     if etype == "character":
         # 【硬性要求】角色资产必须三视图：重建槽位时归一 portrait_mode 并按 sheet 重组
         row.portrait_mode = "sheet"
-        row.base_prompt = assemble_character_prompt(slots, preset, "sheet",
-                                                    lifelike, lfull)
+        # 用「人物设计图」短版组装（与 confirm_candidates 同一条通道）：
+        # 九段式长串会超过 SDXL 的 77-token 块被切块池化，版式词与服装词全被稀释（#91 实测）
+        row.base_prompt = assemble_character_design_prompt(slots, preset, lifelike,
+                                                          fallback_subject=row.name)
     elif etype == "scene":
         # LLM 再漏 space 时回退场景名，保证提示词永远有空间主体词
         if not (slots.get("space") or "").strip():
@@ -2039,6 +2093,101 @@ async def rebuild_slots(db, task, params: dict):
     update_progress(db, task, 1.0, "槽位重铸完成")
     return {"entity_type": etype, "entity_id": row.id, "slots": slots,
             "base_prompt": row.base_prompt}
+
+
+# ---------- 5b. 拆解自动发现候选的「设计补全」（确认批量生图前的必经一步） ----------
+
+_PREFILL_RULES = {
+    "character": ("剧本没写外观时按身份与题材做**合理设计**（HR 经理=深色衬衣打领、企业高管=西装、"
+                  "保安=深蓝制服配大盖帽），不要留空、不要套古代装束；"
+                  "clothing 必须写三段（上身-下装-鞋）；保留 1-2 个记忆点（痣/疤/眼镜/腕表）。"
+                  "**剧本已明确写出的服装/配饰/身体状态必须照写**：例如「领带歪斜」→ 衬衫+歪斜的领带、"
+                  "「瘫坐椅子」→ 疲惫松垮的坐姿气质，不得改成 T 恤工装裤这类与剧本冲突的造型。"),
+    "scene": ("剧本只给了名字时，按名字与题材补全空间类型、关键陈设、光源与氛围"
+              "（如「公司年会大厅」=现代企业宴会厅：落地窗夜景、全息投影幕、圆桌酒水台、冷白顶光）。"),
+    "prop": ("按名字与剧情功能补出物品本体、材质、细节与交互方式；"
+             "core/bond 要能看出它在故事里干什么（谁在什么时刻怎么用它）。"),
+}
+
+
+async def prefill_candidates_batch(db, project_id: int, items: list[dict],
+                                   genre: str = "", style_hint: str = "",
+                                   max_items: int = 8, max_lines: int = 8) -> dict:
+    """拆解自动发现的候选（只有名字+占位描述）→ 批量补全结构化槽位（一次 LLM 调用）。
+
+    为什么必须做：拆解兜底晋升的实体没有槽位，确认候选时 base_prompt 为空 →
+    生成守卫直接拒绝 → 整批任务 failed（实测 4 个角色全挂）。补全后才有主体词。
+
+    items: [{"entity_type": "character|scene|prop", "name": str, "description": str}]
+    return: {(entity_type, name): slots}；失败返回 {}，调用方必须自带兜底。
+    """
+    from ..db import Project
+
+    project = db.get(Project, project_id)
+    genre = genre or (getattr(project, "genre", "") or "")
+    idea = (getattr(project, "description", "") or "") if project else ""
+
+    blocks: list[str] = []
+    keys: list[tuple[str, str]] = []
+    for it in items[:max_items]:
+        etype = it.get("entity_type") or ""
+        name = (it.get("name") or "").strip()
+        if etype not in SLOT_FIELDS or not name:
+            continue
+        fields = SLOT_FIELDS[etype]
+        excerpt = _entity_script_excerpt(db, project_id, name, max_lines=max_lines)
+        schema = "".join(f'      "{f}": "",\n' for f in fields)
+        blocks.append(
+            f"实体 {len(blocks) + 1}：\n"
+            f"  type: {etype}\n  name: {name}\n"
+            f"  现有描述：{(it.get('description') or '（无）')[:120]}\n"
+            f"  剧本片段：\n{excerpt or '（剧本中没有更具体的描写）'}\n"
+            f"  该类型填写规则：{SLOT_GUIDE[etype]}\n"
+            f"  额外要求：{_PREFILL_RULES[etype]}\n"
+            f"  输出该实体的 slots 结构（英文短语；确实无信息的字段填空串）：\n  {{\n{schema}  }}")
+        keys.append((etype, name))
+    if not blocks:
+        return {}
+
+    system = ("你是影视概念设计师，为剧本自动发现的资产做**设计补全**（不是复述描述）。"
+              "剧本没写的外观要按身份、题材与时代**合理设计**，但要与该实体在剧本中的行为一致；"
+              "只输出 JSON，不要解释。")
+    prompt = (f"项目题材：{genre or '通用'}\n一句话设定：{idea[:200] or '（无）'}\n"
+              f"画面风格：{style_hint or '（不限）'}\n\n"
+              "以下是需要补全的资产（可能角色名是缩写/称谓，如「赵总」「保安」，按身份设计）：\n\n"
+              + "\n\n".join(blocks) +
+              "\n\n输出 JSON（顺序与上面一致）：\n"
+              '{"items": [{"type": "", "name": "", "slots": { ... }}]}')
+
+    try:
+        data = await _chat_json(prompt, system)
+    except Exception:
+        return {}
+    out: dict = {}
+    for it in (data.get("items") or []):
+        etype = (it.get("type") or "").strip()
+        name = (it.get("name") or "").strip()
+        if etype not in SLOT_FIELDS or not name:
+            continue
+        raw = it.get("slots") or {}
+        fields = SLOT_FIELDS[etype]
+        slots = {k: _clean(v) for k, v in raw.items()
+                 if k in fields and isinstance(v, str) and v.strip()}
+        slots = _strip_unspecified(slots)
+        if slots:
+            out[(etype, name)] = slots
+    # 名字可能被模型改写（大小写/标点），按位置兜底对齐
+    if len(keys) == len(data.get("items") or []):
+        for k, it in zip(keys, data["items"]):
+            if k in out:
+                continue
+            raw = (it.get("slots") or {})
+            slots = {kk: _clean(v) for kk, v in raw.items()
+                     if kk in SLOT_FIELDS[k[0]] and isinstance(v, str) and v.strip()}
+            slots = _strip_unspecified(slots)
+            if slots:
+                out[k] = slots
+    return out
 
 
 async def refine_text(db, task, params: dict) -> dict:

@@ -990,7 +990,8 @@ def get_style(preset_key: str) -> dict:
 
 
 def assemble_character_design_prompt(slots: dict, preset_key: str,
-                                     lifelike: bool = True) -> str:
+                                     lifelike: bool = True,
+                                     fallback_subject: str = "") -> str:
     """人物设计图版式的短组装（2026-11-27 版式改版专用）。
 
     为什么不是走九段式长串：SDXL 超过 77 token 会切成多块再池化平均，1200 字以上的
@@ -1002,6 +1003,11 @@ def assemble_character_design_prompt(slots: dict, preset_key: str,
     """
     parts = [CHAR_DESIGN_SPEC_SHORT, shot_style_short(preset_key)]
     eth = ethnicity_token(slots)
+    # 【兜底主体词】槽位全空（拆解自动发现的候选）时，用「名字 + 身份」补一个主体，
+    # 否则提示词只剩版式与风格 → 出成空设计板或无关人物（Qwen-Image 吃中文，
+    # 名字直接写中文可读，不再强行翻英文）。
+    if fallback_subject and not any(_take(slots, k) for k in ("identity", "clothing", "hair")):
+        parts.append(fallback_subject)
     # 服装紧跟版式与身份：放到第三位，避免被发型/配色词稀释成"现代T恤"
     for key in ("identity", "clothing", "hair"):
         v = _take(slots, key)

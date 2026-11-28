@@ -1012,7 +1012,8 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
     """确认拆解候选：槽位 → 代码组装提示词 → 写入资产表 → 可选批量生图（串行队列）。
     跨集脸不变原则：同名同类型资产已存在时跳过（角色脸部锁定，服饰变化走角色板变体）。"""
     created: dict = {"character_ids": [], "scene_ids": [], "prop_ids": [],
-                     "task_ids": [], "skipped_dup": []}
+                     "task_ids": [], "skipped_dup": [], "filled_slots": [],
+                     "skipped_empty": []}
     with SessionLocal() as db:
         project = db.get(Project, pid)
         if not project:
@@ -1022,66 +1023,126 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
         lifelike_full = bool(getattr(project, "lifelike_full", 0))
         auto_polish = bool(project.auto_polish)
 
-        def _dup_check(table, name):
-            row = db.scalars(select(table).where(table.project_id == pid,
+        def _dup_row(table, name):
+            return db.scalars(select(table).where(table.project_id == pid,
                                                  table.name == name)).first()
-            return row is not None
+
+        # ---------- 前置：空槽位候选先做一次批量「设计补全」 ----------
+        # 拆解兜底晋升的实体只有名字（"剧本新角色（拆解自动发现，需补全槽位）"），
+        # 槽位为空 → base_prompt 为空 → 生成守卫直接拒绝，整批任务 failed。
+        # 所以在建资产/派任务之前，用一次 LLM 调用把它们补成可渲染的设计。
+        missing = []
+        for etype, lst in (("character", body.characters), ("scene", body.scenes),
+                           ("prop", body.props)):
+            for c in lst:
+                if not (isinstance(c.slots, dict) and c.slots):
+                    missing.append({"entity_type": etype, "name": c.name,
+                                    "description": c.description})
+        filled: dict = {}
+        if missing:
+            # 注意：补全与「是否生图」无关——建资产就需要 base_prompt（资产页随时可渲染），
+            # 而且不补全的占位实体永远渲染失败。
+            filled = await script_service.prefill_candidates_batch(
+                db, pid, missing, genre=getattr(project, "genre", "") or "",
+                style_hint=preset)
+            created["filled_slots"] = [f"{t}:{n}" for (t, n) in filled.keys()]
+
+        def _fb(name: str, desc: str) -> str:
+            """兜底主体词：占位描述不进提示词，只留名字（Qwen-Image 吃中文）。"""
+            d = (desc or "").strip()
+            if not d or "拆解自动发现" in d or "需补全槽位" in d:
+                return name
+            return f"{name}，{d}"[:60]
+
+        def _slots_for(etype: str, c: CandidateList) -> dict:
+            if isinstance(c.slots, dict) and c.slots:
+                return c.slots
+            return filled.get((etype, c.name), {}) or {}
 
         for c in body.characters:
-            if _dup_check(Character, c.name):
-                created["skipped_dup"].append(f"角色:{c.name}")
-                continue
-            # 【2026-11-27 版式改版】角色 = 人物设计图（中心立绘+环绕细节+手写标注），
-            # 不再三视图；用短版组装器把版式压进 SDXL 的单个 77-token 块
-            prompt = (assemble_character_design_prompt(c.slots, preset)
-                      if c.slots else c.base_prompt)
-            row = Character(project_id=pid, name=c.name, description=c.description,
-                            base_prompt=prompt,
-                            prompt_json=json.dumps(c.slots, ensure_ascii=False),
-                            portrait_mode="sheet",
-                            gen_mode=c.gen_mode or "auto")
-            # 音色跨集锁定：新角色自动分配未占用音色；同名角色已被 _dup_check 复用（继承已锁音色）
-            _slots = c.slots if isinstance(c.slots, dict) else {}
-            _desc = f"{c.description} {_slots.get('identity', '')}"
-            row.voice = voice_service.pick_free_voice(db, pid, _desc) or ""
-            db.add(row)
-            db.commit()
-            db.refresh(row)
+            slots = _slots_for("character", c)
+            row = _dup_row(Character, c.name)
+            if row is not None:
+                # 同名已存在：脸不变原则不重建；但此前是空提示词占位（拆解自动发现）时，
+                # 这次补到的槽位必须回填——否则它永远渲染失败、用户永远修不好。
+                if not (row.base_prompt or "").strip():
+                    row.prompt_json = json.dumps(slots, ensure_ascii=False)
+                    # slots 有值时 fallback 不会被使用（组装器内部判断），无需分支
+                    row.base_prompt = assemble_character_design_prompt(
+                        slots, preset, lifelike,
+                        fallback_subject=_fb(c.name, c.description))
+                    db.commit()
+                    created["filled_slots"].append(f"character:{c.name}(回填)")
+                elif (row.base_prompt or "").strip():
+                    created["skipped_dup"].append(f"角色:{c.name}")
+                    continue
+            else:
+                # 【2026-11-27 版式改版】角色 = 人物设计图（中心立绘+环绕细节+手写标注），
+                # 不再三视图；用短版组装器把版式压进 SDXL 的单个 77-token 块。
+                # 槽位仍空时用名字作兜底主体词（Qwen-Image 吃中文），
+                # 宁可出一张可用的设计图，也不派一个必失败的空提示词任务。
+                prompt = assemble_character_design_prompt(
+                    slots, preset, lifelike,
+                    fallback_subject=_fb(c.name, c.description))
+                row = Character(project_id=pid, name=c.name, description=c.description,
+                                base_prompt=c.base_prompt or prompt,
+                                prompt_json=json.dumps(slots, ensure_ascii=False),
+                                portrait_mode="sheet",
+                                gen_mode=c.gen_mode or "auto")
+                # 音色跨集锁定：新角色自动分配未占用音色；同名角色已被 _dup_row 复用（继承已锁音色）
+                _desc = f"{c.description} {slots.get('identity', '')}"
+                row.voice = voice_service.pick_free_voice(db, pid, _desc) or ""
+                db.add(row)
+                db.commit()
+                db.refresh(row)
             created["character_ids"].append(row.id)
         for s in body.scenes:
-            if _dup_check(Scene, s.name):
-                created["skipped_dup"].append(f"场景:{s.name}")
-                continue
-            prompt = (assemble_scene_prompt(s.slots, preset, lifelike, fallback_subject=s.name)
-                      if s.slots else s.base_prompt)
-            row = Scene(project_id=pid, name=s.name, description=s.description,
-                        base_prompt=prompt,
-                        prompt_json=json.dumps(s.slots, ensure_ascii=False))
-            db.add(row)
-            db.commit()
-            db.refresh(row)
+            sname = script_service.norm_scene_name(s.name) or s.name
+            slots = _slots_for("scene", s)
+            row = _dup_row(Scene, sname)
+            if row is not None:
+                if not (row.base_prompt or "").strip():
+                    row.prompt_json = json.dumps(slots, ensure_ascii=False)
+                    row.base_prompt = assemble_scene_prompt(
+                        slots, preset, lifelike, fallback_subject=sname)
+                    db.commit()
+                    created["filled_slots"].append(f"scene:{sname}(回填)")
+                else:
+                    created["skipped_dup"].append(f"场景:{sname}")
+                    continue
+            else:
+                # LLM 漏 space 槽位时回退场景名，保证提示词永远有空间主体词
+                row = Scene(project_id=pid, name=sname, description=s.description,
+                            base_prompt=s.base_prompt or assemble_scene_prompt(
+                                slots, preset, lifelike, fallback_subject=sname),
+                            prompt_json=json.dumps(slots, ensure_ascii=False))
+                db.add(row)
+                db.commit()
+                db.refresh(row)
             created["scene_ids"].append(row.id)
-            # LLM 漏 space 槽位时自动补一次槽位重铸（本地 LLM 反推）
-            if s.slots and not (s.slots.get("space") or "").strip():
-                task_queue.create_task(db, "rebuild_slots",
-                                       {"entity_type": "scene", "entity_id": row.id})
         for p in body.props:
-            if _dup_check(Prop, p.name):
-                created["skipped_dup"].append(f"道具:{p.name}")
-                continue
-            prompt = (assemble_prop_prompt(p.slots, preset, lifelike, fallback_subject=p.name)
-                      if p.slots else p.base_prompt)
-            row = Prop(project_id=pid, name=p.name, description=p.description,
-                       base_prompt=prompt,
-                       prompt_json=json.dumps(p.slots, ensure_ascii=False))
-            db.add(row)
-            db.commit()
-            db.refresh(row)
+            slots = _slots_for("prop", p)
+            row = _dup_row(Prop, p.name)
+            if row is not None:
+                if not (row.base_prompt or "").strip():
+                    row.prompt_json = json.dumps(slots, ensure_ascii=False)
+                    row.base_prompt = assemble_prop_prompt(
+                        slots, preset, lifelike, fallback_subject=p.name)
+                    db.commit()
+                    created["filled_slots"].append(f"prop:{p.name}(回填)")
+                else:
+                    created["skipped_dup"].append(f"道具:{p.name}")
+                    continue
+            else:
+                # LLM 漏 subject 槽位时回退道具名，保证提示词永远有物品本体词
+                row = Prop(project_id=pid, name=p.name, description=p.description,
+                           base_prompt=p.base_prompt or assemble_prop_prompt(
+                               slots, preset, lifelike, fallback_subject=p.name),
+                           prompt_json=json.dumps(slots, ensure_ascii=False))
+                db.add(row)
+                db.commit()
+                db.refresh(row)
             created["prop_ids"].append(row.id)
-            # LLM 漏 subject 槽位时，自动补一次槽位重铸（本地 LLM 反推英文主体词）
-            if p.slots and not (p.slots.get("subject") or "").strip():
-                task_queue.create_task(db, "rebuild_slots",
-                                       {"entity_type": "prop", "entity_id": row.id})
 
         if body.generate_images:
             jobs = ([("portrait", "character", i) for i in created["character_ids"]]
@@ -1090,6 +1151,10 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             for role, etype, eid in jobs:
                 table = {"character": Character, "scene": Scene, "prop": Prop}[etype]
                 entity = db.get(table, eid)
+                # 最后一道闸：提示词仍为空就不派任务（不再制造"必失败"的红色任务）
+                if not (entity.base_prompt or "").strip():
+                    created["skipped_empty"].append(f"{etype}:{entity.name}")
+                    continue
                 if etype == "character":
                     width, height = _portrait_dims(entity.portrait_mode)
                     type_, params = _character_task_params(db, pid, entity, preset,
