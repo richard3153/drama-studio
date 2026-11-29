@@ -63,6 +63,13 @@ FAMILY_TEMPLATE = {
         "scene": "char_portrait_qwen.json",
         "prop": "char_portrait_qwen.json",
     },
+    # Qwen-Image 2512（2026-11-29 从用户工作流目录新增）：同一底模家族的换代档，
+    # 4 步 Lightning LoRA 蒸馏，提示词方言沿用 qwen_image（见下方 image_dialect 映射）
+    "qwen_image_2512": {
+        "portrait": "char_portrait_qwen_2512.json",
+        "scene": "char_portrait_qwen_2512.json",
+        "prop": "char_portrait_qwen_2512.json",
+    },
     "flux2_klein": {
         "portrait": "char_portrait_flux2.json",
         "scene": "char_portrait_flux2.json",
@@ -214,40 +221,81 @@ async def upscale_asset(db, task, params: dict) -> dict:
     if not src or not Path(src.file_path).exists():
         raise RuntimeError("源图不存在")
 
-    # 按源图风格族选放大器（可显式覆盖）
-    model_name = params.get("model")
-    if not model_name:
-        fam = "realistic"
+    # 放大引擎：显式 params.engine > 后台配置 models.upscale_model > auto（ESRGAN 按风格族）
+    # auto/esrgan = 纯像素后处理（<1GB、秒级）；up_seedvr2_3b = 扩散修复式放大（4.2GB）
+    engine = str(params.get("engine") or "").strip()
+    if not engine:
         try:
-            meta = json.loads(src.meta_json or "{}")
-            preset = meta.get("style_preset") or ""
-            if not preset:
-                project = db.get(Project, src.project_id)
-                preset = project.style_preset if project else ""
-            from ..style_presets import style_family
-            fam = style_family(preset)
+            from .. import settings as app_settings
+            engine = str(app_settings.get("models", "upscale_model") or "auto").strip()
         except Exception:
-            pass
-        model_name = (UPSCALE_MODEL_REAL if fam == "realistic"
-                      else UPSCALE_MODEL_ANIME if fam == "anime"
-                      else UPSCALE_MODEL_DEFAULT)
-    task.model_key = f"upscale:{model_name}"
-    task.vram_gb = 1
-
+            engine = "auto"
+    seedvr2 = engine in ("seedvr2", "up_seedvr2_3b")
     comfy = ComfyUIAdapter()
-    wf = comfy.load_template("upscale_image.json")
-    update_progress(db, task, 0.1, "上传源图到 ComfyUI")
-    img_name = await comfy.upload_image(src.file_path)
-    wf = comfy.apply_overrides(wf, {
-        "LoadImage.image": img_name,
-        "UpscaleModelLoader.model_name": model_name,
-    })
-    update_progress(db, task, 0.4, f"超分放大（{model_name}，无 UNet 纯后处理）")
     save_root = ASSETS_ROOT / str(src.project_id) / "assets"
-    files = await comfy.run(wf,
-                            filename_prefix=f"drama_studio/p{src.project_id}_upscale{src.id}",
-                            save_root=save_root, timeout=300)
-    await comfy.free_memory()
+
+    if seedvr2:
+        m = registry().get("models", {}).get("up_seedvr2_3b") or {}
+        weight = m.get("weight") or "seedvr2_ema_3b_fp8_e4m3fn.safetensors"
+        vae_weight = m.get("vae_weight") or "ema_vae_fp16.safetensors"
+        task.model_key = "upscale:seedvr2_3b"
+        task.vram_gb = float(m.get("vram_gb") or 4.2)
+        update_progress(db, task, 0.1, "上传源图到 ComfyUI")
+        img_name = await comfy.upload_image(src.file_path)
+        # 目标短边 = 源图短边 2 倍（偶数、夹在 1024-2048）；超过 4096 由后面的 PIL 兜底缩回
+        try:
+            with Image.open(src.file_path) as im:
+                _w, _h = im.size
+        except Exception:
+            _w, _h = 832, 1216
+        target = max(1024, min(2048, (min(_w, _h) * 2) // 2 * 2))
+        wf = comfy.load_template("upscale_seedvr2.json")
+        wf = comfy.apply_overrides(wf, {
+            "LoadImage.image": img_name,
+            "SeedVR2LoadDiTModel.model": weight,
+            "SeedVR2LoadVAEModel.model": vae_weight,
+            "SeedVR2VideoUpscaler.resolution": target,
+            "SeedVR2VideoUpscaler.max_resolution": UPSCALE_MAX_SIDE,
+        })
+        update_progress(db, task, 0.4, f"SeedVR2 3B 修复式放大（短边→{target}px，8G 分块编码/解码）")
+        files = await comfy.run(wf,
+                                filename_prefix=f"drama_studio/p{src.project_id}_upscale{src.id}",
+                                save_root=save_root, timeout=900)
+        model_name = "seedvr2_3b"
+        await comfy.free_memory()
+    else:
+        # 按源图风格族选放大器（可显式覆盖）
+        model_name = params.get("model")
+        if not model_name:
+            fam = "realistic"
+            try:
+                meta = json.loads(src.meta_json or "{}")
+                preset = meta.get("style_preset") or ""
+                if not preset:
+                    project = db.get(Project, src.project_id)
+                    preset = project.style_preset if project else ""
+                from ..style_presets import style_family
+                fam = style_family(preset)
+            except Exception:
+                pass
+            model_name = (UPSCALE_MODEL_REAL if fam == "realistic"
+                          else UPSCALE_MODEL_ANIME if fam == "anime"
+                          else UPSCALE_MODEL_DEFAULT)
+        task.model_key = f"upscale:{model_name}"
+        task.vram_gb = 1
+
+        wf = comfy.load_template("upscale_image.json")
+        update_progress(db, task, 0.1, "上传源图到 ComfyUI")
+        img_name = await comfy.upload_image(src.file_path)
+        wf = comfy.apply_overrides(wf, {
+            "LoadImage.image": img_name,
+            "UpscaleModelLoader.model_name": model_name,
+        })
+        update_progress(db, task, 0.4, f"超分放大（{model_name}，无 UNet 纯后处理）")
+        files = await comfy.run(wf,
+                                filename_prefix=f"drama_studio/p{src.project_id}_upscale{src.id}",
+                                save_root=save_root, timeout=300)
+        await comfy.free_memory()
 
     saved = []
     # 衍生图必须继承源图的实体归属（entity_type/entity_id），
@@ -411,8 +459,10 @@ async def generate_asset(db, task, params: dict) -> dict:
                     "distorted characters, misspelled letters, human, hands, frame")
         quality = ""
     else:
+        # qwen_image_2512 是 qwen_image 的换代档，方言词/自强化词块同源复用
+        dial_family = "qwen_image" if family.startswith("qwen_image") else family
         prompt = ", ".join(x for x in (params['base_prompt'], suffix, quality,
-                                       image_dialect(family, role)) if x)
+                                       image_dialect(dial_family, role)) if x)
     seed = random.randint(0, 2**31 - 1)
     overrides = {
         "positive_text": prompt,
@@ -434,6 +484,12 @@ async def generate_asset(db, task, params: dict) -> dict:
         overrides["CheckpointLoaderSimple.ckpt_name"] = model["weight"]
     elif family == "flux2_klein":
         overrides["UNETLoader.unet_name"] = model["weight"]
+    elif family == "qwen_image_2512":
+        # Qwen-Image 2512：底模 + Lightning 4 步蒸馏 LoRA + 专用 TE/VAE 全部由注册表给
+        overrides.update({"UNETLoader.unet_name": model["weight"],
+                          "CLIPLoader.clip_name": model["clip_weight"],
+                          "VAELoader.vae_name": model["vae_weight"],
+                          "LoraLoaderModelOnly.lora_name": model["lora_weight"]})
     elif family == "moss_image":
         # MOSS 工作流权重由注册表给（换档不用改模板）
         overrides.update({"UNETLoader.unet_name": model["weight"],

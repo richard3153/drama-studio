@@ -94,9 +94,13 @@ def _scan_loras(dir_override: str | None = None) -> list[dict]:
 
 
 def _model_options() -> dict:
-    """按用途给面板分组：生图 / 参考生图（SDXL 族）/ 生视频 / 参考生视频 / 口型。"""
+    """按用途给面板分组：生图 / 参考生图（SDXL 族）/ 生视频 / 参考生视频 / 口型 / 放大。"""
     ms = registry().get("models", {})
-    groups = {"image": [], "ref_image": [], "video": [], "ref_video": [], "talk": []}
+    groups = {"image": [], "ref_image": [], "video": [], "ref_video": [], "talk": [],
+              "upscale": []}
+    # 放大引擎的首项固定是"自动（ESRGAN 按风格族）"——它不是模型档，只是后处理默认
+    groups["upscale"].append({"key": "auto", "label": "自动 ESRGAN 4x（快速·秒级·默认）",
+                              "family": "esrgan", "vram_gb": 1, "tier": "low"})
     for key, m in ms.items():
         roles = m.get("role") or []
         if isinstance(roles, str):
@@ -105,6 +109,9 @@ def _model_options() -> dict:
                 "family": m.get("family"), "vram_gb": m.get("vram_gb"),
                 "tier": m.get("tier"), "styles": m.get("styles") or [],
                 "weight": m.get("weight")}
+        if "upscale" in roles:
+            groups["upscale"].append(item)
+            continue          # 放大档不进「生图」下拉（选了做资产会撞模板缺失）
         if "video" in roles:
             if "talk" in key:
                 groups["talk"].append(item)
@@ -232,6 +239,10 @@ def settings_put(body: dict):
         elif k == "default_image":
             if not (roles & {"portrait", "scene", "prop", "image_edit"}):
                 errs.append(f"{k} = {key}：不是图像档")
+        elif k == "upscale_model":
+            # 放大引擎只接受 auto（ESRGAN 后处理）或 role=upscale 的注册档
+            if key not in ("auto", "esrgan") and "upscale" not in roles:
+                errs.append(f"{k} = {key}：不是放大档（可选 auto 或 role=upscale 的档）")
         elif "video" not in roles:
             errs.append(f"{k} = {key}：不是视频档")
 
@@ -1908,6 +1919,7 @@ async def refine_image(body: RefineIn):
 class UpscaleIn(BaseModel):
     asset_id: int                    # 源 AssetImage id
     model: str | None = None         # 超分模型（默认按风格族自动选）
+    engine: str | None = None        # 放大引擎：auto/up_seedvr2_3b（缺省跟后台配置）
 
 
 @router.post("/upscale-image")
@@ -1919,7 +1931,7 @@ async def upscale_image(body: UpscaleIn):
         if not src:
             raise HTTPException(404, "图片不存在")
         params = {"project_id": src.project_id, "asset_id": src.id,
-                  "model": body.model}
+                  "model": body.model, "engine": body.engine}
         t = task_queue.create_task(db, "upscale", params)
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id}

@@ -54,9 +54,10 @@ async def pick_model(role: str, prefer_tier: str | None = None,
 
     # 自动选档排除专用档（auto: false）：文字渲染档（MOSS 中文 / Ideogram4 英文）体积
     # 15-26GB，只有「带文字道具」链路按语言显式点名才用；自动选档选中它们只会拖慢一切。
+    # 注意：过滤只作用于"自动挑档"，必须放在后台配置 override / defaults 之后——
+    # 否则面板里选了 auto:false 的档（如 Qwen-Image 2512）会被静默丢掉、退回旧默认档。
+    all_candidates = candidates
     candidates = {k: v for k, v in candidates.items() if v.get("auto", True)}
-    if not candidates:
-        raise RuntimeError(f"registry 中没有可自动选档的 role={role} 模型")
 
     # 全局底模（defaults.default_models，2026-11-24 拍板：图片=Qwen-Image / 视频=MiniMax H3）：
     # 未显式指定 model_key 且未指定 prefer_tier 时直取。辅助链路（首帧 IPA/宫格/微调）
@@ -64,12 +65,15 @@ async def pick_model(role: str, prefer_tier: str | None = None,
     # 后台配置面板的商品位（data/settings.yaml）：优先级高于 models.yaml 的 defaults，
     # 但低于显式 model_key / 显式 prefer_tier。改完即时生效（每次选档都重读 yaml）。
     override = (app_settings.model_overrides() or {}).get(role)
-    if not prefer_tier and override and override in candidates:
-        return override, candidates[override]
+    if not prefer_tier and override and override in all_candidates:
+        return override, all_candidates[override]
 
     default_key = (reg.get("defaults", {}).get("default_models") or {}).get(role)
-    if not prefer_tier and default_key and default_key in candidates:
-        return default_key, candidates[default_key]
+    if not prefer_tier and default_key and default_key in all_candidates:
+        return default_key, all_candidates[default_key]
+
+    if not candidates:
+        raise RuntimeError(f"registry 中没有可自动选档的 role={role} 模型")
 
     if allowed_families:
         supported = {k: v for k, v in candidates.items()

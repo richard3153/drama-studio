@@ -3002,6 +3002,10 @@ function SettingsModal({ open, onClose }) {
                   <ModelSelect value={cfg.models?.talk_video} options={opts.talk}
                     onChange={v => set('models', 'talk_video', v)} />
                 </CfgField>
+                <CfgField label="放大引擎" hint="资产卡「放大」用的引擎：ESRGAN 秒级；SeedVR2 3B 修复式放大更保细节但慢">
+                  <ModelSelect value={cfg.models?.upscale_model} options={opts.upscale}
+                    onChange={v => set('models', 'upscale_model', v)} />
+                </CfgField>
               </div>
               <div className="cfg-tip">选档即时生效；参考链路只接受有对应工作流模板的档，选错会在任务里报错。</div>
             </div>

@@ -36,6 +36,9 @@ DEFAULTS: dict[str, Any] = {
         "default_video": "vid_wan21_480p",
         "ref_video": "vid_h3_turbo",
         "talk_video": "vid_talk_infinitetalk",
+        # 放大引擎（upscale 任务用）：auto=按风格族选 ESRGAN（<1GB、秒级）；
+        # up_seedvr2_3b=SeedVR2 3B 扩散修复式放大（4.2GB、分钟级、细节保真更好）
+        "upscale_model": "auto",
     },
     "lora": {
         "dir": r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\models\loras",
@@ -54,7 +57,7 @@ DEFAULTS: dict[str, Any] = {
 _ALLOWED = {
     "server": {"comfyui_url", "comfyui_dir", "extra_model_paths", "ollama_url", "ollama_model"},
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
-               "default_video", "ref_video", "talk_video"},
+               "default_video", "ref_video", "talk_video", "upscale_model"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
     "accel": {"attention", "video_steps"},
 }
