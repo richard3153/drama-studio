@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import subprocess
 import time
@@ -33,7 +34,20 @@ STATE_FILE = DATA_DIR / ".comfy_supervisor.json"
 BOOT_COOLDOWN = 900.0          # 冷启动 7-14 分钟，冷却期内不重复拉起
 HANG_LIMIT = 240.0             # 端口在监听但 HTTP 连续不回包超过这个时长 = 卡死
 HANG_QUIET = 180.0             # 启动日志连续不写超过这个时长 = 主循环已经不在跑
+# 【#121】冷启动卡死：进程在、8188 还没起来、启动日志长时间完全没有新行
+# （实测卡在 ComfyUI-Manager 的 GitPython 阶段，一口气 14–16 分钟不动）
+STALL_MIN_AGE = 90.0           # 距拉起至少 90 秒才允许判"启动卡死"，避开刚 fork 的空窗
+STALL_QUIET = 210.0            # 启动日志连续 210 秒没有新输出 = 启动流程已经停住
+# 【#121】进程崩了（8G 上 H3 采样被打死/OOM）不应该再等满 900 秒冷启动冷却：
+# 那 15 分钟里任务一直挂着 running、GPU 空转，用户以为程序卡死。改成 120 秒就重拉，
+# 只有连续崩溃（15 分钟内 ≥3 次）才回退到 900 秒长冷却，防崩溃循环把机器拖死。
+RECOVER_DELAY = 120.0
+MAX_CRASH_RESTARTS = 3
 _PWSH = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+# PATH 常缺 System32（本机实测 netstat/taskkill 直接找不到），守护里一律用绝对路径
+_SYS32 = Path(os.environ.get("WINDIR") or r"C:\Windows") / "System32"
+_NETSTAT = str(_SYS32 / "netstat.exe")
+_TASKKILL = str(_SYS32 / "taskkill.exe")
 _CREATE_NO_WINDOW = 0x08000000
 _CREATE_NEW_GROUP = 0x00000200
 _BOOT_LOG = BASE_DIR / "_comfy_boot.log"
@@ -43,6 +57,9 @@ _BOOT_ERR = BASE_DIR / "_comfy_boot_err.log"
 _state = {"comfy": "unknown", "checked_at": 0.0, "restarts": 0}
 # 端口在监听、HTTP 却一直不回包的那段"疑似卡死"时间戳（2026-11-29 现场）
 _hang_since = 0.0
+# 连续多少次"启动卡死"自动重拉（见到 up 就清零；连爆 3 次停下来等人）
+_stall_restarts = 0
+MAX_STALL_RESTARTS = 3
 
 
 def _host_port() -> tuple[str, int]:
@@ -68,13 +85,21 @@ def listen_present() -> bool:
     """
     _, port = _host_port()
     try:
-        out = subprocess.run(["netstat", "-ano", "-p", "TCP"],
-                             capture_output=True, text=True, timeout=20,
+        out = subprocess.run([_NETSTAT, "-ano", "-p", "TCP"],
+                             capture_output=True, timeout=20,
                              creationflags=_CREATE_NO_WINDOW)
     except Exception:
         return False
-    return any(f":{port} " in line and "LISTENING" in line.upper()
-               for line in (out.stdout or "").splitlines())
+    # 【#121】中文 Windows 的 netstat 表头是 GBK，text=True 按 UTF-8 解码会直接抛
+    # UnicodeDecodeError（线程里炸掉、stdout 为空），于是"端口在监听"被误判成不在。
+    # 直接按字节找：状态列 LISTENING 不随语言翻译，本地地址列是纯 ASCII。
+    data = out.stdout or b""
+    if isinstance(data, str):        # 少数环境返回 str 的兜底
+        return any(f":{port} " in line and "LISTENING" in line.upper()
+                   for line in data.splitlines())
+    needle = f":{port} ".encode()
+    return any(needle in line and b"LISTENING" in line.upper()
+               for line in data.split(b"\r\n"))
 
 
 def http_ok(timeout: float = 3.0) -> bool:
@@ -177,6 +202,14 @@ def _start() -> bool:
             cwd=str(comfy_dir), stdout=fout, stderr=ferr, stdin=subprocess.DEVNULL,
             creationflags=_CREATE_NO_WINDOW | _CREATE_NEW_GROUP)
         _write_state(last_start=time.time(), pid=p.pid)
+        # 记录拉起时间（进程崩溃后按"最近 15 分钟崩了几次"决定是 2 分钟重拉还是长冷却）
+        try:
+            st = _read_state()
+            times = [float(x) for x in (st.get("restart_times") or [])]
+        except Exception:
+            times = []
+        times = ([t for t in times if time.time() - t < 900] + [time.time()])[-10:]
+        _write_state(restart_times=times)
         print(f"[comfy-supervisor] ComfyUI 进程不在，已拉起 pid={p.pid}（冷启动约 7-14 分钟）"
               f" args={' '.join(args)}")
         return True
@@ -185,11 +218,27 @@ def _start() -> bool:
         return False
 
 
+def _is_managed(alive_pids: list[int]) -> bool:
+    """当前这组 ComfyUI 进程是不是我们拉起的（防把用户手动开的实例当卡死杀掉）。
+
+    判据两条任一成立：
+    - state 里记的 pid 还活着（venv 启动器 + 主进程双 pid 时，启动器那个也在列表里）；
+    - 最近 30 分钟内由本守护拉起过（进程 pid 对不上时的兜底）。
+    """
+    st = _read_state()
+    pid = int(st.get("pid") or 0)
+    if pid and pid in alive_pids:
+        return True
+    last = float(st.get("last_start") or 0)
+    return bool(last) and (time.time() - last) < 1800
+
+
 def ensure(force: bool = False) -> str:
     """一次巡检：up / starting / cooldown / started / restarting-hung / start-failed。"""
-    global _hang_since
+    global _hang_since, _stall_restarts
     if http_ok():
         _hang_since = 0.0
+        _stall_restarts = 0
         _state.update(comfy="up", checked_at=time.time())
         return "up"
     if port_open(1.5) or listen_present():
@@ -216,15 +265,41 @@ def ensure(force: bool = False) -> str:
     _hang_since = 0.0
     n = proc_count()
     if n > 0:
+        # 【#121】进程在、端口没监听、启动日志长时间一声不吭 = 冷启动卡死。
+        # 实测卡在 ComfyUI-Manager 的 GitPython 阶段（14–16 分钟一行不出），
+        # 旧逻辑只会一直报 starting，等用户自己发现 8188 永不就绪。
+        alive = _comfy_pids()
+        age = _boot_age()
+        quiet = _log_quiet()
+        if _is_managed(alive) and age >= STALL_MIN_AGE and quiet >= STALL_QUIET:
+            if _stall_restarts >= MAX_STALL_RESTARTS:
+                _state.update(comfy="stalled-giveup", checked_at=time.time(),
+                              note=f"启动连续卡死 {_stall_restarts} 次，已停止自动重拉，请手动点「重启 ComfyUI」")
+                print("[comfy-supervisor] 启动连续卡死，暂停自动重拉（请手动重启）")
+                return "stalled-giveup"
+            _stall_restarts += 1
+            print(f"[comfy-supervisor] 启动日志已 {int(quiet)}s 无输出、8188 未监听 → "
+                  f"判定冷启动卡死，第 {_stall_restarts} 次强杀重拉")
+            ok = restart()
+            _state.update(comfy="starting" if ok else "down", checked_at=time.time(),
+                          restarts=int(_state.get("restarts", 0)) + (1 if ok else 0),
+                          note="冷启动卡死（日志静默），已强杀重拉")
+            return "restarting-stalled" if ok else "start-failed"
         _state.update(comfy="starting", checked_at=time.time())
         return "starting"
     if n < 0:
         _state.update(comfy="unknown", checked_at=time.time())
         return "unknown"
     age = _boot_age()
-    if not force and age < BOOT_COOLDOWN:
-        _state.update(comfy="cooldown", checked_at=time.time())
-        return "cooldown"
+    if not force:
+        # 进程已经没了：最近 15 分钟内崩了 ≥3 次才用长冷却，否则 120 秒就重拉
+        times = [float(x) for x in (_read_state().get("restart_times") or [])]
+        crashes = len([t for t in times if time.time() - t < 900])
+        delay = BOOT_COOLDOWN if crashes >= MAX_CRASH_RESTARTS else RECOVER_DELAY
+        if age < delay:
+            _state.update(comfy="cooldown", checked_at=time.time(),
+                          note=f"进程不在，{int(delay - age)}s 后自动重拉")
+            return "cooldown"
     ok = _start()
     _state.update(comfy="starting" if ok else "down", checked_at=time.time(),
                   restarts=int(_state.get("restarts", 0)) + (1 if ok else 0))
@@ -249,7 +324,7 @@ def restart() -> bool:
     pids = _comfy_pids()
     for pid in pids:
         try:
-            subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+            subprocess.run([_TASKKILL, "/PID", str(pid), "/F"],
                            capture_output=True, timeout=15,
                            creationflags=_CREATE_NO_WINDOW)
         except Exception:
@@ -284,6 +359,8 @@ async def supervisor_loop(interval: float = 60.0):
                 print("[comfy-supervisor] 已重启 ComfyUI，端口就绪前任务请稍后再点「继续」")
             elif r == "restarting-hung":
                 print("[comfy-supervisor] ComfyUI 卡死已强制重启（端口假活），冷启动期间任务请稍后再点「继续」")
+            elif r == "restarting-stalled":
+                print("[comfy-supervisor] 冷启动卡死已强杀重拉（启动日志长时间静默），端口就绪前任务请稍后再点「继续」")
         except Exception as e:
             print(f"[comfy-supervisor] 巡检异常：{e}")
         await asyncio.sleep(interval)

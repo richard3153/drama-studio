@@ -301,8 +301,14 @@ class ComfyUIAdapter:
     async def run(self, wf: dict, *, filename_prefix: str = "drama_studio/out",
                   save_root: str | Path = "data/downloads",
                   timeout: float = 900.0, poll_interval: float = 1.0,
-                  on_stage=None) -> list[Path]:
-        """提交并等待完成，下载输出文件，返回本地路径列表。"""
+                  on_stage=None, on_progress=None) -> list[Path]:
+        """提交并等待完成，下载输出文件，返回本地路径列表。
+
+        on_stage：文案回调（"已提交/等待执行"）。
+        on_progress：采样步回调 `(value, max)`，来自 ComfyUI 的 /ws 进度事件。
+        8G 上一条 H3 视频 6-7 分钟只走 4 步，没有它，界面在整段采样里只会显示一个
+        不动的百分比（#121 用户投诉的"视频阶段 UI 长期停住"）。
+        """
         self.save_root = Path(save_root)
         await self._await_server(on_stage=on_stage)
         # 提交用：连接短超时、读宽松（ComfyUI 忙时响应可能数分钟才回）
@@ -366,6 +372,10 @@ class ComfyUIAdapter:
 
             if on_stage:
                 on_stage(f"已提交 ComfyUI 任务 {prompt_id[:8]}，等待执行")
+            _prog_task = None
+            if on_progress:
+                _prog_task = asyncio.create_task(
+                    self._watch_progress(prompt_id, on_progress))
 
             try:
                 # timeout<=0 表示不设总时长上限（8G 显存跑 14B 双帧镜，一条几百秒/步是常态，
@@ -448,6 +458,46 @@ class ComfyUIAdapter:
                 # 所以用 shield：取消标记已消费，这里要等收尾真正做完。
                 await asyncio.shield(self._abort_prompt(prompt_id))
                 raise
+            finally:
+                if _prog_task is not None:
+                    _prog_task.cancel()
+
+    async def _watch_progress(self, prompt_id: str, cb):
+        """订阅 ComfyUI /ws 的 progress 事件，把采样步回调给上层。
+
+        只在有 UI 进度需求时挂（单镜视频/批量），失败一律静默——进度显示是锦上添花，
+        绝不能因为它把生成任务本身搞挂（老版本 ComfyUI 没 ws 或端口被占都算正常）。
+        """
+        try:
+            import websockets
+        except Exception:
+            return
+        url = self.base.replace("http://", "ws://").replace("https://", "wss://")
+        url = f"{url.rstrip('/')}/ws?clientId={self.client_id}"
+        try:
+            async with websockets.connect(url, open_timeout=8, close_timeout=2,
+                                          max_size=None) as ws:
+                while True:
+                    raw = await ws.recv()
+                    if isinstance(raw, (bytes, bytearray)):
+                        continue                    # 预览帧（二进制），与步进无关
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        continue
+                    if msg.get("type") != "progress":
+                        continue
+                    d = msg.get("data") or {}
+                    if d.get("prompt_id") and d.get("prompt_id") != prompt_id:
+                        continue
+                    try:
+                        cb(int(d.get("value") or 0), int(d.get("max") or 0))
+                    except Exception:
+                        pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
 
     async def _download_outputs(self, client: httpx.AsyncClient,
                                 history_entry: dict) -> list[Path]:

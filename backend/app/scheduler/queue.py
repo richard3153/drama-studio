@@ -235,8 +235,57 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
         await publish("task_update", {"task": task_to_dict(t)})
 
 
+_SCOPE_ATTR = "_progress_scope"
+
+
+def push_progress_scope(t: TaskRecord, base: float, span: float, label: str = ""):
+    """【#121】给任务挂一个"外层进度区间"，压住内层子任务的 0–1 进度。
+
+    问题现场：一键全流程的编排进度（如 12 个镜头各占 1/12）被内层
+    `generate_shot_video` 的 `update_progress(db, t, 0.3, "vid_h3_turbo 推理中…")`
+    直接覆盖——外层进度条永远停在 30%，一路到成片都看不出推进。
+    现在外层在 await 子步骤前推入 `(base, span, label)`，`update_progress`
+    检测到区间就把内层进度映射成 `base + span * p`，stage 前缀拼外层标签；
+    只增不减，避免子步骤之间来回跳。多层嵌套时按栈串（内层 span 乘在外层上）。
+    """
+    prev = getattr(t, _SCOPE_ATTR, None)
+    setattr(t, _SCOPE_ATTR, (float(base), float(span), label or "", prev))
+    return prev
+
+
+def pop_progress_scope(t: TaskRecord, prev):
+    """撤掉外层进度区间，恢复上一层（无外层则直接删属性）。"""
+    if prev is None:
+        try:
+            delattr(t, _SCOPE_ATTR)
+        except AttributeError:
+            pass
+    else:
+        setattr(t, _SCOPE_ATTR, prev)
+
+
 def update_progress(db, t: TaskRecord, progress: float, stage: str = ""):
-    _set(db, t, progress=max(0.0, min(1.0, progress)), stage=stage)
+    p = max(0.0, min(1.0, progress))
+    scope = getattr(t, _SCOPE_ATTR, None)
+    if scope is not None:
+        base, span, label, _prev = scope
+        # 嵌套：从最内层往外逐层映射（每层的 base/span 都用外一层的 0–1 坐标）
+        layers = []
+        node = scope
+        while node is not None:
+            layers.append(node)
+            node = node[3]
+        for b, s, _lb, _ in layers:   # layers 顺序即内→外
+            p = b + s * p
+        # 外层标签（最外层优先，多个拼起来）+ 内层文案
+        labels = [lb for _b, _s, lb, _ in reversed(layers) if lb]
+        if labels and stage:
+            stage = " · ".join(labels + [stage])
+        elif labels:
+            stage = " · ".join(labels)
+        # 区间内只增不减（子步骤 start/finish 会各推一次，不能倒退）
+        p = max(p, float(getattr(t, "progress", 0.0) or 0.0))
+    _set(db, t, progress=max(0.0, min(1.0, p)), stage=stage)
     # 进度实时推送：任务开始/结束之外，中途 stage/百分比也推给 SSE 订阅者。
     # 大部分调用方在 async 上下文（直接 create_task 投递）；stitch/export 等在
     # 工作线程里跑（无 running loop），投递回启动时登记的主循环。

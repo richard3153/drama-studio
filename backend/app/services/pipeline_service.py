@@ -15,7 +15,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from ..db import Episode, Project, Shot, TaskRecord
-from ..scheduler.queue import update_progress
+from ..scheduler.queue import pop_progress_scope, push_progress_scope, update_progress
 from . import shot_service, voice_service
 
 
@@ -28,11 +28,27 @@ def _ok(p: str | None) -> bool:
     return bool(p) and Path(p).exists()
 
 
-async def _run_step(db, t: TaskRecord, label: str, done: int, total: int, coro):
-    """单镜子步骤执行：进度条按全局比例推进，失败不中断只记录。"""
-    update_progress(db, t, done / max(total, 1), f"{label}（{done + 1}/{total}）")
+async def _scoped(t: TaskRecord, base: float, span: float, label: str, coro):
+    """在指定进度区间里 await 协程：内层自己刷的 progress/stage 被映射进 base..base+span。"""
+    prev = push_progress_scope(t, base, span, label)
     try:
-        await coro
+        return await coro
+    finally:
+        pop_progress_scope(t, prev)
+
+
+async def _run_step(db, t: TaskRecord, label: str, done: int, total: int, coro):
+    """单镜子步骤执行：进度条按全局比例推进，失败不中断只记录。
+
+    【#121】这一段 `base..base+1/total` 是给内层用的：内层（单镜首帧/单镜视频）
+    以前直接拿 0–1 的进度刷同一个 TaskRecord，把外层编排进度覆盖成"永远 30%"；
+    现在内层进度被映射进本段区间，stage 前缀拼上"标签（n/total）"。
+    """
+    total = max(total, 1)
+    base = done / total
+    update_progress(db, t, base, f"{label}（{done + 1}/{total}）")
+    try:
+        await _scoped(t, base, 1.0 / total, f"{label}（{done + 1}/{total}）", coro)
         return None
     except Exception as e:
         return f"{label}: {str(e)[:200]}"
@@ -269,7 +285,12 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
     # 首帧补完却没进视频队列，白跑一场只出一堆首帧（用户投诉的"一键全流程没有视频"）。
     proj = db.get(Project, shots[0].project_id) if shots else None
     want_bridge = bool(getattr(proj, "transition_bridge", 0)) if proj else False
-    steps_total = len(no_first) + len(shots) + (1 if want_bridge else 0) + 2  # +转场镜?+TTS +合成
+    # 【#121】步数按**实际待办**算：以前用 len(shots)，一集 12 镜只差 1 条视频时，
+    # 那条视频只占 1/14 ≈ 7% 的进度条（跑 7 分钟几乎不动），补完又跳。
+    # 现在按"缺首帧 + 缺视频 + 转场 + TTS + 合成"计，视频段能吃掉它该有的那一大块。
+    no_video_est = [s for s in shots if not _ok(s.video_path)]
+    steps_total = (len(no_first) + len(no_video_est)
+                   + (1 if want_bridge else 0) + 2)
     step = 0
 
     summary = {}
@@ -297,6 +318,10 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
     db.expire_all()
     no_video = [s for s in _collect(db, eid)
                 if _ok(s.first_frame_path) and not _ok(s.video_path)]
+    if len(no_video) != len(no_video_est):
+        # 首帧失败的镜会被排出视频队列，分母跟着实际待办收（只会变小，进度不会倒退）
+        steps_total = (len(no_first) + len(no_video)
+                       + (1 if want_bridge else 0) + 2)
     if no_video:
         update_progress(db, t, step / max(steps_total, 1),
                         f"[全流程] 开始出视频：{len(no_video)} 镜（低显存单条可能 30-60 分钟，无总时长上限）")
@@ -322,21 +347,26 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
     if want_bridge:
         update_progress(db, t, step / max(steps_total, 1), "[全流程] 生成转场镜（场景切换边界）")
         try:
-            summary["transitions"] = await batch_transitions(db, t, params)
+            summary["transitions"] = await _scoped(
+                t, step / max(steps_total, 1), 1.0 / max(steps_total, 1), "[全流程] 转场镜",
+                batch_transitions(db, t, params))
         except Exception as e:
             summary.setdefault("failed", []).append({"stage": "transitions", "error": str(e)[:200]})
         step += 1
 
     update_progress(db, t, step / max(steps_total, 1), "[全流程] 台词配音（edge-tts）")
     try:
-        summary["tts"] = await voice_service.tts_episode(db, t, params)
+        summary["tts"] = await _scoped(
+            t, step / max(steps_total, 1), 1.0 / max(steps_total, 1), "[全流程] 台词配音",
+            voice_service.tts_episode(db, t, params))
     except Exception as e:
         summary.setdefault("failed", []).append({"stage": "tts", "error": str(e)[:200]})
 
     update_progress(db, t, (steps_total - 1) / steps_total, "[全流程] 合成成片")
     try:
-        summary["export"] = await asyncio.to_thread(
-            voice_service.export_final, db, t, params)
+        summary["export"] = await _scoped(
+            t, (steps_total - 1) / steps_total, 1.0 / max(steps_total, 1), "[全流程] 合成成片",
+            asyncio.to_thread(voice_service.export_final, db, t, params))
     except Exception as e:
         summary.setdefault("failed", []).append({"stage": "export", "error": str(e)[:200]})
 

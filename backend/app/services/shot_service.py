@@ -931,10 +931,17 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         # 写"2-4 分钟/条"会让用户以为卡死。已取消总时长上限，慢就让它慢慢跑。
         est = "单条 30-60 分钟，低显存换页，无总时长上限"
     update_progress(db, task, 0.3, f"{model_key} 推理中（8G 显存{est}）")
+
+    def _vid_progress(value: int, max_step: int):
+        """采样步进（ComfyUI /ws）：0.30 → 0.85，界面不再整段不动。"""
+        frac = min(1.0, value / max_step) if max_step else 0.0
+        update_progress(db, task, 0.3 + 0.55 * frac,
+                        f"{model_key} 采样 {value}/{max_step}（8G 显存{est}）")
+
     save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
     try:
         out = await comfy.run(wf, filename_prefix=f"drama_studio/p{shot.project_id}_s{shot.idx}_video",
-                              save_root=save_root, timeout=0)
+                              save_root=save_root, timeout=0, on_progress=_vid_progress)
     except Exception as e:
         try:
             from .prompt_bank import reinforce_on_error
