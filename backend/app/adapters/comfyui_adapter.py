@@ -284,6 +284,15 @@ class ComfyUIAdapter:
             q = (await c.get(f"{self.base}/queue")).json()
         return not q.get("queue_running") and not q.get("queue_pending")
 
+    async def _prompt_still_queued(self, prompt_id: str) -> bool:
+        """这个 prompt 是否还在 ComfyUI 队列里（running 或 pending）。"""
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=60.0)) as c:
+            q = (await c.get(f"{self.base}/queue")).json()
+        for it in (q.get("queue_running") or []) + (q.get("queue_pending") or []):
+            if isinstance(it, (list, tuple)) and len(it) > 1 and it[1] == prompt_id:
+                return True
+        return False
+
     async def queue_state(self) -> dict:
         """当前队列快照（面板重启 ComfyUI 前判断是否忙）。"""
         async with httpx.AsyncClient(timeout=10) as c:
@@ -359,10 +368,15 @@ class ComfyUIAdapter:
                 on_stage(f"已提交 ComfyUI 任务 {prompt_id[:8]}，等待执行")
 
             try:
-                deadline = asyncio.get_event_loop().time() + timeout
+                # timeout<=0 表示不设总时长上限（8G 显存跑 14B 双帧镜，一条几百秒/步是常态，
+                # 用墙钟超时掐掉只会白烧 GPU）。这种模式下靠两层判定收场：
+                #   ① 轮询连续失败 60 次 → ComfyUI 失联；
+                #   ② 队列里已经没有这个 prompt 且 history 也落空 → 任务丢失（进程重启/队列被清）。
+                deadline = (asyncio.get_event_loop().time() + timeout) if timeout and timeout > 0 else None
                 history = None
                 poll_fail = 0
-                while asyncio.get_event_loop().time() < deadline:
+                lost_rounds = 0
+                while deadline is None or asyncio.get_event_loop().time() < deadline:
                     await asyncio.sleep(poll_interval)
                     try:
                         async with httpx.AsyncClient(timeout=poll_to) as pc:
@@ -409,6 +423,18 @@ class ComfyUIAdapter:
                             pass
                         if history is not None:
                             break
+                        # [2026-11-29] 队列里也已经没有这个 prompt → 任务丢失（重启/清队列），
+                        # 不能干等。连续 3 次（约 3 个 poll_interval）确认后才报，避免瞬断误判。
+                        try:
+                            still = await self._prompt_still_queued(prompt_id)
+                        except httpx.HTTPError:
+                            still = True
+                        if still:
+                            lost_rounds = 0
+                        else:
+                            lost_rounds += 1
+                            if lost_rounds >= 3:
+                                raise ComfyUIError("任务已从 ComfyUI 队列消失（进程重启或队列被清空）")
                 if history is None:
                     await self._abort_prompt(prompt_id)
                     raise ComfyUIError(f"执行超时（{timeout}s）")

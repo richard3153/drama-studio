@@ -927,7 +927,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
     try:
         out = await comfy.run(wf, filename_prefix=f"drama_studio/p{shot.project_id}_s{shot.idx}_video",
-                              save_root=save_root, timeout=2400)
+                              save_root=save_root, timeout=0)
     except Exception as e:
         try:
             from .prompt_bank import reinforce_on_error
@@ -1285,7 +1285,7 @@ async def generate_transition_clip(db, task, params: dict) -> dict:
             "WanFirstLastFrameToVideo.length": length,
         })
     wf = comfy.apply_overrides(wf, overrides)
-    out = await comfy.run(wf, timeout=2400, save_root=save_root,
+    out = await comfy.run(wf, timeout=0, save_root=save_root,
                           filename_prefix=f"drama_studio/p{src.project_id}_trans_{src.idx}_{dst.idx}")
     await comfy.free_memory()
     if not out:
