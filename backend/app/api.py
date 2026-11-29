@@ -225,6 +225,9 @@ def settings_put(body: dict):
             errs.append(f"models.{k} 必须是档位名字符串，收到 {type(v).__name__}")
             continue
         key = v.strip()
+        # 放大引擎的 auto/esrgan 是"后处理模式"，不是 models.yaml 里的档
+        if k == "upscale_model" and key in ("auto", "esrgan"):
+            continue
         info = reg.get(key)
         if not info:
             errs.append(f"{k} = {key}：models.yaml 里没有这个档")
