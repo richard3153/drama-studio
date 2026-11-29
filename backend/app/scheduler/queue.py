@@ -77,6 +77,76 @@ def unsubscribe(q: asyncio.Queue):
     _subscribers.discard(q)
 
 
+def infer_project_id(db, params: dict) -> int | None:
+    """从任务参数推断所属项目（老任务只写 episode_id/shot_id/asset_id，没写 project_id）。
+
+    删项目要按"项目实际拥有哪些实体"清任务，光看 params["project_id"] 会漏掉一大片
+    （实测 162 条任务里 139 条没有 project_id），漏掉的"继续"一跑就会把数据写进已删项目。
+    """
+    p = params or {}
+    if p.get("project_id"):
+        try:
+            return int(p["project_id"])
+        except (TypeError, ValueError):
+            return None
+    try:
+        from ..db import AssetImage, Character, Episode, Prop, Scene, Shot
+        for key, model in (("episode_id", Episode), ("shot_id", Shot),
+                           ("character_id", Character), ("scene_id", Scene),
+                           ("prop_id", Prop), ("asset_id", AssetImage)):
+            if p.get(key):
+                row = db.get(model, int(p[key]))
+                if row is not None and getattr(row, "project_id", None):
+                    return int(row.project_id)
+            # 批量任务写的是复数列表（episode_ids/asset_ids…），取第一个能解析的
+            lst = p.get(key.replace("_id", "_ids"))
+            if isinstance(lst, list):
+                for one in lst[:5]:
+                    try:
+                        row = db.get(model, int(one))
+                    except (TypeError, ValueError):
+                        continue
+                    if row is not None and getattr(row, "project_id", None):
+                        return int(row.project_id)
+    except Exception:
+        return None
+    return None
+
+
+def task_target_error(db, params: dict, project_id: int | None) -> str:
+    """执行前的"引用对象还在不在/是不是本项目"闸门。
+
+    主键会复用（SQLite 删掉最大行后插入拿到同一个 id）：一条指向旧项目镜头的任务
+    如果残留下来再点「继续」，会把图/视频写进**另一个项目**同号的新镜头里。
+    这里按任务所属项目校验，引用对象不属于它就直接拒跑，宁可报错也不串数据。
+    """
+    p = params or {}
+    try:
+        from ..db import AssetImage, Character, Episode, Prop, Scene, Shot
+        for key, model, label in (("episode_id", Episode, "集"),
+                                  ("shot_id", Shot, "镜头"),
+                                  ("character_id", Character, "角色"),
+                                  ("scene_id", Scene, "场景"),
+                                  ("prop_id", Prop, "道具"),
+                                  ("asset_id", AssetImage, "图片")):
+            if not p.get(key):
+                continue
+            try:
+                row = db.get(model, int(p[key]))
+            except (TypeError, ValueError):
+                continue
+            if row is None:
+                return (f"任务引用的{label} #{p[key]} 已不存在（它所属的项目可能已被删除），"
+                        "请回到页面上重新发起")
+            owner = getattr(row, "project_id", None)
+            if project_id and owner is not None and int(owner) != int(project_id):
+                return (f"任务引用的{label} #{p[key]} 属于另一个项目（id={owner}），"
+                        "已拒绝执行，避免把产物写到别的项目里")
+    except Exception:
+        return ""
+    return ""
+
+
 def create_task(db, type_: str, params: dict, model_key: str = "", vram_gb: float = 0.0) -> TaskRecord:
     params = dict(params or {})
     # 任务标题要显示「第N集 / 第N镜」，但 params 里存的是 DB 主键 id，两者差得很远
@@ -98,7 +168,8 @@ def create_task(db, type_: str, params: dict, model_key: str = "", vram_gb: floa
         except Exception:
             pass
     t = TaskRecord(type=type_, params_json=json.dumps(params, ensure_ascii=False),
-                   model_key=model_key, vram_gb=vram_gb)
+                   model_key=model_key, vram_gb=vram_gb,
+                   project_id=infer_project_id(db, params))
     db.add(t)
     db.commit()
     db.refresh(t)

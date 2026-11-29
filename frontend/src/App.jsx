@@ -23,6 +23,15 @@ async function api(path, opts) {
   const r = await fetch(API + path, opts)
   if (!r.ok) {
     const t = await r.text()
+    // 后端错误是 {"detail":"..."}，直接抛原文会把 JSON 甩到用户脸上；
+    // 重名项目这类可操作的提示必须可读（409「已有同名项目…」）。
+    try {
+      const j = JSON.parse(t)
+      if (j && j.detail) throw new Error(String(j.detail).slice(0, 300))
+    } catch (e) {
+      if (e instanceof SyntaxError) { /* 非 JSON，走原文 */ }
+      else throw e
+    }
     throw new Error(t.slice(0, 300))
   }
   return r.json()
@@ -89,12 +98,24 @@ function ProjectsPage({ projects, reload, selectProject }) {
   const doDelete = async () => {
     if (!confirmDel) return
     try {
-      await del(`/projects/${confirmDel.id}`)
-      setDelMsg(`已删除项目「${confirmDel.name}」（含剧集、镜头与全部图片/视频产物）`)
+      const r = await del(`/projects/${confirmDel.id}`)
+      const extra = r && r.tasks_removed ? `，清理任务记录 ${r.tasks_removed} 条` : ''
+      setDelMsg(`已删除项目「${confirmDel.name}」（含剧集、镜头与全部图片/视频产物${extra}）` +
+        (r && r.warning ? ` ⚠ ${r.warning}` : ''))
       setConfirmDel(null)
       reload()
     } catch (e) {
       setDelMsg(`删除失败：${e.message}`)
+    }
+  }
+  const doCreate = async () => {
+    try {
+      const r = await post('/projects', { name, description: desc })
+      setDelMsg(`已创建项目「${r.name}」`)
+      setName(''); setDesc(''); reload()
+    } catch (e) {
+      // 重名会 409 拒掉（后端提示原样带过来），别让 unhandled promise 静默吞掉
+      setDelMsg(`创建失败：${e.message}`)
     }
   }
   return (
@@ -106,7 +127,7 @@ function ProjectsPage({ projects, reload, selectProject }) {
         <div className="row">
           <input placeholder="项目名称" value={name} onChange={e => setName(e.target.value)} style={{ width: 260 }} />
           <input placeholder="一句话描述（可选）" value={desc} onChange={e => setDesc(e.target.value)} style={{ flex: 1 }} />
-          <button disabled={!name.trim()} onClick={async () => { await post('/projects', { name, description: desc }); setName(''); setDesc(''); reload() }}>创建</button>
+          <button disabled={!name.trim()} onClick={doCreate}>创建</button>
         </div>
       </div>
       <div className="grid project-grid">

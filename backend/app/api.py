@@ -335,8 +335,19 @@ class ProjectIn(BaseModel):
 @router.post("/projects")
 def create_project(body: ProjectIn):
     from .aspect import normalize_aspect
+    from .db import alloc_project_id, project_name_exists
     with SessionLocal() as db:
-        p = Project(name=body.name, description=body.description,
+        clean_name = (body.name or "").replace("\u3000", " ").strip()
+        if not clean_name:
+            raise HTTPException(400, "项目名不能为空")
+        # 同名项目直接拒：项目名是用户唯一的"这是哪个项目"的判断依据，
+        # 两个同名项目并存时资产/分镜在两张卡之间看起来就是"串了"。
+        dup = project_name_exists(db, clean_name)
+        if dup is not None:
+            raise HTTPException(409, f"已有同名项目「{clean_name}」（id={dup}）。"
+                                     "请换个名字，或先删掉旧项目再新建。")
+        p = Project(id=alloc_project_id(db), name=clean_name,
+                    description=body.description,
                     aspect_ratio=normalize_aspect(body.aspect_ratio))
         db.add(p)
         db.commit()
@@ -410,7 +421,14 @@ def update_project(pid: int, body: ProjectUpdate):
         if not p:
             raise HTTPException(404, "项目不存在")
         if body.name is not None:
-            p.name = body.name
+            from .db import project_name_exists
+            clean_name = (body.name or "").replace("\u3000", " ").strip()
+            if not clean_name:
+                raise HTTPException(400, "项目名不能为空")
+            dup = project_name_exists(db, clean_name, exclude_id=pid)
+            if dup is not None:
+                raise HTTPException(409, f"已有同名项目「{clean_name}」（id={dup}），请换个名字。")
+            p.name = clean_name
         if body.description is not None:
             p.description = body.description
         if body.style_preset is not None:
@@ -485,35 +503,48 @@ def delete_project(pid: int):
     """删除项目：级联清库（角色/场景/道具/暂存/集/镜/资产图/外观/项目级模板/任务记录）+ 删磁盘资产目录。
 
     有 pending/running 任务引用该项目时拒绝删除，避免 worker 写库时踩空。
+
+    【重名治理】任务归属不再只看 params_json 里的 project_id：老任务大多只记
+    episode_id/shot_id/asset_id（实测 162 条里 139 条没有 project_id），按旧逻辑删不干净，
+    这些残留任务点「继续」后会把剧本/分镜写回已删项目——项目 id 被 SQLite 复用时
+    就是"新建同名项目，资产和分镜乱套"。这里改成：列 + 参数推断双通道，
+    并且磁盘目录删除失败要报出来，不能 ignore_errors 静默成功。
     """
     from .config import ASSETS_ROOT
+    from .scheduler.queue import infer_project_id
     with SessionLocal() as db:
         p = db.get(Project, pid)
         if not p:
             raise HTTPException(404, "项目不存在")
-        # 运行中的任务检查：TaskRecord 无 project_id 列，通过 params_json 匹配
-        busy = 0
-        for t in db.scalars(select(TaskRecord).where(
-                TaskRecord.status.in_(("pending", "running")))).all():
+
+        def _owned(t) -> bool:
+            """这条任务是不是这个项目的。"""
+            if getattr(t, "project_id", None) == pid:
+                return True
             try:
-                if json.loads(t.params_json or "{}").get("project_id") == pid:
-                    busy += 1
+                params = json.loads(t.params_json or "{}")
             except Exception:
-                pass
+                return False
+            if params.get("project_id") == pid:
+                return True
+            return infer_project_id(db, params) == pid
+
+        tasks = db.scalars(select(TaskRecord)).all()
+        busy = [t for t in tasks if t.status in ("pending", "running") and _owned(t)]
         if busy:
-            raise HTTPException(409, f"该项目还有 {busy} 个进行中的任务，等任务结束或取消后再删除")
+            raise HTTPException(409, f"该项目还有 {len(busy)} 个进行中的任务，"
+                                     "等任务结束或取消后再删除")
+
+        removed_tasks = 0
+        for t in tasks:
+            if _owned(t):
+                db.delete(t)
+                removed_tasks += 1
 
         # 顺序无关的子表（无下级引用）
         for model in (AssetImage, CharacterAppearance, StashCandidate, PromptTemplate):
             for row in db.scalars(select(model).where(model.project_id == pid)).all():
                 db.delete(row)
-        # 任务记录按 params 匹配清理
-        for t in db.scalars(select(TaskRecord)).all():
-            try:
-                if json.loads(t.params_json or "{}").get("project_id") == pid:
-                    db.delete(t)
-            except Exception:
-                pass
         # shots → episodes
         for s in db.scalars(select(Shot).where(Shot.project_id == pid)).all():
             db.delete(s)
@@ -530,10 +561,19 @@ def delete_project(pid: int):
     import shutil
     asset_dir = Path(ASSETS_ROOT) / str(pid)
     removed = 0
+    warning = ""
     if asset_dir.exists():
-        shutil.rmtree(asset_dir, ignore_errors=True)
-        removed = 1
-    return {"deleted": pid, "assets_dir_removed": removed}
+        for _ in range(3):          # 播放器/ffmpeg 短暂占用时重试，不要一次失败就认了
+            shutil.rmtree(asset_dir, ignore_errors=True)
+            if not asset_dir.exists():
+                break
+        if asset_dir.exists():
+            warning = (f"资产目录未能完全删除（文件被占用）：{asset_dir}。"
+                       "残留文件会被同 id 的新项目当成自己的产物，请关闭预览后手动删除。")
+        else:
+            removed = 1
+    return {"deleted": pid, "assets_dir_removed": removed,
+            "tasks_removed": removed_tasks, "warning": warning}
 
 
 # ---------- 角色 + 定妆照 ----------
@@ -590,6 +630,11 @@ async def _run_task(task_id: int):
     with SessionLocal() as db:
         t = db.get(TaskRecord, task_id)
         params = json.loads(t.params_json)
+        # 引用对象闸门：主键会复用，残留任务的 id 可能已经指向别的项目（防串数据）
+        pid = t.project_id or task_queue.infer_project_id(db, params)
+        mismatch = task_queue.task_target_error(db, params, pid)
+        if mismatch:
+            raise RuntimeError(mismatch)
         fn = {
             "portrait": lambda: generate_portrait(db, t, params),
             "asset": lambda: generate_asset(db, t, params),
@@ -712,6 +757,13 @@ async def retry_task(tid: int):
             raise HTTPException(404, "任务不存在")
         if t.status in ("running", "pending"):
             raise HTTPException(400, f"任务状态 {t.status} 不可重试")
+        params = json.loads(t.params_json or "{}")
+        pid = t.project_id or task_queue.infer_project_id(db, params)
+        mismatch = task_queue.task_target_error(db, params, pid)
+        if mismatch:
+            # 残留任务（项目已删/主键已复用）点了「继续」会把产物写进别的项目：
+            # 直接拒，让用户回页面重新发起。
+            raise HTTPException(409, mismatch)
         t.status = "pending"
         t.error = ""
         t.stage = ""

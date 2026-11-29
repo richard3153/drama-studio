@@ -1,6 +1,7 @@
 """SQLite + SQLAlchemy 初始化与 ORM 模型（M1 最小集，后续阶段扩展）。"""
 import json
 from datetime import datetime
+from pathlib import Path
 
 from sqlalchemy import (Integer, String, Text, Float, DateTime, ForeignKey,
                         create_engine)
@@ -234,9 +235,68 @@ class TaskRecord(Base):
     error: Mapped[str] = mapped_column(Text, default="")
     model_key: Mapped[str] = mapped_column(String(120), default="")    # 实际使用的模型档位
     vram_gb: Mapped[float] = mapped_column(Float, default=0.0)
+    # 所属项目（列化）：原先只靠 params_json 里的 project_id 反查，老任务大多没写这个键，
+    # 删项目时清不掉 → 残留任务"继续"一跑就往已删项目写数据（id 复用后直接写进新项目）。
+    project_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class Counter(Base):
+    """单调递增计数器（项目 id 高水位用）。
+
+    SQLite 的 INTEGER PRIMARY KEY 没有 AUTOINCREMENT 时，删掉表里最大的那行，
+    下一次插入会**复用**这个 id。项目被删后同名/新项目拿到同一个 id，
+    磁盘残留、外部任务、ComfyUI 输出前缀都会认到新项目头上 → 重名项目"资产和分镜混乱"。
+    """
+    __tablename__ = "counters"
+    key: Mapped[str] = mapped_column(String(60), primary_key=True)
+    value: Mapped[int] = mapped_column(Integer, default=0)
+
+
+def alloc_project_id(db) -> int:
+    """分配一个**永不复用**的项目 id：高水位 + 1。
+
+    高水位取三处最大值：counters（历史分配记录）、projects 表当前最大 id、
+    data/projects 下遗留的数字目录。第三处很关键——老库没有 counters，
+    删掉 id 最大的项目后磁盘目录可能还在，只按表算会又发同一个 id。
+    """
+    from sqlalchemy import func, select
+    cur_max = db.scalar(select(func.max(Project.id))) or 0
+    try:
+        from .config import ASSETS_ROOT
+        for d in Path(ASSETS_ROOT).iterdir():
+            if d.is_dir() and d.name.isdigit():
+                cur_max = max(cur_max, int(d.name))
+    except OSError:
+        pass
+    row = db.get(Counter, "project_id")
+    nxt = max(row.value if row else 0, cur_max) + 1
+    if row is None:
+        db.add(Counter(key="project_id", value=nxt))
+    else:
+        row.value = nxt
+    db.flush()
+    return nxt
+
+
+def project_name_exists(db, name: str, exclude_id: int | None = None) -> int | None:
+    """同名项目检查（首尾空白与全角空格归一）：返回占用的项目 id，没有则 None。
+
+    项目名不做唯一约束（老库可能已有重名，加约束会迁移失败），
+    改为在创建/改名入口拦。
+    """
+    from sqlalchemy import select
+    norm = (name or "").replace("\u3000", " ").strip()
+    if not norm:
+        return None
+    for p in db.scalars(select(Project)).all():
+        if exclude_id is not None and p.id == exclude_id:
+            continue
+        if (p.name or "").replace("\u3000", " ").strip() == norm:
+            return p.id
+    return None
 
 
 def init_db():
@@ -271,6 +331,7 @@ def _migrate():
         "scenes": [("prompt_json", "TEXT DEFAULT '{}'"),
                    ("anchor_path", "TEXT DEFAULT ''")],
         "props": [("prompt_json", "TEXT DEFAULT '{}'")],
+        "tasks": [("project_id", "INTEGER")],
         "shots": [
             ("action_beats_json", "TEXT DEFAULT '[]'"),
             ("transition_in", "VARCHAR(24) DEFAULT ''"),
