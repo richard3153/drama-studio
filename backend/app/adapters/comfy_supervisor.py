@@ -22,6 +22,7 @@ import json
 import socket
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -30,6 +31,8 @@ from ..config import (BASE_DIR, COMFYUI_DIR, COMFYUI_PYTHON,
 
 STATE_FILE = DATA_DIR / ".comfy_supervisor.json"
 BOOT_COOLDOWN = 900.0          # 冷启动 7-14 分钟，冷却期内不重复拉起
+HANG_LIMIT = 240.0             # 端口在监听但 HTTP 连续不回包超过这个时长 = 卡死
+HANG_QUIET = 180.0             # 启动日志连续不写超过这个时长 = 主循环已经不在跑
 _PWSH = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 _CREATE_NO_WINDOW = 0x08000000
 _CREATE_NEW_GROUP = 0x00000200
@@ -38,6 +41,8 @@ _BOOT_ERR = BASE_DIR / "_comfy_boot_err.log"
 
 # 内存态：最近一次判定结果与时间，供 /api/health 快照
 _state = {"comfy": "unknown", "checked_at": 0.0, "restarts": 0}
+# 端口在监听、HTTP 却一直不回包的那段"疑似卡死"时间戳（2026-11-29 现场）
+_hang_since = 0.0
 
 
 def _host_port() -> tuple[str, int]:
@@ -70,6 +75,29 @@ def listen_present() -> bool:
         return False
     return any(f":{port} " in line and "LISTENING" in line.upper()
                for line in (out.stdout or "").splitlines())
+
+
+def http_ok(timeout: float = 3.0) -> bool:
+    """HTTP 层真的回包了（/system_stats 200）。
+
+    只测 TCP 不够：2026-11-29 实测 ComfyUI 主循环卡死时 8188 仍在 LISTEN、
+    连接能建（backlog 还没满），但一个 HTTP 请求也回不来——只测端口就会把它
+    当成"还在忙，等它"，于是一等等了 1.5 小时，7 个资产任务全在等 900s 超时。
+    """
+    try:
+        with urllib.request.urlopen(f"{COMFYUI_URL.rstrip('/')}/system_stats",
+                                    timeout=timeout) as r:
+            return int(getattr(r, "status", 200)) == 200
+    except Exception:
+        return False
+
+
+def _log_quiet() -> float:
+    """启动日志多久没写过（秒）。ComfyUI 是 -u 直出，采样/加载都会持续刷进度。"""
+    try:
+        return time.time() - _BOOT_LOG.stat().st_mtime
+    except Exception:
+        return 1e9
 
 
 def proc_count() -> int:
@@ -158,14 +186,34 @@ def _start() -> bool:
 
 
 def ensure(force: bool = False) -> str:
-    """一次巡检：up / starting / cooldown / started / start-failed。"""
-    if port_open():
+    """一次巡检：up / starting / cooldown / started / restarting-hung / start-failed。"""
+    global _hang_since
+    if http_ok():
+        _hang_since = 0.0
         _state.update(comfy="up", checked_at=time.time())
         return "up"
-    if listen_present():
-        # 端口还在监听：进程活着，只是在采样/加载中不回包，等它，别再拉一个。
+    if port_open(1.5) or listen_present():
+        # 端口在监听但 HTTP 不回包：正常采样时 ComfyUI 主循环被占满也会这样，
+        # 但如果"HTTP 不通 + 启动日志几分钟不写"，就是主循环已经卡死（不是忙）。
+        # 只测端口的老实现会永远判 starting，守护形同虚设——这里把等待变成有上限的观察。
+        if not _hang_since:
+            _hang_since = time.time()
+            _state.update(comfy="starting", checked_at=time.time())
+            return "starting"
+        hung_for = time.time() - _hang_since
+        quiet = _log_quiet()
+        if hung_for >= HANG_LIMIT and quiet >= HANG_QUIET:
+            print(f"[comfy-supervisor] ComfyUI 端口在监听但 HTTP 已 {int(hung_for)}s 不回包、"
+                  f"日志 {int(quiet)}s 无输出 → 判定卡死，重启")
+            ok = restart()
+            _hang_since = 0.0
+            _state.update(comfy="starting" if ok else "down", checked_at=time.time(),
+                          restarts=int(_state.get("restarts", 0)) + (1 if ok else 0),
+                          note="端口假活，已强制重启")
+            return "restarting-hung" if ok else "start-failed"
         _state.update(comfy="starting", checked_at=time.time())
         return "starting"
+    _hang_since = 0.0
     n = proc_count()
     if n > 0:
         _state.update(comfy="starting", checked_at=time.time())
@@ -216,9 +264,10 @@ def restart() -> bool:
 def snapshot() -> dict:
     # 只探 1.5s：/api/health 被前端 15s 轮询一次，ComfyUI 挂掉时若用默认 8s
     # 超时，健康请求会一直压在 8 秒上、和标看护的 socket 抢线程池。
-    up = port_open(timeout=1.5)
+    # 判"up"用 HTTP 而不是 TCP：端口假活（卡死）时 TCP 照样连得上，会骗出假的 up。
+    up = http_ok(1.5)
     return {
-        "state": _state["comfy"],
+        "state": "up" if up else _state["comfy"],
         "checked_at": _state["checked_at"],
         "restarts": _state["restarts"],
         "boot_age_s": 0 if up else round(_boot_age(), 1),
@@ -233,6 +282,8 @@ async def supervisor_loop(interval: float = 60.0):
             r = await asyncio.to_thread(ensure)
             if r == "started":
                 print("[comfy-supervisor] 已重启 ComfyUI，端口就绪前任务请稍后再点「继续」")
+            elif r == "restarting-hung":
+                print("[comfy-supervisor] ComfyUI 卡死已强制重启（端口假活），冷启动期间任务请稍后再点「继续」")
         except Exception as e:
             print(f"[comfy-supervisor] 巡检异常：{e}")
         await asyncio.sleep(interval)
