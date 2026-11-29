@@ -911,6 +911,11 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             overrides["LoadImage@1.image"] = end_name
         else:
             overrides["WanFirstLastFrameToVideo.end_image"] = None   # None = 摘掉该输入，退化为单帧 i2v
+            # [2026-11-29] 双帧模板 node111 的 image 默认是 "{{END_IMAGE}}" 字面量，
+            # 不替换就会原样提交进 ComfyUI（日志 "No such file or directory: ...\{{END_IMAGE}}"），
+            # LoadImage 拿到坏图 → 这条镜白跑几分钟到几十分钟。没有尾帧时把它指向首帧，
+            # end_image 已断开，不会真的把首帧当尾帧接进去。
+            overrides["LoadImage@1.image"] = start_name
 
         w, h = _res(project)
         overrides["WanFirstLastFrameToVideo.width"] = w
