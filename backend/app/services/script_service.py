@@ -2082,9 +2082,11 @@ SLOT_GUIDE = {
                   "禁止用 figure/silhouette 等模糊主体词，身份必须写明性别与年龄。"),
     "scene": ("按第二章场景公式：space=空间类型+主要结构与物件；era=时代与风格；"
               "elements=关键陈设元素（前景/中景/远景层次）；light=光源,时段,色调；mood=氛围情绪。英文短语。"),
-    "prop": ("按第二章道具公式：category=core/bond/ambient；subject=物品本体；"
+    "prop": ("按第二章道具公式：category=core/bond/ambient；"
+             "subject=物品本体的可画描述——必须写清它**是什么物件**（外形/尺寸/结构/表面标记），"
+             "禁止把中文名字原样当 subject（实测「传票」只写名字，画面生成出一口铜钟）；"
              "purpose=剧情功能；era=时代标签；details=形状,纹理,铭刻；material=材质与色彩；"
-             "interaction=与角色的交互方式（core/bond 必填）。英文短语。"),
+             "interaction=与角色的交互方式（core/bond 必填）。英文短语，subject/details/material 必填。"),
 }
 
 
@@ -2152,7 +2154,8 @@ async def rebuild_slots(db, task, params: dict):
     system = ("你是影视美术指导，负责把一句资产描述拆成结构化设计槽位。"
               "只输出 JSON，键为 slots，值是英文字段；不得编造描述里没有的关键设定。")
     prompt = (f"资产类型：{etype}\n名称：{params['name']}\n描述：{params['description']}\n\n"
-              f"填写规则：{SLOT_GUIDE[etype]}\n\n"
+              f"填写规则：{SLOT_GUIDE[etype]}\n"
+              f"额外要求：{_PREFILL_RULES.get(etype, '')}\n\n"
               f"输出 JSON：\n{{\n  \"slots\": {{\n{schema}\n  }}\n}}")
 
     # 【槽位重铸增强】描述是占位文案（拆解自动发现的候选）时，自动从项目剧本正文
@@ -2194,9 +2197,13 @@ async def rebuild_slots(db, task, params: dict):
                                                 fallback_subject=row.name)
     else:
         # LLM 再漏 subject 时回退道具名，保证提示词永远有物品本体词
+        if etype == "prop" and _subject_weak(slots.get("subject", ""), row.name):
+            # 只回 category / 把名字当主体词 → 专门补一次「这物件长什么样」
+            # （实测「传票」只写名字，Qwen-Image 出了一口青铜钟，见 README #115）
+            slots = await _fill_prop_visual(db, row.project_id, row.name, slots, row.description or "")
         if etype == "prop" and not (slots.get("subject") or "").strip():
             slots.setdefault("subject", row.name or "")
-            row.prompt_json = json.dumps(slots, ensure_ascii=False)
+        row.prompt_json = json.dumps(slots, ensure_ascii=False)
         row.base_prompt = assemble_prop_prompt(slots, preset, lifelike,
                                                fallback_subject=row.name)
     db.commit()
@@ -2212,12 +2219,71 @@ _PREFILL_RULES = {
                   "保安=深蓝制服配大盖帽），不要留空、不要套古代装束；"
                   "clothing 必须写三段（上身-下装-鞋）；保留 1-2 个记忆点（痣/疤/眼镜/腕表）。"
                   "**剧本已明确写出的服装/配饰/身体状态必须照写**：例如「领带歪斜」→ 衬衫+歪斜的领带、"
-                  "「瘫坐椅子」→ 疲惫松垮的坐姿气质，不得改成 T 恤工装裤这类与剧本冲突的造型。"),
+                  "「瘫坐椅子」→ 疲惫松垮的坐姿气质，不得改成 T 恤工装裤这类与剧本冲突的造型。"
+                  "**身份要按剧本里的行为定**：例如「黑衣人 A」在剧本里是拿黑色文件夹上门逼债/送法院传票的人 → "
+                  "identity 写 process server / debt enforcer（冷酷上门催收的打手），"
+                  "clothing 写全身黑衣（黑西装或黑夹克+黑衬衫），accessories 必须带上剧本里的黑色文件夹，"
+                  "不得写成斯文体面的律师、也不得凭空加公文包。"),
     "scene": ("剧本只给了名字时，按名字与题材补全空间类型、关键陈设、光源与氛围"
               "（如「公司年会大厅」=现代企业宴会厅：落地窗夜景、全息投影幕、圆桌酒水台、冷白顶光）。"),
     "prop": ("按名字与剧情功能补出物品本体、材质、细节与交互方式；"
+             "**subject 必须写成 8~20 个英文词的可画描述**，说清它到底是什么物件"
+             "（例：法院传票 → 'a folded A4 court summons document, white paper with dense printed legal text and a red official seal, slightly creased edges'），"
+             "绝不能只写一个中文名词、也不能只回 category；details/material 必填；"
+             "**先按剧本判断时代**（本项目是现代都市+手机系统，传票/文件夹/手机都是现代物件，"
+             "不要画成木匣、铜钟、法器、古代诏书）；"
              "core/bond 要能看出它在故事里干什么（谁在什么时刻怎么用它）。"),
 }
+
+
+def _subject_weak(subject: str, name: str) -> bool:
+    """道具主体词是否站不住：空 / 等于名字 / 没有英文词 / 少于 3 个词。
+
+    实测（2026-11-29）：LLM 对「传票」「椅子」这类中文名词只回 `category: core`，
+    主体词回落到名字本身 → Qwen-Image 把「传票」画成了一口青铜钟。宁可多花一次
+    LLM 调用把物件长什么样问清楚，也不要拿名字去赌底模的常识。
+    """
+    s = _clean(subject or "")
+    if not s:
+        return True
+    if s.strip().lower().replace(" ", "") == (name or "").strip().lower():
+        return True
+    if not any(ch.isascii() and ch.isalpha() for ch in s):
+        return True
+    return len(s.split()) < 3
+
+
+async def _fill_prop_visual(db, project_id: int, name: str, slots: dict | None,
+                            description: str = "") -> dict:
+    """道具「主体词补全」：专门问一次这件东西在画面里长什么样。"""
+    slots = dict(slots or {})
+    excerpt = _entity_script_excerpt(db, project_id, name, max_lines=10)
+    system = ("你是影视道具设计师。只输出 JSON。禁止只回分类；必须把物品本体写清楚："
+              "它是什么物件、外形尺寸、结构、材质、表面标记，英文短语，服务于画图。"
+              "**剧本片段里已经写明的东西必须照写**（写了「法院的传票」就是现代纸质传唤文书，"
+              "不得改成木匣/铜钟/法器；写了「黑色的文件夹」就照写文件夹），"
+              "剧本没写的部分才按题材合理设计；先判断时代，不要把现代物件画成古代器物。")
+    prompt = (f"道具名称：{name}\n现有描述：{(description or '（无）')[:100]}\n"
+              f"剧本片段：\n{excerpt or '（剧本里没有更多描写）'}\n\n"
+              "要求：subject 写成 8~20 个英文词的可画描述（例：'a folded A4 court summons "
+              "document, white paper with dense printed legal text and a red official seal, "
+              "slightly creased edges'）；details 写形状/纹理/铭刻；material 写材质与颜色；"
+              "purpose 写剧情功能；era 写时代标签。\n"
+              '输出 {"subject": "", "details": "", "material": "", "purpose": "", "era": ""}')
+    try:
+        data = await _chat_json(prompt, system, num_ctx=4096)
+    except Exception:
+        return slots
+    for k in ("subject", "details", "material", "purpose", "era"):
+        v = _clean(data.get(k) or "")
+        if not v:
+            continue
+        if k == "subject" and _subject_weak(v, name):
+            continue
+        slots[k] = v
+    if not (slots.get("category") or "").strip():
+        slots["category"] = "core"
+    return slots
 
 
 async def prefill_candidates_batch(db, project_id: int, items: list[dict],
@@ -2297,6 +2363,16 @@ async def prefill_candidates_batch(db, project_id: int, items: list[dict],
             slots = _strip_unspecified(slots)
             if slots:
                 out[k] = slots
+    # 道具主体词兜底：本地小模型对中文名词经常只回一个 category（实测「传票」→ 青铜钟），
+    # 主体词站不住就单独再问一次「这件东西长什么样」，再落库组装提示词。
+    for etype, name in keys:
+        if etype != "prop":
+            continue
+        cur = out.get((etype, name)) or {}
+        if _subject_weak(cur.get("subject", ""), name):
+            desc = next((it.get("description") or "" for it in items
+                         if (it.get("name") or "").strip() == name), "")
+            out[(etype, name)] = await _fill_prop_visual(db, project_id, name, cur, desc)
     return out
 
 
