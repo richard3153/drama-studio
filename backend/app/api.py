@@ -875,6 +875,21 @@ async def task_stream():
                              headers={"Cache-Control": "no-cache"})
 
 
+@router.get("/tasks/{tid}")
+def get_task(tid: int):
+    """单任务查询（前端按 task_id 精准轮询）。
+
+    2026-11-29 修复：前端原来靠 /tasks?limit=3 列表"猜"自己的任务，
+    一旦本任务被后面新入队的任务挤出前 3（批量镜头很容易），列表里就查不到，
+    前端永远停在"进行中"、按钮一直灰着；服务重启把它标成 interrupted 时同理。
+    """
+    with SessionLocal() as db:
+        t = db.get(TaskRecord, tid)
+        if not t:
+            raise HTTPException(404, "任务不存在")
+        return task_to_dict(t)
+
+
 # ---------- P1 剧本：大纲 / 分集 / 拆解 / 精修 ----------
 
 class OutlineIn(BaseModel):
@@ -1006,25 +1021,27 @@ def get_breakdown(eid: int):
         if active is not None:
             return {"task_id": active.id, "status": active.status,
                     "result": {}, "error": ""}
-        # 2) 无进行中 → 最近 done（实时过滤资产），否则最近 failed
-        pick = next((t for t in mine if t.status == "done"), None)
-        if pick is None:
-            pick = next((t for t in mine if t.status == "failed"), None)
-        if pick is not None:
-            t = pick
-            result = json.loads(t.result_json or "{}")
-            live = {
-                "characters": {c.name for c in db.scalars(select(Character).where(Character.project_id == pid))},
-                "scenes": {s.name for s in db.scalars(select(Scene).where(Scene.project_id == pid))},
-                "props": {p.name for p in db.scalars(select(Prop).where(Prop.project_id == pid))},
-            }
-            ka = result.get("known_assets") or {}
-            ka = {k: [n for n in (ka.get(k) or []) if n in live.get(k, set())]
-                  for k in ("characters", "scenes", "props")}
-            result["known_assets"] = ka
-            return {"task_id": t.id, "status": t.status,
-                    "result": result, "error": t.error}
-        return {"task_id": None, "status": "none", "result": {}, "error": ""}
+        # 2) 无进行中 → 以**最新一条终态**任务为准。
+        #    2026-11-29 修复：旧逻辑"先找最近的 done，找不到才看 failed"，
+        #    重拆被服务重启标成 interrupted 时会拿更早的 done 冒充本次结果，
+        #    前端立刻显示旧候选、看起来像新拆解成功；最新失败也永远看不到原因。
+        #    现在：状态与原因取最新任务，候选结果仍取最近 done（失败不清空已有成果）。
+        newest = mine[0] if mine else None
+        if newest is None:
+            return {"task_id": None, "status": "none", "result": {}, "error": ""}
+        done_row = next((t for t in mine if t.status == "done"), None)
+        result = json.loads((done_row or newest).result_json or "{}")
+        live = {
+            "characters": {c.name for c in db.scalars(select(Character).where(Character.project_id == pid))},
+            "scenes": {s.name for s in db.scalars(select(Scene).where(Scene.project_id == pid))},
+            "props": {p.name for p in db.scalars(select(Prop).where(Prop.project_id == pid))},
+        }
+        ka = result.get("known_assets") or {}
+        ka = {k: [n for n in (ka.get(k) or []) if n in live.get(k, set())]
+              for k in ("characters", "scenes", "props")}
+        result["known_assets"] = ka
+        return {"task_id": newest.id, "status": newest.status,
+                "result": result, "error": newest.error}
 
 
 class RefineIn(BaseModel):
@@ -2372,10 +2389,12 @@ def shot_frame_file(sid: int, which: str = "first"):
         s = db.get(Shot, sid)
         if not s:
             raise HTTPException(404)
-    p = Path(s.end_frame_path or "") if which == "end" else Path(s.first_frame_path or "")
-    if not p or not p.exists():
+    # 2026-11-29 修复：原来先 Path(path or "") 再判空——Path("") 是 "."，exists() 恒真，
+    # 于是"本镜没有尾帧"时会拿目录去 FileResponse，直接 500 而不是 404。
+    raw = (s.end_frame_path or "") if which == "end" else (s.first_frame_path or "")
+    if not raw.strip() or not Path(raw).is_file():
         raise HTTPException(404, "帧图尚未生成")
-    return FileResponse(p)
+    return FileResponse(Path(raw), headers=_NO_STORE)
 
 
 @router.get("/shots/{sid}/video-file")
@@ -2384,10 +2403,11 @@ def shot_video_file(sid: int):
         s = db.get(Shot, sid)
         if not s:
             raise HTTPException(404)
-    p = Path(s.video_path or "")
-    if not p or not p.exists():
+    # 同上：Path("") 会变成当前目录，必须先用原始字符串判空
+    raw = (s.video_path or "").strip()
+    if not raw or not Path(raw).is_file():
         raise HTTPException(404, "视频尚未生成")
-    return FileResponse(p, media_type="video/mp4")
+    return FileResponse(Path(raw), media_type="video/mp4", headers=_NO_STORE)
 
 
 @router.get("/shots/{sid}/grid")

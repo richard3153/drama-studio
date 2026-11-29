@@ -927,7 +927,9 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         est = ("约 2-4 分钟/条（turbo 4 步；冷启动首条约 10-30 分钟）" if "turbo" in model_key
                else "约 15-30 分钟/条（int8 全量 25 步，建议 turbo 档）")
     else:
-        est = "约 2-4 分钟/条"
+        # wan21 480p 4 步在 8G 卡上实测单步近千秒（#118 现场：40 分钟才走完 3/4 步），
+        # 写"2-4 分钟/条"会让用户以为卡死。已取消总时长上限，慢就让它慢慢跑。
+        est = "单条 30-60 分钟，低显存换页，无总时长上限"
     update_progress(db, task, 0.3, f"{model_key} 推理中（8G 显存{est}）")
     save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
     try:

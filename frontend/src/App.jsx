@@ -41,6 +41,12 @@ const put = (path, body) => api(path, { method: 'PUT', headers: { 'Content-Type'
 const del = (path) => api(path, { method: 'DELETE' })
 const patch = (path, body) => api(path, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 const get = (path) => api(path)
+// 单任务查询：按 task_id 精准拉状态。旧写法用 /tasks?limit=N 列表去"找"自己的任务，
+// 长任务被新任务挤出前 N 条后永远查不到 → 界面一直"进行中"、按钮永久灰掉。
+const getTask = (tid) => api(`/tasks/${tid}`)
+// 终态：done 之外，interrupted（服务重启/环境中断）、cancelled（手动取消）、
+// paused（暂停）都不该让前端继续等，否则会把"已中断"一直显示成"进行中"。
+const TASK_FINAL = ['done', 'failed', 'interrupted', 'cancelled', 'paused']
 
 /* 视频档（用户自选）：分镜页下拉选择，单镜/批量/重链全部按此档出视频。
    存 localStorage，选中后跨页保持；'' = 用后端默认档（models.yaml defaults）。 */
@@ -205,13 +211,25 @@ function BatchBar({ episodeId, onDone }) {
       const r = await post(`/episodes/${episodeId}/${kind}`, vkey ? { ...body, model_key: vkey } : body)
       // 后台轮询：完成后刷新镜头状态
       const timer = setInterval(async () => {
+        let t
         try {
-          const ts = await api('/tasks?limit=3')
-          const t = ts.find(x => String(x.id) === String(r.task_id))
-          if (t && t.status === 'done') { clearInterval(timer); setBusy(''); setMsg(`${label} 完成，${t.stage || ''}`); onDone && onDone() }
-          else if (t && t.status === 'failed') { clearInterval(timer); setBusy(''); setMsg(`${label} 失败：${(t.error || '').slice(0, 160)}`) }
-          else setMsg(`${label} 进行中：${t?.stage || '排队'}…`)
-        } catch { /* 网络抖动忽略 */ }
+          t = await getTask(r.task_id)
+        } catch (e) {
+          // 任务记录已不存在（被清理/删除）→ 停轮询并解锁按钮，别让界面卡在"进行中"
+          if (/任务不存在/.test(e.message || '')) {
+            clearInterval(timer); setBusy(''); setMsg(`${label}：任务记录已不存在，刷新页面查看最新状态`)
+          }
+          return  // 网络抖动：下一轮再查
+        }
+        if (t.status === 'done') {
+          clearInterval(timer); setBusy(''); setMsg(`${label} 完成，${t.stage || ''}`); onDone && onDone()
+        } else if (TASK_FINAL.includes(t.status)) {
+          // interrupted / cancelled / paused / failed 都是终态：不再无限等，
+          // 原文案提示用户点「继续」按原参数重跑
+          clearInterval(timer); setBusy('')
+          const why = t.status === 'interrupted' ? '被中断' : t.status === 'paused' ? '已暂停' : '失败'
+          setMsg(`${label} ${why}：${(t.error || t.stage || '').slice(0, 160)}`)
+        } else setMsg(`${label} 进行中：${t.stage || '排队'}…`)
       }, 3000)
     } catch (e) { setBusy(''); setMsg(`${label} 提交失败：` + e.message) }
   }
@@ -236,7 +254,7 @@ function BatchBar({ episodeId, onDone }) {
         <span className="batch-label">全链路</span>
         <button className="small accent" disabled={!!busy} onClick={() => go('full-pipeline', '一键全流程')}>⚡ 一键全流程</button>
         <button className="small ghost danger" disabled={!!busy} title="从第 1 镜开始逐镜用上镜视频末帧重绘下镜首帧再出视频，全链衔接+人物外观继承（覆盖所有镜的现有首帧和视频）"
-          onClick={() => { if (confirm('⛓ 全链重刷：从第 1 镜起向后连锁重生成所有镜头（末帧接力），现有首帧和视频全部被覆盖，约 40-60 分钟。确定？')) go('rechain-from', '全链重刷', { from_idx: 1 }) }}>⛓ 全链重刷</button>
+          onClick={() => { if (confirm('⛓ 全链重刷：从第 1 镜起向后连锁重生成所有镜头（末帧接力），现有首帧和视频全部被覆盖；低显存卡单镜可能 30-60 分钟，整体耗时很长（可中断，重跑会跳过已完成镜）。确定？')) go('rechain-from', '全链重刷', { from_idx: 1 }) }}>⛓ 全链重刷</button>
       </div>
       <div className="batch-hint">已有产物的镜头自动跳过，可中断后重跑；重链类任务断链即停，修复后可从断点镜「向后重链」续跑</div>
       {msg && <div className="batch-hint" style={{ color: '#8fb8ff' }}>{msg}</div>}</div>
@@ -340,12 +358,21 @@ function ExportPage({ project, setStage, wizardStage = 'export' }) {
   const waitTask = async (taskId) => {
     for (let i = 0; i < 300; i++) {
       await new Promise(r => setTimeout(r, 2000))
+      let t
       try {
-        const ts = await api('/tasks?limit=5')
-        const t = ts.find(x => String(x.id) === String(taskId))
-        if (t && t.status === 'done') return t
-        if (t && t.status === 'failed') throw new Error(t.error || '任务失败')
-      } catch (e) { if (e.message && e.message !== 'Failed to fetch') throw e }
+        t = await getTask(taskId)
+      } catch (e) {
+        // 只有"任务不存在"是真错；Failed to fetch 这类网络抖动继续等
+        if (/任务不存在/.test(e.message || '')) throw new Error('任务记录已不存在（可能被清理），请刷新后查看结果')
+        continue
+      }
+      if (t.status === 'done') return t
+      if (t.status === 'failed') throw new Error(t.error || '任务失败')
+      // 旧版只认 done/failed：服务重启把任务标 interrupted 后这里会空转到 10 分钟，
+      // 用户只能看到"等待超时"，真正原因（重启中断）被埋掉。
+      if (t.status === 'interrupted') throw new Error('任务被中断：' + (t.error || '服务重启导致中断，可点「继续」按原参数重跑'))
+      if (t.status === 'cancelled') throw new Error('任务已取消')
+      if (t.status === 'paused') throw new Error('任务已暂停，点「继续」再跑')
     }
     throw new Error('等待超时')
   }
@@ -687,7 +714,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
 
   const gen = async (id, kind, body) => {
     setBusy(b => ({ ...b, [id]: kind }))
-    setGenMsg(`${kind} 任务已提交，可在任务面板看进度（8G 显存单镜视频约 3-6 分钟）`)
+    setGenMsg(`${kind} 任务已提交，可在任务面板看进度（低显存卡单镜视频可能 30-60 分钟，慢是正常的，不会中途掐断）`)
     try {
       const payload = { ...(body || {}) }
       if (kind === 'frame' || kind === 'grid') payload.ipa_weight = ipaW
@@ -1246,12 +1273,28 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
     }).catch(() => {})
   }, [selId])
 
-  const pollTask = async (after) => {
+  // 按 task_id 等任务到终态（旧版只看 /tasks?limit=1 的"最新一条"，
+  // 别人的任务先完成就提前跳出、自己的任务被挤下去就空转 8 分钟）
+  const pollTask = async (taskId, after) => {
     for (let i = 0; i < 240; i++) {
       await new Promise(r => setTimeout(r, 2000))
-      const ts = await api('/tasks?limit=1')
       refreshTasks()
-      if (ts[0] && (ts[0].status === 'done' || ts[0].status === 'failed')) break
+      if (!taskId) break
+      let t
+      try {
+        t = await getTask(taskId)
+      } catch (e) {
+        if (/任务不存在/.test(e.message || '')) break
+        continue
+      }
+      if (TASK_FINAL.includes(t.status)) {
+        if (t.status !== 'done') {
+          setMsg(t.status === 'interrupted' ? '任务被中断（服务重启/环境中断），可点「继续」重跑'
+                : t.status === 'failed' ? '任务失败：' + (t.error || '').slice(0, 150)
+                : '任务' + (t.status === 'paused' ? '已暂停' : '已取消'))
+        }
+        break
+      }
     }
     after && after()
   }
@@ -1285,14 +1328,17 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
 
   const genOutline = async () => {
     setBusy(true)
-    try { await post(`/projects/${project.id}/outline`, { idea, num_episodes: Number(nEp) }); await pollTask(loadEpisodes); setEpPage(0) }
+    try {
+      const r = await post(`/projects/${project.id}/outline`, { idea, num_episodes: Number(nEp) })
+      await pollTask(r.task_id, loadEpisodes); setEpPage(0)
+    }
     finally { setBusy(false) }
   }
   const continueOutline = async () => {
     setBusy(true)
     try {
-      await post(`/projects/${project.id}/outline/continue`, { add_episodes: 10 })
-      await pollTask(loadEpisodes)
+      const r = await post(`/projects/${project.id}/outline/continue`, { add_episodes: 10 })
+      await pollTask(r.task_id, loadEpisodes)
       const list = await api(`/projects/${project.id}/episodes`)
       setEpisodes(list)
       setEpPage(Math.max(0, Math.floor((list.length - 1) / 5)))   // 跳到新分集所在末页
@@ -1301,7 +1347,11 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
   const saveScript = async () => { await put(`/episodes/${selId}`, { script_text: script }); loadEpisodes() }
   const writeScript = async () => {
     setBusy(true)
-    try { await post(`/episodes/${selId}/write-script`); await pollTask(loadEpisodes); setScript((await api(`/projects/${project.id}/episodes`)).find(e => e.id === selId)?.script_text || '') }
+    try {
+      const r = await post(`/episodes/${selId}/write-script`)
+      await pollTask(r.task_id, loadEpisodes)
+      setScript((await api(`/projects/${project.id}/episodes`)).find(e => e.id === selId)?.script_text || '')
+    }
     finally { setBusy(false) }
   }
   const doBreakdown = async () => {
@@ -1313,7 +1363,11 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
         const bd = await api(`/episodes/${selId}/breakdown`)
         refreshTasks()
         if (bd.status === 'done') { setBreakdown(bd.result); break }
-        if (bd.status === 'failed') { alert('拆解失败: ' + bd.error.slice(0, 200)); break }
+        // 中断/取消/暂停/失败都不是"还在跑"：旧版只认 failed，服务重启把任务标
+        // interrupted 后这里会空转到 8 分钟，然后按钮解锁但没有任何提示。
+        if (bd.status !== 'running' && bd.status !== 'pending' && bd.status !== 'none') {
+          alert('拆解未完成：' + (bd.error || bd.status).slice(0, 200)); break
+        }
       }
     } finally { setBusy(false) }
   }
@@ -1557,7 +1611,7 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
               <input type="checkbox" checked={bridge} onChange={e => toggleBridge(e.target.checked)} />
               <span>生成转场镜</span>
             </label>
-            <div className="field-hint">场景切换处自动出 1–2s 双帧过渡镜（上镜末帧 → 下镜首帧），每条约 2 分钟，拼接时自动插入。</div>
+            <div className="field-hint">场景切换处自动出 1–2s 双帧过渡镜（上镜末帧 → 下镜首帧），低显存卡同样可能要 30-60 分钟一条，拼接时自动插入。</div>
           </div>
 
           <div className="field">

@@ -299,7 +299,7 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
                 if _ok(s.first_frame_path) and not _ok(s.video_path)]
     if no_video:
         update_progress(db, t, step / max(steps_total, 1),
-                        f"[全流程] 开始出视频：{len(no_video)} 镜（约 2-4 分钟/条）")
+                        f"[全流程] 开始出视频：{len(no_video)} 镜（低显存单条可能 30-60 分钟，无总时长上限）")
     for sh in no_video:
         if sh.needs_end_frame and not _ok(sh.end_frame_path):
             # 补尾帧失败不中断全流程（与 batch_videos 一致：单帧 i2v 也能跑）

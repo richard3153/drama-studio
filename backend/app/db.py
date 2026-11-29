@@ -393,6 +393,9 @@ def task_desc(type_: str, params: dict) -> str:
         "ref_redraw": lambda: "实物参考图重绘",
         "upscale": lambda: "图片超分放大",
         "polish": lambda: "资产微调重生成",
+        # 2026-11-29：text_edit 一直在分发字典里跑，但漏了中文描述 →
+        # 任务栏里显示裸类型名 "text_edit"，用户不知道这是什么任务
+        "text_edit": lambda: "图片文字局部重绘（框内改字，框外不动）",
         "shot_frame": lambda: f"{shot_lbl} {p.get('frame_type', 'first')} 帧",
         "shot_video": lambda: f"{shot_lbl} i2v 视频",
         "shot_talk": lambda: f"{shot_lbl} 口型说话（InfiniteTalk，耗时较长）",
