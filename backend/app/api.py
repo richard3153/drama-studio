@@ -716,16 +716,24 @@ def set_face_lock(cid: int, body: FaceLockIn):
         return {"id": ch.id, "face_lock_path": ch.face_lock_path}
 
 
+# 资产图响应一律禁用浏览器缓存：asset_images.id 会因删项目被复用（旧项目 17 号 = 另一个项目的镜头图），
+# 同一个 /api/assets/17/file 地址在不同项目/不同版本上字节完全不同，缓存住就是"串图"。
+_NO_STORE = {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"}
+
+
 @router.get("/assets/{aid}/file")
-def asset_file(aid: int):
+def asset_file(aid: int, p: int | None = None):
+    """取资产图。p=项目号：带上则校验归属（图片地址按项目唯一，换项目再也不会撞到旧缓存）。"""
     with SessionLocal() as db:
         img = db.get(AssetImage, aid)
         if not img:
             raise HTTPException(404)
-    p = Path(img.file_path)
-    if not p.exists():
+        if p is not None and img.project_id != p:
+            raise HTTPException(404, "该图不属于此项目")
+    fp = Path(img.file_path)
+    if not fp.exists():
         raise HTTPException(404, "文件不存在")
-    return FileResponse(p)
+    return FileResponse(fp, headers=_NO_STORE)
 
 
 @router.get("/asset-file-by-path")
@@ -736,7 +744,7 @@ def asset_file_by_path(path: str):
         raise HTTPException(400, "路径越界")
     if not p.exists():
         raise HTTPException(404, "文件不存在")
-    return FileResponse(p)
+    return FileResponse(p, headers=_NO_STORE)
 
 
 # ---------- 任务 ----------

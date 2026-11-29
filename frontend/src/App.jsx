@@ -1742,7 +1742,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [w, setW] = useState(defaultDims()[0])
   const [h, setH] = useState(defaultDims()[1])
   const [busy, setBusy] = useState(false)
-  const img = id => `${API}/assets/${id}/file`
+  const img = id => `${API}/assets/${id}/file${asset.project_id ? `?p=${asset.project_id}` : ''}`
 
   const save = async () => {
     await put(`/entities/${asset._etype}/${asset.id}`,
@@ -2313,7 +2313,7 @@ const TEXT_BOX_BY_ETYPE = {
   character: { x: 0.04, y: 0.86, w: 0.92, h: 0.11 },      // 设计图底部标注/信息行
 }
 
-function TextEditModal({ assetId, name, etype, onClose, onSubmitted }) {
+function TextEditModal({ assetId, projectId, name, etype, onClose, onSubmitted }) {
   const [text, setText] = useState(name || '')
   const [box, setBox] = useState({ ...(TEXT_BOX_BY_ETYPE[etype] || TEXT_BOX_BY_ETYPE.prop) })
   const [denoise, setDenoise] = useState(0.88)
@@ -2373,7 +2373,7 @@ function TextEditModal({ assetId, name, etype, onClose, onSubmitted }) {
         {msg && <div className="card" style={{ borderColor: 'var(--ok)', margin: '8px 0', fontSize: 12 }}>{msg}</div>}
         <div ref={stage} onMouseDown={down} onMouseMove={move} onMouseUp={up} onMouseLeave={up}
           style={{ position: 'relative', userSelect: 'none', cursor: 'crosshair', marginTop: 8, lineHeight: 0 }}>
-          <img src={`${API}/assets/${assetId}/file`} draggable={false}
+          <img src={`${API}/assets/${assetId}/file${projectId ? `?p=${projectId}` : ''}`} draggable={false}
             style={{ width: '100%', display: 'block', borderRadius: 6 }} />
           <div style={{
             position: 'absolute', left: `${box.x * 100}%`, top: `${box.y * 100}%`,
@@ -2445,7 +2445,8 @@ function AssetsPage({ project, refreshTasks, setStage }) {
   useEffect(() => { loadStash() }, [project.id])
   useEffect(() => { api('/system').then(s => setModels(Object.entries(s.models).map(([key, v]) => ({ key, ...v })))) }, [])
   if (!data) return <div className="page-sub">加载中…</div>
-  const img = id => `${API}/assets/${id}/file`
+  // 图片地址必须带项目号（p=）：asset_images.id 会被删项目后复用，只按 id 取会命中旧项目的浏览器缓存 → 卡片串图
+  const img = id => `${API}/assets/${id}/file?p=${project.id}`
 
   // 卡片上的「📝 改字」：在**最新一张图**上框选文字区局部重绘（不重画整图、不耗 token）
   // 2026-11-28 起三类资产都有文字：道具设计图牌面 / 场景设计图门额 / 角色设计图标注
@@ -2579,7 +2580,7 @@ function AssetsPage({ project, refreshTasks, setStage }) {
         onDeleted={load}
         onTextEdit={a => { const et = editing._etype; setEditing(null); openTextEdit(a, et) }}
         onClose={(reload, note) => { setEditing(null); if (reload) load(); if (note) setNotice(note) }} />}
-      {textEdit && <TextEditModal assetId={textEdit.imageId} name={textEdit.asset.name} etype={textEdit.etype}
+      {textEdit && <TextEditModal assetId={textEdit.imageId} projectId={project.id} name={textEdit.asset.name} etype={textEdit.etype}
         onClose={() => setTextEdit(null)}
         onSubmitted={() => { setNotice(`「${textEdit.asset.name}」局部改字任务已入队：只重画框内文字，框外不动。约 1-2 分钟，完成后点「刷新」看新版本`); refreshTasks && refreshTasks() }} />}
       {styleLib && <StyleLibraryModal project={project} onClose={() => setStyleLib(false)}
