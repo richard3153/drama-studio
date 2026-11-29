@@ -796,6 +796,10 @@ async def refine_asset(db, task, params: dict) -> dict:
     _src_meta = json.loads(src.meta_json or "{}")
     _ety = _src_meta.get("entity_type") or ("character" if src.character_id else None)
     _eid = _src_meta.get("entity_id") or src.character_id
+    # 【2026-11-29】版式标记也要继承：场景设计图 refine 之后 meta 只剩 refined_from，
+    # 被下游当成"普通单张成图"喂进分镜首帧的 IPAdapter 场景槽 → 首帧画成设定板。
+    _design_flags = {k: _src_meta[k] for k in ("design_sheet", "design_kind", "iso_layout")
+                     if k in _src_meta}
     for f in files:
         img = AssetImage(project_id=src.project_id, kind=src.kind,
                          character_id=src.character_id, file_path=str(f),
@@ -803,6 +807,7 @@ async def refine_asset(db, task, params: dict) -> dict:
                          meta_json=json.dumps({"polish_strength": strength,
                                                "refined_from": src.id,
                                                "model_key": model_key,
+                                               **_design_flags,
                                                **({"entity_type": _ety, "entity_id": _eid} if _ety else {})},
                                               ensure_ascii=False))
         db.add(img)

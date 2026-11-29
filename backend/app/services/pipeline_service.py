@@ -74,7 +74,7 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
                 err = await _run_step(db, t, f"首帧 s{sh.idx}", i, len(todo),
                                       shot_service.generate_shot_frame(
                                           db, t, {"shot_id": sh.id, "frame_type": "first",
-                                                  "ipa_weight": params.get("ipa_weight", 0.7)}))
+                                                  "ipa_weight": params.get("ipa_weight")}))
             else:
                 chained += 1
         else:
@@ -82,7 +82,7 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
             err = await _run_step(db, t, f"首帧 s{sh.idx}", i, len(todo),
                                   shot_service.generate_shot_frame(
                                       db, t, {"shot_id": sh.id, "frame_type": "first",
-                                              "ipa_weight": params.get("ipa_weight", 0.7)}))
+                                              "ipa_weight": params.get("ipa_weight")}))
         if err:
             failed.append({"shot_idx": sh.idx, "error": err})
     update_progress(db, t, 1.0,
@@ -104,7 +104,7 @@ async def batch_end_frames(db, t: TaskRecord, params: dict) -> dict:
         err = await _run_step(db, t, f"尾帧 s{sh.idx}", i, len(todo),
                               shot_service.generate_shot_frame(
                                   db, t, {"shot_id": sh.id, "frame_type": "end",
-                                          "ipa_weight": params.get("ipa_weight", 0.7)}))
+                                          "ipa_weight": params.get("ipa_weight")}))
         if err:
             failed.append({"shot_idx": sh.idx, "error": err})
     update_progress(db, t, 1.0, f"批量尾帧完成：成功 {len(todo) - len(failed)}，失败 {len(failed)}")
@@ -131,7 +131,7 @@ async def batch_videos(db, t: TaskRecord, params: dict) -> dict:
         err = await _run_step(db, t, f"尾帧 s{sh.idx}", step, total_steps,
                               shot_service.generate_shot_frame(
                                   db, t, {"shot_id": sh.id, "frame_type": "end",
-                                          "ipa_weight": params.get("ipa_weight", 0.7)}))
+                                          "ipa_weight": params.get("ipa_weight")}))
         step += 1
         if err:
             failed.append({"shot_idx": sh.idx, "error": err})
@@ -212,7 +212,7 @@ async def rechain_from(db, t: TaskRecord, params: dict) -> dict:
             err = await _run_step(db, t, f"[重链] 首帧 s{sh.idx}", step, total_steps,
                                   shot_service.generate_shot_frame(
                                       db, t, {"shot_id": sh.id, "frame_type": "first",
-                                              "ipa_weight": params.get("ipa_weight", 0.7)}))
+                                              "ipa_weight": params.get("ipa_weight")}))
         else:
             if not _has_chainable_src(prev):
                 raise RuntimeError(f"上一镜 #{prev.idx} 没有视频也没有尾帧，无法接力；先补齐它再重链")
@@ -221,7 +221,7 @@ async def rechain_from(db, t: TaskRecord, params: dict) -> dict:
                 err = await _run_step(db, t, f"[重链] 首帧 s{sh.idx}（跨场景独立）", step, total_steps,
                                       shot_service.generate_shot_frame(
                                           db, t, {"shot_id": sh.id, "frame_type": "first",
-                                                  "ipa_weight": params.get("ipa_weight", 0.7)}))
+                                                  "ipa_weight": params.get("ipa_weight")}))
             else:
                 err = await _run_step(db, t, f"[重链] 接力首帧 s{sh.idx}（承 #{prev.idx}）", step, total_steps,
                                       shot_service.chain_shot_frame(db, t, {"shot_id": prev.id}))
@@ -234,7 +234,7 @@ async def rechain_from(db, t: TaskRecord, params: dict) -> dict:
             err2 = await _run_step(db, t, f"[重链] 尾帧 s{sh.idx}", step, total_steps,
                                    shot_service.generate_shot_frame(
                                        db, t, {"shot_id": sh.id, "frame_type": "end",
-                                               "ipa_weight": params.get("ipa_weight", 0.7)}))
+                                               "ipa_weight": params.get("ipa_weight")}))
             if err2:
                 failed.append({"shot_idx": sh.idx, "stage": "end_frame", "error": err2})
         step += 1
@@ -264,10 +264,12 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
     eid = params["episode_id"]
     shots = _collect(db, eid)
     no_first = [s for s in shots if not _ok(s.first_frame_path)]
-    no_video = [s for s in shots if _ok(s.first_frame_path) and not _ok(s.video_path)]
+    # 【2026-11-29 修复】待出视频的镜必须在本轮首帧补完之后**重新统计**：
+    # 之前在全流程开头一次性算好，那时这些镜的首帧还不存在 → 被判定"没首帧故不出视频"，
+    # 首帧补完却没进视频队列，白跑一场只出一堆首帧（用户投诉的"一键全流程没有视频"）。
     proj = db.get(Project, shots[0].project_id) if shots else None
     want_bridge = bool(getattr(proj, "transition_bridge", 0)) if proj else False
-    steps_total = len(no_first) + len(no_video) + (1 if want_bridge else 0) + 2  # +转场镜?+TTS +合成
+    steps_total = len(no_first) + len(shots) + (1 if want_bridge else 0) + 2  # +转场镜?+TTS +合成
     step = 0
 
     summary = {}
@@ -281,23 +283,30 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
                 err = await _run_step(db, t, f"[全流程] 首帧 s{sh.idx}", step, steps_total,
                                       shot_service.generate_shot_frame(
                                           db, t, {"shot_id": sh.id, "frame_type": "first",
-                                                  "ipa_weight": params.get("ipa_weight", 0.7)}))
+                                                  "ipa_weight": params.get("ipa_weight")}))
         else:
             err = await _run_step(db, t, f"[全流程] 首帧 s{sh.idx}", step, steps_total,
                                   shot_service.generate_shot_frame(
                                       db, t, {"shot_id": sh.id, "frame_type": "first",
-                                              "ipa_weight": params.get("ipa_weight", 0.7)}))
+                                              "ipa_weight": params.get("ipa_weight")}))
         step += 1
         if err:
             summary.setdefault("failed", []).append({"shot_idx": sh.idx, "error": err})
 
+    # 首帧全部就位后再统计视频待办（新补出来的首帧必须立刻进入视频环节）
+    db.expire_all()
+    no_video = [s for s in _collect(db, eid)
+                if _ok(s.first_frame_path) and not _ok(s.video_path)]
+    if no_video:
+        update_progress(db, t, step / max(steps_total, 1),
+                        f"[全流程] 开始出视频：{len(no_video)} 镜（约 2-4 分钟/条）")
     for sh in no_video:
         if sh.needs_end_frame and not _ok(sh.end_frame_path):
             # 补尾帧失败不中断全流程（与 batch_videos 一致：单帧 i2v 也能跑）
             err_ef = await _run_step(db, t, f"[全流程] 尾帧 s{sh.idx}", step, steps_total,
                                      shot_service.generate_shot_frame(
                                          db, t, {"shot_id": sh.id, "frame_type": "end",
-                                                 "ipa_weight": params.get("ipa_weight", 0.7)}))
+                                                 "ipa_weight": params.get("ipa_weight")}))
             if err_ef:
                 summary.setdefault("failed", []).append(
                     {"shot_idx": sh.idx, "stage": "end_frame", "error": err_ef})

@@ -254,14 +254,33 @@ def _face_crop_path(ref: str, save_root: Path, size: int = 512) -> str:
     try:
         src = Path(ref)
         st = src.stat()
-        key = f"face_{abs(hash((str(src).lower(), st.st_mtime_ns, st.st_size)))[:12]}"
+        _h = abs(hash((str(src).lower(), st.st_mtime_ns, st.st_size)))
+        # 2026-11-29 修复：原写法 abs(hash(..))[:12] 对 int 取切片 → TypeError，
+        # 被下面的 except 吞掉后**每次都直接返回未裁剪的整张图**，
+        # 于是首帧一直吃的是带羊皮纸/手写标注的定妆板裁图（用户看到的"旁边乱码文字"）。
+        key = "face_" + str(_h % (10 ** 12))
         out = save_root.parent / "tmp_ref" / f"{key}.png"
         if out.exists():
             return str(out)
         out.parent.mkdir(parents=True, exist_ok=True)
         im = PImage.open(src).convert("RGB")
         w, h = im.size
-        im.crop((0, 0, w, int(h * 0.60))).resize((size, size), PImage.LANCZOS).save(out)
+        # 2026-11-29：参考图是从设计图版面上裁出的单人图（asset_service 按"中心列上部"裁），
+        # 四周还留着羊皮纸与手写标注的碎片，整张喂 IPA 会把版式/手写箭头一起学回来。
+        # 做法：收到只剩头肩的窄条（右侧文字紧贴脸颊，只能切到 0.74），再把最外圈做羽化模糊，
+        # 把残字糊掉。cv2 5.x 已删除 Haar CascadeClassifier，此处不依赖人脸检测。
+        box = (int(w * 0.10), 0, int(w * 0.74), int(h * 0.70))
+        im = im.crop(box).resize((size, size), PImage.LANCZOS)
+        from PIL import ImageFilter, ImageDraw
+        blurred = im.filter(ImageFilter.GaussianBlur(12))
+        mask = PImage.new("L", (size, size), 0)
+        d = ImageDraw.Draw(mask)
+        pad = int(size * 0.14)
+        d.rectangle([0, 0, size, size], fill=255)              # 先全模糊
+        d.ellipse([pad, pad, size - pad, size - pad], fill=0)   # 中间椭圆恢复清晰
+        mask = mask.filter(ImageFilter.GaussianBlur(int(size * 0.05)))
+        im.paste(blurred, (0, 0), mask)
+        im.save(out)
         return str(out)
     except Exception:
         return ref
@@ -359,6 +378,11 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
     if not multi:
         negative = (negative or "") + ", multiple people, duplicate character, cloned face, twin"
     negative = (negative or "") + ", character sheet, multiple views, sketch, rough lines"
+    # 【2026-11-29】参考图里本来就带版式（角色定妆图是从羊皮纸设计板上裁下来的，
+    # 四周残留手写标注）→ 负面里显式压掉版式与文字，避免首帧四角长出乱码标注。
+    negative += (", parchment, aged paper, paper texture, handwritten annotation labels, "
+                 "handwritten notes, pointing arrows, color swatches, palette row, "
+                 "layout board, border frame, text, gibberish lettering, watermark")
     # 写实底模脸型变异治理（用户实测：RealVisXL 上脸型漂移）：负面里锁脸型一致性
     # 2026-11-26 修复：3D 国风族不能吃 "plastic skin / waxy skin / over-smoothed skin" 这套写实负面
     # —— 3D 渲染要的就是光滑渲染皮肤，压它等于把角色板风格打回写实（首镜出"中年学者"的原因之一）。
@@ -480,41 +504,98 @@ def _shot_neg(stage: str, preset: str, extra: str = "", genre: str = "") -> str:
     return ", ".join(x for x in parts if x)
 
 
-def _scene_anchor(db, shot: Shot) -> str | None:
-    """场景参考图三级回退（2026-11-22 治理：此前只认手动锚图，覆盖率≈0）：
+def _is_design_image(db, row, depth: int = 0) -> bool:
+    """这张资产图是不是「设计图 / 版式板」（多面板 + 箭头标注 + 色卡 + 羊皮纸底）。
 
-    1. 镜头卡 ref_overrides_json 的 "__scene__"（溯源窗口手动指定，优先级最高）；
-    2. Scene.anchor_path 手动锚图（资产页「设为锚点」）；
-    3. 自动回退：该场景名下的 iso 45° 布局图优先（空间结构最完整，缩略图法本意），
-       其次最新一张场景概念图——无需任何手动操作即生效。
-
-    场景匹配：先精确名，后大小写/空白容错名（防拆解命名漂移导致锚图失联）。
+    2026-11-29 修复：之前只认 meta.design_sheet —— 而「微调(refine)」衍生图的 meta 只有
+    refined_from，没继承 design_sheet，于是场景设计图的 refine 版被当成"普通成图"喂进
+    IPAdapter 场景槽（weight 0.3），首帧直接被画成设定板：羊皮纸底 + 一堆手写标注乱码。
+    判定改为三层：自身标记 → 提示词里的 design sheet 词 → 顺着 refined_from 往上追源图。
     """
-    from ..db import Scene, AssetImage
-    ov = _ref_overrides(shot).get("__scene__")
-    if ov and Path(ov).exists():
-        return ov
+    try:
+        meta = json.loads(row.meta_json or "{}")
+    except Exception:
+        meta = {}
+    if meta.get("design_sheet") or meta.get("design_kind") or meta.get("iso_layout"):
+        return True
+    txt = (row.prompt or "").lower()
+    if "design sheet" in txt or "isometric" in txt or "concept board" in txt:
+        return True
+    src = meta.get("refined_from") or meta.get("upscaled_from") or meta.get("from_reference")
+    if src and depth < 4:
+        from ..db import AssetImage
+        try:
+            s = db.get(AssetImage, int(src))
+        except Exception:
+            s = None
+        if s is not None:
+            return _is_design_image(db, s, depth + 1)
+    return False
+
+
+def _scene_row(db, shot: Shot):
+    """按 scene_name 找场景资产（先精确名，后大小写/空白容错名，防拆解命名漂移）。"""
+    from ..db import Scene
     name = (getattr(shot, "scene_name", "") or "").strip()
     if not name:
         return None
     sc = db.scalars(select(Scene).where(
         Scene.project_id == shot.project_id,
         Scene.name == name)).first()
-    if not sc:
-        for cand in db.scalars(select(Scene).where(
-                Scene.project_id == shot.project_id)).all():
-            if (cand.name or "").strip().lower() == name.lower():
-                sc = cand
-                break
+    if sc:
+        return sc
+    for cand in db.scalars(select(Scene).where(
+            Scene.project_id == shot.project_id)).all():
+        if (cand.name or "").strip().lower() == name.lower():
+            return cand
+    return None
+
+
+def _scene_env_tokens(db, shot: Shot) -> str:
+    """场景的英文环境描述（去掉版式词），给"没有可喂场景参考图"时兜底。
+
+    2026-11-29：场景资产只有设计图 → 场景 IPA 槽空出来，画面环境全靠提示词，
+    而提示词里的场景名是中文（"ICU 病房"），SDXL 读不懂 → 首帧变成一面素墙。
+    这里把场景资产英文描述里的环境短语（"hospital room with medical equipment and beds"）
+    补进提示词，环境才有信号。
+    """
+    sc = _scene_row(db, shot)
+    txt = ((getattr(sc, "description", "") or "") if sc else "")
+    txt = txt if txt and txt.isascii() else (getattr(sc, "base_prompt", "") or "")
+    for cut in ("environment design sheet", "design sheet", "concept board", "one large",
+                "warm beige parchment"):
+        if cut in txt:
+            txt = txt.split(cut)[0]
+    txt = txt.strip(" ,.")
+    # 只收英文（中文场景名对 SDXL 无效，混进去只会稀释 token）
+    if not txt or not all(c.isascii() for c in txt) or len(txt.split()) < 3:
+        return ""
+    return txt
+
+
+def _scene_anchor(db, shot: Shot) -> str | None:
+    """场景参考图三级回退（2026-11-22 治理：此前只认手动锚图，覆盖率≈0）：
+
+    1. 镜头卡 ref_overrides_json 的 "__scene__"（溯源窗口手动指定，优先级最高）；
+    2. Scene.anchor_path 手动锚图（资产页「设为锚点」）；
+    3. 自动回退：该场景名下的单张成图（非设计图）最新一张。
+
+    2026-11-29：设计图/版式板（含 refine 衍生）一律不进场景槽 —— 喂进去等于让首帧学版式。
+    """
+    from ..db import AssetImage
+    ov = _ref_overrides(shot).get("__scene__")
+    if ov and Path(ov).exists():
+        return ov
+    sc = _scene_row(db, shot)
     if not sc:
         return None
     if getattr(sc, "anchor_path", "") and Path(sc.anchor_path).exists():
         return sc.anchor_path
-    # 自动回退：meta.entity_id 挂在该场景名下的场景图（iso 布局图优先，最新优先）
+    # 自动回退：meta.entity_id 挂在该场景名下的场景图（最新优先）
     imgs = db.scalars(select(AssetImage).where(
         AssetImage.project_id == shot.project_id,
         AssetImage.kind == "scene").order_by(AssetImage.id.desc())).all()
-    iso = plain = None
+    plain = None
     for r in imgs:
         try:
             meta = json.loads(r.meta_json or "{}")
@@ -525,15 +606,14 @@ def _scene_anchor(db, shot: Shot) -> str | None:
         p = Path(r.file_path)
         if not p.exists():
             continue
-        is_iso = bool(meta.get("iso_layout")) or "isometric" in (r.prompt or "").lower()
-        # 【2026-11-28】场景资产已改出「场景设计图」（多面板+箭头标注+色卡），
-        # 直接当 IPAdapter 环境参考会把首帧画成设定板 —— 自动回退只认单张成图。
-        is_design = bool(meta.get("design_sheet"))
-        if is_iso and iso is None:
-            iso = r.file_path
-        if plain is None and not is_design:
+        # 【2026-11-29】场景资产本身就出「场景设计图」（多面板+箭头标注+色卡+羊皮纸），
+        # 它的 refine 衍生图以前没继承 design_sheet 标记，被当成普通成图喂进场景 IPA 槽
+        # （weight 0.3）→ 首帧画成设定板、边上全是手写标注乱码。设计图一律不喂。
+        if _is_design_image(db, r):
+            continue
+        if plain is None:
             plain = r.file_path
-    return iso or plain
+    return plain
 
 
 async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
@@ -591,6 +671,11 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     xtok = _vfx_tokens(shot, "image")
     if xtok and xtok[:24].lower() not in prompt.lower():
         prompt = prompt + ", " + xtok
+    # 运行时兜底：场景英文环境词（场景只有设计图、场景 IPA 槽空着时，
+    # 靠提示词里的中文场景名 "ICU 病房" 底模读不懂 → 补英文环境短语）
+    etok = _scene_env_tokens(db, shot)
+    if etok and etok[:16].lower() not in prompt.lower():
+        prompt = prompt + ", " + etok
 
     update_progress(db, task, 0.15, f"生成{ '尾帧' if frame_type=='end' else '首帧' }（{model_key}）")
     comfy = ComfyUIAdapter()
