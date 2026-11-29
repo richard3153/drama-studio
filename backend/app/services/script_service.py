@@ -227,14 +227,104 @@ def _en_angle(v: str) -> str:
     return ANGLE_EN.get((v or "").strip(), (v or "").strip())
 
 
+def _balance_json(raw: str) -> str | None:
+    """把被截断的 JSON 补全成合法串：闭合未结束的字符串、丢掉悬空键值、补齐括号。
+
+    本地 4B 模型输出长 JSON（分镜 12~18 镜）时经常写到上下文上限被切断，
+    典型报错 `Unterminated string starting at ...`。整批任务因此失败太亏——
+    已经写完的镜头是完整的，能救回来就不该全丢。
+    """
+    stack, in_str, esc = [], False, False
+    for ch in raw:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+    out = raw
+    if in_str:
+        out += '"'
+    # 悬空 "key": 或 "key": 值残缺：砍掉最后一个逗号之后的碎片
+    out = out.rstrip()
+    out = re.sub(r',\s*$', '', out)
+    out = re.sub(r',\s*"[^"]*"\s*:?\s*$', '', out)
+    out = re.sub(r'"\s*:\s*$', '"', out)
+    for opener in reversed(stack):
+        out += "}" if opener == "{" else "]"
+    return out
+
+
+def _salvage_json(raw: str) -> dict | None:
+    """截断 JSON 抢救：①先直接补齐括号；②再从后往前找完整对象边界切一刀再补。"""
+    cand = _balance_json(raw)
+    if cand:
+        try:
+            v = json.loads(cand)
+            if isinstance(v, dict):
+                return v
+        except json.JSONDecodeError:
+            pass
+    # 正向扫一遍记录"括号栈回到空"的位置（完整对象的收尾点），从后往前试
+    stack, in_str, esc, cuts = [], False, False, []
+    for i, ch in enumerate(raw):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+            if not stack:
+                cuts.append(i)
+    for i in reversed(cuts[:-1] if cuts else []):
+        frag = _balance_json(raw[:i + 1])
+        if not frag:
+            continue
+        try:
+            v = json.loads(frag)
+            if isinstance(v, dict):
+                return v
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
 def _extract_json(text: str) -> dict:
     text = _strip_think(text).strip()
     if text.startswith("```"):
         text = text.split("```")[1].lstrip("json").strip()
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end < start:
+    start = text.find("{")
+    if start < 0:
         raise ValueError("LLM 输出中未找到 JSON 对象")
-    return json.loads(text[start:end + 1])
+    end = text.rfind("}")
+    body = text[start:end + 1] if end > start else text[start:]
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as e:
+        # 被截断（最常见）/尾逗号/单引号之类：先抢救完整对象
+        fixed = _salvage_json(body)
+        if fixed is not None:
+            return fixed
+        raise
+
 
 
 def _flatten_slots(entity: dict) -> str:
@@ -426,14 +516,24 @@ def _multi_layout_hint(names: list[str], looks: list[str]) -> str:
 
 
 async def _chat_json(prompt: str, system: str, *, model: str = "",
-                     retries: int = 2, on_stage=None) -> dict:
+                     retries: int = 2, on_stage=None,
+                     num_ctx: int = 8192, num_predict: int | None = None,
+                     recover_hint: str = "") -> dict:
+    """调 LLM 并解析 JSON。
+
+    返回的 JSON 被截断（本地 4B 写长分镜很容易撞上下文上限）时，
+    第一次先靠 `_salvage_json` 抢救已写完的部分；连抢救都失败就带着
+    `recover_hint`（"压短字段"）重试，而不是整批任务直接失败。
+    """
     ollama = OllamaAdapter()
     model = (model or "").strip() or effective_model()
     last_err = None
     for attempt in range(retries + 1):
+        p = prompt if not (attempt and recover_hint) else f"{prompt}\n\n{recover_hint}"
         try:
-            raw = await ollama.chat(prompt, system=system, model=model,
-                                    json_mode=True, temperature=LLM_TEMP)
+            raw = await ollama.chat(p, system=system, model=model,
+                                    json_mode=True, temperature=LLM_TEMP,
+                                    num_ctx=num_ctx, num_predict=num_predict)
             return _extract_json(raw)
         except Exception as e:
             last_err = e
@@ -1130,7 +1230,15 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
     )
     prompt = (f"剧本场景：\n{_scene_script_text(scene)}\n\n{asset_lines}\n\n"
               f"请为该场景输出分镜 JSON。")
-    data = await _chat_json(prompt, system, model=model)
+    # 分镜 JSON 一镜二十来个字段，12~18 镜很容易把输出预算写满被切断
+    # （现场 #430：`Unterminated string starting …`，10% 直接失败）。
+    # 给足输出预算 + 截断时压短字段重试，而不是整集拆解作废。
+    data = await _chat_json(
+        prompt, system, model=model, num_ctx=11264, num_predict=6144,
+        recover_hint=("上次输出在 JSON 中途被截断。请重新输出**完整闭合**的 JSON："
+                      "每镜的 subject_action/composition/light 各压到 15 词以内，"
+                      "dialogue 只保留台词，可选项没有把握就留空字符串，"
+                      "镜头数以 10~12 个为限，务必写完最后的 }。"))
     for k, default in (("shots", []), ("new_characters", []),
                        ("new_scenes", []), ("new_props", [])):
         if not isinstance(data.get(k), list):
@@ -1321,21 +1429,23 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 trans = ""
             # 决策：位移/运镜镜自动出尾帧，纯对话镜不出
             needs_end = 1 if (move in MOVING_CAMERA or path) else 0
-            task = golden.normalize_task(shot.get("task") or "")
-            if not task:   # LLM 漏填 → 按内容兜底，保证每镜都有叙事任务
+            # 注意：变量名不能叫 task——会覆盖函数入参 TaskRecord，
+            # 后面 update_progress(db, task, ...) 直接 AttributeError（'str' 没有 .progress）
+            shot_task = golden.normalize_task(shot.get("task") or "")
+            if not shot_task:   # LLM 漏填 → 按内容兜底，保证每镜都有叙事任务
                 if (shot.get("shot_size") or "") in ("远景", "全景") and not shot.get("subject_action"):
-                    task = "establish"
+                    shot_task = "establish"
                 elif shot.get("dialogue"):
-                    task = "reaction"
+                    shot_task = "reaction"
                 else:
-                    task = "action"
+                    shot_task = "action"
             all_shots.append({
                 "idx": len(all_shots) + 1,
                 "scene_no": scene["no"], "scene_name": scene["name"],
                 "int_ext": scene["int_ext"], "tod": scene["tod"],
                 "duration": int(shot.get("duration") or 4),
                 "beat": beat,
-                "task": task,
+                "task": shot_task,
                 "state": (shot.get("state") or "")[:80],
                 "transition_in": trans,
                 "shot_size": shot.get("shot_size", "中景"),

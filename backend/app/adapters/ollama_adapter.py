@@ -27,6 +27,7 @@ class OllamaAdapter:
     async def chat(self, prompt: str, *, system: str = "", model: str = "",
                    json_mode: bool = False, temperature: float = 0.7,
                    timeout: float = 600.0, num_ctx: int = 8192,
+                   num_predict: int | None = None,
                    disable_think: bool = True) -> str:
         model = (model or "").strip() or effective_model()
         payload = {
@@ -36,6 +37,10 @@ class OllamaAdapter:
             + [{"role": "user", "content": prompt}],
             "options": {"temperature": temperature, "num_ctx": num_ctx},
         }
+        # 显式给输出预算：不写 num_predict 时 Ollama 会一直写到上下文塞满，
+        # 长 JSON（分镜拆解 12~18 镜）就是在这一步被切断成 Unterminated string。
+        if num_predict:
+            payload["options"]["num_predict"] = int(num_predict)
         if json_mode:
             payload["format"] = "json"
         if disable_think:
