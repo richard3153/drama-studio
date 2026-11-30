@@ -1,6 +1,7 @@
 """API 路由（M1：系统状态 / 项目 / 角色+定妆照 / 任务与 SSE）。"""
 import asyncio
 import json
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -1424,6 +1425,90 @@ def project_assets(pid: int):
                       for p in props],
             "total_images": len(imgs),
         }
+
+
+# ---------- 无限画布（#122）：项目级自由编排画布 ----------
+# 存盘用 data/projects/<pid>/canvas.json（与项目目录同生共死：删项目时整目录一起清掉），
+# 不塞 DB——画布是"排版态"而不是业务数据，整图 PUT 最省事，也方便用户手改/备份。
+CANVAS_MAX_BYTES = 4 * 1024 * 1024      # 单项目画布 JSON 上限（约 800 节点 + 连线）
+CANVAS_MAX_NODES = 800
+CANVAS_MAX_EDGES = 1600
+
+
+def _canvas_path(pid: int) -> Path:
+    return ASSETS_ROOT / str(pid) / "canvas.json"
+
+
+def _canvas_default(pid: int) -> dict:
+    return {"version": 1, "project_id": pid, "nodes": [], "edges": [],
+            "view": {"x": 0, "y": 0, "z": 1}}
+
+
+@router.get("/projects/{pid}/canvas")
+def get_canvas(pid: int):
+    """读画布。文件不存在 / 坏 JSON 一律回空画布（不让一个坏文件把整页卡死）。"""
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+    p = _canvas_path(pid)
+    if not p.exists():
+        return _canvas_default(pid)
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return _canvas_default(pid)
+    if not isinstance(doc, dict):
+        return _canvas_default(pid)
+    doc.setdefault("nodes", [])
+    doc.setdefault("edges", [])
+    doc.setdefault("view", {"x": 0, "y": 0, "z": 1})
+    doc["project_id"] = pid
+    return doc
+
+
+class CanvasIn(BaseModel):
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    view: dict | None = None
+    # 前端整图覆盖式保存：节点/连线由前端算，后端只做面积/数量/大小闸门与原子落盘。
+
+
+@router.put("/projects/{pid}/canvas")
+def put_canvas(pid: int, body: CanvasIn):
+    """整图保存（先写 .tmp 再 replace，写一半断电也不会留下半截 JSON）。"""
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+    if len(body.nodes) > CANVAS_MAX_NODES:
+        raise HTTPException(400, f"节点过多（{len(body.nodes)} > {CANVAS_MAX_NODES}）")
+    if len(body.edges) > CANVAS_MAX_EDGES:
+        raise HTTPException(400, f"连线过多（{len(body.edges)} > {CANVAS_MAX_EDGES}）")
+    doc = {"version": 1, "project_id": pid,
+           "nodes": body.nodes, "edges": body.edges,
+           "view": body.view or {"x": 0, "y": 0, "z": 1},
+           "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    payload = json.dumps(doc, ensure_ascii=False)
+    if len(payload.encode("utf-8")) > CANVAS_MAX_BYTES:
+        raise HTTPException(400, f"画布数据过大（{len(payload.encode('utf-8'))//1024}KB > 4MB）")
+    p = _canvas_path(pid)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(payload, encoding="utf-8")
+    tmp.replace(p)
+    return {"ok": True, "nodes": len(body.nodes), "edges": len(body.edges),
+            "bytes": len(payload.encode("utf-8")), "saved_at": doc["updated_at"]}
+
+
+@router.delete("/projects/{pid}/canvas")
+def reset_canvas(pid: int):
+    """清空画布（只删画布文件，不碰任何资产/镜头产物）。"""
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+    p = _canvas_path(pid)
+    if p.exists():
+        p.unlink()
+    return {"ok": True}
 
 
 class TextEditIn(BaseModel):

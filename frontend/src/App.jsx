@@ -6,6 +6,7 @@ const STAGES = [
   { key: 'script', ico: '📝', lbl: '剧本', enabled: true },
   { key: 'assets', ico: '🎭', lbl: '资产', enabled: true },
   { key: 'storyboard', ico: '🎞️', lbl: '分镜', enabled: true },
+  { key: 'canvas', ico: '🖼️', lbl: '画布', enabled: true },
   { key: 'voice', ico: '🎙️', lbl: '配音', enabled: true },
   { key: 'export', ico: '📤', lbl: '成片', enabled: true },
 ]
@@ -3354,6 +3355,596 @@ function SettingsModal({ open, onClose }) {
   )
 }
 
+/* ============================================================
+   无限画布（#122）
+   一张可平移/缩放的自由画布：项目里的资产图、分镜首帧、镜头视频、
+   成片、便签都能拖上来任意摆放，节点之间可连线，布局随项目存盘。
+   设计口径：
+   - 不引入第三方画布库（离线可跑、bundle 不变大），自己算 pan/zoom/拖拽；
+   - 画布只存"排版态"（节点类型 + 引用 id + 坐标 + 连线），不复制产物文件，
+     删项目/重出图后画布自动指向最新产物；
+   - 保存整图 PUT /projects/{pid}/canvas，防抖 700ms、原子落盘。
+   ============================================================ */
+const CV_META = {
+  asset: { tag: '资产', w: 280, h: 250 },
+  frame: { tag: '首帧', w: 250, h: 392 },
+  video: { tag: '视频', w: 262, h: 412 },
+  final: { tag: '成片', w: 336, h: 250 },
+  note:  { tag: '便签', w: 262, h: 176 },
+}
+const cvNum = v => (typeof v === 'number' && isFinite(v) ? v : 0)
+const cvClamp = (v, a, b) => Math.max(a, Math.min(b, v))
+const cvId = p => (p || 'n') + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+const cvBox = n => {
+  const m = CV_META[n.kind] || CV_META.note
+  return { x: cvNum(n.x), y: cvNum(n.y), w: cvNum(n.w) || m.w, h: m.h }
+}
+
+function CanvasPage({ project }) {
+  const pid = project.id
+  const [doc, setDoc] = useState(null)
+  const [saving, setSaving] = useState('')
+  const [sel, setSel] = useState([])
+  const [connecting, setConnecting] = useState(null)   // 连线起点节点 id
+  const [tab, setTab] = useState('assets')
+  const [assets, setAssets] = useState(null)
+  const [episodes, setEpisodes] = useState([])
+  const [eid, setEid] = useState(null)
+  const [shots, setShots] = useState([])
+  const [exStatus, setExStatus] = useState(null)
+  const [preview, setPreview] = useState(null)         // {kind, src, title}
+  const [editTitle, setEditTitle] = useState(null)     // 正在改名的节点 id
+  const [armedClear, setArmedClear] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [tick, setTick] = useState(0)                  // 重出图后强制刷新缩略图
+  const stageRef = useRef(null)
+  const dragRef = useRef(null)
+  const panRef = useRef(null)
+  const loadedRef = useRef(false)
+
+  const assetSrc = id => `${API}/assets/${id}/file?p=${pid}&t=${tick}`
+  const frameSrc = sid => `${API}/shots/${sid}/frame-file?which=first&t=${tick}`
+  const videoSrc = sid => `${API}/shots/${sid}/video-file?t=${tick}`
+  const finalSrc = e => `${API}/episodes/${e}/final-file?t=${tick}`
+
+  /* ---- 载入 ---- */
+  useEffect(() => {
+    let live = true
+    loadedRef.current = false
+    setDoc(null); setSel([]); setMsg(''); setSaving('')
+    get(`/projects/${pid}/canvas`).then(d => {
+      if (!live) return
+      const nodes = (d.nodes || []).map(n => ({
+        ...n,
+        x: cvNum(n.x), y: cvNum(n.y),
+        w: cvNum(n.w) || (CV_META[n.kind] || CV_META.note).w,
+      }))
+      setDoc({ nodes, edges: d.edges || [], view: d.view || { x: 0, y: 0, z: 1 } })
+    }).catch(e => {
+      if (!live) return
+      setMsg('画布读取失败：' + e.message)
+      setDoc({ nodes: [], edges: [], view: { x: 0, y: 0, z: 1 } })
+    })
+    get(`/projects/${pid}/assets`).then(setAssets).catch(() => setAssets(null))
+    get(`/projects/${pid}/episodes`).then(eps => {
+      if (!live) return
+      setEpisodes(eps || [])
+      if (eps && eps.length) setEid(eps[0].id)
+    }).catch(() => {})
+    return () => { live = false }
+  }, [pid])
+
+  useEffect(() => {
+    if (!eid) { setShots([]); setExStatus(null); return }
+    let live = true
+    get(`/episodes/${eid}/shots`).then(s => { if (live) setShots(s || []) }).catch(() => {})
+    get(`/episodes/${eid}/export-status`).then(s => { if (live) setExStatus(s) }).catch(() => {})
+    return () => { live = false }
+  }, [eid])
+
+  /* ---- 保存（防抖 + 整图 PUT） ---- */
+  useEffect(() => {
+    if (!doc) return
+    if (!loadedRef.current) { loadedRef.current = true; return }
+    const h = setTimeout(async () => {
+      setSaving('saving')
+      try {
+        await put(`/projects/${pid}/canvas`, { nodes: doc.nodes, edges: doc.edges, view: doc.view })
+        setSaving('ok')
+      } catch (e) {
+        setSaving('err')
+        setMsg('画布保存失败：' + e.message)
+      }
+    }, 700)
+    return () => clearTimeout(h)
+  }, [doc, pid])
+
+  /* ---- 滚轮缩放（以指针为中心；passive:false 才能 preventDefault） ---- */
+  useEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const onWheel = e => {
+      e.preventDefault()
+      const r = el.getBoundingClientRect()
+      const cx = e.clientX - r.left, cy = e.clientY - r.top
+      setDoc(old => {
+        if (!old) return old
+        const z2 = cvClamp(old.view.z * Math.exp(-e.deltaY * 0.0015), 0.12, 4)
+        return {
+          ...old,
+          view: {
+            z: z2,
+            x: cx - ((cx - old.view.x) / old.view.z) * z2,
+            y: cy - ((cy - old.view.y) / old.view.z) * z2,
+          },
+        }
+      })
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [doc === null])
+
+  /* ---- 画布平移 ---- */
+  const onStageDown = e => {
+    if (e.button !== 0 || !doc) return
+    if (e.target !== e.currentTarget) return
+    panRef.current = { sx: e.clientX, sy: e.clientY, ox: doc.view.x, oy: doc.view.y }
+    e.currentTarget.setPointerCapture(e.pointerId)
+    setSel([]); setConnecting(null); setArmedClear(false)
+  }
+  const onStageMove = e => {
+    const p = panRef.current
+    if (!p) return
+    const dx = e.clientX - p.sx, dy = e.clientY - p.sy
+    setDoc(old => (old ? { ...old, view: { ...old.view, x: p.ox + dx, y: p.oy + dy } } : old))
+  }
+  const onStageUp = e => {
+    panRef.current = null
+    try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* 忽略 */ }
+  }
+
+  /* ---- 节点拖拽 / 选中 / 连线 ---- */
+  const onNodeDown = (e, n) => {
+    if (e.button !== 0) return
+    e.stopPropagation()
+    if (connecting) {
+      if (connecting !== n.id) setDoc(old => addEdgeTo(old, connecting, n.id))
+      setConnecting(null)
+      return
+    }
+    setSel([n.id]); setArmedClear(false)
+    dragRef.current = { id: n.id, sx: e.clientX, sy: e.clientY, ox: cvNum(n.x), oy: cvNum(n.y) }
+    // 不用 setPointerCapture：捕获会把后续 click/dblclick 的 target 重定向到节点根，
+    // 导致"双击标题改名 / 双击画面预览"分不出来。改成 window 级监听，拖出画布也跟手。
+    const move = ev => onNodeMove(ev)
+    const up = ev => {
+      onNodeUp(ev)
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', up)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', up)
+  }
+  const onNodeMove = e => {
+    const d = dragRef.current
+    if (!d || !doc) return
+    const z = doc.view.z || 1
+    const nx = d.ox + (e.clientX - d.sx) / z
+    const ny = d.oy + (e.clientY - d.sy) / z
+    setDoc(old => (old ? { ...old, nodes: old.nodes.map(n => (n.id === d.id ? { ...n, x: nx, y: ny } : n)) } : old))
+  }
+  const onNodeUp = e => {
+    dragRef.current = null
+    try { if (e && e.currentTarget && e.currentTarget.releasePointerCapture) e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* 忽略 */ }
+  }
+
+  const addEdgeTo = (old, a, b) => {
+    if (!old || !a || !b || a === b) return old
+    if (old.edges.some(ed => (ed.from === a && ed.to === b) || (ed.from === b && ed.to === a))) return old
+    return { ...old, edges: [...old.edges, { id: cvId('e'), from: a, to: b }] }
+  }
+
+  /* ---- 新增节点 ---- */
+  const addNode = partial => {
+    if (!doc || !stageRef.current) return
+    const r = stageRef.current.getBoundingClientRect()
+    const cx = (r.width / 2 - doc.view.x) / doc.view.z
+    const cy = (r.height / 2 - doc.view.y) / doc.view.z
+    const m = CV_META[partial.kind] || CV_META.note
+    const k = doc.nodes.length % 10
+    const n = {
+      id: cvId(), kind: partial.kind, title: partial.title || m.tag,
+      x: cx - m.w / 2 + k * 26, y: cy - m.h / 2 + k * 22, w: m.w, content: '',
+      ...partial,
+    }
+    setDoc(old => (old ? { ...old, nodes: [...old.nodes, n] } : old))
+    setSel([n.id]); setArmedClear(false)
+  }
+
+  const delSel = () => {
+    if (!sel.length) return
+    setDoc(old => old ? {
+      ...old,
+      nodes: old.nodes.filter(n => !sel.includes(n.id)),
+      edges: old.edges.filter(e => !sel.includes(e.from) && !sel.includes(e.to)),
+    } : old)
+    setSel([])
+  }
+
+  useEffect(() => {
+    const h = e => {
+      const t = e.target
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (sel.length) { e.preventDefault(); delSel() }
+      }
+      if (e.key === 'Escape') { setConnecting(null); setEditTitle(null); setPreview(null) }
+    }
+    window.addEventListener('keydown', h)
+    return () => window.removeEventListener('keydown', h)
+  }, [sel, doc])
+
+  /* ---- 视图 ---- */
+  const fitView = (nodesArg) => {
+    const el = stageRef.current
+    const nodes = nodesArg || (doc ? doc.nodes : [])
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    if (!nodes || !nodes.length) { setDoc(old => (old ? { ...old, view: { x: 0, y: 0, z: 1 } } : old)); return }
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity
+    nodes.forEach(n => {
+      const b = cvBox(n)
+      x1 = Math.min(x1, b.x); y1 = Math.min(y1, b.y)
+      x2 = Math.max(x2, b.x + b.w); y2 = Math.max(y2, b.y + b.h)
+    })
+    const z = cvClamp(Math.min((r.width - 90) / Math.max(x2 - x1, 1), (r.height - 90) / Math.max(y2 - y1, 1)), 0.12, 1.2)
+    setDoc(old => (old ? {
+      ...old, view: {
+        z,
+        x: (r.width - (x2 - x1) * z) / 2 - x1 * z,
+        y: (r.height - (y2 - y1) * z) / 2 - y1 * z,
+      },
+    } : old))
+  }
+
+  const lastImg = arr => (arr && arr.length ? arr[arr.length - 1] : null)
+
+  const autoFill = () => {
+    const items = []
+    if (assets) {
+      ;(assets.characters || []).forEach(c => { const i = lastImg(c.image_ids); if (i) items.push({ kind: 'asset', title: `角色·${c.name}`, imageId: i }) })
+      ;(assets.scenes || []).forEach(s => { const i = lastImg(s.image_ids); if (i) items.push({ kind: 'asset', title: `场景·${s.name}`, imageId: i }) })
+      ;(assets.props || []).forEach(p => { const i = lastImg(p.image_ids); if (i) items.push({ kind: 'asset', title: `道具·${p.name}`, imageId: i }) })
+    }
+    ;(shots || []).forEach(s => {
+      if (s.first_frame_path) items.push({ kind: 'frame', title: `s${s.idx} 首帧`, shotId: s.id, episodeId: eid })
+      if (s.video_path) items.push({ kind: 'video', title: `s${s.idx} 视频`, shotId: s.id, episodeId: eid })
+    })
+    if (exStatus && (exStatus.final_ready || exStatus.final)) items.push({ kind: 'final', title: '本集成片', episodeId: eid })
+    if (!items.length) { setMsg('这个项目还没有可铺的素材（先出资产图 / 首帧 / 视频）'); return }
+    // 重复点不会叠加：按"类型 + 引用 id"去重
+    const refKey = it => `${it.kind}:${it.imageId ?? ''}:${it.shotId ?? ''}:${it.episodeId ?? ''}`
+    const have = new Set(((doc && doc.nodes) || []).map(refKey))
+    const todo = items.filter(it => !have.has(refKey(it)))
+    if (!todo.length) { setMsg('素材都已在画布上（可拖动/连线，想重排先清空画布）'); return }
+    // 货架式排布：按列堆叠，列宽 372、列高上限 1480，避免卡片互相压住
+    const COL_W = 372, COL_H = 1480, GAP = 26
+    const laid = []
+    let col = 0, cy = 0
+    todo.forEach(it => {
+      const m = CV_META[it.kind] || CV_META.note
+      if (cy > 0 && cy + m.h > COL_H) { col += 1; cy = 0 }
+      laid.push({ ...it, id: cvId(), w: m.w, content: '', x: col * COL_W, y: cy })
+      cy += m.h + GAP
+    })
+    setDoc(old => {
+      if (!old) return old
+      const nodes = [...old.nodes, ...laid]
+      const edges = [...old.edges]
+      // 同一镜的首帧 → 视频自动连一条线，一眼看出素材对应关系
+      const byShot = {}
+      nodes.forEach(n => {
+        if ((n.kind === 'frame' || n.kind === 'video') && n.shotId) byShot[n.shotId] = { ...(byShot[n.shotId] || {}), [n.kind]: n.id }
+      })
+      Object.values(byShot).forEach(p => {
+        if (!p.frame || !p.video) return
+        const dup = edges.some(e => (e.from === p.frame && e.to === p.video) || (e.from === p.video && e.to === p.frame))
+        if (!dup) edges.push({ id: cvId('e'), from: p.frame, to: p.video })
+      })
+      return { ...old, nodes, edges }
+    })
+    fitView(laid)
+    setMsg(`已铺 ${laid.length} 个素材到画布`)
+  }
+
+  /* ---- 快捷键动作：画布上直接重出首帧/视频 ---- */
+  const [busy, setBusy] = useState(null)
+  const regenFrame = async n => {
+    setBusy('f' + n.id)
+    try {
+      const r = await post(`/shots/${n.shotId}/frame`, { frame_type: 'first' })
+      setMsg(`已派首帧任务 #${r.task_id}（完成后双击节点或用 ↻ 刷新缩略图）`)
+    } catch (e) { setMsg('派任务失败：' + e.message) }
+    setBusy(null)
+  }
+  const regenVideo = async n => {
+    setBusy('v' + n.id)
+    try {
+      const r = await post(`/shots/${n.shotId}/video`, {})
+      setMsg(`已派视频任务 #${r.task_id}（低显存单条可能 30-60 分钟）`)
+    } catch (e) { setMsg('派任务失败：' + e.message) }
+    setBusy(null)
+  }
+
+  const clearCanvas = async () => {
+    if (!armedClear) { setArmedClear(true); return }
+    setArmedClear(false)
+    try {
+      await del(`/projects/${pid}/canvas`)
+      setDoc({ nodes: [], edges: [], view: { x: 0, y: 0, z: 1 } })
+      setSel([])
+      loadedRef.current = true
+      setMsg('画布已清空（资产/镜头产物未动）')
+    } catch (e) { setMsg('清空失败：' + e.message) }
+  }
+
+  const nodes = doc ? doc.nodes : []
+  const edges = doc ? doc.edges : []
+  const byId = Object.fromEntries(nodes.map(n => [n.id, n]))
+  const view = doc ? doc.view : { x: 0, y: 0, z: 1 }
+  const gridSize = 40 * view.z
+
+  const previewOf = n => {
+    if (n.kind === 'video' || n.kind === 'final') {
+      return { kind: 'video', src: n.kind === 'final' ? finalSrc(n.episodeId) : videoSrc(n.shotId), title: n.title }
+    }
+    return { kind: 'img', src: n.kind === 'frame' ? frameSrc(n.shotId) : assetSrc(n.imageId), title: n.title }
+  }
+
+  const renderBody = n => {
+    if (n.kind === 'note') {
+      return <textarea className="cv-note" value={n.content || ''} placeholder="写点什么…"
+        onPointerDown={e => e.stopPropagation()}
+        onChange={e => setDoc(old => old ? { ...old, nodes: old.nodes.map(x => (x.id === n.id ? { ...x, content: e.target.value } : x)) } : old)} />
+    }
+    if (n.kind === 'video' || n.kind === 'final') {
+      return (
+        <div className="cv-media">
+          <video src={previewOf(n).src} muted preload="metadata" playsInline />
+          <span className="cv-play">▶</span>
+        </div>
+      )
+    }
+    return (
+      <div className="cv-media">
+        <img src={previewOf(n).src} draggable={false} alt={n.title}
+          onError={e => { e.currentTarget.style.opacity = 0.25; }} />
+      </div>
+    )
+  }
+
+  if (!doc) {
+    return <div className="canvas-page"><div className="page-title">无限画布</div>
+      <div className="page-sub">{msg || '正在读取画布…'}</div></div>
+  }
+
+  return (
+    <div className="canvas-page">
+      <div className="cv-head">
+        <div>
+          <div className="page-title" style={{ marginBottom: 4 }}>无限画布</div>
+          <div className="page-sub">拖拽平移 · 滚轮缩放 · 节点连线 · 双击看大图 · 布局自动存盘</div>
+        </div>
+        <div className="cv-status">
+          {saving === 'saving' && <span className="cv-dot saving">保存中…</span>}
+          {saving === 'ok' && <span className="cv-dot ok">已保存</span>}
+          {saving === 'err' && <span className="cv-dot err">保存失败</span>}
+          <span className="cv-zoom">{Math.round(view.z * 100)}%</span>
+        </div>
+      </div>
+
+      <div className="cv-body">
+        <aside className="cv-side">
+          <div className="cv-tabs">
+            <button className={tab === 'assets' ? 'active' : ''} onClick={() => setTab('assets')}>资产</button>
+            <button className={tab === 'shots' ? 'active' : ''} onClick={() => setTab('shots')}>分镜</button>
+            <button className={tab === 'note' ? 'active' : ''} onClick={() => setTab('note')}>便签</button>
+          </div>
+
+          {tab === 'assets' && (
+            <div className="cv-side-scroll">
+              {!assets && <div className="cv-hint">资产读取中…</div>}
+              {assets && ['characters', 'scenes', 'props'].map(g => {
+                const label = { characters: '角色', scenes: '场景', props: '道具' }[g]
+                const rows = assets[g] || []
+                if (!rows.length) return null
+                return (
+                  <div key={g} className="cv-side-group">
+                    <div className="cv-side-title">{label} <span>{rows.length}</span></div>
+                    {rows.map(it => {
+                      const imgId = lastImg(it.image_ids)
+                      return (
+                        <button key={it.id} className="cv-side-item" disabled={!imgId}
+                          onClick={() => imgId && addNode({ kind: 'asset', title: `${label}·${it.name}`, imageId: imgId, entityId: it.id })}
+                          title={imgId ? '点击放到画布' : '还没有生成图'}>
+                          <span className="cv-thumb">{imgId ? <img src={assetSrc(imgId)} alt="" /> : <i>无图</i>}</span>
+                          <span className="cv-side-name">{it.name}</span>
+                          <span className="cv-plus">＋</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )
+              })}
+              {assets && !(assets.characters || []).length && !(assets.scenes || []).length && !(assets.props || []).length &&
+                <div className="cv-hint">还没有资产，先去「资产」页生成角色/场景/道具设计图。</div>}
+              <button className="cv-autofill" onClick={autoFill}>✨ 一键铺满项目素材</button>
+            </div>
+          )}
+
+          {tab === 'shots' && (
+            <div className="cv-side-scroll">
+              {episodes.length > 1 && (
+                <select className="cv-epselect" value={eid || ''} onChange={e => setEid(Number(e.target.value))}>
+                  {episodes.map(ep => <option key={ep.id} value={ep.id}>第 {ep.idx} 集 {ep.title || ''}</option>)}
+                </select>
+              )}
+              {!episodes.length && <div className="cv-hint">这个项目还没有分集。</div>}
+              {exStatus && (exStatus.final_ready || exStatus.final) && (
+                <button className="cv-side-item" onClick={() => addNode({ kind: 'final', title: '本集成片', episodeId: eid })}>
+                  <span className="cv-thumb wide">🎬</span>
+                  <span className="cv-side-name">本集成片（烧字幕版）</span><span className="cv-plus">＋</span>
+                </button>
+              )}
+              {(shots || []).map(s => (
+                <div key={s.id} className="cv-shot">
+                  <div className="cv-shot-idx">s{s.idx}</div>
+                  {s.video_path
+                    ? <video className="cv-shot-thumb" src={videoSrc(s.id)} muted preload="metadata" />
+                    : s.first_frame_path
+                      ? <img className="cv-shot-thumb" src={frameSrc(s.id)} alt="" />
+                      : <div className="cv-shot-thumb empty">无图</div>}
+                  <div className="cv-shot-acts">
+                    <button className="small" disabled={!s.first_frame_path}
+                      onClick={() => addNode({ kind: 'frame', title: `s${s.idx} 首帧`, shotId: s.id, episodeId: eid })}>首帧</button>
+                    <button className="small" disabled={!s.video_path}
+                      onClick={() => addNode({ kind: 'video', title: `s${s.idx} 视频`, shotId: s.id, episodeId: eid })}>视频</button>
+                  </div>
+                </div>
+              ))}
+              {episodes.length > 0 && !(shots || []).length && <div className="cv-hint">这一集还没有分镜，先去「分镜」页拆解。</div>}
+            </div>
+          )}
+
+          {tab === 'note' && (
+            <div className="cv-side-scroll">
+              <button className="cv-autofill" onClick={() => addNode({ kind: 'note', title: '便签' })}>＋ 新建便签</button>
+              <div className="cv-hint">便签上可以写镜头思路、台词备选、待办；双击画布空白处也能快速建一张。</div>
+            </div>
+          )}
+        </aside>
+
+        <div className="cv-stage-wrap">
+          <div className="cv-toolbar">
+            <button className="ghost" onClick={() => fitView()}>适配视图</button>
+            <button className="ghost" onClick={() => setDoc(old => (old ? { ...old, view: { ...old.view, z: 1 } } : old))}>100%</button>
+            <button className="ghost" onClick={autoFill}>✨ 铺满素材</button>
+            <button className="ghost" disabled={!sel.length} onClick={delSel}>删除选中{sel.length ? `（${sel.length}）` : ''}</button>
+            <button className={armedClear ? 'danger' : 'ghost'} onClick={clearCanvas}>
+              {armedClear ? '再点一次确认清空' : '清空画布'}
+            </button>
+            <button className="ghost" onClick={() => setTick(t => t + 1)} title="重出图后刷新所有缩略图">↻ 刷新缩略图</button>
+            <span className="cv-counts">{nodes.length} 节点 · {edges.length} 连线</span>
+            {msg && <span className="cv-msg" onClick={() => setMsg('')}>{msg}</span>}
+          </div>
+
+          <div ref={stageRef} className="cv-stage"
+            style={{
+              backgroundSize: `${gridSize}px ${gridSize}px`,
+              backgroundPosition: `${view.x}px ${view.y}px`,
+            }}
+            onPointerDown={onStageDown} onPointerMove={onStageMove}
+            onPointerUp={onStageUp} onPointerCancel={onStageUp}
+            onDoubleClick={e => { if (e.target === e.currentTarget) addNode({ kind: 'note', title: '便签' }) }}>
+            <div className="cv-world" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})` }}>
+              <svg className="cv-edges" width="1" height="1">
+                {edges.map(ed => {
+                  const a = byId[ed.from], b = byId[ed.to]
+                  if (!a || !b) return null
+                  const ab = cvBox(a), bb = cvBox(b)
+                  const x1 = ab.x + ab.w / 2, y1 = ab.y + ab.h / 2
+                  const x2 = bb.x + bb.w / 2, y2 = bb.y + bb.h / 2
+                  const mx = (x1 + x2) / 2, my = (y1 + y2) / 2 - Math.abs(x2 - x1) * 0.12 - 30
+                  const d = `M ${x1} ${y1} Q ${mx} ${my} ${x2} ${y2}`
+                  return (
+                    <g key={ed.id}>
+                      <path d={d} className="cv-edge-line" />
+                      <path d={d} className="cv-edge-hit" title="点击删除这条连线"
+                        onPointerDown={e => e.stopPropagation()}
+                        onClick={() => setDoc(old => (old ? { ...old, edges: old.edges.filter(x => x.id !== ed.id) } : old))} />
+                    </g>
+                  )
+                })}
+              </svg>
+              {nodes.map(n => {
+                const m = CV_META[n.kind] || CV_META.note
+                const isSel = sel.includes(n.id)
+                return (
+                  <div key={n.id} className={`cv-node ${isSel ? 'sel' : ''} ${connecting === n.id ? 'linking' : ''}`}
+                    style={{ left: cvNum(n.x), top: cvNum(n.y), width: cvNum(n.w) || m.w }}
+                    onPointerDown={e => onNodeDown(e, n)}
+                    onPointerMove={onNodeMove} onPointerUp={onNodeUp} onPointerCancel={onNodeUp}
+                    onDoubleClick={e => {
+                      e.stopPropagation()
+                      if (editTitle === n.id) return
+                      const t = e.target
+                      if (t.closest && t.closest('.cv-node-title')) { setEditTitle(n.id); return }
+                      if (n.kind === 'note' || (t.closest && (t.closest('.cv-node-bar') || t.closest('button') || t.closest('textarea')))) return
+                      setPreview(previewOf(n))
+                    }}>
+                    <div className="cv-node-bar">
+                      <span className="cv-node-tag">{m.tag}</span>
+                      {editTitle === n.id
+                        ? <input autoFocus className="cv-title-input" value={n.title || ''}
+                          onPointerDown={e => e.stopPropagation()}
+                          onChange={e => setDoc(old => old ? { ...old, nodes: old.nodes.map(x => (x.id === n.id ? { ...x, title: e.target.value } : x)) } : old)}
+                          onBlur={() => setEditTitle(null)}
+                          onKeyDown={e => { if (e.key === 'Enter') setEditTitle(null) }} />
+                        : <span className="cv-node-title" onDoubleClick={e => { e.stopPropagation(); setEditTitle(n.id) }} title="双击改名">{n.title}</span>}
+                      {(n.kind === 'frame' || n.kind === 'video') && n.shotId && (
+                        <button className="cv-mini" title={n.kind === 'frame' ? '重出首帧' : '重出视频'} disabled={!!busy}
+                          onPointerDown={e => e.stopPropagation()}
+                          onClick={e => { e.stopPropagation(); n.kind === 'frame' ? regenFrame(n) : regenVideo(n) }}>
+                          {n.kind === 'frame' ? '↻' : '▶'}
+                        </button>
+                      )}
+                      <button className="cv-mini" title="从这里开始连线 → 点另一个节点" onPointerDown={e => e.stopPropagation()}
+                        onClick={e => { e.stopPropagation(); setConnecting(connecting === n.id ? null : n.id) }}>🔗</button>
+                      <button className="cv-mini" title="删除节点" onPointerDown={e => e.stopPropagation()}
+                        onClick={e => {
+                          e.stopPropagation()
+                          setDoc(old => old ? { ...old, nodes: old.nodes.filter(x => x.id !== n.id), edges: old.edges.filter(x => x.from !== n.id && x.to !== n.id) } : old)
+                        }}>✕</button>
+                    </div>
+                    <div className={`cv-node-body ${n.kind}`}>{renderBody(n)}</div>
+                    {(n.kind === 'frame' || n.kind === 'video') && <div className="cv-node-foot">
+                      {n.kind === 'frame' ? '双击看大图 · ↻ 重出首帧' : '双击播放'}
+                    </div>}
+                  </div>
+                )
+              })}
+              {connecting && <div className="cv-link-tip">连线模式：点另一个节点完成连线（Esc 取消）</div>}
+            </div>
+            {!nodes.length && (
+              <div className="cv-empty">
+                <div className="cv-empty-ico">🖼️</div>
+                <div>画布是空的</div>
+                <div className="cv-empty-sub">点「✨ 铺满素材」把项目里的资产图 / 首帧 / 视频铺上来，或从左侧素材栏逐个添加</div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {preview && (
+        <div className="cv-preview" onPointerDown={() => setPreview(null)}>
+          <div className="cv-preview-box" onPointerDown={e => e.stopPropagation()}>
+            <div className="cv-preview-head">
+              <span>{preview.title}</span>
+              <button className="cv-mini" onClick={() => setPreview(null)}>✕</button>
+            </div>
+            {preview.kind === 'video'
+              ? <video src={preview.src} controls autoPlay playsInline />
+              : <img src={preview.src} alt={preview.title} />}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function App() {
   // URL deep-link：?stage=script&project=1 直达任意页面（分享/演示/截图用）
   const _q = new URLSearchParams(location.search)
@@ -3422,6 +4013,7 @@ export default function App() {
           {stage === 'script' && project && <ScriptPage project={project} refreshTasks={refreshTasks} setStage={setStage} setAssetsVersion={setAssetsVersion} key={project.id} />}
           {stage === 'assets' && project && <AssetsPage project={{ ...project, _assetsVersion: assetsVersion }} refreshTasks={refreshTasks} setStage={setStage} />}
           {stage === 'storyboard' && project && <StoryboardPage project={project} setStage={setStage} />}
+          {stage === 'canvas' && project && <CanvasPage project={project} />}
           {stage === 'voice' && project && <ExportPage project={project} setStage={setStage} wizardStage="voice" />}
           {stage === 'export' && project && <ExportPage project={project} setStage={setStage} />}
         </div>
