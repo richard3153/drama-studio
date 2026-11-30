@@ -805,6 +805,200 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
     return {"shot_id": shot.id, "frame_type": frame_type, "path": str(path)}
 
 
+# ============================================================
+# 2026-12-01 #123 镜头级 3D 白模（previz）
+# 以本镜首帧为底图走 SDXL img2img：洗掉贴图/色彩/材质，只留体块、机位、构图、
+# 人物站位，用于检查场面调度与机位，也给下游视频/美术一个结构参考。
+# 口径：denoise 太低 → 原画残色残纹理；太高 → 构图/机位漂移。实测 0.72–0.80。
+# ============================================================
+WHITE_DENOISE_DEFAULT = 0.74
+WHITE_POS_BASE = (
+    "3D previz white model render, untextured matte clay, uniform light grey surfaces, "
+    "simplified blocky massing, clean architectural geometry, soft ambient occlusion, "
+    "neutral studio lighting, monochrome grey clay look"
+)
+WHITE_NEG = (
+    "color, colorful, saturated, painted texture, skin texture, hair strands, fabric pattern, "
+    "wood grain, wallpaper print, photorealistic, anime, cel shading, illustration, screentone, "
+    "dramatic lighting, lens flare, depth of field, bokeh, motion blur, blurry, lowres, jpeg artifacts, "
+    "text, letters, chinese characters, watermark, signature, logo, arrows, labels, annotations, "
+    "callout lines, color swatch, design sheet, multiple panels, comic layout, frame border, letterbox, "
+    "nsfw, deformed, bad anatomy, extra limbs"
+)
+
+
+def white_model_prompt(db, shot: Shot) -> str:
+    """白模提示词：只保留英文的景别/机位/场景环境/人物占位，中文描述一律不进 SDXL。"""
+    from .script_service import _en_size, _en_angle
+    parts = [WHITE_POS_BASE]
+    try:
+        size = (_en_size(shot.shot_size or "") or "").split(",")[0].strip()
+    except Exception:
+        size = ""
+    try:
+        angle = (_en_angle(shot.camera_angle or "") or "").split(",")[0].strip()
+    except Exception:
+        angle = ""
+    if size:
+        parts.append(size)
+    if angle:
+        parts.append(angle)
+    parts.append("same camera position, framing and perspective as the reference image")
+    try:
+        chars = json.loads(shot.characters_json or "[]")
+    except Exception:
+        chars = []
+    if chars:
+        parts.append("characters as featureless grey mannequin stand-ins, keep their blocking and spacing")
+    env = _scene_env_tokens(db, shot)
+    if env:
+        parts.append(env)
+    # 去重但保序（size/angle 有时和基础词重合）
+    seen, out = set(), []
+    for p in parts:
+        k = p.strip().lower()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(p.strip())
+    return ", ".join(out)
+
+
+def _whitewash(path: str | Path) -> Path:
+    """把出图压成"白模"观感：去色 → 冷灰双色映射，保留明暗体块。
+
+    img2img 即便提示词写了 no color，也常残留底色/贴图色；这一步是最后一道保险，
+    保证产物在画布/分镜里一眼就是白模而不是原画。
+    """
+    p = Path(path)
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(p) as im:
+            g = im.convert("L")
+            g = ImageOps.autocontrast(g, cutoff=1)
+            rgb = ImageOps.colorize(g, black="#22252b", white="#f3f4f6").convert("RGB")
+            rgb.save(p)
+    except Exception:
+        pass
+    return p
+
+
+def _shot_white_assets(db, shot_id: int) -> list[AssetImage]:
+    """本镜所有白模（按新→旧）。"""
+    rows = db.scalars(select(AssetImage).where(
+        AssetImage.kind == "white_model").order_by(AssetImage.id.desc())).all()
+    out = []
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        if meta.get("shot_id") == shot_id:
+            out.append(r)
+    return out
+
+
+def latest_white_model(db, shot_id: int) -> AssetImage | None:
+    rows = _shot_white_assets(db, shot_id)
+    for r in rows:
+        if Path(r.file_path).is_file():
+            return r
+    return None
+
+
+def white_model_index(db, episode_id: int) -> list[dict]:
+    """整集白模索引：shot_id → 最新一张（画布/分镜一次拉全，避免 N 次请求）。"""
+    from ..db import Episode
+    ep = db.get(Episode, episode_id)
+    if not ep:
+        return []
+    rows = db.scalars(select(AssetImage).where(
+        AssetImage.project_id == ep.project_id,
+        AssetImage.kind == "white_model").order_by(AssetImage.id.desc())).all()
+    latest: dict[int, dict] = {}
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        sid = meta.get("shot_id")
+        if not sid or sid in latest or not Path(r.file_path).is_file():
+            continue
+        if meta.get("episode_id") not in (None, episode_id):
+            continue
+        latest[sid] = {"shot_id": sid, "asset_id": r.id, "created_at": r.created_at.isoformat() if getattr(r, "created_at", None) else None}
+    return list(latest.values())
+
+
+async def generate_white_model(db, task, params: dict) -> dict:
+    """params: shot_id, strength?(0.35–0.95), source?(显式底图，默认本镜首帧)"""
+    shot = db.get(Shot, params["shot_id"])
+    if not shot:
+        raise RuntimeError("镜头不存在")
+    project = db.get(Project, shot.project_id)
+    src = (params.get("source") or shot.first_frame_path or "").strip()
+    if not src or not Path(src).is_file():
+        raise RuntimeError("本镜还没有首帧：白模以首帧为结构底图，先出首帧再转白模")
+    strength = max(0.35, min(0.95, float(params.get("strength") or WHITE_DENOISE_DEFAULT)))
+    prompt = white_model_prompt(db, shot)
+
+    # 白模要中性几何感：写实 SDXL 底模比动漫底模更少画风残留（实测项目风格锁会把
+    # 通用 pick_model 选到 animaginexl，出图带线稿味），优先锁 RealVisXL。
+    try:
+        model_key, model = await pick_model("scene", "low", model_key="img_realvisxl",
+                                            allowed_families={"sdxl"})
+    except Exception:
+        model_key, model = await pick_model("scene", "low", allowed_families={"sdxl"})
+    task.model_key = model_key
+    task.vram_gb = model["vram_gb"]
+    comfy = ComfyUIAdapter()
+    wf = comfy.load_template("refine_img2img.json")
+    update_progress(db, task, 0.08, "上传首帧作结构底图")
+    img_name = await comfy.upload_image(src)
+    try:
+        from PIL import Image
+        with Image.open(src) as im:
+            sw, sh = im.size
+    except Exception:
+        sw, sh = 480, 832
+    overrides = {
+        "CheckpointLoaderSimple.ckpt_name": model["weight"],
+        "LoadImage.image": img_name,
+        "ImageScale.width": sw,
+        "ImageScale.height": sh,
+        "ImageScale.crop": "disabled",
+        "positive_text": prompt,
+        "negative_text": WHITE_NEG,
+        "KSampler.denoise": strength,
+        "KSampler.steps": 26,
+        "KSampler.cfg": 5.5,
+        "KSampler.seed": random.randint(0, 2**31 - 1),
+    }
+    wf = comfy.apply_overrides(wf, overrides)
+    update_progress(db, task, 0.3, f"白模重绘（denoise {strength}，{model_key}）")
+    save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
+    out = await comfy.run(wf,
+                          filename_prefix=f"drama_studio/p{shot.project_id}_s{shot.idx}_white",
+                          save_root=save_root, timeout=900)
+    await comfy.free_memory()
+    if not out:
+        raise ComfyUIError("白模生成没有返回文件")
+    path = _whitewash(out[0])
+    update_progress(db, task, 0.9, "写入白模资产")
+    img = AssetImage(project_id=shot.project_id, kind="white_model",
+                     file_path=str(path), prompt=prompt,
+                     meta_json=json.dumps({"shot_id": shot.id, "shot_idx": shot.idx,
+                                           "episode_id": params.get("episode_id"),
+                                           "source_frame": src,
+                                           "denoise": strength,
+                                           "model_key": model_key,
+                                           "white_model": True},
+                                          ensure_ascii=False))
+    db.add(img)
+    db.commit()
+    db.refresh(img)
+    return {"asset_id": img.id, "shot_id": shot.id, "path": str(path), "denoise": strength}
+
+
 async def generate_shot_video(db, task, params: dict) -> dict:
     """双帧 i2v：首帧必给，尾帧按 needs_end_frame。params: shot_id, duration?"""
     shot = db.get(Shot, params["shot_id"])

@@ -210,6 +210,12 @@ function BatchBar({ episodeId, onDone }) {
     setBusy(kind); setMsg(`${label}：任务已排队（GPU 串行执行，进度见底部任务栏）…`)
     try {
       const r = await post(`/episodes/${episodeId}/${kind}`, vkey ? { ...body, model_key: vkey } : body)
+      if (r && r.queued === 0) {
+        setBusy(''); setMsg(`${label}：没有需要处理的镜头（都已完成或缺少前置产物，已跳过 ${(r.skipped || []).length} 镜）`)
+        onDone && onDone()
+        return
+      }
+      if (!r || !r.task_id) { setBusy(''); setMsg(`${label}：后端没有返回任务（${(r && r.detail) || '请刷新重试'}）`); return }
       // 后台轮询：完成后刷新镜头状态
       const timer = setInterval(async () => {
         let t
@@ -249,6 +255,8 @@ function BatchBar({ episodeId, onDone }) {
         <span className="batch-label">批量补缺</span>
         <button className="small ghost" disabled={!!busy} title="为所有缺首帧的镜头批量生成首帧" onClick={() => go('batch-frames', '批量首帧')}>🖼 补首帧</button>
         <button className="small ghost" disabled={!!busy} title="为所有已出首帧、缺视频的镜头批量生成视频" onClick={() => go('batch-videos', '批量视频')}>🎥 补视频</button>
+        <button className="small ghost" disabled={!!busy} title="为所有已有首帧、还没有白模的镜头批量生成 3D 白模 previz（灰白体块，检机位/构图/站位；不覆盖原首帧）"
+          onClick={() => go('white-models', '批量白模')}>🧊 补白模</button>
         <button className="small ghost" disabled={!!busy} title="场景切换边界：上镜末帧+下镜首帧双帧 i2v 生成 1-2s 过渡镜（需两侧产物齐全，成片拼接时自动插入）"
           onClick={() => go('batch-transitions', '转场镜')}>🪄 转场镜</button>
         <span className="batch-div" />
@@ -707,6 +715,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   const [openId, setOpenId] = useState(null)
   const [genMsg, setGenMsg] = useState('')
   const [grids, setGrids] = useState({})     // shotId -> cells[]
+  const [whites, setWhites] = useState({})   // shotId -> 白模 asset_id
   const [busy, setBusy] = useState({})       // shotId -> 'frame'|'end'|'video'|'grid'
   const [ipaW, setIpaW] = useState(0.70)     // IPAdapter 锁脸强度三档：0.55 / 0.70 / 0.85
   const [refsFor, setRefsFor] = useState(null)   // 正在看参考溯源的 shotId
@@ -748,6 +757,12 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
         getVideoKey() ? { from_idx: fromIdx, model_key: getVideoKey() } : { from_idx: fromIdx })
       setGenMsg(`向后重链任务 #${r.task_id} 已入队（以第 ${fromIdx - 1} 镜为锚点，从第 ${fromIdx} 镜起：末帧→接力首帧→视频 连锁，断链即停），进度见底部任务栏`)
     } catch (e) { setGenMsg('重链失败：' + e.message) }
+  }
+  const genWhite = async (s) => {
+    if (whites[s.id]) { window.open(`${API}/shots/${s.id}/white-file`, '_blank'); return }
+    if (!s.first_frame_path) { setGenMsg('本镜还没有首帧：先出首帧，白模才有结构底图'); return }
+    const r = await gen(s.id, 'white-model')
+    if (r) setGenMsg(`白模任务 #${r.task_id} 已入队（首帧→无贴图灰白 previz，用于检机位/构图/站位），完成后点「刷新」再点「🧊 白模」看大图`)
   }
   const genTalk = async (id, idx) => {
     if (!confirm(`🗣 第 ${idx} 镜说话镜头：用台词配音驱动口型/表情重新生成本镜视频（InfiniteTalk，口型跟音频，比普通 i2v 慢得多，约 10-20 分钟）。现有视频会被覆盖。确定？`)) return
@@ -792,6 +807,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
       const rows = await get(`/episodes/${episodeId}/shots`)
       setShots(rows)
       loadGrids(rows)
+      get(`/episodes/${episodeId}/white-models`).then(r => {
+        const m = {}
+        ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
+        setWhites(m)
+      }).catch(() => setWhites({}))
     } catch (e) { setShots([]) }
   }
   const loadGrids = async (rows) => {
@@ -917,9 +937,14 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                   onClick={() => gen(s.id, 'frame', { frame_type: 'first' })}>
                   {busy[s.id] === 'frame' ? '提交中…' : '🖼 首帧'}
                 </button>
-                {s.needs_end_frame &&
+                {!!s.needs_end_frame &&
                   <button className="small ghost" disabled={!!busy[s.id]}
                     onClick={() => gen(s.id, 'frame', { frame_type: 'end' })}>尾帧</button>}
+                <button className="small ghost" disabled={!!busy[s.id] || !s.first_frame_path}
+                  title={whites[s.id] ? '已有白模：点击看大图（再点「重出」可换一版）' : '首帧 → 无贴图灰白 3D previz，检查机位/构图/人物站位'}
+                  onClick={() => genWhite(s)}>
+                  {busy[s.id] === 'white-model' ? '提交中…' : (whites[s.id] ? '🧊 白模 ✓' : '🧊 白模')}
+                </button>
                 <button className="small" disabled={!!busy[s.id] || !s.first_frame_path}
                   title={s.first_frame_path ? '' : '需先生成首帧'}
                   onClick={() => gen(s.id, 'video', { duration: s.duration })}>
@@ -3368,6 +3393,7 @@ function SettingsModal({ open, onClose }) {
 const CV_META = {
   asset: { tag: '资产', w: 280, h: 250 },
   frame: { tag: '首帧', w: 250, h: 392 },
+  white: { tag: '白模', w: 250, h: 392 },
   video: { tag: '视频', w: 262, h: 412 },
   final: { tag: '成片', w: 336, h: 250 },
   note:  { tag: '便签', w: 262, h: 176 },
@@ -3391,6 +3417,7 @@ function CanvasPage({ project }) {
   const [episodes, setEpisodes] = useState([])
   const [eid, setEid] = useState(null)
   const [shots, setShots] = useState([])
+  const [whites, setWhites] = useState({})      // shotId -> white model asset_id
   const [exStatus, setExStatus] = useState(null)
   const [preview, setPreview] = useState(null)         // {kind, src, title}
   const [editTitle, setEditTitle] = useState(null)     // 正在改名的节点 id
@@ -3404,6 +3431,7 @@ function CanvasPage({ project }) {
 
   const assetSrc = id => `${API}/assets/${id}/file?p=${pid}&t=${tick}`
   const frameSrc = sid => `${API}/shots/${sid}/frame-file?which=first&t=${tick}`
+  const whiteSrc = sid => `${API}/shots/${sid}/white-file?t=${tick}`
   const videoSrc = sid => `${API}/shots/${sid}/video-file?t=${tick}`
   const finalSrc = e => `${API}/episodes/${e}/final-file?t=${tick}`
 
@@ -3435,12 +3463,24 @@ function CanvasPage({ project }) {
   }, [pid])
 
   useEffect(() => {
-    if (!eid) { setShots([]); setExStatus(null); return }
+    if (!eid) { setShots([]); setWhites({}); setExStatus(null); return }
     let live = true
     get(`/episodes/${eid}/shots`).then(s => { if (live) setShots(s || []) }).catch(() => {})
     get(`/episodes/${eid}/export-status`).then(s => { if (live) setExStatus(s) }).catch(() => {})
     return () => { live = false }
   }, [eid])
+
+  useEffect(() => {
+    if (!eid) { setWhites({}); return }
+    let live = true
+    get(`/episodes/${eid}/white-models`).then(r => {
+      if (!live) return
+      const m = {}
+      ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
+      setWhites(m)
+    }).catch(() => {})
+    return () => { live = false }
+  }, [eid, tick])
 
   /* ---- 保存（防抖 + 整图 PUT） ---- */
   useEffect(() => {
@@ -3620,6 +3660,7 @@ function CanvasPage({ project }) {
     }
     ;(shots || []).forEach(s => {
       if (s.first_frame_path) items.push({ kind: 'frame', title: `s${s.idx} 首帧`, shotId: s.id, episodeId: eid })
+      if (whites[s.id]) items.push({ kind: 'white', title: `s${s.idx} 白模`, shotId: s.id, episodeId: eid })
       if (s.video_path) items.push({ kind: 'video', title: `s${s.idx} 视频`, shotId: s.id, episodeId: eid })
     })
     if (exStatus && (exStatus.final_ready || exStatus.final)) items.push({ kind: 'final', title: '本集成片', episodeId: eid })
@@ -3643,15 +3684,28 @@ function CanvasPage({ project }) {
       if (!old) return old
       const nodes = [...old.nodes, ...laid]
       const edges = [...old.edges]
-      // 同一镜的首帧 → 视频自动连一条线，一眼看出素材对应关系
+      // 同一镜首帧 → 白模 → 视频自动连线，一眼看出素材对应关系
       const byShot = {}
       nodes.forEach(n => {
-        if ((n.kind === 'frame' || n.kind === 'video') && n.shotId) byShot[n.shotId] = { ...(byShot[n.shotId] || {}), [n.kind]: n.id }
+        if ((n.kind === 'frame' || n.kind === 'white' || n.kind === 'video') && n.shotId) byShot[n.shotId] = { ...(byShot[n.shotId] || {}), [n.kind]: n.id }
       })
       Object.values(byShot).forEach(p => {
-        if (!p.frame || !p.video) return
-        const dup = edges.some(e => (e.from === p.frame && e.to === p.video) || (e.from === p.video && e.to === p.frame))
-        if (!dup) edges.push({ id: cvId('e'), from: p.frame, to: p.video })
+        const link = (a, b) => {
+          if (!a || !b) return
+          const dup = edges.some(e => (e.from === a && e.to === b) || (e.from === b && e.to === a))
+          if (!dup) edges.push({ id: cvId('e'), from: a, to: b })
+        }
+        if (p.white) {
+          // 有白模时走 首帧→白模→视频，去掉旧的首帧直连视频，避免三条线并存
+          for (let i = edges.length - 1; i >= 0; i--) {
+            const e = edges[i]
+            if ((e.from === p.frame && e.to === p.video) || (e.from === p.video && e.to === p.frame)) edges.splice(i, 1)
+          }
+          link(p.frame, p.white)
+          link(p.white, p.video)
+        } else {
+          link(p.frame, p.video)
+        }
       })
       return { ...old, nodes, edges }
     })
@@ -3677,6 +3731,23 @@ function CanvasPage({ project }) {
     } catch (e) { setMsg('派任务失败：' + e.message) }
     setBusy(null)
   }
+  const regenWhite = async n => {
+    setBusy('w' + n.id)
+    try {
+      const r = await post(`/shots/${n.shotId}/white-model`, {})
+      setMsg(`已派白模任务 #${r.task_id}（首帧→无贴图灰白 previz，完成后点 ↻ 刷新缩略图）`)
+    } catch (e) { setMsg('白模任务失败：' + e.message) }
+    setBusy(null)
+  }
+  const genEpisodeWhites = async () => {
+    setBusy('wm-all')
+    try {
+      const r = await post(`/episodes/${eid}/white-models`, {})
+      setMsg(r.queued ? `已派 ${r.queued} 条白模任务（跳过 ${(r.skipped || []).length} 镜：已有白模或无首帧），进度见右下任务栏`
+        : '没有需要补白模的镜头（都已有白模或还没有首帧）')
+    } catch (e) { setMsg('批量白模失败：' + e.message) }
+    setBusy(null)
+  }
 
   const clearCanvas = async () => {
     if (!armedClear) { setArmedClear(true); return }
@@ -3700,7 +3771,7 @@ function CanvasPage({ project }) {
     if (n.kind === 'video' || n.kind === 'final') {
       return { kind: 'video', src: n.kind === 'final' ? finalSrc(n.episodeId) : videoSrc(n.shotId), title: n.title }
     }
-    return { kind: 'img', src: n.kind === 'frame' ? frameSrc(n.shotId) : assetSrc(n.imageId), title: n.title }
+    return { kind: 'img', src: n.kind === 'frame' ? frameSrc(n.shotId) : n.kind === 'white' ? whiteSrc(n.shotId) : assetSrc(n.imageId), title: n.title }
   }
 
   const renderBody = n => {
@@ -3809,6 +3880,9 @@ function CanvasPage({ project }) {
                   <div className="cv-shot-acts">
                     <button className="small" disabled={!s.first_frame_path}
                       onClick={() => addNode({ kind: 'frame', title: `s${s.idx} 首帧`, shotId: s.id, episodeId: eid })}>首帧</button>
+                    <button className="small" disabled={!whites[s.id]}
+                      title={whites[s.id] ? '放到画布（3D 白模 previz）' : '还没有白模：点上方「补白模」或画布 ↻ 生成'}
+                      onClick={() => whites[s.id] && addNode({ kind: 'white', title: `s${s.idx} 白模`, shotId: s.id, episodeId: eid })}>白模</button>
                     <button className="small" disabled={!s.video_path}
                       onClick={() => addNode({ kind: 'video', title: `s${s.idx} 视频`, shotId: s.id, episodeId: eid })}>视频</button>
                   </div>
@@ -3831,6 +3905,8 @@ function CanvasPage({ project }) {
             <button className="ghost" onClick={() => fitView()}>适配视图</button>
             <button className="ghost" onClick={() => setDoc(old => (old ? { ...old, view: { ...old.view, z: 1 } } : old))}>100%</button>
             <button className="ghost" onClick={autoFill}>✨ 铺满素材</button>
+            <button className="ghost" disabled={!eid || !!busy} onClick={genEpisodeWhites}
+              title="给本集所有已有首帧、还没有白模的镜头排队（首帧→无贴图灰白 previz）">🧊 补白模</button>
             <button className="ghost" disabled={!sel.length} onClick={delSel}>删除选中{sel.length ? `（${sel.length}）` : ''}</button>
             <button className={armedClear ? 'danger' : 'ghost'} onClick={clearCanvas}>
               {armedClear ? '再点一次确认清空' : '清空画布'}
@@ -3893,11 +3969,11 @@ function CanvasPage({ project }) {
                           onBlur={() => setEditTitle(null)}
                           onKeyDown={e => { if (e.key === 'Enter') setEditTitle(null) }} />
                         : <span className="cv-node-title" onDoubleClick={e => { e.stopPropagation(); setEditTitle(n.id) }} title="双击改名">{n.title}</span>}
-                      {(n.kind === 'frame' || n.kind === 'video') && n.shotId && (
-                        <button className="cv-mini" title={n.kind === 'frame' ? '重出首帧' : '重出视频'} disabled={!!busy}
+                      {(n.kind === 'frame' || n.kind === 'white' || n.kind === 'video') && n.shotId && (
+                        <button className="cv-mini" title={n.kind === 'frame' ? '重出首帧' : n.kind === 'white' ? '重出白模' : '重出视频'} disabled={!!busy}
                           onPointerDown={e => e.stopPropagation()}
-                          onClick={e => { e.stopPropagation(); n.kind === 'frame' ? regenFrame(n) : regenVideo(n) }}>
-                          {n.kind === 'frame' ? '↻' : '▶'}
+                          onClick={e => { e.stopPropagation(); n.kind === 'frame' ? regenFrame(n) : n.kind === 'white' ? regenWhite(n) : regenVideo(n) }}>
+                          {n.kind === 'frame' || n.kind === 'white' ? '↻' : '▶'}
                         </button>
                       )}
                       <button className="cv-mini" title="从这里开始连线 → 点另一个节点" onPointerDown={e => e.stopPropagation()}
@@ -3909,8 +3985,8 @@ function CanvasPage({ project }) {
                         }}>✕</button>
                     </div>
                     <div className={`cv-node-body ${n.kind}`}>{renderBody(n)}</div>
-                    {(n.kind === 'frame' || n.kind === 'video') && <div className="cv-node-foot">
-                      {n.kind === 'frame' ? '双击看大图 · ↻ 重出首帧' : '双击播放'}
+                    {(n.kind === 'frame' || n.kind === 'white' || n.kind === 'video') && <div className="cv-node-foot">
+                      {n.kind === 'frame' ? '双击看大图 · ↻ 重出首帧' : n.kind === 'white' ? '双击看大图 · ↻ 重出白模（首帧转灰模）' : '双击播放'}
                     </div>}
                   </div>
                 )

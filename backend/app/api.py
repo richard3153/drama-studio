@@ -666,6 +666,7 @@ async def _run_task(task_id: int):
             "breakdown": lambda: script_service.breakdown_episode(db, t, params),
             "refine": lambda: script_service.refine_text(db, t, params),
             "shot_frame": lambda: shot_service.generate_shot_frame(db, t, params),
+            "white_model": lambda: shot_service.generate_white_model(db, t, params),
             "shot_video": lambda: shot_service.generate_shot_video(db, t, params),
             "shot_talk": lambda: shot_service.generate_shot_talk(db, t, params),
             "shot_chain": lambda: shot_service.chain_shot_frame(db, t, params),
@@ -2348,6 +2349,8 @@ class ShotGenBody(BaseModel):
     duration: int | None = None
     ipa_weight: float | None = None  # IPAdapter 锁脸强度（0.55/0.70/0.85 三档）
     model_key: str | None = None     # 显式指定生成模型（如 vid_h3_turbo 提速档）
+    strength: float | None = None    # 白模 img2img denoise（0.72–0.80 建议）
+    source: str | None = None        # 白模显式底图（默认本镜首帧）
 
 
 @router.post("/shots/{sid}/frame")
@@ -2367,6 +2370,110 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
         tid = t.id
     task_queue.spawn_bg(_run_bg(tid))
     return {"task_id": tid, "task_type": "shot_frame"}
+
+
+@router.post("/shots/{sid}/white-model")
+async def gen_white_model_api(sid: int, body: ShotGenBody | None = None):
+    """镜头级 3D 白模（previz）：首帧 img2img → 无贴图灰白体块，检机位/构图/站位。"""
+    b = body or ShotGenBody()
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        if not (s.first_frame_path or "").strip() or not Path(s.first_frame_path).is_file():
+            raise HTTPException(400, "本镜还没有首帧：白模以首帧为结构底图，先出首帧再转白模")
+        ep_idx = None
+        if s.episode_id:
+            ep = db.get(Episode, s.episode_id)
+            ep_idx = ep.idx if ep else None
+        t = TaskRecord(type="white_model", status="pending",
+                       params_json=json.dumps({"shot_id": sid, "shot_idx": s.idx,
+                                               "episode_id": s.episode_id, "episode_idx": ep_idx,
+                                               "strength": b.strength, "source": b.source},
+                                              ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "white_model"}
+
+
+@router.get("/shots/{sid}/white-model")
+def white_model_meta(sid: int):
+    """本镜最新白模（无则 has=false，不报错，前端按钮按此显隐）。"""
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        img = shot_service.latest_white_model(db, sid)
+    if not img:
+        return {"has": False, "shot_id": sid}
+    return {"has": True, "shot_id": sid, "asset_id": img.id,
+            "url": f"/api/assets/{img.id}/file?p={s.project_id}",
+            "created_at": img.created_at.isoformat() if img.created_at else None}
+
+
+@router.get("/shots/{sid}/white-file")
+def shot_white_file(sid: int):
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404)
+        img = shot_service.latest_white_model(db, sid)
+    if not img:
+        raise HTTPException(404, "白模尚未生成")
+    return FileResponse(Path(img.file_path), headers=_NO_STORE)
+
+
+@router.get("/episodes/{eid}/white-models")
+def episode_white_models(eid: int):
+    """整集白模索引：画布/分镜一次拉全（shot_id → 最新白模 asset_id）。"""
+    with SessionLocal() as db:
+        rows = shot_service.white_model_index(db, eid)
+    return {"episode_id": eid, "count": len(rows), "items": rows}
+
+
+@router.post("/episodes/{eid}/white-models")
+async def gen_episode_white_models(eid: int, body: ShotGenBody | None = None):
+    """批量补白模：给所有已有首帧、但还没有白模的镜头排队。
+
+    已跳过：没有首帧（无结构底图）、已有白模（不重复烧卡）。
+    """
+    b = body or ShotGenBody()
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "分集不存在")
+        shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
+                           .order_by(Shot.idx)).all()
+        have = {it["shot_id"] for it in shot_service.white_model_index(db, eid)}
+        todo, skipped = [], []
+        for s in shots:
+            if s.id in have:
+                skipped.append({"shot_id": s.id, "why": "已有白模"})
+            elif not (s.first_frame_path or "").strip() or not Path(s.first_frame_path).is_file():
+                skipped.append({"shot_id": s.id, "why": "没有首帧"})
+            else:
+                todo.append(s)
+        tids = []
+        for s in todo:
+            t = TaskRecord(type="white_model", status="pending",
+                           params_json=json.dumps({"shot_id": s.id, "shot_idx": s.idx,
+                                                   "episode_id": eid, "episode_idx": ep.idx,
+                                                   "strength": b.strength, "source": None},
+                                                  ensure_ascii=False))
+            db.add(t)
+            db.commit()
+            db.refresh(t)
+            tids.append(t.id)
+    for tid in tids:
+        task_queue.spawn_bg(_run_bg(tid))
+    # 批量任务按入队顺序串行执行：把最后一条回给前端轮询，等它 done 时前面都已落库，
+    # 避免只盯第一条、前面刚完就解锁按钮又重复入队。
+    head = tids[-1] if tids else None
+    return {"task_id": head, "task_ids": tids, "queued": len(tids),
+            "skipped": skipped, "task_type": "white_model"}
 
 
 @router.post("/shots/{sid}/video")

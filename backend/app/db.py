@@ -397,6 +397,7 @@ def task_desc(type_: str, params: dict) -> str:
         # 任务栏里显示裸类型名 "text_edit"，用户不知道这是什么任务
         "text_edit": lambda: "图片文字局部重绘（框内改字，框外不动）",
         "shot_frame": lambda: f"{shot_lbl} {p.get('frame_type', 'first')} 帧",
+        "white_model": lambda: f"{shot_lbl} 3D 白模（previz）",
         "shot_video": lambda: f"{shot_lbl} i2v 视频",
         "shot_talk": lambda: f"{shot_lbl} 口型说话（InfiniteTalk，耗时较长）",
         "shot_chain": lambda: f"末帧接力首帧（承上一镜）",
