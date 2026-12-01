@@ -1,4 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
+import * as THREE from 'three'
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 
 const API = '/api'
 const STAGES = [
@@ -716,6 +719,9 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   const [genMsg, setGenMsg] = useState('')
   const [grids, setGrids] = useState({})     // shotId -> cells[]
   const [whites, setWhites] = useState({})   // shotId -> 白模 asset_id
+  const [meshes, setMeshes] = useState({})   // shotId -> 3D 白模 asset_id
+  const [meshFor, setMeshFor] = useState(null)   // 正在 3D 视口里看的镜头
+  const [meshBusy, setMeshBusy] = useState({})   // shotId -> true
   const [busy, setBusy] = useState({})       // shotId -> 'frame'|'end'|'video'|'grid'
   const [ipaW, setIpaW] = useState(0.70)     // IPAdapter 锁脸强度三档：0.55 / 0.70 / 0.85
   const [refsFor, setRefsFor] = useState(null)   // 正在看参考溯源的 shotId
@@ -763,6 +769,43 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
     if (!s.first_frame_path) { setGenMsg('本镜还没有首帧：先出首帧，白模才有结构底图'); return }
     const r = await gen(s.id, 'white-model')
     if (r) setGenMsg(`白模任务 #${r.task_id} 已入队（首帧→无贴图灰白 previz，用于检机位/构图/站位），完成后点「刷新」再点「🧊 白模」看大图`)
+  }
+  // 真 3D：已有 GLB 直接开环绕视口；没有就入队重建（缺 2D 白模时后端自动先补）
+  const genMesh = async (s) => {
+    if (meshes[s.id]) { setMeshFor(s); return }
+    if (!s.first_frame_path) { setGenMsg('本镜还没有首帧：3D 白模需要首帧或 2D 白模作输入'); return }
+    setMeshBusy(b => ({ ...b, [s.id]: true }))
+    setGenMsg(`第 ${s.idx} 镜 3D 白模重建中：2D 白模→裁主体→Hunyuan3D 单图重建（8G 卡约数分钟，完成后自动打视口）`)
+    try {
+      const r = await post(`/shots/${s.id}/white-mesh`, {})
+      if (!r || !r.task_id) { setGenMsg('3D 白模没有返回任务，请重试'); return }
+      for (let i = 0; i < 600; i++) {
+        await new Promise(res => setTimeout(res, 3000))
+        let t
+        try { t = await getTask(r.task_id) } catch (e) { continue }
+        if (t.status === 'done') {
+          const idx = await get(`/episodes/${episodeId}/white-meshes`).catch(() => null)
+          if (idx) {
+            const m = {}
+            ;(idx.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
+            setMeshes(m)
+          }
+          setMeshFor(s)
+          setGenMsg(`第 ${s.idx} 镜 3D 白模已生成：拖拽即可环绕查看，也可下载 GLB`)
+          return
+        }
+        if (TASK_FINAL.includes(t.status)) {
+          setGenMsg(`3D 白模失败：${t.error || t.status}`)
+          return
+        }
+        if (t.stage) setGenMsg(`第 ${s.idx} 镜 3D 白模：${t.stage}${t.progress ? `（${Math.round(t.progress * 100)}%）` : ''}`)
+      }
+      setGenMsg('3D 白模等待超时：任务可能仍在跑，稍后点「🌐 3D」再看')
+    } catch (e) {
+      setGenMsg('3D 白模提交失败：' + e.message)
+    } finally {
+      setMeshBusy(b => { const n = { ...b }; delete n[s.id]; return n })
+    }
   }
   const genTalk = async (id, idx) => {
     if (!confirm(`🗣 第 ${idx} 镜说话镜头：用台词配音驱动口型/表情重新生成本镜视频（InfiniteTalk，口型跟音频，比普通 i2v 慢得多，约 10-20 分钟）。现有视频会被覆盖。确定？`)) return
@@ -812,6 +855,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
         ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
         setWhites(m)
       }).catch(() => setWhites({}))
+      get(`/episodes/${episodeId}/white-meshes`).then(r => {
+        const m = {}
+        ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
+        setMeshes(m)
+      }).catch(() => setMeshes({}))
     } catch (e) { setShots([]) }
   }
   const loadGrids = async (rows) => {
@@ -945,6 +993,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                   onClick={() => genWhite(s)}>
                   {busy[s.id] === 'white-model' ? '提交中…' : (whites[s.id] ? '🧊 白模 ✓' : '🧊 白模')}
                 </button>
+                <button className="small ghost" disabled={!!busy[s.id] || meshBusy[s.id] || !s.first_frame_path}
+                  title={meshes[s.id] ? '已有可环绕 3D 白模：点开视口（左键环绕/滚轮缩放/右键平移）' : '2D 白模 → Hunyuan3D 单图重建 → 无贴图 GLB，可在 3D 视口里环绕检查体块与站位'}
+                  onClick={() => genMesh(s)}>
+                  {meshBusy[s.id] ? '重建中…' : (meshes[s.id] ? '🌐 3D ✓' : '🌐 3D')}
+                </button>
                 <button className="small" disabled={!!busy[s.id] || !s.first_frame_path}
                   title={s.first_frame_path ? '' : '需先生成首帧'}
                   onClick={() => gen(s.id, 'video', { duration: s.duration })}>
@@ -1012,6 +1065,8 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
         </div>
       )})}
       {genMsg ? <div className="page-sub">{genMsg}</div> : null}
+      {meshFor && <MeshViewer shotId={meshFor.id} title={`第 ${meshFor.idx} 镜 · 真 3D 白模`}
+        onClose={() => setMeshFor(null)} />}
       {/* 参考溯源窗口：本镜生成用了哪些资产图 + 手动换 */}
       {refsFor && refsData && (
         <div className="modal-mask" onClick={() => { setRefsFor(null); load() }}>
@@ -3418,6 +3473,9 @@ function CanvasPage({ project }) {
   const [eid, setEid] = useState(null)
   const [shots, setShots] = useState([])
   const [whites, setWhites] = useState({})      // shotId -> white model asset_id
+  const [meshes, setMeshes] = useState({})      // shotId -> 3D 白模 asset_id
+  const [meshFor, setMeshFor] = useState(null)  // 正在 3D 视口里看的镜头
+  const [meshBusy, setMeshBusy] = useState({})
   const [exStatus, setExStatus] = useState(null)
   const [preview, setPreview] = useState(null)         // {kind, src, title}
   const [editTitle, setEditTitle] = useState(null)     // 正在改名的节点 id
@@ -3463,7 +3521,7 @@ function CanvasPage({ project }) {
   }, [pid])
 
   useEffect(() => {
-    if (!eid) { setShots([]); setWhites({}); setExStatus(null); return }
+    if (!eid) { setShots([]); setWhites({}); setMeshes({}); setExStatus(null); return }
     let live = true
     get(`/episodes/${eid}/shots`).then(s => { if (live) setShots(s || []) }).catch(() => {})
     get(`/episodes/${eid}/export-status`).then(s => { if (live) setExStatus(s) }).catch(() => {})
@@ -3478,6 +3536,12 @@ function CanvasPage({ project }) {
       const m = {}
       ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
       setWhites(m)
+    }).catch(() => {})
+    get(`/episodes/${eid}/white-meshes`).then(r => {
+      if (!live) return
+      const m = {}
+      ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
+      setMeshes(m)
     }).catch(() => {})
     return () => { live = false }
   }, [eid, tick])
@@ -3748,6 +3812,42 @@ function CanvasPage({ project }) {
     } catch (e) { setMsg('批量白模失败：' + e.message) }
     setBusy(null)
   }
+  const genMeshCanvas = async n => {
+    const s = shots.find(x => x.id === n.shotId) || { id: n.shotId, idx: n.shotId }
+    if (meshes[n.shotId]) { setMeshFor(s); return }
+    setBusy('m' + n.id)
+    setMsg(`第 ${s.idx} 镜 3D 白模重建中：2D 白模→裁主体→Hunyuan3D 重建（约数分钟），完成后自动开视口`)
+    try {
+      const r = await post(`/shots/${n.shotId}/white-mesh`, {})
+      if (!r || !r.task_id) { setMsg('3D 白模没有返回任务'); return }
+      for (let i = 0; i < 600; i++) {
+        await new Promise(res => setTimeout(res, 3000))
+        let t
+        try { t = await getTask(r.task_id) } catch (e) { continue }
+        if (t.status === 'done') {
+          const m = {}
+          const idx = await get(`/episodes/${eid}/white-meshes`).catch(() => null)
+          ;((idx && idx.items) || []).forEach(it => { m[it.shot_id] = it.asset_id })
+          setMeshes(m); setTick(x => x + 1); setMeshFor(s)
+          setMsg(`第 ${s.idx} 镜 3D 白模已生成：左键环绕，可下载 GLB`)
+          return
+        }
+        if (TASK_FINAL.includes(t.status)) { setMsg(`3D 白模失败：${t.error || t.status}`); return }
+        if (t.stage) setMsg(`第 ${s.idx} 镜 3D 白模：${t.stage}`)
+      }
+      setMsg('3D 白模仍在队列/采样中，稍后双击白模节点再看')
+    } catch (e) { setMsg('3D 白模失败：' + e.message) }
+    finally { setBusy(null) }
+  }
+  const genEpisodeMeshes = async () => {
+    setBusy('mesh-all')
+    try {
+      const r = await post(`/episodes/${eid}/white-meshes`, {})
+      setMsg(r.queued ? `已派 ${r.queued} 条 3D 白模任务（跳过 ${(r.skipped || []).length} 镜：已有 3D 或没有首帧），串行跑，进度见任务栏`
+        : '没有需要补 3D 白模的镜头（都已有 3D 或没有首帧）')
+    } catch (e) { setMsg('批量 3D 失败：' + e.message) }
+    setBusy(null)
+  }
 
   const clearCanvas = async () => {
     if (!armedClear) { setArmedClear(true); return }
@@ -3883,6 +3983,9 @@ function CanvasPage({ project }) {
                     <button className="small" disabled={!whites[s.id]}
                       title={whites[s.id] ? '放到画布（3D 白模 previz）' : '还没有白模：点上方「补白模」或画布 ↻ 生成'}
                       onClick={() => whites[s.id] && addNode({ kind: 'white', title: `s${s.idx} 白模`, shotId: s.id, episodeId: eid })}>白模</button>
+                    <button className="small" disabled={!s.first_frame_path || !!busy}
+                      title={meshes[s.id] ? '打开可环绕 3D 视口' : '生成真 3D 白模（Hunyuan3D 单图重建）'}
+                      onClick={() => meshes[s.id] ? setMeshFor(s) : genMeshCanvas({ id: 'shot' + s.id, shotId: s.id })}>3D</button>
                     <button className="small" disabled={!s.video_path}
                       onClick={() => addNode({ kind: 'video', title: `s${s.idx} 视频`, shotId: s.id, episodeId: eid })}>视频</button>
                   </div>
@@ -3907,6 +4010,8 @@ function CanvasPage({ project }) {
             <button className="ghost" onClick={autoFill}>✨ 铺满素材</button>
             <button className="ghost" disabled={!eid || !!busy} onClick={genEpisodeWhites}
               title="给本集所有已有首帧、还没有白模的镜头排队（首帧→无贴图灰白 previz）">🧊 补白模</button>
+            <button className="ghost" disabled={!eid || !!busy} onClick={genEpisodeMeshes}
+              title="给本集所有已有首帧、还没有 3D 网格的镜头排队（Hunyuan3D 单图重建 → 可环绕 GLB，串行跑，较慢）">🌐 补 3D</button>
             <button className="ghost" disabled={!sel.length} onClick={delSel}>删除选中{sel.length ? `（${sel.length}）` : ''}</button>
             <button className={armedClear ? 'danger' : 'ghost'} onClick={clearCanvas}>
               {armedClear ? '再点一次确认清空' : '清空画布'}
@@ -3958,6 +4063,10 @@ function CanvasPage({ project }) {
                       const t = e.target
                       if (t.closest && t.closest('.cv-node-title')) { setEditTitle(n.id); return }
                       if (n.kind === 'note' || (t.closest && (t.closest('.cv-node-bar') || t.closest('button') || t.closest('textarea')))) return
+                      if (n.kind === 'white' && meshes[n.shotId]) {
+                        setMeshFor(shots.find(x => x.id === n.shotId) || { id: n.shotId, idx: n.shotId })
+                        return
+                      }
                       setPreview(previewOf(n))
                     }}>
                     <div className="cv-node-bar">
@@ -3976,6 +4085,11 @@ function CanvasPage({ project }) {
                           {n.kind === 'frame' || n.kind === 'white' ? '↻' : '▶'}
                         </button>
                       )}
+                      {n.kind === 'white' && n.shotId && (
+                        <button className="cv-mini" title={meshes[n.shotId] ? '打开可环绕 3D 视口' : '生成真 3D 白模（Hunyuan3D 重建）'}
+                          disabled={!!busy} onPointerDown={e => e.stopPropagation()}
+                          onClick={e => { e.stopPropagation(); genMeshCanvas(n) }}>{meshes[n.shotId] ? '🌐' : '3D'}</button>
+                      )}
                       <button className="cv-mini" title="从这里开始连线 → 点另一个节点" onPointerDown={e => e.stopPropagation()}
                         onClick={e => { e.stopPropagation(); setConnecting(connecting === n.id ? null : n.id) }}>🔗</button>
                       <button className="cv-mini" title="删除节点" onPointerDown={e => e.stopPropagation()}
@@ -3986,7 +4100,7 @@ function CanvasPage({ project }) {
                     </div>
                     <div className={`cv-node-body ${n.kind}`}>{renderBody(n)}</div>
                     {(n.kind === 'frame' || n.kind === 'white' || n.kind === 'video') && <div className="cv-node-foot">
-                      {n.kind === 'frame' ? '双击看大图 · ↻ 重出首帧' : n.kind === 'white' ? '双击看大图 · ↻ 重出白模（首帧转灰模）' : '双击播放'}
+                      {n.kind === 'frame' ? '双击看大图 · ↻ 重出首帧' : n.kind === 'white' ? (meshes[n.shotId] ? '双击开 3D 视口 · ↻ 重出白模' : '双击看大图 · 🌐 转真 3D') : '双击播放'}
                     </div>}
                   </div>
                 )
@@ -4004,6 +4118,8 @@ function CanvasPage({ project }) {
         </div>
       </div>
 
+      {meshFor && <MeshViewer shotId={meshFor.id} title={`第 ${meshFor.idx} 镜 · 真 3D 白模`}
+        onClose={() => setMeshFor(null)} />}
       {preview && (
         <div className="cv-preview" onPointerDown={() => setPreview(null)}>
           <div className="cv-preview-box" onPointerDown={e => e.stopPropagation()}>
@@ -4017,6 +4133,240 @@ function CanvasPage({ project }) {
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+/* ===== 真 3D 白模视口：Hunyuan3D 重建出的 GLB，可环绕/缩放/平移 =====
+   镜头级 previz：模型本身无贴图，这里统一覆盖成中性灰白材质，
+   灯光只保留一主一辅一轮廓 + 地面接影，方便看体块/站位，不追求渲染质感。 */
+function MeshViewer({ shotId, title, onClose }) {
+  const hostRef = useRef(null)
+  const [meta, setMeta] = useState(null)
+  const [err, setErr] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [wire, setWire] = useState(false)
+  const [auto, setAuto] = useState(false)
+  const apiRef = useRef({})
+
+  useEffect(() => {
+    let live = true
+    setMeta(null); setErr(''); setLoading(true)
+    get(`/shots/${shotId}/white-mesh`).then(m => {
+      if (!live) return
+      setMeta(m)
+      if (!m.has) setErr('本镜还没有 3D 白模：先点「🌐 3D」重建一版')
+    }).catch(e => { if (live) setErr('取 3D 白模失败：' + e.message) })
+    return () => { live = false }
+  }, [shotId])
+
+  useEffect(() => {
+    const onKey = e => { if (e.key === 'Escape') onClose && onClose() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  useEffect(() => {
+    if (!meta || !meta.has || !hostRef.current) return
+    const host = hostRef.current
+    let raf = 0
+    let disposed = false
+    const scene = new THREE.Scene()
+    scene.background = new THREE.Color(0x14171c)
+    scene.fog = new THREE.Fog(0x14171c, 12, 26)
+    const camera = new THREE.PerspectiveCamera(36, 1, 0.02, 200)
+    camera.position.set(2.4, 1.8, 3.4)
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    renderer.shadowMap.enabled = true
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    renderer.outputColorSpace = THREE.SRGBColorSpace
+    renderer.toneMapping = THREE.ACESFilmicToneMapping
+    renderer.toneMappingExposure = 1.05
+    host.appendChild(renderer.domElement)
+    renderer.domElement.style.width = '100%'
+    renderer.domElement.style.height = '100%'
+    renderer.domElement.style.display = 'block'
+
+    const hemi = new THREE.HemisphereLight(0xf2f6ff, 0x2a2f3a, 1.5)
+    scene.add(hemi)
+    const key = new THREE.DirectionalLight(0xffffff, 2.6)
+    key.position.set(4.5, 7, 5)
+    key.castShadow = true
+    key.shadow.mapSize.set(1024, 1024)
+    key.shadow.camera.near = 0.1
+    key.shadow.camera.far = 30
+    key.shadow.bias = -0.0008
+    scene.add(key)
+    const fill = new THREE.DirectionalLight(0xbcd2ff, 0.9)
+    fill.position.set(-5, 3, -2)
+    scene.add(fill)
+    const rim = new THREE.DirectionalLight(0xffffff, 1.2)
+    rim.position.set(0, 4, -7)
+    scene.add(rim)
+
+    const ground = new THREE.Mesh(
+      new THREE.CircleGeometry(14, 64),
+      new THREE.ShadowMaterial({ color: 0x000000, opacity: 0.32 }))
+    ground.rotation.x = -Math.PI / 2
+    ground.receiveShadow = true
+    scene.add(ground)
+    const grid = new THREE.GridHelper(12, 24, 0x3b4554, 0x252b34)
+    grid.material.transparent = true
+    grid.material.opacity = 0.55
+    grid.position.y = -0.001
+    scene.add(grid)
+
+    const controls = new OrbitControls(camera, renderer.domElement)
+    controls.enableDamping = true
+    controls.dampingFactor = 0.07
+    controls.minDistance = 0.8
+    controls.maxDistance = 14
+    controls.maxPolarAngle = Math.PI * 0.92
+    controls.target.set(0, 0, 0)
+    controls.autoRotate = false
+    controls.autoRotateSpeed = 1.6
+
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xdfe3e9, roughness: 0.86, metalness: 0.02, side: THREE.DoubleSide,
+    })
+    const meshes = []
+    const loader = new GLTFLoader()
+    loader.load(meta.url, gltf => {
+      if (disposed) return
+      const root = gltf.scene || gltf.scenes?.[0]
+      if (!root) { setErr('GLB 里没有场景'); setLoading(false); return }
+      root.traverse(o => {
+        if (o.isMesh) {
+          // GLB 只有 POSITION（无 NORMAL）：不补算法线，MeshStandardMaterial 会全黑
+          if (!o.geometry?.attributes?.normal) o.geometry?.computeVertexNormals?.()
+          o.material = mat
+          o.castShadow = true
+          o.receiveShadow = true
+          o.frustumCulled = false
+          meshes.push(o)
+        }
+      })
+      scene.add(root)
+      // 归一化：包围盒居中 → 长边缩到 2 → 底面落在 y=-1
+      const box = new THREE.Box3().setFromObject(root)
+      const size = box.getSize(new THREE.Vector3())
+      const center = box.getCenter(new THREE.Vector3())
+      root.position.sub(center)
+      const maxDim = Math.max(size.x, size.y, size.z) || 1
+      const s = 2.0 / maxDim
+      root.scale.multiplyScalar(s)
+      root.updateMatrixWorld(true)
+      const box2 = new THREE.Box3().setFromObject(root)
+      root.position.y -= (box2.min.y + 1.0)
+      root.updateMatrixWorld(true)
+      // 相机按最终尺寸复位
+      const box3 = new THREE.Box3().setFromObject(root)
+      const c3 = box3.getCenter(new THREE.Vector3())
+      controls.target.copy(c3)
+      camera.position.set(c3.x + 2.6, c3.y + 1.6, c3.z + 3.4)
+      camera.near = 0.02
+      camera.far = 40
+      camera.updateProjectionMatrix()
+      controls.update()
+      setLoading(false)
+    }, undefined, e => {
+      if (disposed) return
+      setErr('GLB 加载失败：' + (e?.message || e || '文件可能损坏'))
+      setLoading(false)
+    })
+
+    const resize = () => {
+      const w = host.clientWidth || 1
+      const h = host.clientHeight || 1
+      renderer.setSize(w, h, true)
+      camera.aspect = w / h
+      camera.updateProjectionMatrix()
+    }
+    resize()
+    const ro = new ResizeObserver(resize)
+    ro.observe(host)
+
+    const loop = () => {
+      if (disposed) return
+      raf = requestAnimationFrame(loop)
+      controls.update()
+      renderer.render(scene, camera)
+    }
+    loop()
+
+    apiRef.current = {
+      reset: () => {
+        const c = controls.target
+        camera.position.set(c.x + 2.6, c.y + 1.6, c.z + 3.4)
+        controls.update()
+      },
+      setWire: v => { mat.wireframe = !!v; meshes.forEach(m => { m.material = mat }) },
+      setAuto: v => { controls.autoRotate = !!v },
+    }
+
+    return () => {
+      disposed = true
+      cancelAnimationFrame(raf)
+      ro.disconnect()
+      controls.dispose()
+      scene.traverse(o => {
+        if (o.isMesh) {
+          o.geometry?.dispose?.()
+          const ms = Array.isArray(o.material) ? o.material : [o.material]
+          ms.forEach(m => m?.dispose?.())
+        }
+      })
+      grid.geometry?.dispose?.()
+      grid.material?.dispose?.()
+      ground.geometry?.dispose?.()
+      ground.material?.dispose?.()
+      mat.dispose()
+      renderer.dispose()
+      renderer.domElement.remove()
+    }
+  }, [meta])
+
+  useEffect(() => { apiRef.current.setWire?.(wire) }, [wire])
+  useEffect(() => { apiRef.current.setAuto?.(auto) }, [auto])
+
+  return (
+    <div className="modal-mask" style={{ zIndex: 90 }} onClick={onClose}>
+      <div className="modal" onClick={e => e.stopPropagation()}
+        style={{ width: 'min(1120px, 96vw)', height: 'min(780px, 90vh)', padding: 0,
+          overflow: 'hidden', display: 'flex', flexDirection: 'column', background: '#0f1115' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px',
+          borderBottom: '1px solid #2a303a', flex: '0 0 auto' }}>
+          <b style={{ fontSize: 14 }}>🌐 {title || '3D 白模'}</b>
+          <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+            {meta?.has && (meta.faces ? `${meta.faces.toLocaleString()} 面 / ${(meta.vertices || 0).toLocaleString()} 顶点` : 'GLB 网格')}
+            {meta?.bytes ? ` · ${(meta.bytes / 1024 / 1024).toFixed(1)}MB` : ''}
+          </span>
+          <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button className="small ghost" onClick={() => setWire(v => !v)} title="只显示三角网格线">
+              {wire ? '■ 实体' : '△ 线框'}
+            </button>
+            <button className="small ghost" onClick={() => setAuto(v => !v)} title="视口自转，方便看背面">
+              {auto ? '⏸ 停转' : '▶ 自转'}
+            </button>
+            <button className="small ghost" onClick={() => apiRef.current.reset?.()} title="回到默认三分之四视角">⟲ 复位</button>
+            {meta?.url && <a className="small ghost" href={meta.url} download={`shot_${shotId}_white.glb`}
+              style={{ textDecoration: 'none', padding: '4px 10px', border: '1px solid var(--border-strong)', borderRadius: 6 }}
+              title="下载 GLB，可拖进 Blender / 三维软件继续用">⬇ GLB</a>}
+            <button className="small" onClick={onClose}>关闭</button>
+          </div>
+        </div>
+        <div style={{ position: 'relative', flex: '1 1 auto', minHeight: 0 }}>
+          <div ref={hostRef} style={{ position: 'absolute', inset: 0 }} />
+          {loading && !err && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center',
+            justifyContent: 'center', color: '#9aa4b2', fontSize: 13, pointerEvents: 'none' }}>加载 GLB…</div>}
+          {err && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center',
+            justifyContent: 'center', color: '#e88', fontSize: 13, padding: 24, textAlign: 'center' }}>{err}</div>}
+          {!err && !loading && <div style={{ position: 'absolute', left: 12, bottom: 10, fontSize: 11,
+            color: '#8b95a3', background: 'rgba(15,17,21,.72)', padding: '4px 8px', borderRadius: 6,
+            pointerEvents: 'none' }}>左键拖拽环绕 · 滚轮缩放 · 右键平移 · 模型无贴图，灰色即白模</div>}
+        </div>
+      </div>
     </div>
   )
 }

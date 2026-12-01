@@ -999,6 +999,259 @@ async def generate_white_model(db, task, params: dict) -> dict:
     return {"asset_id": img.id, "shot_id": shot.id, "path": str(path), "denoise": strength}
 
 
+def _white_mesh_assets(db, shot_id: int) -> list[AssetImage]:
+    rows = db.scalars(select(AssetImage).where(
+        AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
+    out = []
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        if meta.get("shot_id") == shot_id:
+            out.append(r)
+    return out
+
+
+def latest_white_mesh(db, shot_id: int) -> AssetImage | None:
+    for r in _white_mesh_assets(db, shot_id):
+        if Path(r.file_path).is_file():
+            return r
+    return None
+
+
+def white_mesh_index(db, episode_id: int) -> list[dict]:
+    from ..db import Episode
+    ep = db.get(Episode, episode_id)
+    if not ep:
+        return []
+    rows = db.scalars(select(AssetImage).where(
+        AssetImage.project_id == ep.project_id,
+        AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
+    latest: dict[int, dict] = {}
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        sid = meta.get("shot_id")
+        if not sid or sid in latest or not Path(r.file_path).is_file():
+            continue
+        if meta.get("episode_id") not in (None, episode_id):
+            continue
+        latest[sid] = {"shot_id": sid, "asset_id": r.id,
+                       "faces": meta.get("faces"),
+                       "created_at": r.created_at.isoformat() if getattr(r, "created_at", None) else None}
+    return list(latest.values())
+
+
+_U2NET_SESSION = None
+
+
+def _u2net_mask(im):
+    """u2net 人体抠图 → L 蒙版。CPU onnxruntime，320x320 一次约 100ms。"""
+    global _U2NET_SESSION
+    import numpy as np
+    from PIL import Image, ImageFilter
+    import onnxruntime as ort
+    model = BASE_DIR / "models" / "u2net.onnx"
+    if not model.is_file():
+        return None
+    if _U2NET_SESSION is None:
+        _U2NET_SESSION = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
+    sess = _U2NET_SESSION
+    src = im.convert("RGB")
+    small = src.resize((320, 320), Image.BILINEAR)
+    arr = np.asarray(small, dtype=np.float32) / 255.0
+    arr = (arr - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    arr = np.transpose(arr, (2, 0, 1))[None, ...]
+    out = sess.run(None, {sess.get_inputs()[0].name: arr})[0]
+    pred = np.squeeze(out)
+    pred = (pred - pred.min()) / max(1e-6, float(pred.max() - pred.min()))
+    alpha = Image.fromarray((pred * 255).astype(np.uint8)).resize(src.size, Image.BILINEAR)
+    alpha = alpha.filter(ImageFilter.GaussianBlur(1.6))
+    alpha = alpha.point(lambda v: 255 if v > 105 else 0)
+    if alpha.getbbox() is None:
+        return None
+    return alpha
+
+
+def _mesh_input_image(src: str, shot) -> Path:
+    """2D 白模 → 单图重建输入：u2net 抠人，背景刷纯白，裁主体补方形。
+
+    为什么必须抠：白模底是浅灰 #f3f4f6（不是纯白），Hunyuan3D 会把整块均匀灰背
+    当成实体，重建出一块带噪点的矩形背板，环绕时非常明显。u2net 去掉背景后
+    只保留头肩/人物，重建出来才是能绕到背面的体积，而不是“浮雕板”。
+    抠图失败（模型缺失/蒙版为空）才退回四角泛洪，至少保住主体。
+    """
+    from PIL import Image, ImageDraw
+    p = Path(src)
+    with Image.open(p) as im0:
+        im = im0.convert("RGB")
+        w, h = im.size
+        alpha = _u2net_mask(im)
+        if alpha is not None:
+            white = Image.new("RGB", im.size, (255, 255, 255))
+            white.paste(im, mask=alpha)
+            im = white
+        else:
+            for xy in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+                try:
+                    ImageDraw.floodfill(im, xy, (255, 255, 255), thresh=24)
+                except Exception:
+                    pass
+        g = im.convert("L")
+        mask = g.point(lambda v: 255 if v < 250 else 0)
+        bbox = mask.getbbox()
+        if bbox:
+            bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            ratio = (bw * bh) / max(1, w * h)
+            if 0.10 < ratio < 0.99:
+                pad = int(max(bw, bh) * 0.04)
+                box = (max(0, bbox[0] - pad), max(0, bbox[1] - pad),
+                       min(w, bbox[2] + pad), min(h, bbox[3] + pad))
+                im = im.crop(box)
+        side = max(im.size)
+        canvas = Image.new("RGB", (side, side), (255, 255, 255))
+        canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
+        out_dir = ASSETS_ROOT / str(shot.project_id) / "shots"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / f"p{shot.project_id}_s{shot.idx}_mesh_in_{random.randint(0, 99999):05d}_.png"
+        canvas.save(out)
+        return out
+
+
+def _glb_stats(path: Path) -> dict:
+    """读 GLB 头 + JSON chunk，给前端报面数/顶点数（不引第三方库）。"""
+    import struct
+    try:
+        data = path.read_bytes()
+        if len(data) < 20 or data[:4] != b"glTF":
+            return {"faces": None, "vertices": None}
+        _magic, _ver, _len = struct.unpack("<III", data[:12])
+        off = 12
+        doc = {}
+        while off + 8 <= len(data):
+            clen, ctype = struct.unpack("<II", data[off:off + 8])
+            chunk = data[off + 8: off + 8 + clen]
+            if ctype == 0x4E4F534A:   # JSON
+                doc = json.loads(chunk.decode("utf-8"))
+                break
+            off += 8 + clen
+        meshes = doc.get("meshes") or []
+        verts = 0
+        faces = 0
+        for m in meshes:
+            for prim in (m.get("primitives") or []):
+                attrs = prim.get("attributes") or {}
+                if "POSITION" in attrs:
+                    verts += int((doc.get("accessors") or [{}])[attrs["POSITION"]].get("count") or 0)
+                if "indices" in prim:
+                    faces += int((doc.get("accessors") or [{}])[prim["indices"]].get("count") or 0) // 3
+                elif "POSITION" in attrs:
+                    faces += int((doc.get("accessors") or [{}])[attrs["POSITION"]].get("count") or 0) // 3
+        return {"faces": faces, "vertices": verts, "mesh_count": len(meshes),
+                "bytes": len(data)}
+    except Exception:
+        return {"faces": None, "vertices": None}
+
+
+def _decimate_glb(path: Path, target_faces: int = 120000) -> dict:
+    """把 Hunyuan3D 的 80 万面网格减到 previz 够用的 12 万面。
+
+    原版 GLB 约 15MB / 87 万三角面，浏览器能开但没必要：白模只看体块。
+    trimesh + fast_simplification 二次误差减面，1 秒内完成，失败就保留原网格。
+    """
+    try:
+        import trimesh
+        m = trimesh.load(str(path), force="mesh")
+        faces = len(m.faces) if hasattr(m, "faces") else 0
+        # 单次 QED 在多连通/边界多的体块上可能只降到一半，迭代到接近目标
+        for _ in range(3):
+            if not faces or faces <= target_faces * 1.05:
+                break
+            m = m.simplify_quadric_decimation(face_count=int(target_faces))
+            faces = len(m.faces) if hasattr(m, "faces") else 0
+        m.export(str(path))
+    except Exception:
+        pass
+    return _glb_stats(path)
+
+
+async def generate_white_mesh(db, task, params: dict) -> dict:
+    """真 3D 白模：首帧/2D 白模 → Hunyuan3D 2.0 单图重建 → 无贴图 GLB。
+
+    params: shot_id, auto_white?(无 2D 白模时先转一张), strength?, steps?, resolution?,
+            octree?, threshold?
+    """
+    shot = db.get(Shot, params["shot_id"])
+    if not shot:
+        raise RuntimeError("镜头不存在")
+    white = latest_white_model(db, shot.id)
+    if white is None:
+        if not shot.first_frame_path or not Path(shot.first_frame_path).is_file():
+            raise RuntimeError("本镜还没有首帧：3D 白模需要首帧或 2D 白模作输入")
+        if params.get("auto_white", True):
+            update_progress(db, task, 0.05, "先生成 2D 白模作 3D 输入")
+            await generate_white_model(db, task, {"shot_id": shot.id,
+                                                  "episode_id": params.get("episode_id"),
+                                                  "strength": params.get("strength")})
+            white = latest_white_model(db, shot.id)
+        if white is None:
+            raise RuntimeError("2D 白模生成失败，无法转 3D")
+    src = white.file_path
+    update_progress(db, task, 0.42, "裁主体、补方形输入")
+    mesh_src = _mesh_input_image(src, shot)
+    comfy = ComfyUIAdapter()
+    update_progress(db, task, 0.48, "上传重建底图")
+    img_name = await comfy.upload_image(mesh_src)
+    wf = comfy.load_template("hunyuan3d_shape.json")
+    res = int(params.get("resolution") or 3072)
+    octree = int(params.get("octree") or 256)
+    overrides = {
+        "ImageOnlyCheckpointLoader.ckpt_name": "hunyuan3d-dit-v2_fp16.safetensors",
+        "LoadImage.image": img_name,
+        "KSampler.seed": random.randint(0, 2**31 - 1),
+        "KSampler.steps": int(params.get("steps") or 20),
+        "KSampler.cfg": float(params.get("cfg") or 8.0),
+        "EmptyLatentHunyuan3Dv2.resolution": res,
+        "VAEDecodeHunyuan3D.octree_resolution": octree,
+        "VoxelToMesh.threshold": float(params.get("threshold") or 0.6),
+        "SaveGLB.filename_prefix": f"drama_studio/p{shot.project_id}_s{shot.idx}_mesh",
+    }
+    wf = comfy.apply_overrides(wf, overrides)
+    update_progress(db, task, 0.55, f"Hunyuan3D 单图重建（{res} / octree {octree}）")
+    save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
+    out = await comfy.run(wf,
+                          filename_prefix=f"drama_studio/p{shot.project_id}_s{shot.idx}_mesh",
+                          save_root=save_root, timeout=2400)
+    await comfy.free_memory()
+    glbs = [p for p in out if p.suffix.lower() == ".glb"]
+    if not glbs:
+        raise ComfyUIError("3D 重建没有返回 GLB")
+    glb = glbs[0]
+    if glb.stat().st_size < 1024:
+        raise ComfyUIError(f"GLB 过小（{glb.stat().st_size}B），重建可能失败")
+    update_progress(db, task, 0.86, "网格减面（保留体块，压到浏览器友好面数）")
+    stats = _decimate_glb(glb, int(params.get("max_faces") or 120000))
+    update_progress(db, task, 0.92, "写入 3D 白模资产")
+    meta = {"shot_id": shot.id, "shot_idx": shot.idx,
+            "episode_id": params.get("episode_id"),
+            "source_white": src, "source_frame": shot.first_frame_path,
+            "white_mesh": True, "resolution": res, "octree": octree,
+            "steps": int(params.get("steps") or 20), "cfg": float(params.get("cfg") or 8.0),
+            "thumbnail": src}
+    meta.update(stats)
+    row = AssetImage(project_id=shot.project_id, kind="white_mesh",
+                     file_path=str(glb), prompt="hunyuan3d v2 image-to-mesh, untextured",
+                     meta_json=json.dumps(meta, ensure_ascii=False))
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"asset_id": row.id, "shot_id": shot.id, "path": str(glb),
+            "faces": stats.get("faces"), "vertices": stats.get("vertices")}
+
+
 async def generate_shot_video(db, task, params: dict) -> dict:
     """双帧 i2v：首帧必给，尾帧按 needs_end_frame。params: shot_id, duration?"""
     shot = db.get(Shot, params["shot_id"])

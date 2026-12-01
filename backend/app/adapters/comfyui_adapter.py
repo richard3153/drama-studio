@@ -422,7 +422,7 @@ class ComfyUIAdapter:
                                     if not (st.get("completed") or st.get("status_str") == "success"):
                                         continue
                                     outs = [it for node in entry.get("outputs", {}).values()
-                                            for key in ("images", "audio", "gifs", "videos")
+                                            for key in ("images", "audio", "gifs", "videos", "3d")
                                             for it in (node.get(key) or [])]
                                     if outs and any(tag in (it.get("filename") or "") for it in outs):
                                         history = entry
@@ -503,7 +503,7 @@ class ComfyUIAdapter:
                                 history_entry: dict) -> list[Path]:
         saved: list[Path] = []
         for node_out in history_entry.get("outputs", {}).values():
-            for key in ("images", "audio", "gifs", "videos"):
+            for key in ("images", "audio", "gifs", "videos", "3d"):
                 for item in node_out.get(key, []):
                     params = {
                         "filename": item["filename"],

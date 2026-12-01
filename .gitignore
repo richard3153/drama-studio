@@ -12,6 +12,9 @@ backend/data/style_samples/_gen.log
 backend/data/style_samples/_gen*.log
 backend/data/style_samples/_gen*.err
 
+# 本地模型权重（体积大，按 README 从 hf-mirror 自取，不入库）
+backend/models/
+
 # 前端
 node_modules/
 frontend/dist/

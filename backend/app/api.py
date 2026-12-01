@@ -667,6 +667,7 @@ async def _run_task(task_id: int):
             "refine": lambda: script_service.refine_text(db, t, params),
             "shot_frame": lambda: shot_service.generate_shot_frame(db, t, params),
             "white_model": lambda: shot_service.generate_white_model(db, t, params),
+            "white_mesh": lambda: shot_service.generate_white_mesh(db, t, params),
             "shot_video": lambda: shot_service.generate_shot_video(db, t, params),
             "shot_talk": lambda: shot_service.generate_shot_talk(db, t, params),
             "shot_chain": lambda: shot_service.chain_shot_frame(db, t, params),
@@ -2351,6 +2352,10 @@ class ShotGenBody(BaseModel):
     model_key: str | None = None     # 显式指定生成模型（如 vid_h3_turbo 提速档）
     strength: float | None = None    # 白模 img2img denoise（0.72–0.80 建议）
     source: str | None = None        # 白模显式底图（默认本镜首帧）
+    resolution: int | None = None    # 3D 白模 latent resolution（默认 3072）
+    octree: int | None = None        # 3D 白模八叉树分辨率（默认 256）
+    steps: int | None = None         # 3D 白模采样步数（默认 20）
+    max_faces: int | None = None     # 3D 白模减面目标（默认 120000，浏览器 previz）
 
 
 @router.post("/shots/{sid}/frame")
@@ -2474,6 +2479,121 @@ async def gen_episode_white_models(eid: int, body: ShotGenBody | None = None):
     head = tids[-1] if tids else None
     return {"task_id": head, "task_ids": tids, "queued": len(tids),
             "skipped": skipped, "task_type": "white_model"}
+
+
+@router.post("/shots/{sid}/white-mesh")
+async def gen_white_mesh_api(sid: int, body: ShotGenBody | None = None):
+    """真 3D 白模：2D 白模（没有就先转）→ Hunyuan3D 单图重建 → 无贴图 GLB。"""
+    b = body or ShotGenBody()
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        has_white = shot_service.latest_white_model(db, sid) is not None
+        if not has_white and (not (s.first_frame_path or "").strip()
+                              or not Path(s.first_frame_path).is_file()):
+            raise HTTPException(400, "本镜还没有首帧：3D 白模需要首帧或 2D 白模作输入")
+        ep_idx = None
+        if s.episode_id:
+            ep = db.get(Episode, s.episode_id)
+            ep_idx = ep.idx if ep else None
+        t = TaskRecord(type="white_mesh", status="pending",
+                       params_json=json.dumps({"shot_id": sid, "shot_idx": s.idx,
+                                               "episode_id": s.episode_id, "episode_idx": ep_idx,
+                                               "strength": b.strength, "auto_white": True,
+                                               "resolution": b.resolution, "octree": b.octree,
+                                               "steps": b.steps, "max_faces": b.max_faces},
+                                              ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "white_mesh"}
+
+
+@router.get("/shots/{sid}/white-mesh")
+def white_mesh_meta(sid: int):
+    """本镜最新 3D 白模（GLB）；无则 has=false。"""
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        row = shot_service.latest_white_mesh(db, sid)
+        white = shot_service.latest_white_model(db, sid)
+        if not row:
+            return {"has": False, "shot_id": sid}
+        try:
+            meta = json.loads(row.meta_json or "{}")
+        except Exception:
+            meta = {}
+    return {"has": True, "shot_id": sid, "asset_id": row.id,
+            "url": f"/api/shots/{sid}/white-mesh-file?v={row.id}",
+            "thumb_url": f"/api/assets/{white.id}/file?p={s.project_id}" if white else None,
+            "faces": meta.get("faces"), "vertices": meta.get("vertices"),
+            "bytes": meta.get("bytes"),
+            "created_at": row.created_at.isoformat() if row.created_at else None}
+
+
+@router.get("/shots/{sid}/white-mesh-file")
+def shot_white_mesh_file(sid: int):
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404)
+        row = shot_service.latest_white_mesh(db, sid)
+    if not row:
+        raise HTTPException(404, "3D 白模尚未生成")
+    p = Path(row.file_path or "")
+    if not p.is_file():
+        raise HTTPException(404, "3D 白模文件已丢失，请重新生成")
+    return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
+
+
+@router.get("/episodes/{eid}/white-meshes")
+def episode_white_meshes(eid: int):
+    with SessionLocal() as db:
+        rows = shot_service.white_mesh_index(db, eid)
+    return {"episode_id": eid, "count": len(rows), "items": rows}
+
+
+@router.post("/episodes/{eid}/white-meshes")
+async def gen_episode_white_meshes(eid: int, body: ShotGenBody | None = None):
+    """批量补真 3D 白模：没有网格但已有首帧的镜头全部排队（缺 2D 白模会自动补）。"""
+    b = body or ShotGenBody()
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "分集不存在")
+        shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
+                           .order_by(Shot.idx)).all()
+        have = {it["shot_id"] for it in shot_service.white_mesh_index(db, eid)}
+        todo, skipped = [], []
+        for s in shots:
+            if s.id in have:
+                skipped.append({"shot_id": s.id, "why": "已有 3D 白模"})
+            elif not (s.first_frame_path or "").strip() or not Path(s.first_frame_path).is_file():
+                skipped.append({"shot_id": s.id, "why": "没有首帧"})
+            else:
+                todo.append(s)
+        tids = []
+        for s in todo:
+            t = TaskRecord(type="white_mesh", status="pending",
+                           params_json=json.dumps({"shot_id": s.id, "shot_idx": s.idx,
+                                                   "episode_id": eid, "episode_idx": ep.idx,
+                                                   "strength": b.strength, "auto_white": True,
+                                                   "resolution": b.resolution, "octree": b.octree,
+                                                   "steps": b.steps, "max_faces": b.max_faces},
+                                                  ensure_ascii=False))
+            db.add(t)
+            db.commit()
+            db.refresh(t)
+            tids.append(t.id)
+    for tid in tids:
+        task_queue.spawn_bg(_run_bg(tid))
+    head = tids[-1] if tids else None
+    return {"task_id": head, "task_ids": tids, "queued": len(tids),
+            "skipped": skipped, "task_type": "white_mesh"}
 
 
 @router.post("/shots/{sid}/video")
