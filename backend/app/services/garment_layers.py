@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
 from typing import Iterable
 
 import numpy as np
@@ -19,8 +21,15 @@ SHIRT = (0.975, 0.972, 0.960, 1.0)
 DENIM = (0.290, 0.385, 0.590, 1.0)
 DENIM_DARK = (0.245, 0.330, 0.520, 1.0)
 SHOE = (0.955, 0.948, 0.930, 1.0)
-SOLE = (0.560, 0.565, 0.585, 1.0)
 HAIR = (0.235, 0.170, 0.135, 1.0)
+
+# 服装坐标是按项目 5 角色 4 的 SAM3D 素体调的（Y-up、脚底约 y=0.01、身高 1.662m）。
+# 换角色时素体身高/站位会变，直接套绝对坐标会让衣层悬空或穿模；build_layers 会按
+# 身高做一次整体缩放，并把锚点平移到实际躯干中心。
+REF_H = 1.662
+REF_YMIN = 0.0098
+REF_CX = -0.0211
+REF_CZ = 0.0332
 
 
 def _mat(name: str, color, rough=0.72):
@@ -275,32 +284,120 @@ def _ellipse_patch(levels, x0, x1, y0, y1, offset=0.005, nu=8, nv=8):
     return _grid_patch(pts, np.tile([0, 0, 1.0], (nu, nv, 1)), 0.004)
 
 
-def _hair_cap() -> trimesh.Trimesh:
-    """顺着头型的短发壳：球面外扩，前脸挖洞，头顶留刘海。"""
-    sph = trimesh.creation.uv_sphere(radius=1.0, count=[48, 32])
-    v = sph.vertices.copy()
-    v[:, 0] *= 0.105
-    v[:, 1] *= 0.125
-    v[:, 2] *= 0.136
-    v += np.array([0.0, 1.566, 0.132])
+def _hair_cap(thickness=0.008) -> trimesh.Trimesh:
+    """顺着头型的短发壳：外层球面 + 内层球面 + 边界封边，前脸挖洞、下颌以下裁掉。
+
+    旧版只保留一层球面，底部和脸洞都是开放边界，导进 Blender 是单面片；
+    现改为有厚度的闭合壳，脸洞/下颌边都带 8mm 厚的发缘。
+    """
+    sph = trimesh.creation.icosphere(subdivisions=4)
+    center = np.array([0.0, 1.566, 0.132])
+    radii = np.array([0.105, 0.125, 0.136])
+    inner_radii = np.maximum(0.015, radii - thickness)
+    sv = sph.vertices
+    outer = sv * radii + center
+    inner = sv * inner_radii + center
     faces = sph.faces
-    cen = v[faces].mean(axis=1)
-    face_hole = ((cen[:, 1] > 1.498) & (cen[:, 1] < 1.708)
-                 & (cen[:, 2] > 0.190) & (np.abs(cen[:, 0]) < 0.064))
+    cen = outer[faces].mean(axis=1)
+    face_hole = ((cen[:, 1] > 1.480) & (cen[:, 1] < 1.715)
+                 & (cen[:, 2] > 0.175) & (np.abs(cen[:, 0]) < 0.072))
     low = cen[:, 1] < 1.462
     keep = ~(face_hole | low)
-    return trimesh.Trimesh(v, faces[keep], process=True)
+    kept_faces = faces[keep]
+    ids = np.unique(kept_faces)
+    remap = {int(v): i for i, v in enumerate(ids)}
+    f = np.vectorize(remap.get)(kept_faces).astype(np.int64)
+    n = len(ids)
+    v = np.vstack([outer[ids], inner[ids]])
+    fs = [f, f[:, ::-1] + n]
+    es = np.sort(np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    uniq, cnt = np.unique(es, axis=0, return_counts=True)
+    boundary = uniq[cnt == 1]
+    for a, b in boundary:
+        fs.append([[a, b, b + n], [a, b + n, a + n]])
+    if len(fs) > 2:
+        fs = np.vstack(fs)
+    else:
+        fs = np.vstack(fs)
+    m = trimesh.Trimesh(v, np.asarray(fs, dtype=np.int64), process=True)
+    trimesh.repair.fix_normals(m)
+    return m
 
 
-def _shoe_hull(body: trimesh.Trimesh, side: str) -> trimesh.Trimesh:
-    pts = body.vertices[(body.vertices[:, 1] < 0.095)]
-    pts = pts[(pts[:, 0] < 0.0) if side == "l" else (pts[:, 0] >= 0.0)]
-    hull = trimesh.convex.convex_hull(pts)
+def _body_frame(body: trimesh.Trimesh) -> dict:
+    """按素体求身高/脚底/躯干锚点，用于把参考坐标的衣层贴到实际素体上。"""
+    v = np.asarray(body.vertices, dtype=float)
+    if len(v) < 100 or not np.isfinite(v).all():
+        raise RuntimeError("人体素体顶点为空或包含非法坐标")
+    ymin = float(v[:, 1].min())
+    ymax = float(v[:, 1].max())
+    h = ymax - ymin
+    if h < 0.3:
+        raise RuntimeError(f"人体素体高度异常（{h:.3f}m），可能不是 Y-up 网格")
+    band = v[(v[:, 1] > ymin + 0.55 * h) & (v[:, 1] < ymin + 0.85 * h)
+             & (np.abs(v[:, 0]) < 0.09 * h)]
+    if len(band) < 30:
+        band = v[(v[:, 1] > ymin + 0.55 * h) & (v[:, 1] < ymin + 0.85 * h)]
+    cx = float(np.median(band[:, 0]))
+    cz = float(np.median(band[:, 2]))
+    return {"h": h, "ymin": ymin, "cx": cx, "cz": cz}
+
+
+def _fit_garments(layers: dict[str, trimesh.Trimesh], frame: dict):
+    """衣层按身高等比缩放，再平移到实际躯干的脚底/左右/前后中心。
+
+    只变换衣层，不动 body_skin：短个子角色衣层跟着缩，高个子跟着放，
+    不会出现头穿出头发、肩穿出衬衫，或围裙挂在小腿上的情况。
+    """
+    s = frame["h"] / REF_H
+    for name, m in layers.items():
+        if name == "body_skin" or name.startswith("shoe_"):
+            # 鞋按实际脚型建，已在素体坐标，不能再套参考坐标变换
+            continue
+        m.apply_translation((-REF_CX, -REF_YMIN, -REF_CZ))
+        m.apply_scale(s)
+        m.apply_translation((frame["cx"], frame["ymin"], frame["cz"]))
+
+
+def _boundary_count(m: trimesh.Trimesh) -> int:
+    if not len(m.faces):
+        return 0
+    es = np.sort(np.vstack([m.faces[:, [0, 1]], m.faces[:, [1, 2]],
+                            m.faces[:, [2, 0]]]), axis=1)
+    uniq, cnt = np.unique(es, axis=0, return_counts=True)
+    return int(np.count_nonzero(cnt == 1))
+
+
+def _validate_layers(layers: dict[str, trimesh.Trimesh]):
+    """衣层必须是闭合实体；body_skin 是 SAM3D 原拓扑（非水密），单独放行。"""
+    for name, m in layers.items():
+        if name == "body_skin":
+            continue
+        b = _boundary_count(m)
+        if b:
+            raise RuntimeError(f"衣层 {name} 未闭合：{b} 条边界边")
+
+
+def _shoe_hull(body: trimesh.Trimesh, side: str, frame: dict) -> trimesh.Trimesh:
+    """按脚部实际顶点做凸包；阈值跟着素体脚底/身高走，不写死 y<0.095。
+
+    鞋是直接按实际脚型建的，已经处在素体坐标里，后续 _fit_garments 不再二次变换。
+    """
+    ymin, h = frame["ymin"], frame["h"]
+    span = 0.105 * (h / REF_H)
+    pts = body.vertices[body.vertices[:, 1] < ymin + 0.06 * h]
+    if len(pts) < 8:
+        raise RuntimeError("脚部顶点不足，无法生成鞋层")
+    split = float((pts[:, 0].min() + pts[:, 0].max()) / 2)
+    half = pts[(pts[:, 0] < split) if side == "l" else (pts[:, 0] >= split)]
+    if len(half) < 4:
+        raise RuntimeError(f"鞋层 {side} 脚部顶点不足")
+    hull = trimesh.convex.convex_hull(half)
     v = hull.vertices.copy()
     c = v.mean(axis=0)
     v[:, 0] = c[0] + (v[:, 0] - c[0]) * 1.13
     v[:, 2] = c[2] + (v[:, 2] - c[2]) * 1.10
-    v[:, 1] = np.clip(v[:, 1], 0.0, 0.105)
+    v[:, 1] = np.clip(v[:, 1], ymin - 0.0098 * (h / REF_H), ymin + span)
     hull.vertices = v
     return hull
 
@@ -355,18 +452,36 @@ def _limb_hull(body, y0, y1, side, x_limit=0.160, pad=1.10):
     return hull
 
 
+def _smooth_face(body: trimesh.Trimesh, iterations: int = 3, lamb: float = 0.55):
+    """素体脸面是 SAM3D 的碎面片，白模近看不干净；只对脸部做保边拉普拉斯平滑。"""
+    v = np.asarray(body.vertices, dtype=float)
+    sel = ((v[:, 1] > 1.440) & (v[:, 1] < 1.700)
+           & (v[:, 2] > 0.120) & (np.abs(v[:, 0]) < 0.095))
+    if sel.sum() < 50:
+        return
+    nbrs = body.vertex_neighbors
+    for _ in range(iterations):
+        out = v.copy()
+        for i in np.where(sel)[0]:
+            ns = [j for j in nbrs[i] if sel[j]]
+            if ns:
+                out[i] = v[i] * (1.0 - lamb) + v[ns].mean(axis=0) * lamb
+        v = out
+    body.vertices = v
+
+
 def build_layers(body_path: str, out_path: str) -> dict:
     body = trimesh.load(body_path, force="mesh")
     if not hasattr(body, "faces") or len(body.faces) < 5000:
         raise RuntimeError("人体网格为空或面数不足")
-    body.vertex_normals  # 触发计算
-    c = body.triangles_center
+    _smooth_face(body)
+    frame = _body_frame(body)
     layers: dict[str, trimesh.Trimesh] = {}
 
     layers["body_skin"] = body.copy()
     _decorate(layers["body_skin"], "body_skin", SKIN, 0.65)
 
-    # 白衬衫：衣身按人体横截面包一圈（不再用椭圆硬套），短袖单独沿手臂包
+    # 白衬衫：衣身用平滑椭圆截面，短袖单独沿手臂包（不再依赖素体法线）
     shirt_levels = [
         {"cx": 0.0, "cz": 0.105, "y": 1.458, "rx": 0.104, "rz": 0.086},
         {"cx": 0.0, "cz": 0.092, "y": 1.450, "rx": 0.122, "rz": 0.098},
@@ -427,8 +542,8 @@ def build_layers(body_path: str, out_path: str) -> dict:
     skirt = _tube(skirt_levels, seg=80, thickness=0.012)
     layers["apron_skirt"] = _decorate(skirt, "apron_skirt", DENIM, 0.7)
 
-    # 两个前口袋：按裙面参数化贴片
-    for side, ang0 in (("L", math.pi / 2 + 0.58), ("R", math.pi / 2 - 0.58)):
+    # 两个前口袋：按裙面参数化贴片，角度收在正前方（±20°），不再偏到胯侧
+    for side, ang0 in (("L", math.pi / 2 + 0.34), ("R", math.pi / 2 - 0.34)):
         nu, nv = 8, 8
         pts = np.zeros((nu, nv, 3))
         for i in range(nu):
@@ -468,20 +583,35 @@ def build_layers(body_path: str, out_path: str) -> dict:
 
     # 白球鞋：每只脚做凸包鞋面，凸包本身闭合，不再额外加薄片鞋底
     for side in ("l", "r"):
-        shoe = _shoe_hull(body, side)
+        shoe = _shoe_hull(body, side, frame)
         layers[f"shoe_{side}"] = _decorate(shoe, f"shoe_{side}", SHOE, 0.8)
 
-    # 深棕短发：顺着头型的球壳，前脸挖洞，头顶留刘海
+    # 深棕短发：有厚度的闭合 bob 壳，前脸挖洞，下颌以下裁掉
     layers["hair"] = _decorate(_hair_cap(), "hair", HAIR, 0.85)
+
+    _fit_garments(layers, frame)
+    _validate_layers(layers)
 
     scene = trimesh.Scene()
     for name, m in layers.items():
         scene.add_geometry(m, geom_name=name, node_name=name)
-    scene.export(out_path)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.stem + ".tmp.glb")
+    try:
+        scene.export(str(tmp))
+        os.replace(tmp, out)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
     stats = {
         "faces": int(sum(len(m.faces) for m in layers.values())),
         "vertices": int(sum(len(m.vertices) for m in layers.values())),
-        "layers": [{"name": k, "faces": int(len(v.faces)), "vertices": int(len(v.vertices))}
+        "layers": [{"name": k, "faces": int(len(v.faces)), "vertices": int(len(v.vertices)),
+                    "watertight": bool(v.is_watertight) if k != "body_skin" else None}
                    for k, v in layers.items()],
     }
     return stats

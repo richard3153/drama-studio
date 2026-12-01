@@ -2560,6 +2560,22 @@ def shot_white_mesh_file(sid: int):
     return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
 
 
+def _active_character_mesh_task(db, task_type: str, cid: int):
+    """同角色同类型已有排队/运行任务时复用，避免连点生成多份重复 GLB。"""
+    rows = db.scalars(select(TaskRecord).where(
+        TaskRecord.type == task_type,
+        TaskRecord.status.in_(("pending", "running", "paused"))
+    ).order_by(TaskRecord.id.desc())).all()
+    for r in rows:
+        try:
+            p = json.loads(r.params_json or "{}")
+        except Exception:
+            continue
+        if int(p.get("character_id") or 0) == int(cid):
+            return r
+    return None
+
+
 @router.post("/characters/{cid}/white-mesh")
 async def gen_character_white_mesh_api(cid: int, body: ShotGenBody | None = None):
     """角色全身 3D 白模：角色设计板中间整身 → Hunyuan3D 重建 → Blender 式黏土 GLB。"""
@@ -2568,6 +2584,9 @@ async def gen_character_white_mesh_api(cid: int, body: ShotGenBody | None = None
         c = db.get(Character, cid)
         if not c:
             raise HTTPException(404, "角色不存在")
+        active = _active_character_mesh_task(db, "character_white_mesh", cid)
+        if active:
+            return {"task_id": active.id, "task_type": "character_white_mesh", "dedup": True}
         rows = [i for i in db.scalars(
             select(AssetImage).where(AssetImage.project_id == c.project_id,
                                      AssetImage.kind == "base_look").order_by(AssetImage.id.desc())).all()
@@ -2575,7 +2594,7 @@ async def gen_character_white_mesh_api(cid: int, body: ShotGenBody | None = None
             and json.loads(i.meta_json or "{}").get("entity_id") == cid]
         if not rows:
             raise HTTPException(400, "该角色还没有设计图：先渲染一张角色设计图")
-        t = TaskRecord(type="character_white_mesh", status="pending",
+        t = TaskRecord(type="character_white_mesh", status="pending", project_id=c.project_id,
                        params_json=json.dumps({"character_id": cid,
                                                "resolution": b.resolution, "octree": b.octree,
                                                "steps": b.steps, "max_faces": b.max_faces},
@@ -2597,6 +2616,8 @@ def character_white_mesh_meta(cid: int):
         row = shot_service.latest_character_white_mesh(db, cid)
         if not row:
             return {"has": False, "character_id": cid}
+        if not Path(row.file_path or "").is_file():
+            return {"has": False, "character_id": cid, "reason": "asset_file_missing"}
         meta = json.loads(row.meta_json or "{}")
     return {"has": True, "character_id": cid, "asset_id": row.id,
             "url": f"/api/characters/{cid}/white-mesh-file?v={row.id}",
@@ -2623,11 +2644,13 @@ def character_white_mesh_file(cid: int):
 @router.post("/characters/{cid}/body-mesh")
 async def gen_character_body_base_api(cid: int, body: ShotGenBody | None = None):
     """角色人体基础网格：SAM3D Body 单图人体重建 → 干净的人体白模 GLB。"""
-    b = body or ShotGenBody()
     with SessionLocal() as db:
         c = db.get(Character, cid)
         if not c:
             raise HTTPException(404, "角色不存在")
+        active = _active_character_mesh_task(db, "character_body_base", cid)
+        if active:
+            return {"task_id": active.id, "task_type": "character_body_base", "dedup": True}
         rows = [i for i in db.scalars(
             select(AssetImage).where(AssetImage.project_id == c.project_id,
                                      AssetImage.kind == "base_look").order_by(AssetImage.id.desc())).all()
@@ -2635,7 +2658,7 @@ async def gen_character_body_base_api(cid: int, body: ShotGenBody | None = None)
             and json.loads(i.meta_json or "{}").get("entity_id") == cid]
         if not rows:
             raise HTTPException(400, "该角色还没有设计图：先渲染一张角色设计图")
-        t = TaskRecord(type="character_body_base", status="pending",
+        t = TaskRecord(type="character_body_base", status="pending", project_id=c.project_id,
                        params_json=json.dumps({"character_id": cid}, ensure_ascii=False))
         db.add(t)
         db.commit()
@@ -2654,6 +2677,9 @@ def character_body_base_meta(cid: int):
         row = shot_service.latest_character_body_base(db, cid)
         if not row:
             return {"has": False, "character_id": cid, "kind": "body"}
+        if not Path(row.file_path or "").is_file():
+            return {"has": False, "character_id": cid, "kind": "body",
+                    "reason": "asset_file_missing"}
         meta = json.loads(row.meta_json or "{}")
     return {"has": True, "character_id": cid, "kind": "body", "asset_id": row.id,
             "url": f"/api/characters/{cid}/body-mesh-file?v={row.id}",
@@ -2681,11 +2707,13 @@ def character_body_base_file(cid: int):
 @router.post("/characters/{cid}/layered-mesh")
 async def gen_character_layered_mesh_api(cid: int, body: ShotGenBody | None = None):
     """角色分层服装白模：素体 + 衬衫/围裙/白鞋/短发独立层 → 可分解 GLB。"""
-    b = body or ShotGenBody()
     with SessionLocal() as db:
         c = db.get(Character, cid)
         if not c:
             raise HTTPException(404, "角色不存在")
+        active = _active_character_mesh_task(db, "character_layered_mesh", cid)
+        if active:
+            return {"task_id": active.id, "task_type": "character_layered_mesh", "dedup": True}
         if not shot_service.latest_character_body_base(db, cid):
             rows = [i for i in db.scalars(
                 select(AssetImage).where(AssetImage.project_id == c.project_id,
@@ -2694,7 +2722,7 @@ async def gen_character_layered_mesh_api(cid: int, body: ShotGenBody | None = No
                 and json.loads(i.meta_json or "{}").get("entity_id") == cid]
             if not rows:
                 raise HTTPException(400, "该角色还没有设计图或素体：先渲染角色设计图")
-        t = TaskRecord(type="character_layered_mesh", status="pending",
+        t = TaskRecord(type="character_layered_mesh", status="pending", project_id=c.project_id,
                        params_json=json.dumps({"character_id": cid}, ensure_ascii=False))
         db.add(t)
         db.commit()
@@ -2713,6 +2741,9 @@ def character_layered_mesh_meta(cid: int):
         row = shot_service.latest_character_layered_mesh(db, cid)
         if not row:
             return {"has": False, "character_id": cid, "kind": "layered"}
+        if not Path(row.file_path or "").is_file():
+            return {"has": False, "character_id": cid, "kind": "layered",
+                    "reason": "asset_file_missing"}
         meta = json.loads(row.meta_json or "{}")
     return {"has": True, "character_id": cid, "kind": "layered", "asset_id": row.id,
             "url": f"/api/characters/{cid}/layered-mesh-file?v={row.id}",

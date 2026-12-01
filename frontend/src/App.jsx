@@ -4204,6 +4204,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
   const [wire, setWire] = useState(false)
   const [auto, setAuto] = useState(false)
   const [showSkin, setShowSkin] = useState(true)
+  const wireRef = useRef(false)
+  const skinRef = useRef(true)
   const apiRef = useRef({})
   const isLayered = !!characterId && meshKind === 'layered'
 
@@ -4357,6 +4359,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           const isSkin = nm.includes('body_skin')
           if (isLayered) {
             o.material = loadMat(nm)
+            o.material.wireframe = wireRef.current
           } else {
             o.material = mat
           }
@@ -4365,9 +4368,11 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           o.frustumCulled = false
           o.userData.layer = nm
           o.userData.isSkin = isSkin
+          if (isSkin) o.visible = skinRef.current
           meshes.push(o)
         }
       })
+      if (!isLayered) mat.wireframe = wireRef.current
       scene.add(root)
       // 归一化：包围盒居中 → 长边缩到 2 → 底面落在 y=-1
       const box = new THREE.Box3().setFromObject(root)
@@ -4423,6 +4428,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
         controls.update()
       },
       setWire: v => {
+        wireRef.current = !!v
         if (isLayered) {
           meshes.forEach(m => { if (m.material) m.material.wireframe = !!v })
         } else {
@@ -4431,7 +4437,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
         }
       },
       setAuto: v => { controls.autoRotate = !!v },
-      setSkin: v => { meshes.forEach(m => { if (m.userData.isSkin) m.visible = !!v }) },
+      setSkin: v => {
+        skinRef.current = !!v
+        meshes.forEach(m => { if (m.userData.isSkin) m.visible = !!v })
+      },
     }
 
     return () => {
@@ -4460,9 +4469,9 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
     }
   }, [meta])
 
-  useEffect(() => { apiRef.current.setWire?.(wire) }, [wire])
+  useEffect(() => { wireRef.current = wire; apiRef.current.setWire?.(wire) }, [wire])
   useEffect(() => { apiRef.current.setAuto?.(auto) }, [auto])
-  useEffect(() => { apiRef.current.setSkin?.(showSkin) }, [showSkin])
+  useEffect(() => { skinRef.current = showSkin; apiRef.current.setSkin?.(showSkin) }, [showSkin])
 
   return (
     <div className="modal-mask" style={{ zIndex: 90 }} onClick={onClose}>
@@ -4539,7 +4548,10 @@ export default function App() {
           if (i >= 0) { const c = [...old]; c[i] = task; return c }
           return [task, ...old].slice(0, 30)
         })
-        if (task.status === 'done' && ['asset', 'portrait'].includes(task.type)) setAssetsVersion(v => v + 1)
+        if (task.status === 'done' && [
+          'asset', 'portrait', 'white_mesh',
+          'character_layered_mesh', 'character_body_base', 'character_white_mesh',
+        ].includes(task.type)) setAssetsVersion(v => v + 1)
       }
     }
     return () => es.close()

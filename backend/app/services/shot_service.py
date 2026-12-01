@@ -1502,7 +1502,8 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
     if not body or not Path(body.file_path).is_file():
         raise RuntimeError("人体素体缺失，无法生成分层服装白模")
 
-    update_progress(db, task, 0.82, "按素体截面生成衬衫/围裙/白鞋/短发分层")
+    update_progress(db, task, max(0.82, float(getattr(task, "progress", 0.0) or 0.0)),
+                    "按素体截面生成衬衫/围裙/白鞋/短发分层")
     from app.services.garment_layers import build_layers
     out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
     out_dir.mkdir(parents=True, exist_ok=True)
