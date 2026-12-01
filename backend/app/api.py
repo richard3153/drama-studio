@@ -670,6 +670,7 @@ async def _run_task(task_id: int):
             "white_mesh": lambda: shot_service.generate_white_mesh(db, t, params),
             "character_white_mesh": lambda: shot_service.generate_character_white_mesh(db, t, params),
             "character_body_base": lambda: shot_service.generate_character_body_base(db, t, params),
+            "character_layered_mesh": lambda: shot_service.generate_character_layered_mesh(db, t, params),
             "shot_video": lambda: shot_service.generate_shot_video(db, t, params),
             "shot_talk": lambda: shot_service.generate_shot_talk(db, t, params),
             "shot_chain": lambda: shot_service.chain_shot_frame(db, t, params),
@@ -1409,9 +1410,12 @@ def project_assets(pid: int):
                             "has_prompt": bool((c.base_prompt or "").strip()) or bool(json.loads(c.prompt_json or "{}")),
                             "image_ids": [i.id for i in img_by_entity.get(("character", c.id, "base_look"), [])],
                             "white_mesh_id": next((i.id for i in img_by_entity.get(("character", c.id, "white_mesh"), [])
-                                                   if not json.loads(i.meta_json or "{}").get("body_base")), None),
+                                                   if not json.loads(i.meta_json or "{}").get("body_base")
+                                                   and not json.loads(i.meta_json or "{}").get("layered_mesh")), None),
                             "body_mesh_id": next((i.id for i in img_by_entity.get(("character", c.id, "white_mesh"), [])
                                                    if json.loads(i.meta_json or "{}").get("body_base")), None),
+                            "layered_mesh_id": next((i.id for i in img_by_entity.get(("character", c.id, "white_mesh"), [])
+                                                   if json.loads(i.meta_json or "{}").get("layered_mesh")), None),
                             "render_count": _render_count(img_by_entity.get(("character", c.id, "base_look"), []))}
                            for c in chars],
             "scenes": [{"id": s.id, "name": s.name, "description": s.description,
@@ -2671,6 +2675,66 @@ def character_body_base_file(cid: int):
     p = Path(row.file_path or "")
     if not p.is_file():
         raise HTTPException(404, "角色人体基础网格文件已丢失，请重新生成")
+    return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
+
+
+@router.post("/characters/{cid}/layered-mesh")
+async def gen_character_layered_mesh_api(cid: int, body: ShotGenBody | None = None):
+    """角色分层服装白模：素体 + 衬衫/围裙/白鞋/短发独立层 → 可分解 GLB。"""
+    b = body or ShotGenBody()
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404, "角色不存在")
+        if not shot_service.latest_character_body_base(db, cid):
+            rows = [i for i in db.scalars(
+                select(AssetImage).where(AssetImage.project_id == c.project_id,
+                                         AssetImage.kind == "base_look").order_by(AssetImage.id.desc())).all()
+                if json.loads(i.meta_json or "{}").get("entity_type") == "character"
+                and json.loads(i.meta_json or "{}").get("entity_id") == cid]
+            if not rows:
+                raise HTTPException(400, "该角色还没有设计图或素体：先渲染角色设计图")
+        t = TaskRecord(type="character_layered_mesh", status="pending",
+                       params_json=json.dumps({"character_id": cid}, ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "character_layered_mesh"}
+
+
+@router.get("/characters/{cid}/layered-mesh")
+def character_layered_mesh_meta(cid: int):
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404, "角色不存在")
+        row = shot_service.latest_character_layered_mesh(db, cid)
+        if not row:
+            return {"has": False, "character_id": cid, "kind": "layered"}
+        meta = json.loads(row.meta_json or "{}")
+    return {"has": True, "character_id": cid, "kind": "layered", "asset_id": row.id,
+            "url": f"/api/characters/{cid}/layered-mesh-file?v={row.id}",
+            "faces": meta.get("faces"), "vertices": meta.get("vertices"),
+            "bytes": meta.get("bytes"), "name": c.name,
+            "topology": meta.get("topology"), "layer_count": meta.get("layer_count"),
+            "layer_names": meta.get("layer_names"),
+            "created_at": row.created_at.isoformat() if row.created_at else None}
+
+
+@router.get("/characters/{cid}/layered-mesh-file")
+def character_layered_mesh_file(cid: int):
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404)
+        row = shot_service.latest_character_layered_mesh(db, cid)
+    if not row:
+        raise HTTPException(404, "角色分层服装白模尚未生成")
+    p = Path(row.file_path or "")
+    if not p.is_file():
+        raise HTTPException(404, "角色分层服装白模文件已丢失，请重新生成")
     return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
 
 

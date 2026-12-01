@@ -1874,6 +1874,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [delMsg, setDelMsg] = useState('')
   const [meshOpen, setMeshOpen] = useState(false)
   const [bodyMeshOpen, setBodyMeshOpen] = useState(false)
+  const [layeredMeshOpen, setLayeredMeshOpen] = useState(false)
   const [meshMsg, setMeshMsg] = useState('')
   const defaultDims = () => (role === 'portrait'
     ? [768, 1024]   // 【硬性要求】角色走"人物设计图"竖版稿（Qwen-Image 768×1024，约 40 秒）
@@ -1948,6 +1949,16 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
       const r = await post(`/characters/${asset.id}/body-mesh`, {})
       refreshTasks && refreshTasks()
       onClose(true, `人体基础网格任务 #${r.task_id} 已入队（约 1 分钟）；完成后重新打开角色卡，点「🧍 环绕人体网格」`)
+    } catch (e) { setMeshMsg('入队失败：' + e.message) }
+    finally { setBusy(false) }
+  }
+  const characterLayeredMesh = async () => {
+    if (asset.layered_mesh_id) { setLayeredMeshOpen(true); return }
+    setBusy(true)
+    try {
+      const r = await post(`/characters/${asset.id}/layered-mesh`, {})
+      refreshTasks && refreshTasks()
+      onClose(true, `分层服装白模任务 #${r.task_id} 已入队（已有素体时约 10 秒，无素体会先跑 SAM3D）；完成后重新打开角色卡，点「👕 环绕分层白模」`)
     } catch (e) { setMeshMsg('入队失败：' + e.message) }
     finally { setBusy(false) }
   }
@@ -2145,13 +2156,17 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
                 title="SAM3D Body 人体基础网格：干净的人体白模，比例/四肢/手/脚完整，适合进 Blender 继续雕刻或绑定；不含衣服">
                 🧍 {asset.body_mesh_id ? '环绕人体网格' : '人体基础网格'}
               </button>}
+              {asset._etype === 'character' && <button className="small ghost" onClick={characterLayeredMesh} disabled={busy}
+                title="人体素体 + 服装分层：白衣/蓝围裙/白鞋/短发各为独立节点，可单独显隐；干净闭合、可进 Blender 拆分">
+                👕 {asset.layered_mesh_id ? '环绕分层白模' : '分层服装白模'}
+              </button>}
               {asset._etype !== 'character' && <button className="small ghost" onClick={redrawFromRef} disabled={busy} title="粘贴网上找的真实物品/场景照片，img2img 重绘：结构、比例、屏幕与键帽文字保真，只换画风">📷 参考图重绘</button>}
               {isScene && <button className="small ghost" onClick={genIso} disabled={busy} title="生成 45° 等距空间布局全景图：俯瞰整个场景的结构与陈设排布，作为场景缩略图与锚点候选（镜头首帧 img2img 以此锁环境）">📐 布局图</button>}
               {!Object.keys(slots).length && <button className="small ghost" onClick={rebuild} disabled={busy} style={!prompt.trim() ? { background: 'var(--accent2)', color: '#fff', borderColor: 'var(--accent2)' } : undefined} title="本地 LLM 按方法论模板从描述反推结构化槽位；描述为占位文案时自动从剧本正文抽取该实体出场片段补上下文">🪄 从描述重铸槽位</button>}
             </div>
             {asset._etype === 'character' && (
               <div style={{ marginTop: 8, fontSize: 11.5, color: 'var(--muted)' }}>
-                🧍 人体基础网格 = 素体底模：人体比例/四肢/手脚完整，不含衣服和五官细节，适合进 Blender 雕刻或绑定；🗿 全身白模 = 按设计板重建的带衣体块，适合查机位/站位。
+                🧍 人体基础网格 = 素体底模：人体比例/四肢/手脚完整，不含衣服和五官细节，适合进 Blender 雕刻或绑定；👕 分层服装白模 = 在素体上叠白衣/蓝围裙/白鞋/短发，每层独立节点、可显隐；🗿 全身白模 = 按设计板重建的带衣体块，适合查机位/站位。
               </div>
             )}
             {meshMsg && <div style={{ marginTop: 8, fontSize: 12, color: 'var(--accent-strong)' }}>{meshMsg}</div>}
@@ -2165,6 +2180,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
       </div>
       {meshOpen && <MeshViewer characterId={asset.id} title={`${asset.name} · 全身 3D 白模`} onClose={() => setMeshOpen(false)} />}
       {bodyMeshOpen && <MeshViewer characterId={asset.id} meshKind="body" title={`${asset.name} · 人体基础网格`} onClose={() => setBodyMeshOpen(false)} />}
+      {layeredMeshOpen && <MeshViewer characterId={asset.id} meshKind="layered" title={`${asset.name} · 分层服装白模`} onClose={() => setLayeredMeshOpen(false)} />}
     </div>
   )
 }
@@ -4187,13 +4203,16 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
   const [loading, setLoading] = useState(true)
   const [wire, setWire] = useState(false)
   const [auto, setAuto] = useState(false)
+  const [showSkin, setShowSkin] = useState(true)
   const apiRef = useRef({})
+  const isLayered = !!characterId && meshKind === 'layered'
 
   useEffect(() => {
     let live = true
     const isBody = characterId && meshKind === 'body'
+    const isLayered = characterId && meshKind === 'layered'
     const url = characterId
-      ? `/characters/${characterId}/${isBody ? 'body-mesh' : 'white-mesh'}`
+      ? `/characters/${characterId}/${isBody ? 'body-mesh' : (isLayered ? 'layered-mesh' : 'white-mesh')}`
       : `/shots/${shotId}/white-mesh`
     setMeta(null); setErr(''); setLoading(true)
     get(url).then(m => {
@@ -4202,7 +4221,9 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       if (!m.has) setErr(characterId
         ? (isBody
           ? '该角色还没有人体基础网格：先在角色卡点「🧍 人体基础网格」生成一版'
-          : '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版')
+          : (isLayered
+            ? '该角色还没有分层服装白模：先在角色卡点「👕 分层服装白模」生成一版'
+            : '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版'))
         : '本镜还没有 3D 白模：先点「🌐 3D」重建一版')
     }).catch(e => { if (live) setErr('取 3D 白模失败：' + e.message) })
     return () => { live = false }
@@ -4309,6 +4330,20 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       matcap: matcapTex, color: 0xffffff, side: THREE.DoubleSide,
     })
     const meshes = []
+    const layerColor = nm => {
+      if (nm.includes('body_skin')) return 0xd8c6b2
+      if (nm.includes('shirt_pocket')) return 0xe2e0d8
+      if (nm.includes('shirt')) return 0xf4f3ef
+      if (nm.includes('apron_skirt')) return 0x5c74ad
+      if (nm.includes('apron_bow')) return 0x40538a
+      if (nm.includes('apron')) return 0x465a93
+      if (nm.includes('shoe')) return 0xf2f0e9
+      if (nm.includes('hair')) return 0x4b352a
+      return 0xbfc4cc
+    }
+    const loadMat = nm => new THREE.MeshStandardMaterial({
+      color: layerColor(nm), roughness: 0.82, metalness: 0.0, side: THREE.DoubleSide,
+    })
     const loader = new GLTFLoader()
     loader.load(meta.url, gltf => {
       if (disposed) return
@@ -4318,10 +4353,18 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
         if (o.isMesh) {
           // GLB 只有 POSITION（无 NORMAL）：不补算法线，MeshStandardMaterial 会全黑
           if (!o.geometry?.attributes?.normal) o.geometry?.computeVertexNormals?.()
-          o.material = mat
+          const nm = `${o.parent?.name || ''} ${o.name || ''}`.toLowerCase()
+          const isSkin = nm.includes('body_skin')
+          if (isLayered) {
+            o.material = loadMat(nm)
+          } else {
+            o.material = mat
+          }
           o.castShadow = true
           o.receiveShadow = true
           o.frustumCulled = false
+          o.userData.layer = nm
+          o.userData.isSkin = isSkin
           meshes.push(o)
         }
       })
@@ -4379,8 +4422,16 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
         camera.position.set(c.x + 2.6 * viewScale, c.y + 1.6 * viewScale, c.z + 3.4 * viewScale)
         controls.update()
       },
-      setWire: v => { mat.wireframe = !!v; meshes.forEach(m => { m.material = mat }) },
+      setWire: v => {
+        if (isLayered) {
+          meshes.forEach(m => { if (m.material) m.material.wireframe = !!v })
+        } else {
+          meshes.forEach(m => { m.material = mat })
+          mat.wireframe = !!v
+        }
+      },
       setAuto: v => { controls.autoRotate = !!v },
+      setSkin: v => { meshes.forEach(m => { if (m.userData.isSkin) m.visible = !!v }) },
     }
 
     return () => {
@@ -4411,6 +4462,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
 
   useEffect(() => { apiRef.current.setWire?.(wire) }, [wire])
   useEffect(() => { apiRef.current.setAuto?.(auto) }, [auto])
+  useEffect(() => { apiRef.current.setSkin?.(showSkin) }, [showSkin])
 
   return (
     <div className="modal-mask" style={{ zIndex: 90 }} onClick={onClose}>
@@ -4423,16 +4475,20 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           <span style={{ fontSize: 11, color: 'var(--dim)' }}>
             {meta?.has && (meta.faces ? `${meta.faces.toLocaleString()} 面 / ${(meta.vertices || 0).toLocaleString()} 顶点` : 'GLB 网格')}
             {meta?.bytes ? ` · ${(meta.bytes / 1024 / 1024).toFixed(1)}MB` : ''}
+            {isLayered && meta?.layer_count ? ` · ${meta.layer_count} 层` : ''}
           </span>
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button className="small ghost" onClick={() => setWire(v => !v)} title="只显示三角网格线">
               {wire ? '■ 实体' : '△ 线框'}
             </button>
+            {isLayered && <button className="small ghost" onClick={() => setShowSkin(v => !v)} title="隐藏人体素体，只看衣层轮廓">
+              {showSkin ? '👕 只看衣层' : '🧍 显示素体'}
+            </button>}
             <button className="small ghost" onClick={() => setAuto(v => !v)} title="视口自转，方便看背面">
               {auto ? '⏸ 停转' : '▶ 自转'}
             </button>
             <button className="small ghost" onClick={() => apiRef.current.reset?.()} title="回到默认三分之四视角">⟲ 复位</button>
-            {meta?.url && <a className="small ghost" href={meta.url} download={`shot_${shotId}_white.glb`}
+            {meta?.url && <a className="small ghost" href={meta.url} download={`${characterId ? `character_${characterId}` : `shot_${shotId}`}_${meshKind}.glb`}
               style={{ textDecoration: 'none', padding: '4px 10px', border: '1px solid var(--border-strong)', borderRadius: 6 }}
               title="下载 GLB，可拖进 Blender / 三维软件继续用">⬇ GLB</a>}
             <button className="small" onClick={onClose}>关闭</button>
@@ -4446,7 +4502,9 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
             justifyContent: 'center', color: '#e88', fontSize: 13, padding: 24, textAlign: 'center' }}>{err}</div>}
           {!err && !loading && <div style={{ position: 'absolute', left: 12, bottom: 10, fontSize: 11,
             color: '#8b95a3', background: 'rgba(15,17,21,.72)', padding: '4px 8px', borderRadius: 6,
-            pointerEvents: 'none' }}>左键拖拽环绕 · 滚轮缩放 · 右键平移 · 模型无贴图，灰色即白模</div>}
+            pointerEvents: 'none' }}>{isLayered
+              ? '左键拖拽环绕 · 滚轮缩放 · 按层染色：白衬衫/蓝围裙/白鞋/深棕短发，可单独隐藏素体'
+              : '左键拖拽环绕 · 滚轮缩放 · 右键平移 · 模型无贴图，灰色即白模'}</div>}
         </div>
       </div>
     </div>

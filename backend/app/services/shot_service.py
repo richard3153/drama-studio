@@ -1371,6 +1371,17 @@ def latest_character_body_base(db, cid: int) -> AssetImage | None:
     return None
 
 
+def latest_character_layered_mesh(db, cid: int) -> AssetImage | None:
+    rows = db.scalars(select(AssetImage).where(
+        AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
+    for r in rows:
+        meta = json.loads(r.meta_json or "{}")
+        if (meta.get("entity_type") == "character" and meta.get("entity_id") == cid
+                and meta.get("layered_mesh")):
+            return r
+    return None
+
+
 async def generate_character_body_base(db, task, params: dict) -> dict:
     """角色「人体基础网格」：SAM3D Body 单图人体重建，输出干净的人体白模。
 
@@ -1469,6 +1480,63 @@ async def generate_character_body_base(db, task, params: dict) -> dict:
     db.refresh(row)
     return {"asset_id": row.id, "character_id": cid, "path": str(glb),
             "faces": stats.get("faces"), "vertices": stats.get("vertices")}
+
+
+async def generate_character_layered_mesh(db, task, params: dict) -> dict:
+    """角色「分层服装白模」：SAM3D 素体 + 程序化衬衫/围裙/鞋/头发独立层。
+
+    与「全身 3D 白模」不同：底模是干净的人体拓扑，衣层是按人体截面重建的
+    闭合网格，每层一个 GLB 节点，可单独显隐/赋材质，进 Blender 后能拆开。
+    若角色还没有素体，任务内部自动先跑一次 SAM3D Body。
+    """
+    cid = int(params["character_id"])
+    character = db.get(Character, cid)
+    if not character:
+        raise RuntimeError("角色不存在")
+
+    body = latest_character_body_base(db, cid)
+    if not body:
+        update_progress(db, task, 0.05, "角色还没有素体：先自动生成 SAM3D 人体基础网格")
+        await generate_character_body_base(db, task, params)
+        body = latest_character_body_base(db, cid)
+    if not body or not Path(body.file_path).is_file():
+        raise RuntimeError("人体素体缺失，无法生成分层服装白模")
+
+    update_progress(db, task, 0.82, "按素体截面生成衬衫/围裙/白鞋/短发分层")
+    from app.services.garment_layers import build_layers
+    out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    glb = out_dir / f"p{character.project_id}_c{cid}_layered_{random.randint(0, 99999):05d}_.glb"
+    stats = build_layers(str(body.file_path), str(glb))
+    if not glb.is_file() or stats.get("faces", 0) < 10000:
+        raise RuntimeError("分层白模导出失败或面数异常")
+
+    file_stats = _glb_stats(glb)
+    stats.update(file_stats)
+    update_progress(db, task, 0.94, "写入分层服装白模资产")
+    body_meta = json.loads(body.meta_json or "{}")
+    src = body_meta.get("source_design") or body.file_path
+    meta = {"entity_type": "character", "entity_id": cid,
+            "character_name": character.name, "source_design": src,
+            "layered_mesh": True, "body_base": False,
+            "body_mesh_id": body.id,
+            "topology": "SAM3D Body + procedural garment layers",
+            "layer_count": len(stats.get("layers") or []),
+            "layer_names": [x["name"] for x in (stats.get("layers") or [])],
+            "thumbnail": src}
+    meta.update({k: v for k, v in stats.items() if k != "layers"})
+    meta["layers"] = stats.get("layers")
+    row = AssetImage(project_id=character.project_id, kind="white_mesh",
+                     file_path=str(glb),
+                     prompt="sam3d body + separable garment layers, untextured",
+                     meta_json=json.dumps(meta, ensure_ascii=False))
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"asset_id": row.id, "character_id": cid, "path": str(glb),
+            "faces": meta.get("faces"), "vertices": meta.get("vertices"),
+            "layer_count": meta.get("layer_count")}
+
 
 
 async def generate_shot_video(db, task, params: dict) -> dict:
