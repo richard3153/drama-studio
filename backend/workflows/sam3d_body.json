@@ -1,0 +1,37 @@
+{
+  "1": {
+    "class_type": "LoadSAM3DBodyModel",
+    "inputs": { "precision": "bf16" }
+  },
+  "2": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "{{SOURCE_IMAGE}}" }
+  },
+  "3": {
+    "class_type": "SAM3DBodyProcess",
+    "inputs": {
+      "model": ["1", 0],
+      "image": ["2", 0],
+      "bbox_threshold": 0.8,
+      "inference_type": "full"
+    }
+  },
+  "4": {
+    "class_type": "SAM3DBodyExportMesh",
+    "inputs": {
+      "mesh_data": ["3", 0],
+      "filename": "{{STL_NAME}}"
+    }
+  },
+  "5": {
+    "class_type": "PreviewAny",
+    "inputs": { "source": ["4", 0] }
+  },
+  "6": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["3", 2],
+      "filename_prefix": "drama_studio/sam3d_body"
+    }
+  }
+}

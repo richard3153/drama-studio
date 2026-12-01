@@ -17,7 +17,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from ..adapters.comfyui_adapter import ComfyUIAdapter, ComfyUIError
-from ..config import BASE_DIR
+from ..config import BASE_DIR, COMFYUI_DIR
 from .. import settings as app_settings
 from ..db import AssetImage, Character, Project, SessionLocal, Shot, TaskRecord
 from ..scheduler.queue import update_progress
@@ -1354,9 +1354,121 @@ def latest_character_white_mesh(db, cid: int) -> AssetImage | None:
         AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
     for r in rows:
         meta = json.loads(r.meta_json or "{}")
-        if meta.get("entity_type") == "character" and meta.get("entity_id") == cid:
+        if (meta.get("entity_type") == "character" and meta.get("entity_id") == cid
+                and not meta.get("body_base")):
             return r
     return None
+
+
+def latest_character_body_base(db, cid: int) -> AssetImage | None:
+    rows = db.scalars(select(AssetImage).where(
+        AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
+    for r in rows:
+        meta = json.loads(r.meta_json or "{}")
+        if (meta.get("entity_type") == "character" and meta.get("entity_id") == cid
+                and meta.get("body_base")):
+            return r
+    return None
+
+
+async def generate_character_body_base(db, task, params: dict) -> dict:
+    """角色「人体基础网格」：SAM3D Body 单图人体重建，输出干净的人体白模。
+
+    和服装白模分开：Hunyuan3D 重建的是设计图里看得见的衣服外壳，表面是体素等值面，
+    没有人体拓扑；SAM3D Body 走 MHR 人体模型，得到 3.6 万面的人体基础网格，
+    比例、四肢、手指、脚型都是完整人体，适合当 Blender 里继续雕刻/绑定的底模。
+    衣服与头发不在这条链路里，要带服装请用「全身 3D 白模」。
+    """
+    from PIL import Image
+
+    cid = int(params["character_id"])
+    character = db.get(Character, cid)
+    if not character:
+        raise RuntimeError("角色不存在")
+    rows = [i for i in db.scalars(
+        select(AssetImage).where(AssetImage.project_id == character.project_id,
+                                 AssetImage.kind == "base_look").order_by(AssetImage.id.desc())).all()
+        if json.loads(i.meta_json or "{}").get("entity_type") == "character"
+        and json.loads(i.meta_json or "{}").get("entity_id") == cid]
+    if not rows:
+        raise RuntimeError("该角色还没有设计图：先渲染一张角色设计图再做人体基础网格")
+    src = rows[0].file_path
+    if not Path(src).is_file():
+        raise RuntimeError("角色设计图文件丢失，请重新渲染")
+
+    update_progress(db, task, 0.08, "裁出设计板中间整身、去纸纹背景")
+    with Image.open(src) as im0:
+        im = im0.convert("RGB")
+        w, h = im.size
+        if (character.portrait_mode or "sheet") == "sheet":
+            im = im.crop((int(w * 0.29), int(h * 0.005), int(w * 0.74), int(h * 0.985)))
+        alpha = _u2net_mask(im)
+        if alpha is not None:
+            white = Image.new("RGB", im.size, (255, 255, 255))
+            white.paste(im, mask=alpha)
+            im = white
+        g = im.convert("L")
+        bbox = g.point(lambda v: 255 if v < 250 else 0).getbbox()
+        if bbox:
+            pad = int(max(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 0.04)
+            im = im.crop((max(0, bbox[0] - pad), max(0, bbox[1] - pad),
+                          min(im.width, bbox[2] + pad), min(im.height, bbox[3] + pad)))
+        side = max(im.size)
+        canvas = Image.new("RGB", (side, side), (255, 255, 255))
+        canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
+        out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        body_src = out_dir / f"p{character.project_id}_c{cid}_body_in_{random.randint(0, 99999):05d}_.png"
+        canvas.save(body_src)
+
+    comfy = ComfyUIAdapter()
+    update_progress(db, task, 0.16, "上传人体重建底图")
+    img_name = await comfy.upload_image(body_src)
+    stl_name = f"p{character.project_id}_c{cid}_body_{random.randint(0, 99999):05d}_.stl"
+    prefix = f"drama_studio/p{character.project_id}_c{cid}_body"
+    wf = comfy.load_template("sam3d_body.json")
+    wf = comfy.apply_overrides(wf, {
+        "LoadImage.image": img_name,
+        "SAM3DBodyProcess.bbox_threshold": float(params.get("bbox_threshold") or 0.8),
+        "SAM3DBodyProcess.inference_type": "full",
+        "SAM3DBodyExportMesh.filename": stl_name,
+        "SaveImage.filename_prefix": prefix,
+    })
+    update_progress(db, task, 0.22, "SAM3D Body 重建人体（MHR 基础网格）")
+    await comfy.run(wf, filename_prefix=prefix,
+                    save_root=ASSETS_ROOT / str(character.project_id) / "shots", timeout=2400)
+    await comfy.free_memory()
+
+    stl_path = COMFYUI_DIR / "ComfyUI" / "output" / stl_name
+    if not stl_path.is_file():
+        found = list((COMFYUI_DIR / "ComfyUI").rglob(stl_name))
+        stl_path = found[0] if found else stl_path
+    if not stl_path.is_file():
+        raise ComfyUIError(f"SAM3D Body 没有导出网格（{stl_name}）")
+
+    update_progress(db, task, 0.86, "导出 GLB（保留人体原拓扑）")
+    import trimesh
+    mesh = trimesh.load(str(stl_path), force="mesh")
+    if not hasattr(mesh, "faces") or len(mesh.faces) < 5000:
+        raise ComfyUIError("SAM3D Body 网格为空或面数异常")
+    glb = ASSETS_ROOT / str(character.project_id) / "shots" / stl_name.replace(".stl", ".glb")
+    mesh.export(str(glb))
+    stats = _glb_stats(glb)
+    update_progress(db, task, 0.92, "写入人体基础网格资产")
+    meta = {"entity_type": "character", "entity_id": cid,
+            "character_name": character.name, "source_design": src,
+            "body_base": True, "body_mesh": True,
+            "topology": "SAM3D Body / MHR", "thumbnail": src}
+    meta.update(stats)
+    row = AssetImage(project_id=character.project_id, kind="white_mesh",
+                     file_path=str(glb),
+                     prompt="sam3d body human base mesh, untextured",
+                     meta_json=json.dumps(meta, ensure_ascii=False))
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"asset_id": row.id, "character_id": cid, "path": str(glb),
+            "faces": stats.get("faces"), "vertices": stats.get("vertices")}
 
 
 async def generate_shot_video(db, task, params: dict) -> dict:

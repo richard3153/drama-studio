@@ -1873,6 +1873,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [versions, setVersions] = useState(asset.image_ids || [])
   const [delMsg, setDelMsg] = useState('')
   const [meshOpen, setMeshOpen] = useState(false)
+  const [bodyMeshOpen, setBodyMeshOpen] = useState(false)
   const [meshMsg, setMeshMsg] = useState('')
   const defaultDims = () => (role === 'portrait'
     ? [768, 1024]   // 【硬性要求】角色走"人物设计图"竖版稿（Qwen-Image 768×1024，约 40 秒）
@@ -1939,6 +1940,16 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
       refreshTasks()
       onClose(true, `超分放大任务 #${r.task_id} 已入队（像素级 2x/4x，构图身份不变，显存占用极小）`)
     } finally { setBusy(false) }
+  }
+  const characterBodyBase = async () => {
+    if (asset.body_mesh_id) { setBodyMeshOpen(true); return }
+    setBusy(true)
+    try {
+      const r = await post(`/characters/${asset.id}/body-mesh`, {})
+      refreshTasks && refreshTasks()
+      onClose(true, `人体基础网格任务 #${r.task_id} 已入队（约 1 分钟）；完成后重新打开角色卡，点「🧍 环绕人体网格」`)
+    } catch (e) { setMeshMsg('入队失败：' + e.message) }
+    finally { setBusy(false) }
   }
   const characterMesh = async () => {
     if (asset.white_mesh_id) { setMeshOpen(true); return }
@@ -2130,10 +2141,19 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
                 title="从角色设计板中间那一整身重建可环绕的全身白模（Blender 式黏土视口），不是只到脖子">
                 🗿 {asset.white_mesh_id ? '环绕全身白模' : '全身 3D 白模'}
               </button>}
+              {asset._etype === 'character' && <button className="small ghost" onClick={characterBodyBase} disabled={busy}
+                title="SAM3D Body 人体基础网格：干净的人体白模，比例/四肢/手/脚完整，适合进 Blender 继续雕刻或绑定；不含衣服">
+                🧍 {asset.body_mesh_id ? '环绕人体网格' : '人体基础网格'}
+              </button>}
               {asset._etype !== 'character' && <button className="small ghost" onClick={redrawFromRef} disabled={busy} title="粘贴网上找的真实物品/场景照片，img2img 重绘：结构、比例、屏幕与键帽文字保真，只换画风">📷 参考图重绘</button>}
               {isScene && <button className="small ghost" onClick={genIso} disabled={busy} title="生成 45° 等距空间布局全景图：俯瞰整个场景的结构与陈设排布，作为场景缩略图与锚点候选（镜头首帧 img2img 以此锁环境）">📐 布局图</button>}
               {!Object.keys(slots).length && <button className="small ghost" onClick={rebuild} disabled={busy} style={!prompt.trim() ? { background: 'var(--accent2)', color: '#fff', borderColor: 'var(--accent2)' } : undefined} title="本地 LLM 按方法论模板从描述反推结构化槽位；描述为占位文案时自动从剧本正文抽取该实体出场片段补上下文">🪄 从描述重铸槽位</button>}
             </div>
+            {asset._etype === 'character' && (
+              <div style={{ marginTop: 8, fontSize: 11.5, color: 'var(--muted)' }}>
+                🧍 人体基础网格 = 素体底模：人体比例/四肢/手脚完整，不含衣服和五官细节，适合进 Blender 雕刻或绑定；🗿 全身白模 = 按设计板重建的带衣体块，适合查机位/站位。
+              </div>
+            )}
             {meshMsg && <div style={{ marginTop: 8, fontSize: 12, color: 'var(--accent-strong)' }}>{meshMsg}</div>}
             {!prompt.trim() && !Object.keys(slots).length && (
               <div style={{ marginTop: 10, padding: '8px 10px', border: '1px solid var(--accent2)', borderRadius: 8, fontSize: 12, color: 'var(--text)' }}>
@@ -2144,6 +2164,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
         </div>
       </div>
       {meshOpen && <MeshViewer characterId={asset.id} title={`${asset.name} · 全身 3D 白模`} onClose={() => setMeshOpen(false)} />}
+      {bodyMeshOpen && <MeshViewer characterId={asset.id} meshKind="body" title={`${asset.name} · 人体基础网格`} onClose={() => setBodyMeshOpen(false)} />}
     </div>
   )
 }
@@ -4159,7 +4180,7 @@ function CanvasPage({ project }) {
 /* ===== 真 3D 白模视口：Hunyuan3D 重建出的 GLB，可环绕/缩放/平移 =====
    镜头级 previz：模型本身无贴图，这里统一覆盖成中性灰白材质，
    灯光只保留一主一辅一轮廓 + 地面接影，方便看体块/站位，不追求渲染质感。 */
-function MeshViewer({ shotId, characterId, title, onClose }) {
+function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose }) {
   const hostRef = useRef(null)
   const [meta, setMeta] = useState(null)
   const [err, setErr] = useState('')
@@ -4170,17 +4191,22 @@ function MeshViewer({ shotId, characterId, title, onClose }) {
 
   useEffect(() => {
     let live = true
-    const url = characterId ? `/characters/${characterId}/white-mesh` : `/shots/${shotId}/white-mesh`
+    const isBody = characterId && meshKind === 'body'
+    const url = characterId
+      ? `/characters/${characterId}/${isBody ? 'body-mesh' : 'white-mesh'}`
+      : `/shots/${shotId}/white-mesh`
     setMeta(null); setErr(''); setLoading(true)
     get(url).then(m => {
       if (!live) return
       setMeta(m)
       if (!m.has) setErr(characterId
-        ? '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版'
+        ? (isBody
+          ? '该角色还没有人体基础网格：先在角色卡点「🧍 人体基础网格」生成一版'
+          : '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版')
         : '本镜还没有 3D 白模：先点「🌐 3D」重建一版')
     }).catch(e => { if (live) setErr('取 3D 白模失败：' + e.message) })
     return () => { live = false }
-  }, [shotId, characterId])
+  }, [shotId, characterId, meshKind])
 
   useEffect(() => {
     const onKey = e => { if (e.key === 'Escape') onClose && onClose() }
