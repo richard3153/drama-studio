@@ -19,7 +19,7 @@ from sqlalchemy import select
 from ..adapters.comfyui_adapter import ComfyUIAdapter, ComfyUIError
 from ..config import BASE_DIR
 from .. import settings as app_settings
-from ..db import AssetImage, Project, SessionLocal, Shot, TaskRecord
+from ..db import AssetImage, Character, Project, SessionLocal, Shot, TaskRecord
 from ..scheduler.queue import update_progress
 from ..scheduler.vram import pick_model, registry
 from ..style_presets import ANTI_OVER_RENDER_NEG, anti_over_render_neg, style_family
@@ -1250,6 +1250,113 @@ async def generate_white_mesh(db, task, params: dict) -> dict:
     db.refresh(row)
     return {"asset_id": row.id, "shot_id": shot.id, "path": str(glb),
             "faces": stats.get("faces"), "vertices": stats.get("vertices")}
+
+
+async def generate_character_white_mesh(db, task, params: dict) -> dict:
+    """角色级全身 3D 白模：从角色设计板中间那一整身重建，不依赖某个镜头。
+
+    为什么用角色板：镜头近景只能重建到画面里有的部分（s1 就只有一个头）。角色板
+    中间本来就是完整全身（头/躯干/裙/腿/鞋），u2net 去掉纸纹背景后，Hunyuan3D
+    能一次重建出可环绕的全身体块，这才是 Blender 那种角色白模。
+    """
+    from PIL import Image
+
+    cid = int(params["character_id"])
+    character = db.get(Character, cid)
+    if not character:
+        raise RuntimeError("角色不存在")
+    rows = [i for i in db.scalars(
+        select(AssetImage).where(AssetImage.project_id == character.project_id,
+                                 AssetImage.kind == "base_look").order_by(AssetImage.id.desc())).all()
+        if json.loads(i.meta_json or "{}").get("entity_type") == "character"
+        and json.loads(i.meta_json or "{}").get("entity_id") == cid]
+    if not rows:
+        raise RuntimeError("该角色还没有设计图：先渲染一张角色设计图再做全身白模")
+    src = rows[0].file_path
+    if not Path(src).is_file():
+        raise RuntimeError("角色设计图文件丢失，请重新渲染")
+
+    update_progress(db, task, 0.08, "从设计板中间裁出整身、去纸纹背景")
+    with Image.open(src) as im0:
+        im = im0.convert("RGB")
+        w, h = im.size
+        if (character.portrait_mode or "sheet") == "sheet":
+            # 设计板是「左细节 / 中整身 / 右头部」的版式，只取中列；单人立绘则用整张
+            im = im.crop((int(w * 0.29), int(h * 0.005), int(w * 0.74), int(h * 0.985)))
+        alpha = _u2net_mask(im)
+        if alpha is not None:
+            white = Image.new("RGB", im.size, (255, 255, 255))
+            white.paste(im, mask=alpha)
+            im = white
+        g = im.convert("L")
+        bbox = g.point(lambda v: 255 if v < 250 else 0).getbbox()
+        if bbox:
+            pad = int(max(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 0.04)
+            im = im.crop((max(0, bbox[0] - pad), max(0, bbox[1] - pad),
+                          min(im.width, bbox[2] + pad), min(im.height, bbox[3] + pad)))
+        side = max(im.size)
+        canvas = Image.new("RGB", (side, side), (255, 255, 255))
+        canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
+        out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        mesh_src = out_dir / f"p{character.project_id}_c{cid}_mesh_in_{random.randint(0, 99999):05d}_.png"
+        canvas.save(mesh_src)
+
+    comfy = ComfyUIAdapter()
+    update_progress(db, task, 0.18, "上传整身重建底图")
+    img_name = await comfy.upload_image(mesh_src)
+    wf = comfy.load_template("hunyuan3d_shape.json")
+    res = int(params.get("resolution") or 3072)
+    octree = int(params.get("octree") or 256)
+    prefix = f"drama_studio/p{character.project_id}_c{cid}_mesh"
+    wf = comfy.apply_overrides(wf, {
+        "ImageOnlyCheckpointLoader.ckpt_name": "hunyuan3d-dit-v2_fp16.safetensors",
+        "LoadImage.image": img_name,
+        "KSampler.seed": random.randint(0, 2**31 - 1),
+        "KSampler.steps": int(params.get("steps") or 20),
+        "KSampler.cfg": float(params.get("cfg") or 8.0),
+        "EmptyLatentHunyuan3Dv2.resolution": res,
+        "VAEDecodeHunyuan3D.octree_resolution": octree,
+        "VoxelToMesh.threshold": float(params.get("threshold") or 0.6),
+        "SaveGLB.filename_prefix": prefix,
+    })
+    update_progress(db, task, 0.3, f"Hunyuan3D 全身重建（{res} / octree {octree}）")
+    out = await comfy.run(wf, filename_prefix=prefix,
+                          save_root=ASSETS_ROOT / str(character.project_id) / "shots",
+                          timeout=2400)
+    await comfy.free_memory()
+    glbs = [p for p in out if p.suffix.lower() == ".glb"]
+    if not glbs:
+        raise ComfyUIError("3D 重建没有返回 GLB")
+    glb = glbs[0]
+    if glb.stat().st_size < 1024:
+        raise ComfyUIError(f"GLB 过小（{glb.stat().st_size}B），重建可能失败")
+    update_progress(db, task, 0.86, "网格减面（保留全身体块）")
+    stats = _decimate_glb(glb, int(params.get("max_faces") or 120000))
+    update_progress(db, task, 0.92, "写入角色 3D 白模资产")
+    meta = {"entity_type": "character", "entity_id": cid,
+            "character_name": character.name, "source_design": src,
+            "white_mesh": True, "character_mesh": True,
+            "resolution": res, "octree": octree, "thumbnail": src}
+    meta.update(stats)
+    row = AssetImage(project_id=character.project_id, kind="white_mesh",
+                     file_path=str(glb), prompt="hunyuan3d v2 character full-body mesh, untextured",
+                     meta_json=json.dumps(meta, ensure_ascii=False))
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"asset_id": row.id, "character_id": cid, "path": str(glb),
+            "faces": stats.get("faces"), "vertices": stats.get("vertices")}
+
+
+def latest_character_white_mesh(db, cid: int) -> AssetImage | None:
+    rows = db.scalars(select(AssetImage).where(
+        AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
+    for r in rows:
+        meta = json.loads(r.meta_json or "{}")
+        if meta.get("entity_type") == "character" and meta.get("entity_id") == cid:
+            return r
+    return None
 
 
 async def generate_shot_video(db, task, params: dict) -> dict:

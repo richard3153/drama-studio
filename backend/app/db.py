@@ -399,6 +399,7 @@ def task_desc(type_: str, params: dict) -> str:
         "shot_frame": lambda: f"{shot_lbl} {p.get('frame_type', 'first')} 帧",
         "white_model": lambda: f"{shot_lbl} 3D 白模（previz）",
         "white_mesh": lambda: f"{shot_lbl} 真 3D 白模（可环绕 GLB）",
+        "character_white_mesh": lambda: f"角色全身 3D 白模（Blender 式黏土）",
         "shot_video": lambda: f"{shot_lbl} i2v 视频",
         "shot_talk": lambda: f"{shot_lbl} 口型说话（InfiniteTalk，耗时较长）",
         "shot_chain": lambda: f"末帧接力首帧（承上一镜）",

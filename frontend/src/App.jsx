@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 
 const API = '/api'
 const STAGES = [
@@ -1871,6 +1872,8 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [tier, setTier] = useState('')
   const [versions, setVersions] = useState(asset.image_ids || [])
   const [delMsg, setDelMsg] = useState('')
+  const [meshOpen, setMeshOpen] = useState(false)
+  const [meshMsg, setMeshMsg] = useState('')
   const defaultDims = () => (role === 'portrait'
     ? [768, 1024]   // 【硬性要求】角色走"人物设计图"竖版稿（Qwen-Image 768×1024，约 40 秒）
     : (role === 'scene' ? [1216, 704] : [832, 1216]))
@@ -1936,6 +1939,16 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
       refreshTasks()
       onClose(true, `超分放大任务 #${r.task_id} 已入队（像素级 2x/4x，构图身份不变，显存占用极小）`)
     } finally { setBusy(false) }
+  }
+  const characterMesh = async () => {
+    if (asset.white_mesh_id) { setMeshOpen(true); return }
+    setBusy(true)
+    try {
+      const r = await post(`/characters/${asset.id}/white-mesh`, {})
+      refreshTasks && refreshTasks()
+      onClose(true, `全身白模任务 #${r.task_id} 已入队（约 3–4 分钟）；完成后重新打开角色卡，点「🗿 环绕全身白模」即可旋转查看`)
+    } catch (e) { setMeshMsg('入队失败：' + e.message) }
+    finally { setBusy(false) }
   }
   const deleteVersion = async (id) => {
     if (!confirm('删除这个历史版本？若它正被镜头首帧/尾帧/脸参考引用，引用会自动解除，防止后续进程错误调用。')) return
@@ -2113,10 +2126,15 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
               <span className="ops-div" />
               <button className="small ghost" onClick={polish} disabled={busy || !versions.length} title="img2img denoise 0.12，构图与身份不变，仅补自然质感">✨ 微调 10%</button>
               <button className="small ghost" onClick={upscale} disabled={busy || !versions.length} title="像素级超分放大（写实 4xNomos / 动漫 4x-ESRGAN / 通用 RealESRGAN），构图身份不变，追加高清版本">🔍 超分放大</button>
+              {asset._etype === 'character' && <button className="small ghost" onClick={characterMesh} disabled={busy}
+                title="从角色设计板中间那一整身重建可环绕的全身白模（Blender 式黏土视口），不是只到脖子">
+                🗿 {asset.white_mesh_id ? '环绕全身白模' : '全身 3D 白模'}
+              </button>}
               {asset._etype !== 'character' && <button className="small ghost" onClick={redrawFromRef} disabled={busy} title="粘贴网上找的真实物品/场景照片，img2img 重绘：结构、比例、屏幕与键帽文字保真，只换画风">📷 参考图重绘</button>}
               {isScene && <button className="small ghost" onClick={genIso} disabled={busy} title="生成 45° 等距空间布局全景图：俯瞰整个场景的结构与陈设排布，作为场景缩略图与锚点候选（镜头首帧 img2img 以此锁环境）">📐 布局图</button>}
               {!Object.keys(slots).length && <button className="small ghost" onClick={rebuild} disabled={busy} style={!prompt.trim() ? { background: 'var(--accent2)', color: '#fff', borderColor: 'var(--accent2)' } : undefined} title="本地 LLM 按方法论模板从描述反推结构化槽位；描述为占位文案时自动从剧本正文抽取该实体出场片段补上下文">🪄 从描述重铸槽位</button>}
             </div>
+            {meshMsg && <div style={{ marginTop: 8, fontSize: 12, color: 'var(--accent-strong)' }}>{meshMsg}</div>}
             {!prompt.trim() && !Object.keys(slots).length && (
               <div style={{ marginTop: 10, padding: '8px 10px', border: '1px solid var(--accent2)', borderRadius: 8, fontSize: 12, color: 'var(--text)' }}>
                 ⚠ 提示词为空（拆解自动发现的候选）：直接渲染会被拦截。点上方 <b>🪄 从描述重铸槽位</b>，LLM 会自动从剧本正文抽取该角色出场片段反推外观设定。
@@ -2125,6 +2143,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
           </div>
         </div>
       </div>
+      {meshOpen && <MeshViewer characterId={asset.id} title={`${asset.name} · 全身 3D 白模`} onClose={() => setMeshOpen(false)} />}
     </div>
   )
 }
@@ -4140,7 +4159,7 @@ function CanvasPage({ project }) {
 /* ===== 真 3D 白模视口：Hunyuan3D 重建出的 GLB，可环绕/缩放/平移 =====
    镜头级 previz：模型本身无贴图，这里统一覆盖成中性灰白材质，
    灯光只保留一主一辅一轮廓 + 地面接影，方便看体块/站位，不追求渲染质感。 */
-function MeshViewer({ shotId, title, onClose }) {
+function MeshViewer({ shotId, characterId, title, onClose }) {
   const hostRef = useRef(null)
   const [meta, setMeta] = useState(null)
   const [err, setErr] = useState('')
@@ -4151,14 +4170,17 @@ function MeshViewer({ shotId, title, onClose }) {
 
   useEffect(() => {
     let live = true
+    const url = characterId ? `/characters/${characterId}/white-mesh` : `/shots/${shotId}/white-mesh`
     setMeta(null); setErr(''); setLoading(true)
-    get(`/shots/${shotId}/white-mesh`).then(m => {
+    get(url).then(m => {
       if (!live) return
       setMeta(m)
-      if (!m.has) setErr('本镜还没有 3D 白模：先点「🌐 3D」重建一版')
+      if (!m.has) setErr(characterId
+        ? '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版'
+        : '本镜还没有 3D 白模：先点「🌐 3D」重建一版')
     }).catch(e => { if (live) setErr('取 3D 白模失败：' + e.message) })
     return () => { live = false }
-  }, [shotId])
+  }, [shotId, characterId])
 
   useEffect(() => {
     const onKey = e => { if (e.key === 'Escape') onClose && onClose() }
@@ -4172,10 +4194,12 @@ function MeshViewer({ shotId, title, onClose }) {
     let raf = 0
     let disposed = false
     const scene = new THREE.Scene()
-    scene.background = new THREE.Color(0x14171c)
-    scene.fog = new THREE.Fog(0x14171c, 12, 26)
+    // Blender Solid 视口：深灰背景 + 轻微网格 + matcap 黏土，白模轮廓和体块最清楚
+    scene.background = new THREE.Color(0x2b2e34)
+    scene.fog = new THREE.Fog(0x2b2e34, 18, 42)
     const camera = new THREE.PerspectiveCamera(36, 1, 0.02, 200)
     camera.position.set(2.4, 1.8, 3.4)
+    const viewScale = characterId ? 0.84 : 1
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     renderer.shadowMap.enabled = true
@@ -4187,34 +4211,41 @@ function MeshViewer({ shotId, title, onClose }) {
     renderer.domElement.style.width = '100%'
     renderer.domElement.style.height = '100%'
     renderer.domElement.style.display = 'block'
+    const pmrem = new THREE.PMREMGenerator(renderer)
+    const roomEnv = new RoomEnvironment()
+    const envRT = pmrem.fromScene(roomEnv, 0.04)
+    scene.environment = envRT.texture
+    scene.environmentIntensity = 0.55
 
-    const hemi = new THREE.HemisphereLight(0xf2f6ff, 0x2a2f3a, 1.5)
+    const hemi = new THREE.HemisphereLight(0xffffff, 0xb0b8c3, 0.3)
     scene.add(hemi)
-    const key = new THREE.DirectionalLight(0xffffff, 2.6)
+    const key = new THREE.DirectionalLight(0xffffff, 1.35)
     key.position.set(4.5, 7, 5)
     key.castShadow = true
     key.shadow.mapSize.set(1024, 1024)
     key.shadow.camera.near = 0.1
     key.shadow.camera.far = 30
     key.shadow.bias = -0.0008
+    key.shadow.radius = 3
     scene.add(key)
-    const fill = new THREE.DirectionalLight(0xbcd2ff, 0.9)
+    const fill = new THREE.DirectionalLight(0xffffff, 0.28)
     fill.position.set(-5, 3, -2)
     scene.add(fill)
-    const rim = new THREE.DirectionalLight(0xffffff, 1.2)
+    const rim = new THREE.DirectionalLight(0xffffff, 0.55)
     rim.position.set(0, 4, -7)
     scene.add(rim)
 
     const ground = new THREE.Mesh(
-      new THREE.CircleGeometry(14, 64),
-      new THREE.ShadowMaterial({ color: 0x000000, opacity: 0.32 }))
+      new THREE.CircleGeometry(20, 64),
+      new THREE.MeshStandardMaterial({ color: 0x30343b, roughness: 1, metalness: 0 }))
     ground.rotation.x = -Math.PI / 2
+    ground.position.y = -1.0
     ground.receiveShadow = true
     scene.add(ground)
-    const grid = new THREE.GridHelper(12, 24, 0x3b4554, 0x252b34)
+    const grid = new THREE.GridHelper(12, 24, 0x59616e, 0x3d434d)
     grid.material.transparent = true
-    grid.material.opacity = 0.55
-    grid.position.y = -0.001
+    grid.material.opacity = 0.5
+    grid.position.y = -0.999
     scene.add(grid)
 
     const controls = new OrbitControls(camera, renderer.domElement)
@@ -4227,8 +4258,29 @@ function MeshViewer({ shotId, title, onClose }) {
     controls.autoRotate = false
     controls.autoRotateSpeed = 1.6
 
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0xdfe3e9, roughness: 0.86, metalness: 0.02, side: THREE.DoubleSide,
+    // Blender sculpt 的 matcap 观感：受光面偏白、暗部偏冷灰，边缘一圈弱轮廓光。
+    // 用程序生成 256×256 matcap，不依赖外部贴图，白模在任何角度都能读出体块。
+    const matcapCanvas = document.createElement('canvas')
+    matcapCanvas.width = matcapCanvas.height = 256
+    const mctx = matcapCanvas.getContext('2d')
+    mctx.fillStyle = '#8e949d'
+    mctx.fillRect(0, 0, 256, 256)
+    const hi = mctx.createRadialGradient(86, 70, 4, 86, 70, 150)
+    hi.addColorStop(0, 'rgba(255,255,255,0.95)')
+    hi.addColorStop(0.45, 'rgba(255,255,255,0.42)')
+    hi.addColorStop(1, 'rgba(255,255,255,0)')
+    mctx.fillStyle = hi
+    mctx.fillRect(0, 0, 256, 256)
+    const shade = mctx.createRadialGradient(188, 196, 10, 188, 196, 140)
+    shade.addColorStop(0, 'rgba(38,43,53,0.55)')
+    shade.addColorStop(0.6, 'rgba(38,43,53,0.18)')
+    shade.addColorStop(1, 'rgba(38,43,53,0)')
+    mctx.fillStyle = shade
+    mctx.fillRect(0, 0, 256, 256)
+    const matcapTex = new THREE.CanvasTexture(matcapCanvas)
+    matcapTex.colorSpace = THREE.SRGBColorSpace
+    const mat = new THREE.MeshMatcapMaterial({
+      matcap: matcapTex, color: 0xffffff, side: THREE.DoubleSide,
     })
     const meshes = []
     const loader = new GLTFLoader()
@@ -4264,7 +4316,7 @@ function MeshViewer({ shotId, title, onClose }) {
       const box3 = new THREE.Box3().setFromObject(root)
       const c3 = box3.getCenter(new THREE.Vector3())
       controls.target.copy(c3)
-      camera.position.set(c3.x + 2.6, c3.y + 1.6, c3.z + 3.4)
+      camera.position.set(c3.x + 2.6 * viewScale, c3.y + 1.6 * viewScale, c3.z + 3.4 * viewScale)
       camera.near = 0.02
       camera.far = 40
       camera.updateProjectionMatrix()
@@ -4298,7 +4350,7 @@ function MeshViewer({ shotId, title, onClose }) {
     apiRef.current = {
       reset: () => {
         const c = controls.target
-        camera.position.set(c.x + 2.6, c.y + 1.6, c.z + 3.4)
+        camera.position.set(c.x + 2.6 * viewScale, c.y + 1.6 * viewScale, c.z + 3.4 * viewScale)
         controls.update()
       },
       setWire: v => { mat.wireframe = !!v; meshes.forEach(m => { m.material = mat }) },
@@ -4322,6 +4374,10 @@ function MeshViewer({ shotId, title, onClose }) {
       ground.geometry?.dispose?.()
       ground.material?.dispose?.()
       mat.dispose()
+      matcapTex.dispose()
+      envRT.dispose()
+      pmrem.dispose()
+      roomEnv.dispose?.()
       renderer.dispose()
       renderer.domElement.remove()
     }
