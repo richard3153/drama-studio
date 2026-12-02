@@ -4390,7 +4390,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       const box3 = new THREE.Box3().setFromObject(root)
       const c3 = box3.getCenter(new THREE.Vector3())
       controls.target.copy(c3)
-      camera.position.set(c3.x + 2.6 * viewScale, c3.y + 1.6 * viewScale, c3.z + 3.4 * viewScale)
+      camera.position.set(c3.x + 1.2 * viewScale, c3.y + 1.6 * viewScale, c3.z + 3.9 * viewScale)
       camera.near = 0.02
       camera.far = 40
       camera.updateProjectionMatrix()
@@ -4424,7 +4424,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
     apiRef.current = {
       reset: () => {
         const c = controls.target
-        camera.position.set(c.x + 2.6 * viewScale, c.y + 1.6 * viewScale, c.z + 3.4 * viewScale)
+        camera.position.set(c.x + 1.2 * viewScale, c.y + 1.6 * viewScale, c.z + 3.9 * viewScale)
         controls.update()
       },
       setWire: v => {

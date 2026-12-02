@@ -384,7 +384,7 @@ def _shoe_hull(body: trimesh.Trimesh, side: str, frame: dict) -> trimesh.Trimesh
     鞋是直接按实际脚型建的，已经处在素体坐标里，后续 _fit_garments 不再二次变换。
     """
     ymin, h = frame["ymin"], frame["h"]
-    span = 0.105 * (h / REF_H)
+    span = 0.078 * (h / REF_H)
     pts = body.vertices[body.vertices[:, 1] < ymin + 0.06 * h]
     if len(pts) < 8:
         raise RuntimeError("脚部顶点不足，无法生成鞋层")
@@ -470,11 +470,44 @@ def _smooth_face(body: trimesh.Trimesh, iterations: int = 3, lamb: float = 0.55)
     body.vertices = v
 
 
+def _pose_arms(body: trimesh.Trimesh, frame: dict):
+    """把垂在身侧的前臂/手向外带开，露出围裙轮廓。
+
+    不做整臂旋转（SAM3D 手臂与胯部贴在一起，旋转会把胯/肘拧成鼓包），
+    只在小臂高度做一次平滑的 X 向外偏移：肩和上臂不动，越往下、越靠外侧
+    偏移越大，手落到围裙外；胯部外沿只轻微移动，仍被裙身盖住。
+    阈值按实际身高归一化，短个子/高个子素体同样生效。
+    """
+    v = np.asarray(body.vertices, dtype=float).copy()
+    h, ymin = frame["h"], frame["ymin"]
+    absx = np.abs(v[:, 0])
+    w = np.clip((absx - 0.096 * h) / (0.021 * h), 0.0, 1.0)
+    w *= np.clip((ymin + 0.596 * h - v[:, 1]) / (0.072 * h), 0.0, 1.0)
+    v[:, 0] += np.sign(v[:, 0]) * 0.054 * h * w
+    body.vertices = v
+
+
+def _pose_feet(body: trimesh.Trimesh, frame: dict):
+    """只在脚踝以下把左右脚向外挪，让正面看得到两个独立的脚/鞋。
+
+    不做整腿旋转（髋部按 x 符号切分会撕开大腿连接面），只平移完全分开的
+    脚段，过渡从脚底上方 0.235h 到 0.175h，避免在膝/小腿上产生薄片。
+    """
+    v = np.asarray(body.vertices, dtype=float).copy()
+    h, ymin = frame["h"], frame["ymin"]
+    w = np.clip((ymin + 0.235 * h - v[:, 1]) / (0.060 * h), 0.0, 1.0)
+    v[:, 0] += np.sign(v[:, 0]) * 0.0132 * h * w
+    body.vertices = v
+
+
 def build_layers(body_path: str, out_path: str) -> dict:
     body = trimesh.load(body_path, force="mesh")
     if not hasattr(body, "faces") or len(body.faces) < 5000:
         raise RuntimeError("人体网格为空或面数不足")
     _smooth_face(body)
+    pre = _body_frame(body)
+    _pose_arms(body, pre)
+    _pose_feet(body, pre)
     frame = _body_frame(body)
     layers: dict[str, trimesh.Trimesh] = {}
 
@@ -507,14 +540,15 @@ def build_layers(body_path: str, out_path: str) -> dict:
     ], seg=60, thickness=0.010)
     sleeves = []
     for side, cx in (("l", -0.192), ("r", 0.192)):
-        sleeves.append(_tube([
-            {"cx": -0.163 if side == "l" else 0.163, "cz": 0.024, "y": 1.428,
-             "rx": 0.060, "rz": 0.060},
-            {"cx": -0.185 if side == "l" else 0.185, "cz": 0.020, "y": 1.395,
-             "rx": 0.078, "rz": 0.078},
-            {"cx": cx, "cz": 0.020, "y": 1.340, "rx": 0.078, "rz": 0.078},
-            {"cx": cx, "cz": 0.022, "y": 1.230, "rx": 0.072, "rz": 0.072},
-        ], seg=44, thickness=0.008))
+        sleeve = _tube([
+            {"cx": -0.160 if side == "l" else 0.160, "cz": 0.024, "y": 1.428,
+             "rx": 0.048, "rz": 0.048},
+            {"cx": -0.183 if side == "l" else 0.183, "cz": 0.020, "y": 1.395,
+             "rx": 0.053, "rz": 0.053},
+            {"cx": cx, "cz": 0.020, "y": 1.340, "rx": 0.053, "rz": 0.053},
+            {"cx": cx, "cz": 0.022, "y": 1.255, "rx": 0.049, "rz": 0.049},
+        ], seg=44, thickness=0.008)
+        sleeves.append(sleeve)
     shirt = trimesh.util.concatenate([torso, collar] + sleeves)
     layers["shirt"] = _decorate(shirt, "shirt", SHIRT, 0.78)
 
