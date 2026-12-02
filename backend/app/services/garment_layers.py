@@ -470,6 +470,35 @@ def _smooth_face(body: trimesh.Trimesh, iterations: int = 3, lamb: float = 0.55)
     body.vertices = v
 
 
+def _clean_body(body: trimesh.Trimesh, min_faces: int = 5) -> trimesh.Trimesh:
+    parts = body.split(only_watertight=False)
+    kept = [p for p in parts if len(p.faces) >= min_faces]
+    if not kept:
+        return body
+    if len(kept) == 1:
+        body.vertices = kept[0].vertices
+        body.faces = kept[0].faces
+        return body
+    return trimesh.util.concatenate(kept)
+
+
+def _smooth_hands(body: trimesh.Trimesh, iterations: int = 3, lamb: float = 0.30):
+    v = np.asarray(body.vertices, dtype=float).copy()
+    sel = ((np.abs(v[:, 0]) > 0.225)
+           & (v[:, 1] > 0.740) & (v[:, 1] < 0.950))
+    if sel.sum() < 50:
+        return
+    nbrs = body.vertex_neighbors
+    for _ in range(iterations):
+        out = v.copy()
+        for i in np.where(sel)[0]:
+            ns = [j for j in nbrs[i] if sel[j]]
+            if ns:
+                out[i] = v[i] * (1.0 - lamb) + v[ns].mean(axis=0) * lamb
+        v = out
+    body.vertices = v
+
+
 def _pose_arms(body: trimesh.Trimesh, frame: dict):
     """把垂在身侧的前臂/手向外带开，露出围裙轮廓。
 
@@ -501,13 +530,26 @@ def _pose_feet(body: trimesh.Trimesh, frame: dict):
 
 
 def build_layers(body_path: str, out_path: str) -> dict:
+    # 若同目录存在离线精修过的 _preposed 素体，优先使用它（已烘焙姿态/实体手）
+    from pathlib import Path
+
+    p = Path(body_path)
+    alt = p.with_name(p.stem + "_preposed.glb")
+    if alt.exists():
+        body_path = str(alt)
     body = trimesh.load(body_path, force="mesh")
     if not hasattr(body, "faces") or len(body.faces) < 5000:
         raise RuntimeError("人体网格为空或面数不足")
+    preposed = "preposed" in str(body_path).lower()
+    if preposed:
+        body.merge_vertices()
+    body = _clean_body(body)
     _smooth_face(body)
     pre = _body_frame(body)
-    _pose_arms(body, pre)
-    _pose_feet(body, pre)
+    if not preposed:
+        _pose_arms(body, pre)
+        _smooth_hands(body)
+        _pose_feet(body, pre)
     frame = _body_frame(body)
     layers: dict[str, trimesh.Trimesh] = {}
 
@@ -565,13 +607,13 @@ def build_layers(body_path: str, out_path: str) -> dict:
 
     skirt_levels = [
         {"cx": -0.002, "cz": 0.016, "y": 1.050, "rx": 0.210, "rz": 0.128, "amp": 0.003, "waves": 12},
-        {"cx": -0.002, "cz": 0.017, "y": 0.980, "rx": 0.214, "rz": 0.134, "amp": 0.005, "waves": 12},
-        {"cx": -0.003, "cz": 0.018, "y": 0.900, "rx": 0.222, "rz": 0.144, "amp": 0.007, "waves": 11},
-        {"cx": -0.004, "cz": 0.019, "y": 0.810, "rx": 0.234, "rz": 0.156, "amp": 0.009, "waves": 11},
-        {"cx": -0.005, "cz": 0.020, "y": 0.720, "rx": 0.247, "rz": 0.169, "amp": 0.011, "waves": 10},
-        {"cx": -0.006, "cz": 0.021, "y": 0.620, "rx": 0.259, "rz": 0.181, "amp": 0.013, "waves": 10},
-        {"cx": -0.007, "cz": 0.022, "y": 0.520, "rx": 0.269, "rz": 0.191, "amp": 0.014, "waves": 9},
-        {"cx": -0.008, "cz": 0.023, "y": 0.468, "rx": 0.273, "rz": 0.195, "amp": 0.015, "waves": 9},
+        {"cx": -0.002, "cz": 0.017, "y": 0.980, "rx": 0.205, "rz": 0.134, "amp": 0.005, "waves": 12},
+        {"cx": -0.003, "cz": 0.018, "y": 0.900, "rx": 0.205, "rz": 0.144, "amp": 0.007, "waves": 11},
+        {"cx": -0.004, "cz": 0.019, "y": 0.810, "rx": 0.208, "rz": 0.156, "amp": 0.009, "waves": 11},
+        {"cx": -0.005, "cz": 0.020, "y": 0.720, "rx": 0.218, "rz": 0.169, "amp": 0.011, "waves": 10},
+        {"cx": -0.006, "cz": 0.021, "y": 0.620, "rx": 0.235, "rz": 0.181, "amp": 0.013, "waves": 10},
+        {"cx": -0.007, "cz": 0.022, "y": 0.520, "rx": 0.250, "rz": 0.191, "amp": 0.014, "waves": 9},
+        {"cx": -0.008, "cz": 0.023, "y": 0.468, "rx": 0.256, "rz": 0.195, "amp": 0.015, "waves": 9},
     ]
     skirt = _tube(skirt_levels, seg=80, thickness=0.012)
     layers["apron_skirt"] = _decorate(skirt, "apron_skirt", DENIM, 0.7)

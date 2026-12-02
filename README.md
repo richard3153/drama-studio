@@ -407,3 +407,5 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 ## License
 
 本项目基于 [MIT License](LICENSE) 开源。
+
+- **分层白模精修（#129，2026-12-02）**：用户要求“更精细”。先确认 SAM3D 原始手是开口薄壳（35,705 面主连通块 + 421 个 <5 面碎片），局部平滑/程序椭球手/BFS 裁手都会留下断腕或悬浮，已全部回退。**最终方案改走离线体素重建 + 实体手融合**：`backend/_sculpt_hand_body.py` 在 Blender 里按 `|x|>0.155、0.72<z<0.96` 切掉两只原始低模手，`fill_holes` 把腕口和素体开孔封成闭合体，再用掌/腕/拇指三颗椭球拼出握拳手，整体 3.2mm 体素 Remesh 融合成一个实体，最后 Smooth×2 + Decimate 到 8 万四边面。`garment_layers.build_layers()` 新增同目录 `*_preposed.glb` 自动优先加载（本项目为 `p5_c4_body_84308__preposed.glb`），命中后跳过运行时 `_pose_arms/_pose_feet`，避免平移把已融合的腕部拉裂；围裙裙身中段收窄约 2cm（rx 0.205/0.208/0.218），让拳头露到裙外。**实测**：任务 **#509 `done`**、asset **121**，**183,602 面 / 91,821 顶点 / 3.1MB / 15 层**，除 `body_skin` 外 14 层仍 `watertight=True`；UI 层数/面数条正确，`0 pageerror / 0 个 ≥400`，实拍更新 `38_layered_viewer_front.png`、`39_layered_viewer_layers.png`。**局限**：手是“实体握拳 + 拇指”，不是五根独立手指——3.2mm 体素能保住手掌/拇指体积，但指缝和指节还达不到解剖级；要真正五指需要换 SMPL-X/MakeHuman 一类带手指拓扑的人体源，而不是继续在 SAM3D 的 3.6 万面壳体上修。
