@@ -284,24 +284,38 @@ def _ellipse_patch(levels, x0, x1, y0, y1, offset=0.005, nu=8, nv=8):
     return _grid_patch(pts, np.tile([0, 0, 1.0], (nu, nv, 1)), 0.004)
 
 
-def _hair_cap(thickness=0.008) -> trimesh.Trimesh:
-    """顺着头型的短发壳：外层球面 + 内层球面 + 边界封边，前脸挖洞、下颌以下裁掉。
+def _head_metrics(body: trimesh.Trimesh) -> tuple[np.ndarray, np.ndarray]:
+    """按素体实测头骨包围盒（下巴以上 14% 身高），返回球心与半径。"""
+    v = np.asarray(body.vertices, dtype=float)
+    ymax = float(v[:, 1].max())
+    h = ymax - float(v[:, 1].min())
+    head = v[v[:, 1] > ymax - 0.14 * h]
+    lo, hi = head.min(axis=0), head.max(axis=0)
+    center = (lo + hi) / 2.0
+    radii = np.maximum((hi - lo) / 2.0, 0.02)
+    return center, radii
 
-    旧版只保留一层球面，底部和脸洞都是开放边界，导进 Blender 是单面片；
-    现改为有厚度的闭合壳，脸洞/下颌边都带 8mm 厚的发缘。
+
+def _hair_cap(center, radii, thickness=0.008) -> trimesh.Trimesh:
+    """顺着头型的短发壳：外层椭球 + 内层 + 边界封边，前脸挖洞、下颌以下裁掉。
+
+    中心与半径由素体头部实测得到，换人体源（SAM3D / MakeHuman）都能自动贴合。
     """
-    sph = trimesh.creation.icosphere(subdivisions=4)
-    center = np.array([0.0, 1.566, 0.132])
-    radii = np.array([0.105, 0.125, 0.136])
+    center = np.asarray(center, dtype=float)
+    radii = np.asarray(radii, dtype=float) + np.array([0.019, 0.021, 0.017])
+    cx, cy, cz = center
+    rx, ry, rz = radii
+    sph = trimesh.creation.icosphere(subdivisions=5)
     inner_radii = np.maximum(0.015, radii - thickness)
     sv = sph.vertices
     outer = sv * radii + center
     inner = sv * inner_radii + center
     faces = sph.faces
     cen = outer[faces].mean(axis=1)
-    face_hole = ((cen[:, 1] > 1.480) & (cen[:, 1] < 1.715)
-                 & (cen[:, 2] > 0.175) & (np.abs(cen[:, 0]) < 0.072))
-    low = cen[:, 1] < 1.462
+    face_hole = ((np.abs(cen[:, 1] - cy) < 0.75 * ry)
+                 & (cen[:, 1] > cy - 0.78 * ry)
+                 & (np.arctan2(np.abs(cen[:, 0] - cx), cen[:, 2] - cz) < 0.95))
+    low = cen[:, 1] < cy - 0.80 * ry
     keep = ~(face_hole | low)
     kept_faces = faces[keep]
     ids = np.unique(kept_faces)
@@ -351,8 +365,8 @@ def _fit_garments(layers: dict[str, trimesh.Trimesh], frame: dict):
     """
     s = frame["h"] / REF_H
     for name, m in layers.items():
-        if name == "body_skin" or name.startswith("shoe_"):
-            # 鞋按实际脚型建，已在素体坐标，不能再套参考坐标变换
+        if name == "body_skin" or name == "hair" or name.startswith("shoe_"):
+            # 鞋按实际脚型建、头发按实测头型建，都已在素体坐标，不能再套参考坐标变换
             continue
         m.apply_translation((-REF_CX, -REF_YMIN, -REF_CZ))
         m.apply_scale(s)
@@ -541,8 +555,7 @@ def build_layers(body_path: str, out_path: str) -> dict:
     if not hasattr(body, "faces") or len(body.faces) < 5000:
         raise RuntimeError("人体网格为空或面数不足")
     preposed = "preposed" in str(body_path).lower()
-    if preposed:
-        body.merge_vertices()
+    # 素体已在离线脚本里 merge 过；这里再 merge 会把细分后的共享顶点焊接出折痕（法线断裂）
     body = _clean_body(body)
     _smooth_face(body)
     pre = _body_frame(body)
@@ -556,70 +569,71 @@ def build_layers(body_path: str, out_path: str) -> dict:
     layers["body_skin"] = body.copy()
     _decorate(layers["body_skin"], "body_skin", SKIN, 0.65)
 
-    # 白衬衫：衣身用平滑椭圆截面，短袖单独沿手臂包（不再依赖素体法线）
+    # 白衬衫：衣身用平滑椭圆截面，短袖单独沿手臂包（数值按 MakeHuman 素体实测躯干截面）
     shirt_levels = [
-        {"cx": 0.0, "cz": 0.105, "y": 1.458, "rx": 0.104, "rz": 0.086},
-        {"cx": 0.0, "cz": 0.092, "y": 1.450, "rx": 0.122, "rz": 0.098},
-        {"cx": 0.0, "cz": 0.075, "y": 1.442, "rx": 0.150, "rz": 0.108},
-        {"cx": 0.0, "cz": 0.060, "y": 1.432, "rx": 0.165, "rz": 0.114},
-        {"cx": 0.0, "cz": 0.052, "y": 1.420, "rx": 0.168, "rz": 0.118},
-        {"cx": 0.0, "cz": 0.040, "y": 1.400, "rx": 0.172, "rz": 0.120},
-        {"cx": 0.0, "cz": 0.038, "y": 1.360, "rx": 0.166, "rz": 0.124},
-        {"cx": 0.0, "cz": 0.034, "y": 1.300, "rx": 0.163, "rz": 0.134},
-        {"cx": 0.0, "cz": 0.038, "y": 1.260, "rx": 0.164, "rz": 0.146},
-        {"cx": 0.0, "cz": 0.032, "y": 1.220, "rx": 0.164, "rz": 0.132},
-        {"cx": 0.0, "cz": 0.028, "y": 1.180, "rx": 0.164, "rz": 0.130},
-        {"cx": 0.0, "cz": 0.026, "y": 1.140, "rx": 0.164, "rz": 0.124},
-        {"cx": 0.0, "cz": 0.024, "y": 1.100, "rx": 0.164, "rz": 0.118},
-        {"cx": 0.0, "cz": 0.024, "y": 1.050, "rx": 0.164, "rz": 0.118},
-        {"cx": 0.0, "cz": 0.022, "y": 1.000, "rx": 0.164, "rz": 0.118},
-        {"cx": 0.0, "cz": 0.022, "y": 0.962, "rx": 0.165, "rz": 0.121},
+        {"cx": -0.0211, "cz": -0.004, "y": 1.455, "rx": 0.100, "rz": 0.076},
+        {"cx": -0.0211, "cz": -0.002, "y": 1.440, "rx": 0.114, "rz": 0.084},
+        {"cx": -0.0211, "cz": 0.002, "y": 1.425, "rx": 0.132, "rz": 0.092},
+        {"cx": -0.0211, "cz": 0.006, "y": 1.410, "rx": 0.148, "rz": 0.098},
+        {"cx": -0.0211, "cz": 0.008, "y": 1.395, "rx": 0.157, "rz": 0.104},
+        {"cx": -0.0211, "cz": 0.010, "y": 1.360, "rx": 0.158, "rz": 0.108},
+        {"cx": -0.0211, "cz": 0.012, "y": 1.320, "rx": 0.156, "rz": 0.112},
+        {"cx": -0.0211, "cz": 0.016, "y": 1.280, "rx": 0.154, "rz": 0.120},
+        {"cx": -0.0211, "cz": 0.022, "y": 1.240, "rx": 0.150, "rz": 0.126},
+        {"cx": -0.0211, "cz": 0.028, "y": 1.200, "rx": 0.142, "rz": 0.128},
+        {"cx": -0.0211, "cz": 0.030, "y": 1.160, "rx": 0.136, "rz": 0.122},
+        {"cx": -0.0211, "cz": 0.034, "y": 1.120, "rx": 0.132, "rz": 0.114},
+        {"cx": -0.0211, "cz": 0.032, "y": 1.080, "rx": 0.132, "rz": 0.110},
+        {"cx": -0.0211, "cz": 0.026, "y": 1.040, "rx": 0.138, "rz": 0.112},
+        {"cx": -0.0211, "cz": 0.016, "y": 0.990, "rx": 0.148, "rz": 0.120},
+        {"cx": -0.0211, "cz": 0.012, "y": 0.962, "rx": 0.157, "rz": 0.126},
     ]
     torso = _tube(shirt_levels, seg=72, thickness=0.008)
     collar = _tube([
-        {"cx": 0.0, "cz": 0.106, "y": 1.466, "rx": 0.108, "rz": 0.089},
-        {"cx": 0.0, "cz": 0.101, "y": 1.432, "rx": 0.113, "rz": 0.094},
+        {"cx": -0.0211, "cz": -0.004, "y": 1.466, "rx": 0.100, "rz": 0.074},
+        {"cx": -0.0211, "cz": 0.000, "y": 1.436, "rx": 0.108, "rz": 0.080},
     ], seg=60, thickness=0.010)
     sleeves = []
-    for side, cx in (("l", -0.192), ("r", 0.192)):
+    for side in ("l", "r"):
+        sgn = -1.0 if side == "l" else 1.0
         sleeve = _tube([
-            {"cx": -0.160 if side == "l" else 0.160, "cz": 0.024, "y": 1.428,
-             "rx": 0.048, "rz": 0.048},
-            {"cx": -0.183 if side == "l" else 0.183, "cz": 0.020, "y": 1.395,
-             "rx": 0.053, "rz": 0.053},
-            {"cx": cx, "cz": 0.020, "y": 1.340, "rx": 0.053, "rz": 0.053},
-            {"cx": cx, "cz": 0.022, "y": 1.255, "rx": 0.049, "rz": 0.049},
+            {"cx": sgn * 0.148, "cz": -0.014, "y": 1.420, "rx": 0.022, "rz": 0.022},
+            {"cx": sgn * 0.158, "cz": -0.015, "y": 1.404, "rx": 0.046, "rz": 0.046},
+            {"cx": sgn * 0.170, "cz": -0.016, "y": 1.386, "rx": 0.064, "rz": 0.064},
+            {"cx": sgn * 0.180, "cz": -0.014, "y": 1.352, "rx": 0.067, "rz": 0.067},
+            {"cx": sgn * 0.189, "cz": -0.012, "y": 1.320, "rx": 0.062, "rz": 0.062},
+            {"cx": sgn * 0.196, "cz": -0.010, "y": 1.290, "rx": 0.057, "rz": 0.057},
         ], seg=44, thickness=0.008)
         sleeves.append(sleeve)
     shirt = trimesh.util.concatenate([torso, collar] + sleeves)
     layers["shirt"] = _decorate(shirt, "shirt", SHIRT, 0.78)
 
     # 衬衫口袋（左胸）
-    pocket = _ellipse_patch(shirt_levels, -0.123, -0.040, 1.268, 1.348, offset=0.007)
+    pocket = _ellipse_patch(shirt_levels, -0.144, -0.061, 1.268, 1.348, offset=0.007)
     layers["shirt_pocket"] = _decorate(pocket, "shirt_pocket", (0.88, 0.88, 0.87, 1), 0.8)
 
     # 蓝色高腰围裙：腰头 + A 字裙身
     waist = _tube([
-        {"cx": -0.002, "cz": 0.016, "y": 1.078, "rx": 0.202, "rz": 0.120},
-        {"cx": -0.002, "cz": 0.016, "y": 1.030, "rx": 0.206, "rz": 0.124},
+        {"cx": -0.0211, "cz": 0.030, "y": 1.078, "rx": 0.145, "rz": 0.100},
+        {"cx": -0.0211, "cz": 0.030, "y": 1.030, "rx": 0.150, "rz": 0.104},
     ], seg=72, thickness=0.008)
     layers["apron_waist"] = _decorate(waist, "apron_waist", DENIM_DARK, 0.75)
 
     skirt_levels = [
-        {"cx": -0.002, "cz": 0.016, "y": 1.050, "rx": 0.210, "rz": 0.128, "amp": 0.003, "waves": 12},
-        {"cx": -0.002, "cz": 0.017, "y": 0.980, "rx": 0.205, "rz": 0.134, "amp": 0.005, "waves": 12},
-        {"cx": -0.003, "cz": 0.018, "y": 0.900, "rx": 0.205, "rz": 0.144, "amp": 0.007, "waves": 11},
-        {"cx": -0.004, "cz": 0.019, "y": 0.810, "rx": 0.208, "rz": 0.156, "amp": 0.009, "waves": 11},
-        {"cx": -0.005, "cz": 0.020, "y": 0.720, "rx": 0.218, "rz": 0.169, "amp": 0.011, "waves": 10},
-        {"cx": -0.006, "cz": 0.021, "y": 0.620, "rx": 0.235, "rz": 0.181, "amp": 0.013, "waves": 10},
-        {"cx": -0.007, "cz": 0.022, "y": 0.520, "rx": 0.250, "rz": 0.191, "amp": 0.014, "waves": 9},
-        {"cx": -0.008, "cz": 0.023, "y": 0.468, "rx": 0.256, "rz": 0.195, "amp": 0.015, "waves": 9},
+        {"cx": -0.0211, "cz": 0.030, "y": 1.050, "rx": 0.148, "rz": 0.100, "amp": 0.003, "waves": 12},
+        {"cx": -0.0211, "cz": 0.028, "y": 0.980, "rx": 0.178, "rz": 0.112, "amp": 0.005, "waves": 12},
+        {"cx": -0.0211, "cz": 0.022, "y": 0.900, "rx": 0.198, "rz": 0.126, "amp": 0.006, "waves": 11},
+        {"cx": -0.0211, "cz": 0.014, "y": 0.810, "rx": 0.204, "rz": 0.134, "amp": 0.007, "waves": 11},
+        {"cx": -0.0211, "cz": 0.006, "y": 0.720, "rx": 0.212, "rz": 0.142, "amp": 0.008, "waves": 10},
+        {"cx": -0.0211, "cz": 0.000, "y": 0.620, "rx": 0.220, "rz": 0.150, "amp": 0.010, "waves": 10},
+        {"cx": -0.0211, "cz": -0.004, "y": 0.520, "rx": 0.228, "rz": 0.156, "amp": 0.012, "waves": 9},
+        {"cx": -0.0211, "cz": -0.006, "y": 0.468, "rx": 0.234, "rz": 0.160, "amp": 0.013, "waves": 9},
     ]
     skirt = _tube(skirt_levels, seg=80, thickness=0.012)
     layers["apron_skirt"] = _decorate(skirt, "apron_skirt", DENIM, 0.7)
 
     # 两个前口袋：按裙面参数化贴片，角度收在正前方（±20°），不再偏到胯侧
-    for side, ang0 in (("L", math.pi / 2 + 0.34), ("R", math.pi / 2 - 0.34)):
+    for side, ang0 in (("L", math.pi / 2 + 0.46), ("R", math.pi / 2 - 0.46)):
         nu, nv = 8, 8
         pts = np.zeros((nu, nv, 3))
         for i in range(nu):
@@ -638,22 +652,22 @@ def build_layers(body_path: str, out_path: str) -> dict:
             f"apron_pocket_{side}", DENIM_DARK, 0.75)
 
     # 腰前系带蝴蝶结：两个布片环 + 结 + 两条飘带
-    zfront = 0.158
+    zfront = 0.132
     for side, ang in (("l", 0.34), ("r", -0.34)):
         loop = trimesh.creation.uv_sphere(radius=1.0, count=[24, 14])
         loop.apply_scale((0.052, 0.030, 0.011))
         loop.apply_transform(trimesh.transformations.rotation_matrix(ang, [0, 0, 1]))
-        loop.apply_translation((-0.044 if side == "l" else 0.044, 1.022, zfront))
+        loop.apply_translation((-0.044 - 0.0211 if side == "l" else 0.044 - 0.0211, 1.022, zfront))
         layers[f"apron_bow_loop_{side}"] = _decorate(
             loop, f"apron_bow_loop_{side}", DENIM_DARK, 0.75)
     knot = trimesh.creation.uv_sphere(radius=0.021, count=[20, 12])
-    knot.apply_translation((0, 1.022, zfront + 0.004))
+    knot.apply_translation((-0.0211, 1.022, zfront + 0.004))
     layers["apron_bow_knot"] = _decorate(knot, "apron_bow_knot", DENIM_DARK, 0.75)
     for side, ang in (("l", 0.22), ("r", -0.22)):
         tail = trimesh.creation.box(extents=(0.030, 0.150, 0.010))
         tail.apply_translation((0, -0.075, 0))
         tail.apply_transform(trimesh.transformations.rotation_matrix(ang, [0, 0, 1]))
-        tail.apply_translation((0.012 if side == "r" else -0.012, 0.960, zfront))
+        tail.apply_translation((-0.012 - 0.0211 if side == "l" else 0.012 - 0.0211, 0.960, zfront))
         layers[f"apron_bow_tail_{side}"] = _decorate(
             tail, f"apron_bow_tail_{side}", DENIM_DARK, 0.75)
 
@@ -662,8 +676,8 @@ def build_layers(body_path: str, out_path: str) -> dict:
         shoe = _shoe_hull(body, side, frame)
         layers[f"shoe_{side}"] = _decorate(shoe, f"shoe_{side}", SHOE, 0.8)
 
-    # 深棕短发：有厚度的闭合 bob 壳，前脸挖洞，下颌以下裁掉
-    layers["hair"] = _decorate(_hair_cap(), "hair", HAIR, 0.85)
+    # 深棕短发：有厚度的闭合 bob 壳，尺寸按素体头部实测，前脸挖洞，下颌以下裁掉
+    layers["hair"] = _decorate(_hair_cap(*_head_metrics(body)), "hair", HAIR, 0.85)
 
     _fit_garments(layers, frame)
     _validate_layers(layers)
