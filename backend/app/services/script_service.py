@@ -24,6 +24,7 @@ from ..style_presets import (_clean, QUALITY_SUFFIX, QUALITY_SUFFIX_ENV,
 from .model_vocab import model_tokens, predict_video_family   # 模型提示词库（组装期按预判的下游模型组词）
 from .action_vocab import detect_action, action_tokens   # 打斗词库（动作镜自动识别+编排词）
 from .vfx_vocab import detect_vfx, vfx_tokens   # 特效词库（特效镜自动识别+编排词）
+from .prompt_clean import clean_video_prompt, clean_image_prompt   # 提示词去重（2026-12-05）
 from . import golden_structure as golden   # 爆款结构库（单集节拍表/题材五幕/镜头任务/状态账本）
 
 LLM_TEMP = 0.3
@@ -214,8 +215,16 @@ def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
     sp = {"slow": "slow and steady", "normal": "normal pace",
           "fast": "fast", "whip": "whip-fast"}.get(speed, "")
     seg = f"{d} {dr} {sp}".strip()
-    if framing_start and framing_end:
-        seg += f", from {_en_size(framing_start)} to {_en_size(framing_end)}"
+    # 2026-12-05：起止景别相同时还写 "from X to X"，等于把同一段景别描述写两遍
+    # （现场 s10："from medium shot, framed from the waist up, body language readable
+    #   to medium shot, framed from the waist up, body language readable"）。
+    # 同景别没有"推拉景别"这回事，只留一次静态框定。
+    fs = _en_size(framing_start) if framing_start else ""
+    fe = _en_size(framing_end) if framing_end else ""
+    if fs and fe:
+        seg += (f", framed as {fs}" if fs == fe else f", from {fs} to {fe}")
+    elif fs or fe:
+        seg += f", framed as {fs or fe}"
     return seg
 
 
@@ -1011,6 +1020,29 @@ def _preset_kinds_for(shot: dict) -> tuple:
     return tuple(kinds)
 
 
+def _uniq_names(names) -> list[str]:
+    """角色/道具名去重保序（2026-12-05）。
+
+    现场 s10 的 characters_json 是 ["林越","护士","黑衣人 A","黑衣人 A"]——
+    拆镜模型把同一个角色写了两次。重复项会让 IPA 参考图占两个槽位、
+    也让"双人分列"布局词把人数算错（画出一堆脸），必须在落库前收口。
+    """
+    seen, out = set(), []
+    for n in (names or []):
+        k = str(n or "").strip()
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append(k)
+    return out
+
+
+def _hp(shot: dict) -> tuple[int, str]:
+    """题材 hooks 策略（2026-12-05）：写实镜 0 条，特效镜只留与特效同名的那 1 条。"""
+    from .prompt_clean import hook_policy
+    return hook_policy(str(shot.get("vfx_type") or ""))
+
+
 def _dedupe_tokens(texts: list[str]) -> str:
     """合并多段 token 串并按小写去重（保持首次出现顺序）。
     修的是画质词重复：soft global illumination / crisp silhouette 等
@@ -1629,6 +1661,7 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
 
     for shot in shots:
         scene_concept = _scene_concept_for(shot["scene_name"], scenes_db)
+        shot["characters"] = _uniq_names(shot.get("characters"))
         char_looks = [_look_of(chars.get(n, {}), base_looks.get(n, '')) for n in shot["characters"]]
         char_looks = [x for x in char_looks if x]
         beats = shot["action_beats"]
@@ -1679,7 +1712,10 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
             # 特效镜识别（特效词库 #81）：金光/慢镜/雨夜等 → 注入特效编排词
             # 风格词库按镜头上下文取类（内景特写不塞仙山云海/灵光/花瓣，2026-11-27）
             "vocab": ", ".join(x for x in (combined_shot_vocab(
-                preset, _genre, preset_kinds=_preset_kinds_for(shot)),
+                preset, _genre, preset_kinds=_preset_kinds_for(shot),
+                genre_kinds=(("mood", "hooks") if _hp(shot)[0] else ()),
+                rotate=int(shot.get("idx") or 0),
+                max_hooks=_hp(shot)[0], hook_hint=_hp(shot)[1]),
                 _beat_tokens(shot.get("beat")),
                 golden.task_tokens(shot.get("task"), "video"),   # 镜头叙事任务（视频完整句）
                 action_tokens(_act_level(shot), "image"),
@@ -1801,6 +1837,10 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
         _t_extra = ", ".join(x for x in (_t_head, _t_tail) if x)
         if _t_extra:
             shot["video_prompt"] = f"{shot['video_prompt']}, {_t_extra}"
+        # 2026-12-05：style_lock 与 vocab 的 style 组是同一套词（cinematic film still /
+        # shallow depth of field / teal-orange color grading 各出现两遍），
+        # 落库前统一去重，避免每镜都带着重复 token 去采样。
+        shot["video_prompt"] = clean_video_prompt(shot["video_prompt"])
         shot["video_template_id"] = tid_vd
 
 
@@ -1826,8 +1866,8 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             blocking=sh.get("blocking", ""), character_path=sh.get("character_path", ""),
             subject_action=sh.get("action", ""), light=sh.get("image_slots", {}).get("light", ""),
             composition=sh.get("image_slots", {}).get("composition", ""),
-            characters_json=json.dumps(sh.get("characters", []), ensure_ascii=False),
-            props_json=json.dumps(sh.get("props", []), ensure_ascii=False),
+            characters_json=json.dumps(_uniq_names(sh.get("characters", [])), ensure_ascii=False),
+            props_json=json.dumps(_uniq_names(sh.get("props", [])), ensure_ascii=False),
             dialogue=sh.get("dialogue", ""), sfx=sh.get("sfx", ""),
             image_prompt=sh.get("image_prompt", ""),
             end_frame_prompt=sh.get("end_frame_prompt", ""),
@@ -1936,6 +1976,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         tpl_ff_shot, tid_x = (resolve(db, project_id, "shot_first_frame", r.prompt_template_id)
                               if getattr(r, "prompt_template_id", None) else (tpl_ff, tid_ff))
         scene_concept = _scene_concept_for(d["scene_name"], scenes_db)
+        d["characters"] = _uniq_names(d.get("characters"))
         char_looks = [_look_of(chars.get(n, {}), base_looks.get(n, '')) for n in d["characters"]]
         char_looks = [x for x in char_looks if x]
         _lf, _q = _dedupe_pair(
@@ -1975,7 +2016,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 特效镜识别（特效词库 #81）：与拆解组装一致
             # 风格词库按镜头上下文取类（2026-11-27，与拆解组装同一规则）
             "vocab": ", ".join(x for x in (combined_shot_vocab(
-                preset, _genre, preset_kinds=_preset_kinds_for(d)),
+                preset, _genre, preset_kinds=_preset_kinds_for(d),
+                genre_kinds=(("mood", "hooks") if _hp(d)[0] else ()),
+                rotate=int(d.get("idx") or 0),
+                max_hooks=_hp(d)[0], hook_hint=_hp(d)[1]),
                 _beat_tokens(d.get("beat")),
                 golden.task_tokens(d.get("task"), "video"),
                 action_tokens(_act_level(d), "image"),
@@ -2050,6 +2094,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _t_extra = ", ".join(x for x in (_t_head, _t_tail) if x)
         if _t_extra:
             r.video_prompt = f"{r.video_prompt}, {_t_extra}"
+        # 2026-12-05：与拆解组装同一套去重（style_lock 与 vocab style 组同词）
+        r.video_prompt = clean_video_prompt(r.video_prompt)
 
         r.action_beats_json = json.dumps(d["action_beats"], ensure_ascii=False)
         r.screen_direction = d.get("screen_direction", "")

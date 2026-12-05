@@ -28,6 +28,16 @@ from ..config import COMFYUI_URL, WORKFLOW_DIR
 SAMPLERS = {"KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced"}
 IMAGE_SAVERS = {"SaveImage", "SaveImageWebsocket", "SaveAnimatedWEBP", "VHS_VideoCombine"}
 AUDIO_SAVERS = {"SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioFlac"}
+
+
+def _stall_exceeded(alive: bool, idle_s: float, stall_min: float) -> bool:
+    """无进度看门狗判定（2026-12-05）。
+
+    alive 表示 ComfyUI 的 /ws 还连着——只有"连接正常却长时间一条事件都没有"
+    才算推理 hang；ws 断开时代码本来就走不到这里（那种情况靠轮询失败计数兜底），
+    绝不能用"没有进度"直接判死，否则健康但安静的任务会被误杀。
+    """
+    return bool(alive) and stall_min > 0 and idle_s > stall_min * 60
 VIDEO_SAVERS = {"SaveVideo", "SaveWEBM", "SaveAnimatedWEBP"}
 LOADERS = {"CheckpointLoaderSimple", "CheckpointLoader", "UnetLoaderGGUF",
            "CLIPLoader", "CLIPLoaderGGUF", "VAELoader", "LoraLoader"}
@@ -373,9 +383,12 @@ class ComfyUIAdapter:
             if on_stage:
                 on_stage(f"已提交 ComfyUI 任务 {prompt_id[:8]}，等待执行")
             _prog_task = None
+            _beat = {"t": asyncio.get_event_loop().time()}
             if on_progress:
+                def _beat_touch():
+                    _beat["t"] = asyncio.get_event_loop().time()
                 _prog_task = asyncio.create_task(
-                    self._watch_progress(prompt_id, on_progress))
+                    self._watch_progress(prompt_id, on_progress, beat=_beat_touch))
 
             try:
                 # timeout<=0 表示不设总时长上限（8G 显存跑 14B 双帧镜，一条几百秒/步是常态，
@@ -388,6 +401,24 @@ class ComfyUIAdapter:
                 lost_rounds = 0
                 while deadline is None or asyncio.get_event_loop().time() < deadline:
                     await asyncio.sleep(poll_interval)
+                    # [2026-12-05] 无进度看门狗：timeout=0 模式下原来是"只要 prompt 还在
+                    # 队列里就永远等"。H3 turbo 有两次现场（#518 视频 s10 / #521 s10）采样
+                    # 彻底不动、ws 一条事件都不发、进程也不报错，任务只能靠人工取消。
+                    # 现在：ws 连接正常 + 连续 N 分钟没有任何执行事件 → 判定 hang，
+                    # 主动 interrupt 释放显存并报错（可重试），不再让整条重链卡死。
+                    # ws 断线时不判定（那样会把健康任务误杀）。
+                    try:
+                        _stall_min = float(_S.get("video", "stall_minutes", 45) or 0)
+                    except Exception:
+                        _stall_min = 45.0
+                    if (_stall_min > 0 and on_progress
+                            and getattr(self, "_ws_alive", {}).get(prompt_id)):
+                        idle = asyncio.get_event_loop().time() - _beat["t"]
+                        if _stall_exceeded(True, idle, _stall_min):
+                            await self._abort_prompt(prompt_id)
+                            raise ComfyUIError(
+                                f"ComfyUI 连续 {int(_stall_min)} 分钟没有任何执行事件"
+                                f"（ws 连接正常，疑似推理卡死）；已中断并释放显存，可直接重试")
                     try:
                         async with httpx.AsyncClient(timeout=poll_to) as pc:
                             r = await pc.get(f"{self.base}/history/{prompt_id}")
@@ -462,11 +493,14 @@ class ComfyUIAdapter:
                 if _prog_task is not None:
                     _prog_task.cancel()
 
-    async def _watch_progress(self, prompt_id: str, cb):
+    async def _watch_progress(self, prompt_id: str, cb, beat=None):
         """订阅 ComfyUI /ws 的 progress 事件，把采样步回调给上层。
 
         只在有 UI 进度需求时挂（单镜视频/批量），失败一律静默——进度显示是锦上添花，
         绝不能因为它把生成任务本身搞挂（老版本 ComfyUI 没 ws 或端口被占都算正常）。
+
+        beat：每收到一条 ws 消息就调用一次（含非 progress 事件），
+        供 run() 的无进度看门狗判断"连接活着但执行不动"（2026-12-05）。
         """
         try:
             import websockets
@@ -474,11 +508,20 @@ class ComfyUIAdapter:
             return
         url = self.base.replace("http://", "ws://").replace("https://", "wss://")
         url = f"{url.rstrip('/')}/ws?clientId={self.client_id}"
+        if not hasattr(self, "_ws_alive"):
+            self._ws_alive: dict[str, bool] = {}
+        self._ws_alive[prompt_id] = False
         try:
             async with websockets.connect(url, open_timeout=8, close_timeout=2,
                                           max_size=None) as ws:
+                self._ws_alive[prompt_id] = True
                 while True:
                     raw = await ws.recv()
+                    if beat:
+                        try:
+                            beat()
+                        except Exception:
+                            pass
                     if isinstance(raw, (bytes, bytearray)):
                         continue                    # 预览帧（二进制），与步进无关
                     try:
@@ -498,6 +541,8 @@ class ComfyUIAdapter:
             raise
         except Exception:
             return
+        finally:
+            self._ws_alive[prompt_id] = False
 
     async def _download_outputs(self, client: httpx.AsyncClient,
                                 history_entry: dict) -> list[Path]:

@@ -532,15 +532,35 @@ GENRE_LABELS: dict[str, str] = {
 
 
 def style_genre_positive(genre_key: str,
-                         kinds: tuple = ("setting", "wardrobe", "mood", "hooks")) -> str:
+                         kinds: tuple = ("setting", "wardrobe", "mood", "hooks"),
+                         max_hooks: int | None = None,
+                         rotate: int = 0,
+                         hook_hint: str = "") -> str:
     """题材词库正向 token 串。默认全量（setting+wardrobe+mood+hooks）；
-    镜头层可按需收缩，如只要 mood+hooks。"""
+    镜头层可按需收缩，如只要 mood+hooks。
+
+    max_hooks / rotate / hook_hint（2026-12-05）：hooks 是"名场面视觉钩子"，
+    一个题材有 3-4 条，每镜全塞会把互不相干的东西画进同一帧——现场 s10
+    （ICU 病房两男进门、无特效）被塞了"浮空系统面板 + 升级金光 + 空中背包卡片 +
+    倒计时全息"四件套，画面直接错戏。现在：
+      max_hooks=0 → 本镜不要任何题材钩子（写实镜、纯对话镜）；
+      max_hooks=1 + hook_hint → 只留与本体特效类型对应的那 1 条（glow / panel …），
+      没有对应项就一条都不给，绝不用无关钩子凑数。
+    """
     pack = GENRE_VOCAB.get((genre_key or "").strip())
     if not pack:
         return ""
     parts = []
     for k in kinds:
-        parts.extend(x for x in pack.get(k, []) if x)
+        vals = [x for x in pack.get(k, []) if x]
+        if k == "hooks" and max_hooks is not None:
+            if max_hooks <= 0:
+                vals = []
+            elif hook_hint:
+                vals = [h for h in vals if hook_hint.lower() in h.lower()][:max_hooks]
+            elif vals:
+                vals = [vals[rotate % len(vals)]]
+        parts.extend(vals)
     return ", ".join(parts)
 
 
@@ -554,7 +574,10 @@ def style_genre_negative(genre_key: str) -> str:
 
 def combined_shot_vocab(preset_key: str, genre_key: str,
                         genre_kinds: tuple = ("mood", "hooks"),
-                        preset_kinds: tuple = ("style", "atmosphere", "fx")) -> str:
+                        preset_kinds: tuple = ("style", "atmosphere", "fx"),
+                        max_hooks: int | None = 1,
+                        rotate: int = 0,
+                        hook_hint: str = "") -> str:
     """风格词库 + 题材词库合并成镜头层 vocab 串（模板 {{ vocab }} 单变量注入）。
     题材默认只取 mood+hooks——setting/wardrobe 由场景图与角色图承担，
     镜头里重复写会让提示词臃肿稀释权重。
@@ -567,5 +590,7 @@ def combined_shot_vocab(preset_key: str, genre_key: str,
     背景也硬塞远山云雾。调用方应按 int_ext / vfx / 打斗强度只传 style，
     外景才补 atmosphere、特效镜才补 fx。"""
     parts = [style_vocab_positive(preset_key, kinds=preset_kinds),
-             style_genre_positive(genre_key, genre_kinds)]
+             style_genre_positive(genre_key, genre_kinds,
+                                  max_hooks=max_hooks, rotate=rotate,
+                                  hook_hint=hook_hint)]
     return ", ".join(x for x in parts if x)

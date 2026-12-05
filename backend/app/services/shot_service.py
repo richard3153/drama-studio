@@ -457,11 +457,26 @@ def _motion_video_tokens(shot: Shot) -> str:
     return ", ".join(x for x in parts if x)
 
 
-def _vocab_positive(preset: str, genre: str = "") -> str:
+def _vocab_positive(preset: str, genre: str = "", idx: int = 0,
+                    max_hooks: int | None = 1, hook_hint: str = "") -> str:
     """风格词库 + 题材词库正向 token（anime cel 词系 / xianxia 仙侠词系 / 特效词系…
-    + 红果爆款题材层：战神/赘婿/霸总/宫斗… 的 mood+hooks 名场面视觉）。"""
+    + 红果爆款题材层：战神/赘婿/霸总/宫斗… 的 mood+hooks 名场面视觉）。
+
+    idx / max_hooks / hook_hint：题材 hooks 按镜收敛（2026-12-05）。原来每镜都塞满
+    4 条名场面钩子，ICU 病房写实镜被要求同时出现"系统面板+升级金光+背包卡片+倒计时"。
+    现在由 hook_policy(vfx_type) 决定给几条、给哪条。"""
     from ..style_vocab import combined_shot_vocab
-    return combined_shot_vocab(preset, genre)
+    gk = ("mood", "hooks") if (max_hooks is None or max_hooks > 0) else ()
+    return combined_shot_vocab(preset, genre, rotate=idx or 0, genre_kinds=gk,
+                               max_hooks=max_hooks, hook_hint=hook_hint)
+
+
+def _vf_hook(shot) -> tuple[int, str]:
+    """按镜头特效类型取 hooks 策略（shot 可为 ORM 行或 dict）。"""
+    from .prompt_clean import hook_policy
+    v = (getattr(shot, "vfx_type", None)
+         if not isinstance(shot, dict) else shot.get("vfx_type")) or ""
+    return hook_policy(v)
 
 
 def _action_level(shot) -> str:
@@ -660,7 +675,8 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     if mtok and mtok[:24].lower() not in prompt.lower():
         prompt = prompt + ", " + mtok
     # 运行时兜底：风格词库（按风格锁挂载的领域词）未进提示词时补上
-    vtok = _vocab_positive(preset, genre)
+    _hm, _hh = _vf_hook(shot)
+    vtok = _vocab_positive(preset, genre, shot.idx, max_hooks=_hm, hook_hint=_hh)
     if vtok and vtok.split(",")[0].strip().lower() not in prompt.lower():
         prompt = prompt + ", " + vtok
     # 运行时兜底：打斗词库（动作镜动态姿态词，负面词在 neg 定义后追加）
@@ -1611,6 +1627,10 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     xtok = _vfx_tokens(shot, "video")
     if xtok and xtok[:24].lower() not in prompt.lower():
         prompt = f"{prompt}, {xtok}"
+    # 2026-12-05：提交前统一去重（旧镜头书里已污染的 video_prompt 也一并收口）。
+    # style_lock 与 vocab 的 style 组是同一套词，重复 token 会摊薄注意力。
+    from .prompt_clean import clean_video_prompt
+    prompt = clean_video_prompt(prompt)
 
     update_progress(db, task, 0.1, f"上传首帧/尾帧（{model_key}，{duration}s / {length} 帧）")
     comfy = ComfyUIAdapter()
@@ -2115,7 +2135,8 @@ async def extend_shot_video(db, task, params: dict) -> dict:
     mtok = _motion_video_tokens(shot)
     if mtok and "no morphing" not in prompt:
         prompt = f"{prompt}, {mtok}"
-    vtok = _vocab_positive(preset, genre)
+    _hm, _hh = _vf_hook(shot)
+    vtok = _vocab_positive(preset, genre, shot.idx, max_hooks=_hm, hook_hint=_hh)
     if vtok and vtok.split(",")[0].strip().lower() not in prompt.lower():
         prompt = f"{prompt}, {vtok}"
     seed = random.randint(0, 2**31 - 1)
@@ -2288,7 +2309,8 @@ async def generate_shot_talk(db, task, params: dict) -> dict:
     mtok = _motion_video_tokens(shot)
     if mtok:
         prompt = f"{prompt}, {mtok}"
-    vtok = _vocab_positive(preset, genre)
+    _hm, _hh = _vf_hook(shot)
+    vtok = _vocab_positive(preset, genre, shot.idx, max_hooks=_hm, hook_hint=_hh)
     if vtok and vtok.split(",")[0].strip().lower() not in prompt.lower():
         prompt = f"{prompt}, {vtok}"
     from .model_vocab import model_tokens, model_negative   # 说话镜方言：微动作+口型同步，负面挡大动作
