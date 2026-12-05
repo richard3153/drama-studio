@@ -23,6 +23,8 @@ _run_map: dict[int, asyncio.Task] = {}
 _main_loop: asyncio.AbstractEventLoop | None = None
 # 任务 id → 最后一次落库刷新时间（monotonic）：watchdog 判"假运行"用
 _ticks: dict[int, float] = {}
+# 正在等 _heavy_lock 的任务 id：排队是"正常在等"，不算假运行
+_waiting: set[int] = set()
 
 # 环境类错误：ComfyUI 失联/超时/断连，重跑一次通常就好，不该在队列里留红色失败。
 # 这类标 interrupted（灰「已中断」+ 继续按钮）；提示词/参数/代码类真错仍走 failed。
@@ -56,6 +58,11 @@ def cancel_running(task_id: int) -> bool:
         at.cancel()
         return True
     return False
+
+
+def is_waiting(task_id: int) -> bool:
+    """任务是否在等 _heavy_lock（已派发但还没上 GPU）——排队态可暂停。"""
+    return task_id in _waiting
 
 
 async def publish(event: str, data: dict):
@@ -194,15 +201,28 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
     if t.status in ("paused", "cancelled"):   # 派发前已被暂停/取消：不启动
         await publish("task_update", {"task": task_to_dict(t)})
         return
-    _set(db, t, status="running", started_at=now())
+    # 等锁的任务也标 running（前端才知道"已派发、在排队"），但文案要说清是在排队，
+    # 否则用户看到 0% 的"推理中"以为卡死。
+    queued_behind = heavy and _heavy_lock.locked()
+    _set(db, t, status="running", started_at=now(),
+         stage="排队中：等待 GPU 空闲（前面有任务在跑）" if queued_behind else (t.stage or ""))
     await publish("task_update", {"task": task_to_dict(t)})
     try:
         if heavy:
-            async with _heavy_lock:
-                if t.status == "paused":      # 排队期间被暂停：持锁即让位
-                    await publish("task_update", {"task": task_to_dict(t)})
-                    return
-                result = await fn()
+            # 【#134】等锁期间登记到 _waiting：watchdog 只杀"没有任何进度刷新的假运行"，
+            # 排队中的任务本来就该一动不动，不能被当成假运行标 interrupted 再 cancel
+            # （现场：#518 重链跑 1-2 小时占着锁，#519 全程零进度排队 → 90 分钟后被误杀）。
+            _waiting.add(t.id)
+            try:
+                async with _heavy_lock:
+                    if t.status == "paused":      # 排队期间被暂停：持锁即让位
+                        await publish("task_update", {"task": task_to_dict(t)})
+                        return
+                    if queued_behind:
+                        update_progress(db, t, t.progress or 0.0, "开始执行（已拿到 GPU）")
+                    result = await fn()
+            finally:
+                _waiting.discard(t.id)
         else:
             result = await fn()
         _set(db, t, status="done", progress=1.0,
@@ -213,9 +233,11 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
     except asyncio.CancelledError:
         db.rollback()  # 丢弃 fn() 留下的半截事务，防止标状态时把未完成的删除/写入一并提交
         db.refresh(t)
-        if t.status != "paused":
+        if t.status not in ("paused", "interrupted"):
             # 排队等锁的任务被「暂停」时走 cancel 协程收尾——此时保留 paused，
-            # 不被覆写成 cancelled（否则「继续」按钮消失，暂停语义失效）
+            # 不被覆写成 cancelled（否则「继续」按钮消失，暂停语义失效）。
+            # 被 watchdog 判「假运行」时它已写好 interrupted（带原因、可继续），
+            # 这里也不能覆写成 cancelled，否则用户拿不到原因也点不了「继续」。
             _set(db, t, status="cancelled", finished_at=now())
         await publish("task_update", {"task": task_to_dict(t)})
         raise
@@ -233,6 +255,11 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
             _set(db, t, status="failed", error=f"{msg}\n{traceback.format_exc()[-1500:]}",
                  finished_at=now())
         await publish("task_update", {"task": task_to_dict(t)})
+    finally:
+        # 任务收尾：摘掉心跳记录与等锁登记，避免 _ticks 无限增长（任务 id 复用后
+        # 残留的旧时间戳还会让下一轮 watchdog 误判）
+        _waiting.discard(t.id)
+        _ticks.pop(t.id, None)
 
 
 _SCOPE_ATTR = "_progress_scope"
@@ -319,6 +346,11 @@ async def watchdog(interval: float = 60.0, idle_limit: float = 5400.0):
                 rows = db.scalars(
                     select(TaskRecord).where(TaskRecord.status == "running")).all()
                 for t in rows:
+                    if t.id in _waiting:
+                        # 在等 _heavy_lock：队列串行执行，等一两个小时是正常的
+                        # （前面那条长任务自己会被 _ticks 盯着）。不算假运行。
+                        _ticks[t.id] = time.monotonic()
+                        continue
                     last = _ticks.get(t.id)
                     if last is None:          # 刚启动/刚派发，先记一笔不误杀
                         _ticks[t.id] = time.monotonic()

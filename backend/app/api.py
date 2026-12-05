@@ -813,8 +813,8 @@ def pause_task(tid: int):
         if t.status == "pending":
             t.status = "paused"
             db.commit()
-        elif t.status == "running" and (t.stage or "") == "":
-            # 尚在等锁、未进 GPU 推理（stage 为空）：先落库 paused 再取消协程——
+        elif t.status == "running" and (task_queue.is_waiting(tid) or (t.stage or "") == ""):
+            # 尚在等锁、未进 GPU 推理（排队态）：先落库 paused 再取消协程——
             # 顺序反了会有竞态：CancelledError 收尾读到旧快照 running 会覆写成 cancelled
             db.rollback()
             t.status = "paused"
@@ -1518,8 +1518,7 @@ def reset_canvas(pid: int):
         if not db.get(Project, pid):
             raise HTTPException(404, "项目不存在")
     p = _canvas_path(pid)
-    if p.exists():
-        p.unlink()
+    p.unlink(missing_ok=True)
     return {"ok": True}
 
 
@@ -1604,13 +1603,16 @@ def delete_entity(etype: str, eid: int):
                 db.delete(a)
         # 镜头引用解除（按已删文件路径匹配）
         cleared = 0
+        # 先做一次归一化集合：之前每镜都重建一遍 [p.replace(...) for p in del_paths]，
+        # 镜头多、图多时是 O(镜 × 图) 的列表拼接（一个角色几十版图 × 上百镜白算几千次）
+        del_norm = {p.replace("\\", "/") for p in del_paths}
         for s in db.scalars(select(Shot).where(Shot.project_id == entity.project_id)):
             touched = False
-            if s.first_frame_path and str(s.first_frame_path).replace("\\", "/") in [p.replace("\\", "/") for p in del_paths]:
+            if s.first_frame_path and str(s.first_frame_path).replace("\\", "/") in del_norm:
                 s.first_frame_path = ""; touched = True
-            if s.end_frame_path and str(s.end_frame_path).replace("\\", "/") in [p.replace("\\", "/") for p in del_paths]:
+            if s.end_frame_path and str(s.end_frame_path).replace("\\", "/") in del_norm:
                 s.end_frame_path = ""; touched = True
-            if s.video_path and str(s.video_path).replace("\\", "/") in [p.replace("\\", "/") for p in del_paths]:
+            if s.video_path and str(s.video_path).replace("\\", "/") in del_norm:
                 s.video_path = ""; touched = True
             if touched:
                 if not s.first_frame_path:

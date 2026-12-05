@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import copy
 import os
 import threading
 import time
@@ -121,8 +122,25 @@ def _deep_merge(base: dict, patch: dict) -> dict:
     return out
 
 
+_CACHE: dict = {"stamp": None, "cfg": None}
+
+
 def load() -> dict:
+    """读音色源配置（带 mtime 缓存）。
+
+    每次请求都重新 yaml.safe_load + DEFAULTS 深合并，1248 条音色要 260–280ms，
+    /api/sfx、/api/voice-library 这些页面首屏会明显卡顿（实测 476–783ms）。
+    这里按文件 (mtime_ns, size) 缓存解析结果，写路径 _write() 用 os.replace 落盘，
+    戳一定变 → 缓存自然失效；返回副本，调用方就地改也污染不到缓存。
+    """
     _ensure()
+    try:
+        st = FILE.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = None
+    if stamp is not None and _CACHE["stamp"] == stamp and _CACHE["cfg"] is not None:
+        return copy.deepcopy(_CACHE["cfg"])
     try:
         raw = yaml.safe_load(FILE.read_text(encoding="utf-8")) or {}
     except Exception:
@@ -132,7 +150,9 @@ def load() -> dict:
     for g in cfg.get("groups") or []:
         for it in g.get("items") or []:
             it.setdefault("provider", "edge")
-    return cfg
+    _CACHE["stamp"] = stamp
+    _CACHE["cfg"] = cfg
+    return copy.deepcopy(cfg)
 
 
 def menu() -> list[dict]:

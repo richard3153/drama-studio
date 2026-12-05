@@ -4,6 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Drama Studio · AI 短剧工坊</title>
+    <!-- 内联 SVG 图标：没有这句浏览器会请求 /favicon.ico，StaticFiles 回 404，
+         每次开页面控制台都挂一条红色 404（UI 冒烟里唯一那条 console error 就是它） -->
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='88'>🎬</text></svg>" />
   </head>
   <body>
     <div id="root"></div>

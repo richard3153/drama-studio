@@ -399,12 +399,12 @@ def task_desc(type_: str, params: dict) -> str:
         "shot_frame": lambda: f"{shot_lbl} {p.get('frame_type', 'first')} 帧",
         "white_model": lambda: f"{shot_lbl} 3D 白模（previz）",
         "white_mesh": lambda: f"{shot_lbl} 真 3D 白模（可环绕 GLB）",
-        "character_white_mesh": lambda: f"角色全身 3D 白模（Blender 式黏土）",
-        "character_body_base": lambda: f"角色人体基础网格（SAM3D Body）",
-        "character_layered_mesh": lambda: f"角色分层服装白模（素体+衣层）",
+        "character_white_mesh": lambda: "角色全身 3D 白模（Blender 式黏土）",
+        "character_body_base": lambda: "角色人体基础网格（SAM3D Body）",
+        "character_layered_mesh": lambda: "角色分层服装白模（素体+衣层）",
         "shot_video": lambda: f"{shot_lbl} i2v 视频",
         "shot_talk": lambda: f"{shot_lbl} 口型说话（InfiniteTalk，耗时较长）",
-        "shot_chain": lambda: f"末帧接力首帧（承上一镜）",
+        "shot_chain": lambda: "末帧接力首帧（承上一镜）",
         "shot_extend": lambda: f"镜头 #{p.get('shot_id', '?')} 镜内延长",
         "grid9": lambda: "九宫格故事板",
         "scene_anchor": lambda: "场景锚图补齐（45° iso 布局图→设锚）",
@@ -423,10 +423,13 @@ def task_desc(type_: str, params: dict) -> str:
 
 
 def task_to_dict(t: TaskRecord) -> dict:
+    # params 只解析一次：task_to_dict 会被 SSE 每条进度事件调用（28 镜重链 = 上千次），
+    # 之前 json.loads 同一串解析两遍，纯浪费
+    params = json.loads(t.params_json or "{}")
     return {
         "id": t.id, "type": t.type, "status": t.status, "progress": t.progress,
-        "stage": t.stage, "desc": task_desc(t.type, json.loads(t.params_json or "{}")),
-        "params": json.loads(t.params_json or "{}"),
+        "stage": t.stage, "desc": task_desc(t.type, params),
+        "params": params,
         "result": json.loads(t.result_json or "{}"), "error": t.error,
         "model_key": t.model_key, "vram_gb": t.vram_gb,
         "created_at": str(t.created_at),

@@ -192,6 +192,11 @@ function BatchBar({ episodeId, onDone }) {
   const [msg, setMsg] = useState('')
   const [vmodels, setVmodels] = useState([])
   const [vkey, setVkey] = useState(getVideoKey())
+  // 轮询句柄存 ref：组件卸载（切页/切集）时必须清掉，否则每切一次就多留一个
+  // 3 秒轮询，越切越多，最后并发十几个 /tasks/:id 请求，且往已卸载组件里 setState。
+  const pollRef = useRef(null)
+  const stopPoll = () => { if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null } }
+  useEffect(() => stopPoll, [])
   useEffect(() => {
     (async () => {
       try {
@@ -211,6 +216,7 @@ function BatchBar({ episodeId, onDone }) {
     try { localStorage.setItem(VIDEO_KEY_LS + '_label', m ? m.label : '') } catch { /* 忽略 */ }
   }
   const go = async (kind, label, body = {}) => {
+    stopPoll()   // 连点/换操作时先掐掉上一轮轮询，避免两个定时器同时刷新同一句话
     setBusy(kind); setMsg(`${label}：任务已排队（GPU 串行执行，进度见底部任务栏）…`)
     try {
       const r = await post(`/episodes/${episodeId}/${kind}`, vkey ? { ...body, model_key: vkey } : body)
@@ -228,20 +234,21 @@ function BatchBar({ episodeId, onDone }) {
         } catch (e) {
           // 任务记录已不存在（被清理/删除）→ 停轮询并解锁按钮，别让界面卡在"进行中"
           if (/任务不存在/.test(e.message || '')) {
-            clearInterval(timer); setBusy(''); setMsg(`${label}：任务记录已不存在，刷新页面查看最新状态`)
+            stopPoll(); setBusy(''); setMsg(`${label}：任务记录已不存在，刷新页面查看最新状态`)
           }
           return  // 网络抖动：下一轮再查
         }
         if (t.status === 'done') {
-          clearInterval(timer); setBusy(''); setMsg(`${label} 完成，${t.stage || ''}`); onDone && onDone()
+          stopPoll(); setBusy(''); setMsg(`${label} 完成，${t.stage || ''}`); onDone && onDone()
         } else if (TASK_FINAL.includes(t.status)) {
           // interrupted / cancelled / paused / failed 都是终态：不再无限等，
           // 原文案提示用户点「继续」按原参数重跑
-          clearInterval(timer); setBusy('')
+          stopPoll(); setBusy('')
           const why = t.status === 'interrupted' ? '被中断' : t.status === 'paused' ? '已暂停' : '失败'
           setMsg(`${label} ${why}：${(t.error || t.stage || '').slice(0, 160)}`)
         } else setMsg(`${label} 进行中：${t.stage || '排队'}…`)
       }, 3000)
+      pollRef.current = timer
     } catch (e) { setBusy(''); setMsg(`${label} 提交失败：` + e.message) }
   }
   return (
@@ -2630,9 +2637,26 @@ function AssetsPage({ project, refreshTasks, setStage }) {
   const [styleLib, setStyleLib] = useState(false)
   const [textEdit, setTextEdit] = useState(null)   // 正在「📝 改字」的道具（含最新 image_id）
 
-  const load = () => api(`/projects/${project.id}/assets`).then(setData)
-  const loadStash = () => api(`/projects/${project.id}/stash`).then(setStash).catch(() => {})
-  useEffect(() => { load() }, [project.id, project._assetsVersion])
+  // 串行号防串页：切项目时上一条请求可能后到，把旧项目的角色/场景盖到新项目页上
+  // （点了立刻切走 → 页面标题是项目 B、卡片却是项目 A 的）。
+  const seqRef = useRef(0)
+  const stashSeqRef = useRef(0)
+  const loadedPid = useRef(null)
+  const load = () => {
+    const seq = ++seqRef.current
+    return api(`/projects/${project.id}/assets`)
+      .then(d => { if (seq === seqRef.current) setData(d) })
+  }
+  const loadStash = () => {
+    const seq = ++stashSeqRef.current
+    return api(`/projects/${project.id}/stash`)
+      .then(d => { if (seq === stashSeqRef.current) setStash(d) }).catch(() => {})
+  }
+  useEffect(() => {
+    // 切项目先清空：否则新项目加载完之前，页面显示的是上一个项目的资产卡片
+    if (loadedPid.current !== project.id) { loadedPid.current = project.id; setData(null) }
+    load()
+  }, [project.id, project._assetsVersion])
   useEffect(() => { loadStash() }, [project.id])
   useEffect(() => { api('/system').then(s => setModels(Object.entries(s.models).map(([key, v]) => ({ key, ...v })))) }, [])
   if (!data) return <div className="page-sub">加载中…</div>
@@ -4618,10 +4642,10 @@ export default function App() {
           {stage === 'projects' && <ProjectsPage projects={projects} reload={reloadProjects} selectProject={id => { setProjectId(id); setStage('script') }} />}
           {stage === 'script' && project && <ScriptPage project={project} refreshTasks={refreshTasks} setStage={setStage} setAssetsVersion={setAssetsVersion} key={project.id} />}
           {stage === 'assets' && project && <AssetsPage project={{ ...project, _assetsVersion: assetsVersion }} refreshTasks={refreshTasks} setStage={setStage} />}
-          {stage === 'storyboard' && project && <StoryboardPage project={project} setStage={setStage} />}
-          {stage === 'canvas' && project && <CanvasPage project={project} />}
-          {stage === 'voice' && project && <ExportPage project={project} setStage={setStage} wizardStage="voice" />}
-          {stage === 'export' && project && <ExportPage project={project} setStage={setStage} />}
+          {stage === 'storyboard' && project && <StoryboardPage project={project} setStage={setStage} key={`sb_${project.id}`} />}
+          {stage === 'canvas' && project && <CanvasPage project={project} key={`cv_${project.id}`} />}
+          {stage === 'voice' && project && <ExportPage project={project} setStage={setStage} wizardStage="voice" key={`vo_${project.id}`} />}
+          {stage === 'export' && project && <ExportPage project={project} setStage={setStage} key={`ex_${project.id}`} />}
         </div>
       </div>
       <TaskBar tasks={tasks} vram={vram} refreshTasks={refreshTasks} />
