@@ -47,66 +47,6 @@ def _decorate(mesh: trimesh.Trimesh, name: str, color, rough=0.72):
     return mesh
 
 
-def _region_shell(body: trimesh.Trimesh, face_mask: np.ndarray,
-                  out_offset=0.014, thickness=0.008,
-                  dir_mode: str = "axis", center=(0.0, 0.0, 0.03)) -> trimesh.Trimesh | None:
-    """从人体表面抽一片区域，沿稳定的外扩方向生成有厚度的闭合薄壳。
-
-    SAM3D 网格存在少量零法线和反向面，直接沿 vertex_normals 外扩会让身体
-    从衣服里穿出来。默认改用绕轴/绕点的径向膨胀（axis/radial），法线只做兜底。
-    """
-    face_ids = np.where(face_mask)[0]
-    if len(face_ids) < 20:
-        return None
-    faces = body.faces[face_ids]
-    ids = np.unique(faces)
-    remap = {int(v): i for i, v in enumerate(ids)}
-    pts = body.vertices[ids].astype(float)
-    if dir_mode == "normal":
-        direction = body.vertex_normals[ids].astype(float)
-        ln = np.linalg.norm(direction, axis=1)
-        bad = ln < 1e-8
-        direction[bad] = (0, 0, 1)
-        direction = direction / np.maximum(np.linalg.norm(direction, axis=1, keepdims=True), 1e-8)
-    elif dir_mode == "radial":
-        direction = pts - np.asarray(center, dtype=float)
-    else:
-        direction = pts - np.asarray(center, dtype=float)
-        direction[:, 1] = 0.0
-    ln = np.linalg.norm(direction, axis=1)
-    bad = ln < 1e-6
-    direction[bad] = body.vertex_normals[ids][bad]
-    ln = np.linalg.norm(direction, axis=1)
-    bad2 = ln < 1e-8
-    direction[bad2] = (0, 0, 1)
-    direction = direction / np.maximum(np.linalg.norm(direction, axis=1, keepdims=True), 1e-8)
-
-    outer = pts + direction * out_offset
-    inner = pts + direction * max(0.0008, out_offset - thickness)
-    n = len(ids)
-    f = np.vectorize(remap.get)(faces).astype(np.int64)
-    v = np.vstack([outer, inner])
-    fo = f
-    fi = f[:, ::-1] + n
-
-    # 边界封边：每条只出现一次的边生成两片侧壁三角
-    e = np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
-    es = np.sort(e, axis=1)
-    uniq, cnt = np.unique(es, axis=0, return_counts=True)
-    boundary = uniq[cnt == 1]
-    rim = []
-    for a, b in boundary:
-        rim.append([a, b, b + n])
-        rim.append([a, b + n, a + n])
-    if rim:
-        fs = np.vstack([fo, fi, np.asarray(rim, dtype=np.int64)])
-    else:
-        fs = np.vstack([fo, fi])
-    m = trimesh.Trimesh(v, fs, process=True)
-    trimesh.repair.fix_normals(m)
-    return m
-
-
 def _tube(levels: Iterable[dict], seg=72, thickness=0.008) -> trimesh.Trimesh:
     """参数化裙/腰头：每层一个椭圆环，内外两层 + 上下封口，带布褶。"""
     levels = list(levels)          # 可能是生成器：下面既要 len() 又要多轮遍历
@@ -197,71 +137,6 @@ def _grid_patch(pts: np.ndarray, thick_dir: np.ndarray, thickness=0.005) -> trim
     return m
 
 
-def _torus(center, R, r, squash=0.55, seg=40, ring=12) -> trimesh.Trimesh:
-    cx, cy, cz = center
-    verts, faces = [], []
-    for i in range(seg):
-        u = 2 * math.pi * i / seg
-        for j in range(ring):
-            v = 2 * math.pi * j / ring
-            rr = R + r * math.cos(v)
-            verts.append((cx + rr * math.cos(u), cy + rr * math.sin(u),
-                          cz + squash * r * math.sin(v)))
-    for i in range(seg):
-        for j in range(ring):
-            a = i * ring + j
-            b = i * ring + (j + 1) % ring
-            c = ((i + 1) % seg) * ring + (j + 1) % ring
-            d = ((i + 1) % seg) * ring + j
-            faces += [[a, b, c], [a, c, d]]
-    m = trimesh.Trimesh(verts, np.asarray(faces, dtype=np.int64), process=True)
-    trimesh.repair.fix_normals(m)
-    return m
-
-
-def _outline_prism(points_xz: np.ndarray, y0: float, y1: float) -> trimesh.Trimesh:
-    """XZ 平面轮廓 → 沿 Y 挤出的柱体（鞋底）。"""
-    from scipy.spatial import ConvexHull
-    pts = np.asarray(points_xz)
-    c = pts.mean(axis=0)
-    pts = c + (pts - c) * 1.08
-    hull = ConvexHull(pts)
-    poly = pts[hull.vertices]
-    n = len(poly)
-    v = np.vstack([np.c_[poly, np.full(n, y0)], np.c_[poly, np.full(n, y1)]])
-    faces = []
-    for i in range(n):
-        j = (i + 1) % n
-        faces += [[i, j, n + j], [i, n + j, n + i]]
-    # 上下盖用扇形三角化
-    for i in range(1, n - 1):
-        faces += [[0, i + 1, i]]
-        faces += [[n, n + i, n + i + 1]]
-    m = trimesh.Trimesh(v, np.asarray(faces, dtype=np.int64), process=True)
-    trimesh.repair.fix_normals(m)
-    return m
-
-
-def _front_patch(body: trimesh.Trimesh, x0, x1, y0, y1, offset=0.014,
-                 nu=8, nv=8) -> trimesh.Trimesh | None:
-    from scipy.spatial import cKDTree
-    vs = body.vertices
-    sel = (body.vertex_normals[:, 2] > 0.25) & (vs[:, 2] > -0.05)
-    front = vs[sel][:, [0, 1, 2]]
-    if len(front) < 30:
-        return None
-    tree = cKDTree(front[:, :2])
-    xs = np.linspace(x0, x1, nu)
-    ys = np.linspace(y0, y1, nv)
-    pts = np.zeros((nu, nv, 3))
-    for i, x in enumerate(xs):
-        for j, y in enumerate(ys):
-            _, k = tree.query([x, y])
-            p = front[k]
-            pts[i, j] = (x, y, p[2] + offset)
-    return _grid_patch(pts, np.tile([0, 0, 1.0], (nu, nv, 1)), 0.004)
-
-
 def _profile_at(levels, y):
     for i in range(len(levels) - 1):
         a, b = levels[i], levels[i + 1]
@@ -297,38 +172,42 @@ def _head_metrics(body: trimesh.Trimesh) -> tuple[np.ndarray, np.ndarray]:
     return center, radii
 
 
-def _snap_hair_boundary(unit: np.ndarray) -> np.ndarray:
-    """把开窗/下颌边界顶点夹到窗框曲线上，消除发缘锯齿。
+def _smooth_hair_boundary(unit: np.ndarray, boundary: np.ndarray,
+                          iters: int = 16, lam: float = 0.55) -> np.ndarray:
+    """沿发缘把边界顶点做拉普拉斯平滑，抹掉逐面裁切留下的锯齿。
 
-    窗口在单位球上是「方位角 × 高度」的矩形：|a| < 0.95、-0.80 < y < 0.75。
-    逐面裁切时边界顶点落在三角形上，会形成一圈梳齿；把边界点投影到矩形边界后，
-    外/内两层边界重合于同一条光滑曲线，封边条带就整齐了。
+    窗框是按三角形逐个裁的，边界顶点在两排三角形之间高低跳，放大看就是一圈梳齿。
+    按环序做几次邻域平均（再把长度归一回单位球）后，边界变成一条光滑曲线，外/内
+    两层与封边条带都跟着顺过去，也不会把相邻点焊在一起撕出多重边。
     """
-    y = float(unit[1])
-    a = math.atan2(abs(float(unit[0])), float(unit[2]))
-    y_lo, y_hi, a_hi = -0.80, 0.75, 0.95
-    if not (y_lo < y < y_hi and a < a_hi):
-        y = min(max(y, y_lo), y_hi)
-        a = min(a, a_hi)
-    else:
-        # 顶点本身在窗内但被保留面带着：推到最近的一条窗边
-        cand = [(y_hi - y, "y"), (y - y_lo, "yb"), (a_hi - a, "a")]
-        cand.sort()
-        if cand[0][1] == "y":
-            y = y_hi
-        elif cand[0][1] == "yb":
-            y = y_lo
-        else:
-            a = a_hi
-    n = math.sqrt(max(1e-6, 1.0 - y * y))
-    sx = 1.0 if float(unit[0]) >= 0 else -1.0
-    return np.array([sx * n * math.sin(a), y, n * math.cos(a)], dtype=float)
+    nb: dict = {}
+    for a, b in boundary:
+        a, b = int(a), int(b)
+        nb.setdefault(a, []).append(b)
+        nb.setdefault(b, []).append(a)
+    idx = np.array([i for i in nb if len(nb[i]) == 2], dtype=np.int64)
+    if len(idx) < 8:
+        return unit
+    for _ in range(iters):
+        nxt = unit.copy()
+        for i in idx:
+            j, k = nb[int(i)]
+            nxt[i] = (1.0 - lam) * unit[i] + lam * 0.5 * (unit[j] + unit[k])
+        nrm = np.maximum(np.linalg.norm(nxt[idx], axis=1, keepdims=True), 1e-9)
+        nxt[idx] /= nrm
+        unit = nxt
+    return unit
 
 
-def _hair_cap(center, radii, thickness=0.008) -> trimesh.Trimesh:
-    """顺着头型的短发壳：外层椭球 + 内层 + 边界封边，前脸挖洞、下颌以下裁掉。
+def _hair_cap(center, radii, thickness=0.008, win_lo=0.93) -> trimesh.Trimesh:
+    """顺着头型的短发壳：外层椭球 + 内层 + 开窗封边。
 
     中心与半径由素体头部实测得到，换人体源（SAM3D / MakeHuman）都能自动贴合。
+    发壳不再在下颌处横向裁断：整壳一路收到脖子以下（那一段椭球半径已经小于颈围，
+    自然被脖子挡住），只在正面挖脸窗。裁断会留下一圈逐面裁切的边界，从下颌下方能
+    顺着领口看见壳内壁和这圈边，正面就成了「发壳与衣领相接的一小段台阶」；改成一整
+    个收口椭球后，脖颈以上是连续曲面，那条接缝根本不存在。
+    win_lo 是脸窗下缘（单位球 y，越大越低），默认 0.93：这一圈已缩进脖子内侧。
     """
     center = np.asarray(center, dtype=float)
     radii = np.asarray(radii, dtype=float) + np.array([0.019, 0.021, 0.017])
@@ -339,25 +218,32 @@ def _hair_cap(center, radii, thickness=0.008) -> trimesh.Trimesh:
     sv = sph.vertices
     faces = sph.faces
     cen = (sv[faces].mean(axis=1)) * radii + center
-    face_hole = ((np.abs(cen[:, 1] - cy) < 0.75 * ry)
-                 & (cen[:, 1] > cy - 0.80 * ry)
+    face_hole = ((cen[:, 1] < cy + 0.75 * ry)
+                 & (cen[:, 1] > cy - win_lo * ry)
                  & (np.arctan2(np.abs(cen[:, 0] - cx), cen[:, 2] - cz) < 0.95))
-    low = cen[:, 1] < cy - 0.80 * ry
-    keep = ~(face_hole | low)
+    keep = ~face_hole
     kept_faces = faces[keep]
     ids = np.unique(kept_faces)
     remap = {int(v): i for i, v in enumerate(ids)}
     f = np.vectorize(remap.get)(kept_faces).astype(np.int64)
     n = len(ids)
-    # 先把边界顶点夹到窗框曲线上，再做外/内两层与封边
+    # 先把边界顶点沿环平滑掉锯齿，再做外/内两层与封边
     unit = sv[ids].copy()
     es = np.sort(np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
     uniq, cnt = np.unique(es, axis=0, return_counts=True)
     boundary = uniq[cnt == 1]
-    for vi in np.unique(boundary):
-        unit[int(vi)] = _snap_hair_boundary(unit[int(vi)])
+    unit = _smooth_hair_boundary(unit, boundary)
     outer = unit * radii + center
     inner = unit * inner_radii + center
+    # 封边条带沿水平方向内收：内侧点与外侧点同高。若按椭球法线缩，窗口下缘的内侧点
+    # 会比外侧高出 6~7mm，条带斜挂在脸上，正面看就是一排锯齿。
+    bidx = np.unique(boundary)
+    if len(bidx):
+        dh = outer[bidx][:, [0, 2]] - np.array([cx, cz])
+        nh = dh / np.maximum(np.linalg.norm(dh, axis=1, keepdims=True), 1e-9)
+        inner[bidx] = outer[bidx]
+        inner[bidx, 0] -= thickness * nh[:, 0]
+        inner[bidx, 2] -= thickness * nh[:, 1]
     v = np.vstack([outer, inner])
     fs = [f, f[:, ::-1] + n]
     for a, b in boundary:
