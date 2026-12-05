@@ -1495,6 +1495,10 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
         raise RuntimeError("角色不存在")
 
     body = latest_character_body_base(db, cid)
+    if body and not Path(body.file_path or "").is_file():
+        # 记录还在但文件被删（清理磁盘/换机迁移）：当成没有素体，重跑一版而不是直接失败
+        print(f"[warn] 角色 {cid} 的素体文件丢失，自动重建：{body.file_path}")
+        body = None
     if not body:
         update_progress(db, task, 0.05, "角色还没有素体：先自动生成 SAM3D 人体基础网格")
         await generate_character_body_base(db, task, params)
@@ -1508,7 +1512,9 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
     out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
     out_dir.mkdir(parents=True, exist_ok=True)
     glb = out_dir / f"p{character.project_id}_c{cid}_layered_{random.randint(0, 99999):05d}_.glb"
-    stats = build_layers(str(body.file_path), str(glb))
+    # build_layers 是纯 CPU（trimesh 建网格 + 导出 GLB，约 10 秒）：直接 await 会把整个
+    # 事件循环堵死，SSE 进度、其它接口、前端轮询全部卡住。丢到线程里跑。
+    stats = await asyncio.to_thread(build_layers, str(body.file_path), str(glb))
     if not glb.is_file() or stats.get("faces", 0) < 10000:
         raise RuntimeError("分层白模导出失败或面数异常")
 
@@ -1520,12 +1526,18 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
     body_src = stats.get("body_source") or "raw"
     topology = ("精修素体（离线摆姿/细分）+ 程序化衣层" if body_src == "preposed"
                 else "人体素体 + 程序化衣层")
+    # raw 意味着同目录没有（或已过期的）*_preposed.glb：素体仍是 SAM3D 开口壳体，
+    # 没有手指拓扑，手部会退化成开口壳。不报错，但必须在元信息里讲清楚。
+    warning = ("" if body_src == "preposed" else
+               "素体未经离线精修（原始重建壳体，无手指拓扑），手部仍是开口壳；"
+               "跑 backend/_mh_build_body.py 生成 *_preposed.glb 后重算即可恢复五指。")
     meta = {"entity_type": "character", "entity_id": cid,
             "character_name": character.name, "source_design": src,
             "layered_mesh": True, "body_base": False,
             "body_mesh_id": body.id,
             "topology": topology,
             "body_source": body_src,
+            "warning": warning,
             "layer_count": len(stats.get("layers") or []),
             "layer_names": [x["name"] for x in (stats.get("layers") or [])],
             "thumbnail": src}

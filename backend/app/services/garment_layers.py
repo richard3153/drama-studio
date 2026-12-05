@@ -109,6 +109,7 @@ def _region_shell(body: trimesh.Trimesh, face_mask: np.ndarray,
 
 def _tube(levels: Iterable[dict], seg=72, thickness=0.008) -> trimesh.Trimesh:
     """参数化裙/腰头：每层一个椭圆环，内外两层 + 上下封口，带布褶。"""
+    levels = list(levels)          # 可能是生成器：下面既要 len() 又要多轮遍历
     outer, inner = [], []
     for lv in levels:
         cx, cz, y = lv["cx"], lv["cz"], lv["y"]

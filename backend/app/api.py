@@ -1636,7 +1636,7 @@ def delete_asset_image(image_id: int):
         img = db.get(AssetImage, image_id)
         if not img:
             raise HTTPException(404, "图片不存在")
-        path = str(img.file_path).replace("\\", "/")
+        file_path = str(img.file_path or "")
         cleared = {"shots": 0, "appearances": 0}
         # 镜头引用清理（首帧/尾帧/视频按路径匹配）
         shots = db.scalars(select(Shot).where(
@@ -1663,11 +1663,17 @@ def delete_asset_image(image_id: int):
             cleared["appearances"] += 1
         db.delete(img)
         db.commit()
-        # 文件删除放最后（DB 提交成功才动文件；缺文件不阻塞记录删除）
-        try:
-            Path(img.file_path).unlink(missing_ok=True)
-        except Exception:
-            pass
+        # 文件删除放最后（DB 提交成功才动文件；缺文件不阻塞记录删除）。
+        # 注意：commit 后 img 已过期，再读 img.file_path 会抛 ObjectDeletedError，
+        # 以前被 except 吞掉 → 删记录但文件永久留在磁盘。必须用前面缓存下来的路径。
+        if file_path:
+            others = db.scalar(select(AssetImage.id).where(
+                AssetImage.file_path == file_path).limit(1))
+            if others is None:
+                try:
+                    Path(file_path).unlink(missing_ok=True)
+                except Exception as e:
+                    print(f"[warn] 删除资产文件失败 {file_path}: {e}")
         return {"deleted": image_id, "cleared": cleared}
 
 
@@ -2751,6 +2757,7 @@ def character_layered_mesh_meta(cid: int):
             "bytes": meta.get("bytes"), "name": c.name,
             "topology": meta.get("topology"), "layer_count": meta.get("layer_count"),
             "layer_names": meta.get("layer_names"),
+            "body_source": meta.get("body_source"), "warning": meta.get("warning") or "",
             "created_at": row.created_at.isoformat() if row.created_at else None}
 
 

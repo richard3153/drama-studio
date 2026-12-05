@@ -4204,10 +4204,28 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
   const [wire, setWire] = useState(false)
   const [auto, setAuto] = useState(false)
   const [showSkin, setShowSkin] = useState(true)
+  const [regen, setRegen] = useState('')
+  const [regenBusy, setRegenBusy] = useState(false)
   const wireRef = useRef(false)
   const skinRef = useRef(true)
   const apiRef = useRef({})
   const isLayered = !!characterId && meshKind === 'layered'
+
+  // 分层白模换过生成逻辑后，旧资产不会自动更新：这里给一个显式重算入口，
+  // 不用再靠删历史版本（以前只能在角色卡里点，且已有资产时按钮只开视口）。
+  const regenLayered = async () => {
+    if (!characterId) return
+    setRegenBusy(true)
+    setRegen('')
+    try {
+      const r = await post(`/characters/${characterId}/layered-mesh`, {})
+      setRegen(r.dedup
+        ? `已有分层白模任务 #${r.task_id} 在跑，等它完成即可`
+        : `已入队 #${r.task_id}（约 10 秒）；完成后关闭并重开本窗口就是新网格`)
+    } catch (e) {
+      setRegen('重算失败：' + e.message)
+    } finally { setRegenBusy(false) }
+  }
 
   useEffect(() => {
     let live = true
@@ -4490,8 +4508,12 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
             <button className="small ghost" onClick={() => setWire(v => !v)} title="只显示三角网格线">
               {wire ? '■ 实体' : '△ 线框'}
             </button>
-            {isLayered && <button className="small ghost" onClick={() => setShowSkin(v => !v)} title="隐藏人体素体，只看衣层轮廓">
+            {isLayered && <button className="small ghost" onClick={() => { setShowSkin(v => !v); setRegen('') }} title="隐藏人体素体，只看衣层轮廓">
               {showSkin ? '👕 只看衣层' : '🧍 显示素体'}
+            </button>}
+            {isLayered && <button className="small ghost" disabled={regenBusy} onClick={regenLayered}
+              title="按当前素体与衣层参数重算一版分层白模（换过生成逻辑后用这个刷新）">
+              {regenBusy ? '↻ 重算中' : '↻ 重算'}
             </button>}
             <button className="small ghost" onClick={() => setAuto(v => !v)} title="视口自转，方便看背面">
               {auto ? '⏸ 停转' : '▶ 自转'}
@@ -4505,6 +4527,12 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
         </div>
         <div style={{ position: 'relative', flex: '1 1 auto', minHeight: 0 }}>
           <div ref={hostRef} style={{ position: 'absolute', inset: 0 }} />
+          {regen && <div style={{ position: 'absolute', left: 12, right: 12, top: 10, fontSize: 12,
+            color: '#a8d8ad', background: 'rgba(22,38,26,.9)', border: '1px solid #2f4a34',
+            padding: '6px 10px', borderRadius: 6 }}>{regen}</div>}
+          {!regen && meta?.warning && <div style={{ position: 'absolute', left: 12, right: 12, top: 10,
+            fontSize: 12, color: '#e8cf8a', background: 'rgba(46,38,18,.9)', border: '1px solid #5a4a22',
+            padding: '6px 10px', borderRadius: 6 }}>⚠ {meta.warning}</div>}
           {loading && !err && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center',
             justifyContent: 'center', color: '#9aa4b2', fontSize: 13, pointerEvents: 'none' }}>加载 GLB…</div>}
           {err && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center',
