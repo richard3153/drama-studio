@@ -32,6 +32,12 @@ from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
 
 router = APIRouter(prefix="/api")
 
+# 独占类批量任务：同一个 episode 同一时刻只允许一条（它们逐镜写同一批产物，并行会互相碾压）。
+# 发起接口各有自己的去重，这里再给「继续/重试」补一道——旧任务被中断晾几天后点「继续」，
+# 会把正在跑的新链冲掉。
+_EXCLUSIVE_TASK_TYPES = ("rechain_from", "batch_frames", "batch_videos",
+                         "batch_transitions", "full_pipeline")
+
 
 # ---------- 系统状态 ----------
 
@@ -786,6 +792,24 @@ async def retry_task(tid: int):
         if t.status in ("running", "pending"):
             raise HTTPException(400, f"任务状态 {t.status} 不可重试")
         params = json.loads(t.params_json or "{}")
+        # 独占类批量任务（整集/整链级别的编排）不允许两条同时跑：它们都会逐镜写同一批产物，
+        # 并行就是互相碾压。典型现场：旧的重链被中断晾了几天，用户又点了「全链重刷」发起新链，
+        # 之后回去点旧的「继续」→ 两条链同时改同一集的镜头。
+        if t.type in _EXCLUSIVE_TASK_TYPES:
+            ep_id = params.get("episode_id")
+            dup = None
+            for other in db.scalars(select(TaskRecord).where(
+                    TaskRecord.type == t.type,
+                    TaskRecord.status.in_(("running", "pending", "paused")))).all():
+                if other.id == t.id:
+                    continue
+                if json.loads(other.params_json or "{}").get("episode_id") == ep_id:
+                    dup = other
+                    break
+            if dup:
+                raise HTTPException(
+                    400, f"该集已有同类任务 #{dup.id} 在跑/排队（{dup.status}），"
+                         "先等它跑完或取消它，再继续这条")
         pid = t.project_id or task_queue.infer_project_id(db, params)
         mismatch = task_queue.task_target_error(db, params, pid)
         if mismatch:
@@ -1787,7 +1811,7 @@ async def auto_scene_anchors(pid: int):
             raise HTTPException(404, "项目不存在")
         dup = next((t for t in db.scalars(select(TaskRecord).where(
             TaskRecord.type == "scene_anchor",
-            TaskRecord.status.in_(("running", "pending")))).all()
+            TaskRecord.status.in_(("running", "pending", "paused")))).all()
             if json.loads(t.params_json or "{}").get("project_id") == pid), None)
         if dup:
             raise HTTPException(400, f"场景锚图任务 #{dup.id} 已在进行中，勿重复发起")
@@ -3408,7 +3432,7 @@ async def episode_batch_transitions(eid: int):
             raise HTTPException(404, "剧集不存在")
         dup = next((t for t in db.scalars(select(TaskRecord).where(
             TaskRecord.type == "batch_transitions",
-            TaskRecord.status.in_(("running", "pending")))).all()
+            TaskRecord.status.in_(("running", "pending", "paused")))).all()
             if json.loads(t.params_json or "{}").get("episode_id") == eid), None)
         if dup:
             raise HTTPException(400, f"该集已有转场镜任务在跑（任务 #{dup.id}）")
@@ -3430,7 +3454,7 @@ async def episode_rechain_from(eid: int, body: BatchIn = None):
         # 参数在 Python 侧精确解析（LIKE '%"episode_id": 1%' 会误伤集 11/12…）
         dup = next((t for t in db.scalars(select(TaskRecord).where(
             TaskRecord.type == "rechain_from",
-            TaskRecord.status.in_(("running", "pending")))).all()
+            TaskRecord.status.in_(("running", "pending", "paused")))).all()
             if json.loads(t.params_json or "{}").get("episode_id") == eid), None)
         if dup:
             raise HTTPException(400, f"该集已有重链任务在跑（任务 #{dup.id}），"

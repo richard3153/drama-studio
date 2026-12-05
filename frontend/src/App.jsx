@@ -1365,18 +1365,20 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
   // 按 task_id 等任务到终态（旧版只看 /tasks?limit=1 的"最新一条"，
   // 别人的任务先完成就提前跳出、自己的任务被挤下去就空转 8 分钟）
   const pollTask = async (taskId, after) => {
+    let ended = false
     for (let i = 0; i < 240; i++) {
       await new Promise(r => setTimeout(r, 2000))
       refreshTasks()
-      if (!taskId) break
+      if (!taskId) { ended = true; break }
       let t
       try {
         t = await getTask(taskId)
       } catch (e) {
-        if (/任务不存在/.test(e.message || '')) break
+        if (/任务不存在/.test(e.message || '')) { ended = true; break }
         continue
       }
       if (TASK_FINAL.includes(t.status)) {
+        ended = true
         if (t.status !== 'done') {
           setMsg(t.status === 'interrupted' ? '任务被中断（服务重启/环境中断），可点「继续」重跑'
                 : t.status === 'failed' ? '任务失败：' + (t.error || '').slice(0, 150)
@@ -1384,6 +1386,10 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
         }
         break
       }
+    }
+    // 8 分钟还没到终态（长剧本/多镜拆解很容易超）：不能静默退出让用户以为没反应
+    if (taskId && !ended) {
+      setMsg(`任务 #${taskId} 已跑超过 8 分钟，仍在后台进行：进度看底部任务栏，跑完后刷新本页即可`)
     }
     after && after()
   }

@@ -66,7 +66,20 @@ async def _purge_comfy_orphans():
 async def _capture_main_loop():
     # 登记主事件循环：export/stitch 等工作线程里的进度更新要经它投递 SSE
     from .scheduler import queue as _q
-    _q.set_main_loop(asyncio.get_running_loop())
+    loop = asyncio.get_running_loop()
+    _q.set_main_loop(loop)
+
+    # Windows 上客户端（浏览器刷新 / SSE 断开 / ComfyUI 断连）强关 socket 时，
+    # proactor 的 _call_connection_lost 会抛 ConnectionResetError(WinError 10054)，
+    # 落在 asyncio 默认异常处理器里 → 每断一次连接就在 err 日志刷 10 行 traceback，
+    # 真正的报错全被埋掉。这类断连不是故障，直接吞掉，其余异常照旧走默认处理。
+    def _quiet_disconnect(loop_, ctx):
+        exc = ctx.get("exception")
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        loop_.default_exception_handler(ctx)
+
+    loop.set_exception_handler(_quiet_disconnect)
     # 长任务兜底：running 但长时间无进度 → interrupted（防"假运行"堵住 GPU 锁）
     _q.spawn_bg(_q.watchdog())
     # ComfyUI 进程守护：H3 长采样把进程打崩后自动拉起（原 vbs 计划任务在本机起不来）
