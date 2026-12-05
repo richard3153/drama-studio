@@ -90,6 +90,19 @@ IPA_WEIGHT_LEGACY = 0.75             # 2026-11-22 调优：0.7 身份偏弱（�
 # 无论提示词怎么写都出贴脸特写。
 IPA_PRESET_MULTI = "FACEID PLUS V2"
 IPA_PRESET_LAYOUT = "PLUS (high strength)"
+# ControlNet 构图通道（2026-12-06）：SDXL IPA 只能锁"人是谁"，锁不住"站哪、多大、什么景别"。
+# openpose 只给肢体位置、depth 给空间与景别，两者叠在 conditioning 上（不动 model 链，IPA 的
+# model patch 照旧生效）。默认两路都开，可单开关（cn_mode=depth|pose|off）。
+IPA_WF_CN = "scene_ipadapter_cn.json"            # 单 IPA + depth + openpose
+IPA_WF_DUAL_CN = "scene_ipadapter_dual_cn.json"  # 链式双 IPA + depth + openpose
+CN_DEPTH_W = 0.68      # depth：构图/景别/空间钉死。A/B 实测：0.55 太弱（构图被 IPA 版式抢走，
+                       # 出成贴脸特写），0.65/0.75 都能保住三人站位，取中间值兼顾质感与结构
+CN_POSE_W = 0.4        # openpose：肢体位置。单独使用时会把人物按骨架占比放成特写，
+                       # 所以只在 cn_mode=both 时作为辅助层，且提前收手
+CN_POSE_END = 0.45     # openpose 提前收手：后半程让提示词决定姿态微调
+CN_DEPTH_END = 0.75
+CN_POSE_MIN_RATIO = 0.0025   # 骨架像素占比低于此值（≈空画面）就不开 openpose 通道
+CN_MODE_DEFAULT = "depth"    # 默认只开 depth。openpose 实测副作用大（见 #141 记录）
 # 尾帧续接首帧的重绘强度（2026-12-05）：0.42 时脸/服装/站位/光线基本不动，
 # 只有姿态与表情能小幅推进；再高就会换脸换景（等于又变成两次独立生成）。
 END_FRAME_DENOISE = 0.42
@@ -294,6 +307,140 @@ def _face_crop_path(ref: str, save_root: Path, size: int = 512) -> str:
 # 现在双人镜直接走双路，各喂一张单人脸，此函数不再需要。
 
 
+# ============================================================
+# 2026-12-06 ControlNet 构图通道
+# 解决的问题：SDXL + IPAdapter 只锁"这张脸是谁"，锁不住"站哪、占画多大、什么景别"。
+# 证据（#139 期间 12 次 A/B）：PLUS 预设锁得住脸但把版式一起搬（贴脸特写），
+# FACEID PLUS V2 版式对了但脸不对。构图必须由 ControlNet 单独给。
+# ============================================================
+
+def _cn_hint_fit(hint: str, w: int, h: int, save_root: Path) -> str:
+    """把构图 hint 裁成与出图同比例再喂 ControlNet。
+
+    2026-12-06 实测：ControlNet 会把 hint 直接 resize 到 latent 尺寸（不保比例），
+    拿 16:9 的首帧当 hint 去出 3:5 竖图，三个人被纵向压扁叠在一起（脸糊成一团）。
+    只做中心裁切、不缩放，按源文件 mtime+size+目标尺寸缓存。
+    """
+    try:
+        from PIL import Image as PImage
+        src = Path(hint)
+        st = src.stat()
+        want = w / h
+        with PImage.open(src) as probe:
+            sw, sh = probe.size
+        if abs(sw / sh - want) < 0.01:      # 比例本来就对，原图直接用
+            return str(src)
+        key = abs(hash((str(src).lower(), st.st_mtime_ns, st.st_size, w, h))) % (10 ** 12)
+        out = save_root.parent / "tmp_ref" / f"hint_{key}.png"
+        if out.exists():
+            return str(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        im = PImage.open(src).convert("RGB")
+        if sw / sh > want:                  # 太宽 → 左右各裁掉多余
+            nw = max(1, int(round(sh * want)))
+            left = (sw - nw) // 2
+            im = im.crop((left, 0, left + nw, sh))
+        else:                               # 太高 → 上下各裁掉多余
+            nh = max(1, int(round(sw / want)))
+            top = (sh - nh) // 2
+            im = im.crop((0, top, sw, top + nh))
+        im.save(out)
+        return str(out)
+    except Exception:
+        return hint
+
+
+def _pose_ratio(png_path: str | Path) -> float:
+    """骨架图里"有骨架"的像素占比。OpenposePreprocessor 检测不到人时出全黑图。"""
+    try:
+        from PIL import Image as PImage
+        im = PImage.open(png_path).convert("L")
+        im.thumbnail((256, 256))
+        px = list(im.getdata())
+        if not px:
+            return 0.0
+        return sum(1 for v in px if v > 32) / len(px)
+    except Exception:
+        return 0.0
+
+
+async def _pose_preflight(comfy, hint_path: str, save_root: Path) -> float:
+    """先单独跑一次骨架提取，拿到骨架占比再决定要不要开 openpose 通道。
+
+    为什么要预检：hint 图可能不含人（空镜/纯场景图/白模 clay 人形未被检测到），
+    这时 OpenposePreprocessor 出全黑图，ControlNet 会把它当"画面里没有人"强推，
+    直接把人物抹掉——比不开 openpose 更糟。花 4-6 秒换一次不废图。
+    """
+    wf = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "{{HINT}}", "upload": "image"}},
+        "2": {"class_type": "OpenposePreprocessor",
+              "inputs": {"image": ["1", 0], "detect_hand": "enable",
+                         "detect_body": "enable", "detect_face": "enable",
+                         "resolution": 1024}},
+        "3": {"class_type": "SaveImage",
+              "inputs": {"images": ["2", 0], "filename_prefix": "drama_studio/cn_probe"}},
+    }
+    name = await comfy.upload_image(hint_path)
+    wf["1"]["inputs"]["image"] = name
+    out = await comfy.run(wf, filename_prefix="drama_studio/cn_probe",
+                          save_root=save_root, timeout=180)
+    if not out:
+        return 0.0
+    return _pose_ratio(out[0])
+
+
+def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool) -> dict:
+    """决定本镜要不要开 ControlNet、用哪张图当构图 hint。
+
+    优先级：显式指定 cn_hint > 本镜已定妆的首帧（重刷时保构图换脸）
+            > 3D 白模渲染图（最中性的构图载体）> 场景锚图。
+    没有 hint 就不开——凭空开 ControlNet 等于给模型一张随机地图。
+    """
+    mode = str(params.get("cn_mode") or CN_MODE_DEFAULT).lower()
+    if mode not in ("both", "depth", "pose", "off"):
+        mode = CN_MODE_DEFAULT
+    if mode == "off" or params.get("use_cn") is False:
+        return {"mode": "off", "hint": None}
+    # 空镜/无人镜：openpose 没有骨架可提取，只可能吃 depth
+    if not has_chars and mode == "both":
+        mode = "depth"
+
+    hint, src = None, ""
+    explicit = params.get("cn_hint")
+    if explicit and Path(str(explicit)).exists():
+        hint, src = str(explicit), "指定 hint 图"
+    if not hint and params.get("cn_from_first") is not False:
+        ff = shot.first_frame_path
+        if ff and Path(ff).exists():
+            hint, src = str(ff), "本镜上一版首帧"
+    if not hint:
+        try:
+            wm = latest_white_model(db, shot.id)
+            if wm and Path(wm.file_path).exists():
+                hint, src = wm.file_path, "3D 白模"
+        except Exception:
+            pass
+    if not hint:
+        try:
+            anchor = _scene_anchor(db, shot)
+        except Exception:
+            anchor = None
+        if anchor and Path(anchor).exists():
+            hint, src = anchor, "场景锚图"
+    if not hint:
+        return {"mode": "off", "hint": None, "reason": "没有可用的构图 hint 图"}
+
+    return {
+        "mode": mode,
+        "hint": hint,
+        "hint_from": src,
+        "depth_strength": float(params.get("cn_depth") or CN_DEPTH_W),
+        "pose_strength": float(params.get("cn_pose") or CN_POSE_W),
+        "depth_end": float(params.get("cn_depth_end") or CN_DEPTH_END),
+        "pose_end": float(params.get("cn_pose_end") or CN_POSE_END),
+    }
+
+
 async def _img2img(comfy, model, prompt: str, negative: str, ref_path: str,
                    w: int, h: int, denoise: float, steps: int, cfg: float,
                    seed: int, save_root: Path, prefix: str, timeout: float = 900):
@@ -321,19 +468,35 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
                    w: int, h: int, seed: int, steps: int, cfg: float,
                    weight: float, save_root: Path, prefix: str, timeout: float = 900,
                    multi: bool = False, real: bool = False, ref_path2: str | None = None,
-                   weight2: float | None = None, people: bool = False):
+                   weight2: float | None = None, people: bool = False,
+                   cn: dict | None = None):
     """SDXL IPAdapter 文生图：参考图只锁身份（脸/发型/服装基调），构图由提示词决定。
 
     实测坑（都踩过）：
     - 别手接 IPAdapterAdvanced（本机版本出抽象色块），走 easy ipadapterApply + PLUS 预设；
     - 画布别用 1216x832 宽幅，IPA 会把一个角色复制成三个人；短片统一 480x832 竖版。
+
+    2026-12-06 新增 cn：构图通道（depth + openpose 双 ControlNet，挂在 conditioning 上，
+    不碰 IPA 的 model 链）。cn 由 `_cn_plan` 产出；mode=off 或没有 hint 时不启用。
     """
+    use_cn = bool(cn and cn.get("hint") and cn.get("mode") not in (None, "off"))
+    depth_on = use_cn and cn["mode"] in ("both", "depth")
+    pose_on = use_cn and cn["mode"] in ("both", "pose") and not cn.get("pose_skip")
+    # 双路都关掉（例如 pose 预检判定没有骨架、mode=pose）→ 退回无 ControlNet 的模板
+    use_cn = depth_on or pose_on
     # 双人镜走链式双 IPA（两张单人参考各挂一个 easy ipadapterApply），
     # 不用双人格拼接图——实测拼接图会被 IPA 学成"角色设定板拼版"。
     if multi:
-        wf = comfy.load_template(IPA_WF_DUAL)
+        wf = comfy.load_template(IPA_WF_DUAL_CN if use_cn else IPA_WF_DUAL)
         ref_name = await comfy.upload_image(ref_path)
         ref2_name = await comfy.upload_image(ref_path2)
+        # 2026-12-06：开了 depth ControlNet 之后，底模会在"结构强约束"下退回平面图解画法
+        # （实测 s10 同一 seed 段从 RealVisXL 写实出成 cel shading 动漫脸，白袍变纯色块）。
+        # 这是条件分布被改后的典型副作用，负面里显式压掉 2D 画法即可拉回。
+        if use_cn and real == "photo":
+            negative = (negative or "") + (", anime, cartoon, cel shading, illustration, "
+                                           "lineart, line art, flat color, comic book style, "
+                                           "2d drawing, painted sketch")
         # 2026-11-26 现场：角色 + 场景锚 的双通道（people=False）会让双通道都把"人"学进来，
         # 竖版 480x832 上直接复制成两张脸（s1 头顶多一个同样的头）。双人镜（people=True）才允许两张脸。
         if not people:
@@ -371,12 +534,24 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
             "KSampler.cfg": cfg,
             **ipa_ov,
         }
+        if use_cn:
+            # 双模板的 LoadImage 顺序：@0=角色1 @1=角色2 @2=构图 hint
+            overrides["LoadImage@2.image"] = await comfy.upload_image(cn["hint"])
+            # ControlNetApplyAdvanced 顺序：@0=depth @1=openpose。
+            # 关掉的那一路把 strength 压到 0（conditioning 原样透传 = 该路不生效）。
+            overrides["ControlNetApplyAdvanced@0.strength"] = (
+                cn["depth_strength"] if depth_on else 0.0)
+            overrides["ControlNetApplyAdvanced@1.strength"] = (
+                cn["pose_strength"] if pose_on else 0.0)
+            overrides["ControlNetApplyAdvanced@0.end_percent"] = cn.get("depth_end", CN_DEPTH_END)
+            overrides["ControlNetApplyAdvanced@1.end_percent"] = cn.get("pose_end", CN_POSE_END)
         if model.get("family") == "sdxl":
             overrides["CheckpointLoaderSimple.ckpt_name"] = model["weight"]
         wf = comfy.apply_overrides(wf, overrides)
         return await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=timeout)
 
-    wf = comfy.load_template(IPA_WF)
+    # 单人镜：单 IPA（+ 可选 ControlNet）
+    wf = comfy.load_template(IPA_WF_CN if use_cn else IPA_WF)
     ref_name = await comfy.upload_image(ref_path)
     # IPA 权重偏高时底模容易在同一张里复制出第二个同样的人，负面里显式压掉；
     # 双人镜（multi）需要两个人，不能压 multiple people。
@@ -399,6 +574,10 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
                          "beauty filter, uncanny valley, waxy skin")
         else:  # "3d"：只锁脸型一致 + 反向压写实，不压光滑质感
             face_neg += ", flat 2D shading, photographic realism, live-action photo"
+        if use_cn and real == "photo":
+            # 同 multi 分支：depth ControlNet 会把底模推向平面图解画法
+            face_neg += (", anime, cartoon, cel shading, illustration, lineart, line art, "
+                         "flat color, comic book style, 2d drawing, painted sketch")
         negative += face_neg
     overrides = {
         "positive_text": prompt,
@@ -411,6 +590,15 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
         "KSampler.steps": steps,
         "KSampler.cfg": cfg,
     }
+    if use_cn:
+        # 单模板的 LoadImage 顺序：@0=角色脸 @1=构图 hint
+        overrides["LoadImage@1.image"] = await comfy.upload_image(cn["hint"])
+        overrides["ControlNetApplyAdvanced@0.strength"] = (
+            cn["depth_strength"] if depth_on else 0.0)
+        overrides["ControlNetApplyAdvanced@1.strength"] = (
+            cn["pose_strength"] if pose_on else 0.0)
+        overrides["ControlNetApplyAdvanced@0.end_percent"] = cn.get("depth_end", CN_DEPTH_END)
+        overrides["ControlNetApplyAdvanced@1.end_percent"] = cn.get("pose_end", CN_POSE_END)
     if model.get("family") == "sdxl":
         overrides["CheckpointLoaderSimple.ckpt_name"] = model["weight"]
     wf = comfy.apply_overrides(wf, overrides)
@@ -729,6 +917,14 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # （角色资产是白底定妆照）→ 画面背景全白、构图崩。锁脸强度保持 0.75/0.4 不变。
     # real：photo 走全量写实锁脸负面；3d 走"只锁脸型 + 反写实"版（见 _ipa_gen）
     real = "photo" if fam == "photo" else ("3d" if fam == "3d" else "")
+    # ControlNet 构图通道（2026-12-06）：SDXL IPA 锁脸、ControlNet 锁构图，两件事分开管。
+    # hint 优先级见 _cn_plan；没有 hint 就不开（凭空开等于给模型一张随机地图）。
+    _has_chars = bool([x for x in _shot_chars if str(x).strip()])
+    cn = _cn_plan(db, shot, params, has_chars=_has_chars)
+    if cn.get("hint"):
+        cn["hint"] = _cn_hint_fit(cn["hint"], w, h, save_root)
+        update_progress(db, task, 0.16,
+                        f"构图控制：depth+openpose（hint=「{cn['hint_from']}」）")
     # 【2026-12-05】尾帧一律以首帧为底图续接（img2img），不再"另起一次文生图"。
     # 现场证据：s10 首帧是"走廊门口两黑衣人 + 护士背身"，尾帧是"病房内 4 人平视"
     # （同一句提示词里的外观词，两次独立生成抽到的是两组不同的人 + 两个不同取景）。
@@ -774,6 +970,18 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             update_progress(db, task, 0.2,
                             f"IPAdapter 锁脸（{Path(ref).name}，weight {ipa_weight}）"
                             + (f" + 场景锚图（weight {scene_ipa_w}）" if scene_ref else ""))
+        # 骨架预检（2026-12-06）：hint 里没人时 OpenposePreprocessor 出全黑图，
+        # ControlNet 会把它当"画面里没有人"强推，反而把人物抹掉 —— 先验一次占比。
+        if cn.get("hint") and cn["mode"] in ("both", "pose") and not cn.get("pose_skip"):
+            try:
+                ratio = await _pose_preflight(comfy, cn["hint"], save_root)
+                if ratio < CN_POSE_MIN_RATIO:
+                    cn["pose_skip"] = True
+                    update_progress(db, task, 0.21,
+                                    f"骨架预检：hint 未检出人形（{ratio:.4f}）→ 只开 depth")
+            except Exception as e:
+                cn["pose_skip"] = True
+                update_progress(db, task, 0.21, f"骨架预检失败 → 只开 depth：{e}")
         try:
             # 单角色 + 场景锚图 → 双 IPA：槽0=角色脸，槽1=场景环境（独立低权重）
             use_dual = multi or bool(scene_ref)
@@ -781,7 +989,7 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
                                  ipa_weight, save_root, prefix, multi=use_dual, real=real,
                                  ref_path2=(refs[1] if multi else scene_ref),
                                  weight2=(ipa_weight if multi else scene_ipa_w),
-                                 people=multi)
+                                 people=multi, cn=cn)
             if out:
                 return out[0]
         except Exception as e:  # 锁脸失败不阻断出图，回落文生图
@@ -802,7 +1010,7 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         update_progress(db, task, 0.2, f"IPAdapter 场景锚图（{Path(scene_ref).name}，weight {scene_ipa_w}）")
         try:
             out = await _ipa_gen(comfy, model, prompt, neg, scene_ref, w, h, seed, 26, 6.0,
-                                 scene_ipa_w, save_root, prefix, real=real)
+                                 scene_ipa_w, save_root, prefix, real=real, cn=cn)
             if out:
                 return out[0]
         except Exception as e:

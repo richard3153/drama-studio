@@ -2439,6 +2439,13 @@ class ShotGenBody(BaseModel):
     # 双帧 i2v 才不会在 4 秒里把 A 形变成 B（s10"糊成色块"的根因）。
     end_from_first: bool | None = None   # False = 退回旧行为（独立文生图）
     end_denoise: float | None = None     # 续接重绘强度，默认 0.42
+    # ControlNet 构图通道（2026-12-06）：depth 管空间/景别，openpose 管肢体位置。
+    # 两路默认都开；mode=off 关全部，depth/pose 只开一路。
+    cn_mode: str | None = None           # both | depth | pose | off
+    cn_depth: float | None = None        # depth 强度，默认 0.75
+    cn_pose: float | None = None         # openpose 强度，默认 0.55
+    cn_hint: str | None = None           # 显式构图 hint 图（默认自动挑：首帧>白模>场景锚）
+    cn_from_first: bool | None = None    # False = 不用上一版首帧当 hint
 
 
 @router.post("/shots/{sid}/frame")
@@ -2452,7 +2459,12 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                        params_json=json.dumps({"shot_id": sid, "frame_type": b.frame_type,
                                                "ipa_weight": b.ipa_weight,
                                                "end_from_first": b.end_from_first,
-                                               "end_denoise": b.end_denoise},
+                                               "end_denoise": b.end_denoise,
+                                               "cn_mode": b.cn_mode,
+                                               "cn_depth": b.cn_depth,
+                                               "cn_pose": b.cn_pose,
+                                               "cn_hint": b.cn_hint,
+                                               "cn_from_first": b.cn_from_first},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()
