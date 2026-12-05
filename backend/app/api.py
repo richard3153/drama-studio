@@ -3423,13 +3423,16 @@ async def episode_batch_videos(eid: int, body: BatchIn = None):
 
 
 @router.post("/episodes/{eid}/batch-transitions")
-async def episode_batch_transitions(eid: int):
-    """批量转场镜（方案二可选开关）：场景切换边界 → 上镜末帧+下镜首帧双帧 i2v 过渡镜。
-    幂等：已有产物跳过；单边缺产物（上镜缺视频/尾帧、下镜缺首帧）跳过并记录原因。"""
+async def episode_batch_transitions(eid: int, scope: str = "scenes"):
+    """批量转场镜（方案二可选开关）：默认只做「场景切换边界」，scope=all 时把
+    同场景里尺度跳得狠、又标了 match_cut/object_pass/whip_pan 的边界也补上，
+    这样同一场戏内部也不会是一律硬切。幂等：已有产物跳过。"""
     with SessionLocal() as db:
         ep = db.get(Episode, eid)
         if not ep:
             raise HTTPException(404, "剧集不存在")
+        if scope not in ("scenes", "all"):
+            raise HTTPException(400, "scope 只支持 scenes / all")
         dup = next((t for t in db.scalars(select(TaskRecord).where(
             TaskRecord.type == "batch_transitions",
             TaskRecord.status.in_(("running", "pending", "paused")))).all()
@@ -3437,9 +3440,67 @@ async def episode_batch_transitions(eid: int):
         if dup:
             raise HTTPException(400, f"该集已有转场镜任务在跑（任务 #{dup.id}）")
         t = task_queue.create_task(db, "batch_transitions",
-                                   {"episode_id": eid, "project_id": ep.project_id})
+                                   {"episode_id": eid, "project_id": ep.project_id,
+                                    "scope": scope})
     task_queue.spawn_bg(_run_bg(t.id))
-    return {"task_id": t.id, "task_type": "batch_transitions"}
+    return {"task_id": t.id, "task_type": "batch_transitions", "scope": scope}
+
+
+def _grammar_shot(r) -> dict:
+    """Shot 行 → shot_grammar 需要的瘦 dict（字段名跟着拆解产物走）。"""
+    return {
+        "idx": r.idx, "scene_name": r.scene_name or "", "tod": r.tod or "",
+        "scene_no": r.scene_no or "", "shot_size": r.shot_size or "",
+        "task": r.task or "", "duration": r.duration or 4,
+        "transition_in": r.transition_in or "",
+        "action": r.subject_action or "", "blocking": r.blocking or "",
+        "character_path": r.character_path or "", "dialogue": r.dialogue or "",
+        "atmosphere": r.atmosphere or "",
+        "characters": json.loads(r.characters_json or "[]"),
+        "props": json.loads(r.props_json or "[]"),
+    }
+
+
+@router.get("/episodes/{eid}/shot-grammar")
+def episode_shot_grammar(eid: int):
+    """镜头语法体检（#136）：尺度塌陷 / 硬切过载 / 缺插入镜 / 缺定场 / 节奏平。
+
+    返回 issues 每条都带镜号，前端直接跳到该镜改；insert_plan 是该补的过渡件清单。"""
+    from .services import shot_grammar
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        rows = db.scalars(select(Shot).where(Shot.episode_id == eid)
+                          .order_by(Shot.idx)).all()
+        shots = [_grammar_shot(r) for r in rows]
+        return {"audit": shot_grammar.audit(shots),
+                "insert_plan": shot_grammar.plan_inserts(shots),
+                "reference": shot_grammar.REFERENCE_PROFILE}
+
+
+@router.post("/episodes/{eid}/shot-grammar/apply")
+def episode_shot_grammar_apply(eid: int):
+    """按规则重标 transition_in 并落库：不动画面，只把「该软的地方」标成能注入
+    转场词的 match_cut / object_pass / light_flash / whip_pan。
+    已经出过视频的镜头要重新生成才会带上新转场词（提示词进的是视频通道）。"""
+    from .services import shot_grammar
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        rows = db.scalars(select(Shot).where(Shot.episode_id == eid)
+                          .order_by(Shot.idx)).all()
+        shots = [_grammar_shot(r) for r in rows]
+        changes = shot_grammar.enforce_transitions(shots)
+        by_idx = {s["idx"]: s for s in shots}
+        for r in rows:
+            s = by_idx.get(r.idx)
+            if s is not None and (r.transition_in or "") != s["transition_in"]:
+                r.transition_in = s["transition_in"]
+        db.commit()
+        return {"changed": len(changes), "changes": changes,
+                "audit": shot_grammar.audit(shots)}
 
 
 @router.post("/episodes/{eid}/rechain-from")

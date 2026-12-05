@@ -470,9 +470,9 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
     i = 0
     while i < len(segs) - 1:
         a, b = segs[i], segs[i + 1]
-        if (a["scene"] or "") == (b["scene"] or ""):
-            i += 1
-            continue
+        same_scene = (a["scene"] or "") == (b["scene"] or "")
+        # 转场镜优先：同场景边界也可能有（#136 scope=all 补的软衔接），
+        # 只要产物存在就插进去——存在即表示是显式要的过渡件。
         bridge = transition_clip_path(pid, a["idx"], b["idx"])
         if bridge.exists():
             segs.insert(i + 1, {"idx": a["idx"], "video": bridge,
@@ -481,7 +481,10 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
             inserts += 1
             i += 2   # 跳过刚插入的转场段（A→转场段→B）：转场段 scene="" 会被误判成新边界造成死循环
             continue
-        elif fx in ("fadeblack", "fadewhite") and b.get("first_frame"):
+        if same_scene:
+            i += 1
+            continue
+        if fx in ("fadeblack", "fadewhite") and b.get("first_frame"):
             try:
                 seg = _make_fade_seg(a["video"], b["first_frame"], export_dir0,
                                      fx, a["idx"], b["idx"])

@@ -190,6 +190,7 @@ const CAMERA_SPEEDS = [['slow', '慢'], ['normal', '正常'], ['fast', '快'], [
 function BatchBar({ episodeId, onDone }) {
   const [busy, setBusy] = useState('')
   const [msg, setMsg] = useState('')
+  const [grammar, setGrammar] = useState(null)   // 衔接体检结果（#136）
   const [vmodels, setVmodels] = useState([])
   const [vkey, setVkey] = useState(getVideoKey())
   // 轮询句柄存 ref：组件卸载（切页/切集）时必须清掉，否则每切一次就多留一个
@@ -251,6 +252,30 @@ function BatchBar({ episodeId, onDone }) {
       pollRef.current = timer
     } catch (e) { setBusy(''); setMsg(`${label} 提交失败：` + e.message) }
   }
+  /* 衔接体检（#136）：尺度塌陷 / 硬切过载 / 缺插入镜 / 缺定场 / 节奏平 */
+  const checkGrammar = async () => {
+    setBusy('grammar')
+    try {
+      const r = await get(`/episodes/${episodeId}/shot-grammar`)
+      setGrammar(r)
+      const st = (r.audit && r.audit.stats) || {}
+      const n = ((r.audit && r.audit.issues) || []).length
+      setBusy('')
+      setMsg(n ? `衔接体检：${n} 个问题（硬切 ${Math.round((st.hard_cut_ratio || 0) * 100)}%，插入镜 ${st.inserts || 0} 个）`
+        : `衔接体检通过：${st.shots || 0} 镜，硬切 ${Math.round((st.hard_cut_ratio || 0) * 100)}%`)
+    } catch (e) { setBusy(''); setMsg('体检失败：' + e.message) }
+  }
+  /* 按语法规则重标转场并落库（不改画面，改的是下一轮视频提示词里的衔接词） */
+  const applyGrammar = async () => {
+    setBusy('grammar')
+    try {
+      const r = await post(`/episodes/${episodeId}/shot-grammar/apply`, {})
+      setBusy('')
+      setMsg(`转场修正已应用：${r.changed} 处标注更新（已出视频的镜头需重新生成才带新衔接词）`)
+      onDone && onDone()
+      checkGrammar()
+    } catch (e) { setBusy(''); setMsg('应用失败：' + e.message) }
+  }
   return (
     <div className="batch-bar">
       <div className="batch-row">
@@ -270,6 +295,12 @@ function BatchBar({ episodeId, onDone }) {
           onClick={() => go('white-models', '批量白模')}>🧊 补白模</button>
         <button className="small ghost" disabled={!!busy} title="场景切换边界：上镜末帧+下镜首帧双帧 i2v 生成 1-2s 过渡镜（需两侧产物齐全，成片拼接时自动插入）"
           onClick={() => go('batch-transitions', '转场镜')}>🪄 转场镜</button>
+        <button className="small ghost" disabled={!!busy} title="同场景里尺度跳得狠、又标了 match_cut 的边界也补 1-2s 双帧过渡镜：一场戏内部不再从头硬切到尾"
+          onClick={() => go('batch-transitions', '同场景过渡', { scope: 'all' })}>🪢 同场景过渡</button>
+        <button className="small ghost" disabled={!!busy} title="体检镜头序列：连续同景别 / 硬切占比 / 缺插入镜 / 缺定场镜 / 节奏过平"
+          onClick={checkGrammar}>🔍 衔接体检</button>
+        <button className="small ghost" disabled={!!busy} title="按「动作接戏 / 视线匹配 / 尺度跳变 / 换场」重标 transition_in 并落库，把该软的地方标成能注入衔接词的转场"
+          onClick={applyGrammar}>🩹 应用转场修正</button>
         <span className="batch-div" />
         <span className="batch-label">全链路</span>
         <button className="small accent" disabled={!!busy} onClick={() => go('full-pipeline', '一键全流程')}>⚡ 一键全流程</button>
@@ -277,7 +308,20 @@ function BatchBar({ episodeId, onDone }) {
           onClick={() => { if (confirm('⛓ 全链重刷：从第 1 镜起向后连锁重生成所有镜头（末帧接力），现有首帧和视频全部被覆盖；低显存卡单镜可能 30-60 分钟，整体耗时很长（可中断，重跑会跳过已完成镜）。确定？')) go('rechain-from', '全链重刷', { from_idx: 1 }) }}>⛓ 全链重刷</button>
       </div>
       <div className="batch-hint">已有产物的镜头自动跳过，可中断后重跑；重链类任务断链即停，修复后可从断点镜「向后重链」续跑</div>
-      {msg && <div className="batch-hint" style={{ color: '#8fb8ff' }}>{msg}</div>}</div>
+      {msg && <div className="batch-hint" style={{ color: '#8fb8ff' }}>{msg}</div>}
+      {grammar && (grammar.audit?.issues || []).length > 0 && (
+        <div className="batch-hint" style={{ color: '#ffcf7a', lineHeight: 1.65 }}>
+          {(grammar.audit.issues || []).map((it, n) => (
+            <div key={n}>· {it.detail}{it.shots && it.shots.length ? `（镜 ${it.shots.join(', ')}）` : ''} —— {it.fix}</div>
+          ))}
+        </div>
+      )}
+      {grammar && (grammar.insert_plan || []).length > 0 && (
+        <div className="batch-hint" style={{ color: '#8fb8ff' }}>
+          建议补 {grammar.insert_plan.length} 个过渡画面：
+          {grammar.insert_plan.map(p => `s${p.after_idx}后·${p.title}`).join('、')}
+        </div>
+      )}</div>
   )
 }
 

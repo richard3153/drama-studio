@@ -167,17 +167,35 @@ async def batch_videos(db, t: TaskRecord, params: dict) -> dict:
 
 
 async def batch_transitions(db, t: TaskRecord, params: dict) -> dict:
-    """批量转场镜（方案二，可选开关）：场景切换边界 → 上镜末帧+下镜首帧双帧 i2v 生成
-    1-2s 过渡镜。幂等：已有产物跳过；单边缺产物（A 无视频/尾帧、B 无首帧）跳过并记录。
-    params: episode_id"""
+    """批量转场镜（方案二，可选开关）：上镜末帧+下镜首帧双帧 i2v 生成 1-2s 过渡镜。
+
+    scope=scenes（默认）：只做场景切换边界；
+    scope=all：同场景里"尺度跳 ≥2 级且标了非硬切转场"的边界也补——一场戏内部
+    也有一两个软衔接，不再是从头硬切到尾（#136 参考样本的平滑主要靠这个）。
+    幂等：已有产物跳过；单边缺产物（A 无视频/尾帧、B 无首帧）跳过并记录。
+    params: episode_id, scope?"""
     eid = params["episode_id"]
     shots = _collect(db, eid)
     if not shots:
         raise RuntimeError("本集没有镜头")
     pid = shots[0].project_id
-    boundaries = [(a, b) for a, b in zip(shots, shots[1:])
-                  if (a.scene_name or "") != (b.scene_name or "")]
-    update_progress(db, t, 0.02, f"场景切换边界 {len(boundaries)} 处，检查产物")
+    scope = (params.get("scope") or "scenes").strip().lower()
+
+    def _bridge_wanted(a, b) -> bool:
+        if (a.scene_name or "") != (b.scene_name or ""):
+            return True
+        if scope != "all":
+            return False
+        from .shot_grammar import scale_of
+        trans = (b.transition_in or "").strip().lower()
+        return (trans in ("match_cut", "object_pass", "whip_pan", "light_flash")
+                and abs(scale_of({"shot_size": a.shot_size, "task": a.task})
+                        - scale_of({"shot_size": b.shot_size, "task": b.task})) >= 2)
+
+    boundaries = [(a, b) for a, b in zip(shots, shots[1:]) if _bridge_wanted(a, b)]
+    update_progress(db, t, 0.02,
+                    f"{'同场景+换场' if scope == 'all' else '场景切换'}边界 "
+                    f"{len(boundaries)} 处，检查产物")
     todo, skipped = [], []
     for a, b in boundaries:
         out_path = shot_service.transition_clip_path(pid, a.idx, b.idx)

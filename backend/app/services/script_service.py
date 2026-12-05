@@ -919,7 +919,15 @@ CUTTING_RULES = (
     "高潮段落允许特写↔全景大跨度对切制造冲击\n"
     "9. 每 45 秒至少安排一个 mini-climax 小爆点镜（打脸/揭露/冲突顶点），"
     "爆点镜用最强镜头语言（特写+慢推+fast）\n"
-    "10. 每镜头3-8秒；节拍错开：爽点刚落立刻抛新麻烦，不给观众松劲离场的空档"
+    "10. 每镜头3-8秒；节拍错开：爽点刚落立刻抛新麻烦，不给观众松劲离场的空档\n"
+    "11. 【尺度阶梯·硬约束】相邻两镜景别至少差一级（远→全→中→近→特），"
+    "禁止连续 3 镜同一景别；同一场戏里特写占比不得超过 40%——"
+    "连续人脸特写硬切是“AI 味/跳帧感”的头号来源\n"
+    "12. 【换气镜·配额】每 4-6 镜必须有一个 task=insert 的插入镜：手部动作、道具、"
+    "手机/屏幕、环境细节之一，独占 1.5-3s。它的作用不是叙事，是让眼睛换气、"
+    "并用“看→物”把前后镜缝起来\n"
+    "13. 【视线即连接】人物“看向/盯着某物”之后，下一镜必须切到该物的插入镜或主观镜；"
+    "反过来，插入镜之后回到人物反应镜。这条比任何转场特效都管用"
 )
 
 # 竖屏留存波形（猫斯卡/DramaCanvas/Lollipop 方法论）：单集情绪蓄压释放循环。
@@ -1054,10 +1062,14 @@ TRANSITIONS: dict[str, dict[str, str]] = {
 }
 TRANSITION_SET = set(TRANSITIONS) | {"hard_cut", "dissolve", ""}
 TRANSITION_GUIDE = (
-    "- transition_in 字段标注本镜与上一镜的转场方式（按节拍选，不许全部默认）：\n"
-    "  同场景连续镜头 = hard_cut（直接切，靠末帧接力保证连续）；同场景时间流逝 = match_cut；\n"
-    "  地点切换 = whip_pan（甩镜）或 object_pass（遮挡物过渡）或 light_flash（光闪）；\n"
-    "  情绪转折/回忆闪回 = dissolve（剪辑层叠化，不注入提示词）"
+    "- transition_in 字段标注本镜与上一镜的转场方式（按动作语义选，不许全部默认 hard_cut）：\n"
+    "  同场景 + 同一动作跨镜延续（递/接/推门/转身）= match_cut（动作接戏，剪在动作中段）；\n"
+    "  同场景 + 上镜有人物视线指向 = match_cut（视线匹配，下镜是插入/主观镜）；\n"
+    "  同场景 + 相邻景别跨两级以上 = match_cut（构图匹配）；同场景平尺度 = hard_cut；\n"
+    "  地点切换 = object_pass（前景遮挡物扫过）或 whip_pan（甩镜）或 light_flash（光闪过场，跨时段首选）；\n"
+    "  情绪转折/回忆闪回 = dissolve（剪辑层叠化，不注入提示词）\n"
+    "- 【配额】镜头数 ≥8 时，hard_cut 不得超过 55%，其余必须落到上面几种真能注入提示词的转场；"
+    "全部 hard_cut 的拆解视为不合格"
 )
 
 
@@ -1186,9 +1198,11 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
     schema = json.dumps({**SHOT_SCHEMA, "new_characters": CANDIDATE_SCHEMA["characters"],
                          "new_scenes": CANDIDATE_SCHEMA["scenes"],
                          "new_props": CANDIDATE_SCHEMA["props"]}, ensure_ascii=False)
+    from . import shot_grammar as _gram
     system = (
         f"你是拥有20年资历的影视导演与分镜设计师，为短剧《{project_name}》拆解分镜。\n"
-        f"{CUTTING_RULES}\n\n{RHYTHM_RULES}\n\n{TRANSITION_GUIDE}\n\n{golden.tasks_guide()}\n"
+        f"{CUTTING_RULES}\n\n{RHYTHM_RULES}\n\n{_gram.profile_text()}\n\n"
+        f"{TRANSITION_GUIDE}\n\n{golden.tasks_guide()}\n"
         f"\n{golden.episode_beat_plan(90)}\n"
         "输出 JSON，结构严格遵守：\n" + schema +
         "\n要求：\n"
@@ -1486,6 +1500,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         prop_notes["merged_ambient"] += notes.get("merged_ambient", [])
         prop_notes["skipped"] += notes.get("skipped", [])
 
+    update_progress(db, task, 0.94, "镜头语法体检：尺度阶梯 / 转场配额 / 补镜清单")
+    from . import shot_grammar
+    grammar = shot_grammar.apply(all_shots)   # 就地重标 transition_in，产出体检与补镜建议
+
     update_progress(db, task, 0.95, "组装每镜头首帧/尾帧/视频提示词（风格锁+运动向量+活人感）")
     lip = bool(project.lifelike) if project else True
     lfull = bool(getattr(project, "lifelike_full", 0)) if project else False
@@ -1506,6 +1524,7 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         "candidates": {"characters": _dedup(new_chars), "scenes": _dedup(new_scenes),
                        "props": _dedup(new_props)},
         "prop_notes": prop_notes,
+        "grammar": grammar,
         "known_assets": {k: [x["name"] for x in v] for k, v in assets.items()},
     }
 
