@@ -52,22 +52,26 @@ SYSTEM_TEMPLATES: dict[str, tuple[str, str]] = {
         "镜头首帧（短版：内容优先，压进 77 token）",
         # 顺序即权重：先"这是谁、穿什么、在干什么"，再"在哪、怎么拍、什么光"。
         # 长模板（style_lock+vocab+quality 全塞）已废弃：实测被切成 5 块平均后内容全失效。
-        "{{ style_short }}{% if char_short %}, {{ char_short }}{% endif %}"
-        "{% if props_short %}, {{ props_short }}{% endif %}"
+        # 2026-12-05：景别前移到第 2 位。CLIP 只吃 77 token，三人镜的角色外观串一长，
+        # 排在末尾的 "medium shot" 直接被截掉，实测出成一张贴脸大特写（s10）。
+        "{{ style_short }}{% if framing_short %}, {{ framing_short }}{% endif %}"
         "{% if action %}, {{ action }}{% endif %}"
+        "{% if char_short %}, {{ char_short }}{% endif %}"
+        "{% if layout %}{{ layout }}{% endif %}"
         "{% if scene_short %}, {{ scene_short }}{% endif %}"
+        "{% if props_short %}, {{ props_short }}{% endif %}"
         "{% if task %}, {{ task }}{% endif %}"
-        "{% if framing_short %}, {{ framing_short }}{% endif %}"
         "{% if light_short %}, {{ light_short }}{% endif %}",
     ),
     "shot_end_frame": (
         "镜头尾帧（短版：动作收束，压进 77 token）",
-        "{{ style_short }}{% if char_short %}, {{ char_short }}{% endif %}"
-        "{% if props_short %}, {{ props_short }}{% endif %}"
+        "{{ style_short }}{% if framing_end_short %}, {{ framing_end_short }}{% endif %}"
         "{% if end_action %}, {{ end_action }}{% endif %}"
+        "{% if char_short %}, {{ char_short }}{% endif %}"
+        "{% if layout %}{{ layout }}{% endif %}"
         "{% if scene_short %}, {{ scene_short }}{% endif %}"
+        "{% if props_short %}, {{ props_short }}{% endif %}"
         "{% if task %}, {{ task }}{% endif %}"
-        "{% if framing_end_short %}, {{ framing_end_short }}{% endif %}"
         "{% if light_short %}, {{ light_short }}{% endif %}",
     ),
     "shot_video": (

@@ -34,8 +34,37 @@ ck(dedupe_prompt(s) == "A b, C d", "原样返回")
 
 print("5) 空值安全")
 ck(dedupe_prompt("") == "" and dedupe_prompt(None) == "", "空串/None 不抛")
-ck(clean_video_prompt("  a ,, b ,") == "a, b", "空段与悬空逗号被清理",
+ck(clean_video_prompt("  a ,, b ,").startswith("a, b"), "空段与悬空逗号被清理",
    clean_video_prompt("  a ,, b ,"))
+ck(clean_video_prompt("a, b").count("no fade to black") == 1, "视频补不切/不黑约束")
+ck(clean_video_prompt(clean_video_prompt("a, b")) == clean_video_prompt("a, b"),
+   "收尾约束不重复叠加")
+
+print("5b) 视频专用剥离（别镜摘要 / blocking / 静帧词）")
+_s = ("cinematic film still, medium shot, action beats: two men walk in, "
+      "blocking: doctor standing, nurse looking angry, door opening slowly, "
+      "character movement: door opens, continuous scene from the previous shot "
+      "(doctor forces wide grin, eyes glow faintly with unnatural), "
+      "same location, match cut from previous shot, 4s take")
+_o = clean_video_prompt(_s)
+ck("doctor" not in _o, "blocking 里的镜外角色被剥掉", _o)
+ck("eyes glow" not in _o, "上一镜摘要括号被整段剥掉", _o)
+ck("film still" not in _o and "cinematic shot" in _o, "静帧词换成 cinematic shot", _o)
+ck("match cut" not in _o, "match cut 段被剥掉", _o)
+ck("same location" in _o and "door opens" in _o, "本镜内容与调度保留", _o)
+
+print("5c) i2v 有首帧时剥静态构图/时段 + 运镜软化")
+_s2 = ("cinematic shot, hospital room, urban night, foreground:bed with monitors;"
+       "midground:nurse standing;background:window showing city lights, "
+       "action beats: two men walk in, camera: handheld follow with subtle drift to the left fast, "
+       "framed as medium shot")
+_o2 = clean_video_prompt(_s2, has_first_frame=True)
+ck("foreground:" not in _o2 and "background:" not in _o2, "三层构图被剥掉（画面由首帧给定）", _o2)
+ck("urban night" not in _o2, "时段词被剥掉", _o2)
+ck("fast" not in _o2 and "steady" in _o2, "camera 段快运镜软化", _o2)
+ck("action beats" in _o2 and "two men walk in" in _o2, "动作 beats 保留", _o2)
+ck("hospital room" in _o2, "场景实体词保留", _o2)
+ck(clean_video_prompt(_s2).count("foreground:") == 1, "无首帧时不动构图描述（图生图前）")
 
 print("6) 长度上限按逗号边界截断")
 long = ", ".join(["segment number %02d padded with words" % i for i in range(40)])
@@ -57,7 +86,8 @@ try:
         out = clean_video_prompt(raw)
         ck(len(out) <= len(raw), f"不增长 {len(raw)}→{len(out)}")
         ck(clean_video_prompt(out) == out, "幂等（已清洗的再洗一次不变）")
-        ck(out.lower().count("cinematic film still") == 1, "样本文本重复清零")
+        ck(out.lower().count("cinematic film still") == 0, "样本文本静帧词清零")
+        ck("doctor" not in out.lower(), "样本里镜外的 doctor 已清零")
         ck(len(out) > 800, "没有把内容误删到不成句", str(len(out)))
     else:
         print("  ⚠️ 样本不存在，跳过")

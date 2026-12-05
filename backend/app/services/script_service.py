@@ -367,23 +367,72 @@ _TAIL_STOP = {"with", "and", "of", "in", "on", "at", "under", "over", "for", "to
 
 
 def _clip_words(text: str, n: int) -> str:
-    """按空格截到 n 个词（短提示词的 token 预算控制），并剃掉截断处的悬空虚词。"""
-    words = (text or "").split()[:n]
-    while words and words[-1].strip(",;:").lower() in _TAIL_STOP:
-        words.pop()
-    return " ".join(words).strip(" ,;:")
+    """按逗号段截到不超过 n 个词（短提示词的 token 预算控制）。
+
+    2026-12-05：原来纯按空格切，会把一个短语切成半截——实测 s10 的角色短外观
+    切出 "all black suit jacket, black shirt, thin black"（thin black 后面
+    本该是 tie），模型会把这半截当独立名词画进去。现在优先在逗号段边界收尾，
+    只有首个短语本身就超预算时才退回词级截断并剃掉悬空虚词。
+    """
+    text = (text or "").strip()
+    if not text:
+        return ""
+    segs = [s.strip() for s in text.split(",") if s.strip()]
+    out, cnt = [], 0
+    for seg in segs:
+        w = len(seg.split())
+        if out and cnt + w > n:
+            break
+        out.append(seg)
+        cnt += w
+        if cnt >= n:
+            break
+    if not out:
+        words = text.split()[:n]
+        while words and words[-1].strip(",;:").lower() in _TAIL_STOP:
+            words.pop()
+        return " ".join(words).strip(" ,;:")
+    return ", ".join(out).strip(" ,;:")
 
 
 _GENDER_RE = re.compile(r"\b(male|female|man|woman|boy|girl|adult|teen|elder|youth|child)\b", re.I)
 _SCENE_STOP = ("fantasy cultivation world", "modern system overlay")
 
 
-def _char_short(slots: dict) -> str:
+def _char_budget(n: int) -> int:
+    """多人同框时每个角色分到的词数（单人 22 词 = 历史行为，不变）。
+
+    多人镜的词必须按人数摊，否则三份 22 词的服装描述吃光 CLIP 77 token 预算，
+    景别与场景描述被整段截掉（2026-12-05 s10：提示词写着 "medium shot"，
+    画出来是贴脸大特写）。
+    """
+    if n <= 1:
+        return 22
+    if n == 2:
+        return 12
+    return 9 if n == 3 else 7
+
+
+def _char_short(slots: dict, budget: int = 22) -> str:
     """角色短外观（≤22 词）：性别年龄 + 发型 + 服装 + 关键道具体征。
     角色名（林越）底模不认，一律用外观短语指代；服装必须是带颜色/材质的形制描述，
-    否则模型每次按先验换一身（实测一集 13 镜出 4 套衣服）。"""
+    否则模型每次按先验换一身（实测一集 13 镜出 4 套衣服）。
+
+    `budget`：多人同框时按人数分摊词数（2026-12-05）。三人镜各给 22 词会占满
+    CLIP 的 77 token，把景别/场景全挤出去（s10 出成贴脸特写）。小预算模式按
+    「性别 > 服装 > 发型」分配，服装优先——它是跨镜身份一致性最关键的锚。
+    """
     slots = slots or {}
     ident = [x.strip() for x in _clean(slots.get("identity")).split(",") if x.strip()]
+    if budget < 22:
+        sex_age = [x for x in ident if _GENDER_RE.search(x)]
+        head = _clip_words(sex_age[0] if sex_age else (ident[0] if ident else ""), 2)
+        clo_n = max(3, min(8, budget - 4))
+        clothing = _clip_words(_clean(slots.get("clothing")), clo_n)
+        hair = _clip_words(_clean(slots.get("hair")).split(",")[0] if _clean(
+            slots.get("hair")) else "", 2)
+        out = ", ".join(x for x in (head, hair, clothing) if x)
+        return _clip_words(out, budget) or _clip_words(out, budget + 4)
     parts = []
     sex_age = [x for x in ident if _GENDER_RE.search(x)]
     if sex_age:
@@ -491,19 +540,21 @@ def _light_short_grade(light: str, grade_key: str) -> str:
 
 
 def _multi_layout_hint(names: list[str], looks: list[str]) -> str:
-    """双人/多人同框的分列布局词。
+    """双人/多人同框的空间锚点（自带前导逗号，模板里直接 {{ layout }}）。
 
     实测：链式双 IPA 已把两张脸都锁住，但提示词没有布局词时底模只画一个人
-    （构图语义单主体）。加上分列词后双人才有明确的空间锚点：
-    第一人=左（对应 IPA 参考图 A），第二人=右（参考图 B），顺序与 _char_ref_paths 一致。
-    布局词必须是英文（底模不认中文角色名），用各自外貌短语的前几个词指代。
+    （构图语义单主体）。加上站位词后多人才有明确的空间锚点：
+    第一人=左（对应 IPA 参考图 A）…顺序与 _char_ref_paths 一致。
+    布局词必须英文（底模不认中文角色名），且要**短**——2026-12-05 实测
+    长句版（"arranged at different depths ... group shot composition" 40 词）
+    把 CLIP 的 77 token 预算吃光，后面的景别/场景全被截掉。
     """
     n = len(looks)
     if n <= 1:
         return ""
 
     def _tag(look: str) -> str:
-        # 取外貌短语的前几个实词做指代（剔除冠词/介词收尾），如 "young woman" / "grey hooded hoodie"
+        # 取外貌短语的前两个实词做指代（剔除冠词/介词收尾），如 "male 20s" / "female 30s"
         stops = {"with", "in", "on", "the", "a", "an", "of", "and", "wearing", "holding"}
         words = [w for w in (look or "").replace(",", " ").split() if w]
         out = []
@@ -513,15 +564,20 @@ def _multi_layout_hint(names: list[str], looks: list[str]) -> str:
                     break
                 continue
             out.append(w)
-            if len(out) >= 3:
+            if len(out) >= 2:
                 break
         return " ".join(out) or "character"
 
-    if n == 2:
-        return (f", two characters in the same frame, {_tag(looks[0])} positioned on the left, "
-                f"{_tag(looks[1])} positioned on the right, both clearly visible, "
-                "two-shot composition, clear separation between the two, no overlapping")
-    return ", multiple characters in the same frame, standing apart, clear separation between characters"
+    num = {2: "two", 3: "three", 4: "four", 5: "five"}.get(n, str(n))
+    slots = ["left", "right"] if n == 2 else (
+        ["left", "center", "right"] if n == 3 else
+        ["left", "left of center", "right of center", "right"])
+    if n > 4:
+        return (f", {num} people in frame, spread across the room, "
+                "clear gaps between them")
+    groups = [f"{_tag(look)} {slot}" for look, slot in zip(looks, slots)]
+    return (f", {num} people in frame, " + ", ".join(groups)
+            + ", clear gaps between them")
 
 
 async def _chat_json(prompt: str, system: str, *, model: str = "",
@@ -1681,10 +1737,10 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
                 [shot.get("action", ""), shot.get("blocking", "")], props_db),
             props_db))
         # 短版变量（分镜走 77-token 一块，见 prompt_templates.shot_first_frame）
-        _cs = [_char_short(chars.get(n, {})) for n in shot["characters"]]
+        _cs = [_char_short(chars.get(n, {}), _char_budget(len(shot["characters"])))
+               for n in shot["characters"]]
         _cs = [x for x in _cs if x]
-        _char_short_join = (", ".join(_cs) if len(_cs) <= 1
-                            else ", ".join(_clip_words(x, 12) for x in _cs))
+        _char_short_join = ", ".join(_cs)
 
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
@@ -1698,6 +1754,9 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
             # 短版槽位：分镜首帧/尾帧的 templates 只引用这几项（内容优先、压进 77 token）
             "style_short": shot_style_short(preset),
             "char_short": _char_short_join,
+            # 多人同框的空间锚点（2026-12-05）：短版模板原来只有外观串没有站位，
+            # 三人镜被底模压成并排大头；此槽自带前导逗号，模板里直接 {{ layout }}
+            "layout": _multi_layout_hint(shot.get("characters"), char_looks),
             "scene_short": _scene_short(scene_concept),
             "props_short": _props_short(_props),
             "light_short": _light_short_grade(slots_en.get("light", ""),
@@ -1988,10 +2047,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             d.get("props") or _match_prop_names(
                 [d.get("action", ""), d.get("blocking", "")], props_db),
             props_db))
-        _cs = [_char_short(chars.get(n, {})) for n in d["characters"]]
+        _cs = [_char_short(chars.get(n, {}), _char_budget(len(d["characters"])))
+               for n in d["characters"]]
         _cs = [x for x in _cs if x]
-        _char_short_join = (", ".join(_cs) if len(_cs) <= 1
-                            else ", ".join(_clip_words(x, 12) for x in _cs))
+        _char_short_join = ", ".join(_cs)
 
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
@@ -2003,6 +2062,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 短版槽位（与拆解组装同一套规则）：分镜模板只引用这几项
             "style_short": shot_style_short(preset),
             "char_short": _char_short_join,
+            "layout": _multi_layout_hint(d.get("characters"), char_looks),
             "scene_short": _scene_short(scene_concept),
             "props_short": _props_short(_props),
             "light_short": _light_short_grade(r.light, (r.light_grade or "") or _proj_grade),

@@ -2435,6 +2435,10 @@ class ShotGenBody(BaseModel):
     octree: int | None = None        # 3D 白模八叉树分辨率（默认 256）
     steps: int | None = None         # 3D 白模采样步数（默认 20）
     max_faces: int | None = None     # 3D 白模减面目标（默认 120000，浏览器 previz）
+    # 尾帧续接（2026-12-05）：尾帧默认以本镜首帧为底图 img2img，保证首尾同源，
+    # 双帧 i2v 才不会在 4 秒里把 A 形变成 B（s10"糊成色块"的根因）。
+    end_from_first: bool | None = None   # False = 退回旧行为（独立文生图）
+    end_denoise: float | None = None     # 续接重绘强度，默认 0.42
 
 
 @router.post("/shots/{sid}/frame")
@@ -2446,7 +2450,9 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
             raise HTTPException(404, "镜头不存在")
         t = TaskRecord(type="shot_frame", status="pending",
                        params_json=json.dumps({"shot_id": sid, "frame_type": b.frame_type,
-                                               "ipa_weight": b.ipa_weight},
+                                               "ipa_weight": b.ipa_weight,
+                                               "end_from_first": b.end_from_first,
+                                               "end_denoise": b.end_denoise},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()

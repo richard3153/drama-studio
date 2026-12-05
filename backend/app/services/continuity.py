@@ -117,6 +117,32 @@ DIR_EN = {"left_to_right": "moves from frame left toward frame right",
           "facing_right": "body and gaze toward frame right"}
 
 
+def _clip_chars(text: str, n: int) -> str:
+    """按字符预算截断，但必须收在词边界（2026-12-05）。
+
+    原来直接 `en_act[:60]`，实测把上一镜动作切成
+    "eyes glow faintly with unnatural li" —— 半个词会变成噪声 token 进 i2v 提示词。
+    """
+    text = (text or "").strip()
+    if len(text) <= n:
+        return text
+    cut = text[:n]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    cut = cut.rstrip(" ,;:-—'’\"")
+    # 收尾别留下悬空虚词/未闭合括号
+    while cut and cut.split()[-1].strip(",;:").lower() in _CLIP_TAIL_STOP:
+        cut = cut.rsplit(" ", 1)[0] if " " in cut else ""
+    if cut.count("(") > cut.count(")"):
+        cut = cut.rsplit("(", 1)[0].rstrip(" ,;:-")
+    return cut.strip()
+
+
+_CLIP_TAIL_STOP = {"with", "and", "of", "in", "on", "at", "under", "over", "for", "to",
+                   "a", "an", "the", "from", "by", "into", "onto", "is", "are", "his",
+                   "her", "their", "its"}
+
+
 def apply_continuity(shots: list[dict]) -> None:
     """就地补全 continuity_guidance / prev_summary / next_goal / screen_direction。
     规则：同场景相邻镜头，若朝向相反则显式提示「保持同一侧站位，勿翻轴」；
@@ -136,7 +162,7 @@ def apply_continuity(shots: list[dict]) -> None:
             act = (prev.get("action") or "").strip()
             en_act = act if act and all(ord(c) < 128 for c in act) else ""
             prev_summary = ("continuous scene from the previous shot"
-                            + (f" ({en_act[:60]})" if en_act else "")
+                            + (f" ({_clip_chars(en_act, 60)})" if en_act else "")
                             + ", same location, consistent environment, "
                               "lighting and character appearance"
                             + state_tail)
@@ -149,7 +175,7 @@ def apply_continuity(shots: list[dict]) -> None:
                 guidance = (f"same staging and lighting as previous shot; "
                             f"subject {DIR_EN.get(cd, '')}")
         sh["prev_summary"] = prev_summary if prev_summary else ""
-        sh["next_goal"] = (f"sets up next shot: {shots[i+1].get('action', '')[:60]}"
+        sh["next_goal"] = (f"sets up next shot: {_clip_chars(shots[i+1].get('action', ''), 60)}"
                            if i + 1 < len(shots) and shots[i+1].get("scene_name") == sh.get("scene_name")
                            else "")
         sh["continuity_guidance"] = guidance

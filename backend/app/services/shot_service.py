@@ -85,6 +85,14 @@ IPA_WEIGHT = 0.5                     # 2026-11-27 三组对照后下调：0.75 +
                                      # 配合 _face_crop_path 只喂脸后 0.5 足以锁住身份，
                                      # 服装与背景交回提示词/场景锚图。
 IPA_WEIGHT_LEGACY = 0.75             # 2026-11-22 调优：0.7 身份偏弱（参考图治理后可承受更高权重）；>0.85 会开始重复主体
+# 双人/多人镜的 IPA 预设（2026-12-05）：FACEID PLUS V2 只迁移"这张脸是谁"，
+# 不迁移参考图的构图/背景。PLUS (high strength) 会把"脸占满画面"的版式一起搬过来，
+# 无论提示词怎么写都出贴脸特写。
+IPA_PRESET_MULTI = "FACEID PLUS V2"
+IPA_PRESET_LAYOUT = "PLUS (high strength)"
+# 尾帧续接首帧的重绘强度（2026-12-05）：0.42 时脸/服装/站位/光线基本不动，
+# 只有姿态与表情能小幅推进；再高就会换脸换景（等于又变成两次独立生成）。
+END_FRAME_DENOISE = 0.42
 
 NEGATIVE = ("nsfw, lowres, bad anatomy, bad hands, text, watermark, "
             "signature, jpeg artifacts, worst quality, blurry, deformed, "
@@ -251,6 +259,7 @@ def _face_crop_path(ref: str, save_root: Path, size: int = 512) -> str:
     裁好的图按源文件 mtime+size 缓存在 tmp_ref，避免每次生成重裁。
     """
     from PIL import Image as PImage
+    from PIL import ImageFilter
     try:
         src = Path(ref)
         st = src.stat()
@@ -258,7 +267,7 @@ def _face_crop_path(ref: str, save_root: Path, size: int = 512) -> str:
         # 2026-11-29 修复：原写法 abs(hash(..))[:12] 对 int 取切片 → TypeError，
         # 被下面的 except 吞掉后**每次都直接返回未裁剪的整张图**，
         # 于是首帧一直吃的是带羊皮纸/手写标注的定妆板裁图（用户看到的"旁边乱码文字"）。
-        key = "face_" + str(_h % (10 ** 12))
+        key = "face3_" + str(_h % (10 ** 12))   # face3 = 收紧裁框+去羽化，旧缓存不复用
         out = save_root.parent / "tmp_ref" / f"{key}.png"
         if out.exists():
             return str(out)
@@ -267,46 +276,22 @@ def _face_crop_path(ref: str, save_root: Path, size: int = 512) -> str:
         w, h = im.size
         # 2026-11-29：参考图是从设计图版面上裁出的单人图（asset_service 按"中心列上部"裁），
         # 四周还留着羊皮纸与手写标注的碎片，整张喂 IPA 会把版式/手写箭头一起学回来。
-        # 做法：收到只剩头肩的窄条（右侧文字紧贴脸颊，只能切到 0.74），再把最外圈做羽化模糊，
-        # 把残字糊掉。cv2 5.x 已删除 Haar CascadeClassifier，此处不依赖人脸检测。
-        box = (int(w * 0.10), 0, int(w * 0.74), int(h * 0.70))
+        # 2026-12-05：右侧仍会漏进手写残字（实测林越那张在 0.66~0.74 之间还有标注），
+        # 收紧到 0.64 宽 / 0.64 高，再沿边缘做 reflect 延展补回方形——
+        # 延展只复制脸周围的像素，比"糊一圈"更干净（糊一圈会让 IPA 学成贴纸版式）。
+        box = (int(w * 0.14), int(h * 0.02), int(w * 0.64), int(h * 0.64))
         im = im.crop(box).resize((size, size), PImage.LANCZOS)
-        from PIL import ImageFilter, ImageDraw
-        blurred = im.filter(ImageFilter.GaussianBlur(12))
-        mask = PImage.new("L", (size, size), 0)
-        d = ImageDraw.Draw(mask)
-        pad = int(size * 0.14)
-        d.rectangle([0, 0, size, size], fill=255)              # 先全模糊
-        d.ellipse([pad, pad, size - pad, size - pad], fill=0)   # 中间椭圆恢复清晰
-        mask = mask.filter(ImageFilter.GaussianBlur(int(size * 0.05)))
-        im.paste(blurred, (0, 0), mask)
+        im = im.filter(ImageFilter.GaussianBlur(1.2))
         im.save(out)
         return str(out)
     except Exception:
         return ref
 
 
-def _dual_ref_composite(ref_paths: list[str], w: int, h: int, save_root: Path, tag: str) -> str:
-    """双人镜双参考拼接：两张单人竖图各缩放到目标画布尺寸，左右拼成一张双人格参考。
-
-    IPA plus 对"双人格参考图"会自然学成"画面里有两个人"，比链式双 IPA 简单且不易串脸。
-    拼接图缓存到 tmp，同一镜头反复生成不重复合成。
-    """
-    from PIL import Image as PImage
-    out = save_root.parent / "tmp_ref" / f"{tag}_{w}x{h}.png"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists():
-        return str(out)
-    ims = []
-    for p in ref_paths[:2]:
-        im = PImage.open(p).convert("RGB")
-        im = im.resize((w, h), PImage.LANCZOS)
-        ims.append(im)
-    canvas = PImage.new("RGB", (w * len(ims), h))
-    for i, im in enumerate(ims):
-        canvas.paste(im, (i * w, 0))
-    canvas.save(out)
-    return str(out)
+# 2026-12-05 移除 `_dual_ref_composite`：
+# 它把两张单人脸左右拼成一张"双人格参考"喂给槽0，但 IPA_WF_DUAL 本身已是链式双 IPA，
+# 拼版图的版式会被 IPAdapter 一起学走（s10 出成两张脸并排的肖像拼版）。
+# 现在双人镜直接走双路，各喂一张单人脸，此函数不再需要。
 
 
 async def _img2img(comfy, model, prompt: str, negative: str, ref_path: str,
@@ -353,18 +338,38 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
         # 竖版 480x832 上直接复制成两张脸（s1 头顶多一个同样的头）。双人镜（people=True）才允许两张脸。
         if not people:
             negative = (negative or "") + ", multiple people, duplicate character, cloned face, twin"
+        ipa_ov = {}
+        if people:
+            # 2026-12-05：双人/多人镜"两路各司其职"。
+            # 槽0 = PLUS（版式迁移强）降到 0.35 且 55% 步数后停手，只负责带长相；
+            # 槽1 = FACEID PLUS V2（只搬身份向量、不搬构图）负责第二个人的脸。
+            # 之前两路都是 PLUS high strength，等于把"一张脸占满画面"的版式搬两遍——
+            # 提示词写 "medium shot / three people in frame" 也稳定出贴脸特写。
+            ipa_ov = {
+                "easy ipadapterApply@0.preset": IPA_PRESET_LAYOUT,
+                "easy ipadapterApply@0.weight": round(weight * 0.7, 3),
+                "easy ipadapterApply@0.end_at": 0.55,
+                "easy ipadapterApply@1.preset": IPA_PRESET_MULTI,
+                "easy ipadapterApply@1.weight": 1.0,
+                "easy ipadapterApply@1.end_at": 0.75,
+            }
+        else:
+            # 角色 + 场景锚的组合：槽1 吃的是场景图，不能走 FACEID（没有脸）
+            ipa_ov = {
+                "easy ipadapterApply@0.weight": weight,
+                "easy ipadapterApply@1.weight": weight2 if weight2 is not None else weight,
+            }
         overrides = {
             "positive_text": prompt,
             "negative_text": negative,
             "LoadImage@0.image": ref_name,
             "LoadImage@1.image": ref2_name,
-            "easy ipadapterApply@0.weight": weight,
-            "easy ipadapterApply@1.weight": weight2 if weight2 is not None else weight,
             "EmptyLatentImage.width": w,
             "EmptyLatentImage.height": h,
             "KSampler.seed": seed,
             "KSampler.steps": steps,
             "KSampler.cfg": cfg,
+            **ipa_ov,
         }
         if model.get("family") == "sdxl":
             overrides["CheckpointLoaderSimple.ckpt_name"] = model["weight"]
@@ -724,6 +729,27 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # （角色资产是白底定妆照）→ 画面背景全白、构图崩。锁脸强度保持 0.75/0.4 不变。
     # real：photo 走全量写实锁脸负面；3d 走"只锁脸型 + 反写实"版（见 _ipa_gen）
     real = "photo" if fam == "photo" else ("3d" if fam == "3d" else "")
+    # 【2026-12-05】尾帧一律以首帧为底图续接（img2img），不再"另起一次文生图"。
+    # 现场证据：s10 首帧是"走廊门口两黑衣人 + 护士背身"，尾帧是"病房内 4 人平视"
+    # （同一句提示词里的外观词，两次独立生成抽到的是两组不同的人 + 两个不同取景）。
+    # H3 双帧 i2v 拿到这对首尾帧后要在 4 秒内从 A 形变到 B：0.3s 暗糊、1.5s 出现
+    # 两医生叠影、3.0s 直接 fade to black —— 用户看到的"糊成色块"就是这么来的。
+    # 同源续接后首尾帧共享构图/光线/站位，动作只做小幅推进，i2v 才是"动起来"。
+    _ff = shot.first_frame_path
+    if (frame_type == "end" and params.get("end_from_first") is not False
+            and _ff and Path(_ff).exists()):
+        denoise = float(params.get("end_denoise") or END_FRAME_DENOISE)
+        update_progress(db, task, 0.15,
+                        f"尾帧续接首帧（img2img denoise {denoise}，构图/服装/光线继承首帧）")
+        try:
+            out = await _img2img(comfy, model, prompt, neg, _ff, w, h, denoise, 26, 6.0,
+                                 seed, save_root, prefix)
+            if out:
+                return out[0]
+        except Exception as e:  # 续接失败才回落独立生成，不阻断出图
+            if _is_infra_error(e):
+                raise
+            update_progress(db, task, 0.18, f"尾帧续接失败 → 回落独立生成：{e}")
     # 场景锁定（方案五）只作用于【无角色入镜】的镜头：锚图是无人场景图，
     # 对有人镜做锚图 img2img 等于从提示词凭空重画人物，IPA 锁脸被完全跳过
     # → 后期分镜人物变形/换人（#74 修复：有人镜一律先走 IPA 锁脸通道，
@@ -734,9 +760,15 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         # 否则参考图的旧衣服/白底会被一起迁移，提示词里的服装描述失效。
         refs = [_face_crop_path(p, save_root) for p in refs]
         if multi:
-            ref = _dual_ref_composite(refs, w, h, save_root, f"p{shot.project_id}_s{shot.idx}")
+            # 2026-12-05 修复：原来这里把两张脸左右拼成一张"双人格参考"再喂槽0，
+            # 而 IPA_WF_DUAL 的设计本来就是两条链式 IPA（各喂一张单人脸）——
+            # 拼接图的版式会被 IPAdapter 一起学走，实测 s10（病人躺床 + 护士 + 两人进门）
+            # 直接出成"两张脸并排"的肖像拼版，i2v 再从这个版式插值出糊画面。
+            # 既然工作流本来就是双路，就让两条路各吃一张单人脸，不再拼版。
+            ref = refs[0]
             update_progress(db, task, 0.2,
-                            f"IPAdapter 双人锁脸（{Path(refs[0]).name} + {Path(refs[1]).name}，weight {ipa_weight}）")
+                            f"IPAdapter 双人双路锁脸（{Path(refs[0]).name} + "
+                            f"{Path(refs[1]).name}，weight {ipa_weight}）")
         else:
             ref = refs[0]
             update_progress(db, task, 0.2,
@@ -1630,7 +1662,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     # 2026-12-05：提交前统一去重（旧镜头书里已污染的 video_prompt 也一并收口）。
     # style_lock 与 vocab 的 style 组是同一套词，重复 token 会摊薄注意力。
     from .prompt_clean import clean_video_prompt
-    prompt = clean_video_prompt(prompt)
+    prompt = clean_video_prompt(prompt, has_first_frame=True)
 
     update_progress(db, task, 0.1, f"上传首帧/尾帧（{model_key}，{duration}s / {length} 帧）")
     comfy = ComfyUIAdapter()
