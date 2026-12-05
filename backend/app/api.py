@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select, func
@@ -1544,6 +1544,43 @@ def reset_canvas(pid: int):
     p = _canvas_path(pid)
     p.unlink(missing_ok=True)
     return {"ok": True}
+
+
+@router.post("/projects/{pid}/canvas/upload")
+async def canvas_upload_ref(pid: int, file: UploadFile = File(...)):
+    """画布「参考上传」：把用户挑的图落成项目内 asset（kind=canvas_ref）。
+
+    只做落盘 + 登记，不烧 GPU；拿到 path 后由前端写进
+    PATCH /shots/{sid} 的 ref_overrides（角色名 / __scene__），
+    生成首帧时与角色定妆照走同一条参考链路（双 IPA 槽位）。
+    """
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        raise HTTPException(400, f"不支持的图片格式：{suffix or '未知'}")
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "空文件")
+    if len(data) > 24 * 1024 * 1024:
+        raise HTTPException(400, "图片过大（> 24MB）")
+    d = ASSETS_ROOT / str(pid) / "canvas_refs"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"ref_{time.time_ns()}{suffix}"
+    p.write_bytes(data)
+    with SessionLocal() as db:
+        img = AssetImage(project_id=pid, kind="canvas_ref", file_path=str(p),
+                         prompt="画布上传参考",
+                         meta_json=json.dumps({"source": "canvas_upload",
+                                               "name": file.filename or p.name},
+                                              ensure_ascii=False))
+        db.add(img)
+        db.commit()
+        db.refresh(img)
+        aid = img.id
+    return {"ok": True, "asset_id": aid, "path": str(p),
+            "url": f"/api/assets/{aid}/file?p={pid}"}
 
 
 class TextEditIn(BaseModel):

@@ -3576,19 +3576,66 @@ function SettingsModal({ open, onClose }) {
    - 保存整图 PUT /projects/{pid}/canvas，防抖 700ms、原子落盘。
    ============================================================ */
 const CV_META = {
-  asset: { tag: '资产', w: 280, h: 250 },
-  frame: { tag: '首帧', w: 250, h: 392 },
-  white: { tag: '白模', w: 250, h: 392 },
-  video: { tag: '视频', w: 262, h: 412 },
-  final: { tag: '成片', w: 336, h: 250 },
-  note:  { tag: '便签', w: 262, h: 176 },
+  asset: { tag: '资产', w: 288, h: 268 },
+  frame: { tag: '首帧', w: 306, h: 370 },
+  white: { tag: '白模', w: 268, h: 400 },
+  video: { tag: '视频', w: 306, h: 370 },
+  final: { tag: '成片', w: 336, h: 268 },
+  note:  { tag: '便签', w: 288, h: 200 },
 }
+/* 卡片里媒体区高度（其余高度留给提示词/参考/按钮行） */
+const CV_BODY_H = { asset: 206, final: 206, frame: 210, video: 210, white: 342, note: 168 }
 const cvNum = v => (typeof v === 'number' && isFinite(v) ? v : 0)
 const cvClamp = (v, a, b) => Math.max(a, Math.min(b, v))
 const cvId = p => (p || 'n') + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
 const cvBox = n => {
   const m = CV_META[n.kind] || CV_META.note
   return { x: cvNum(n.x), y: cvNum(n.y), w: cvNum(n.w) || m.w, h: m.h }
+}
+/* 连线语义：按两端节点类型推导"这条线代表什么"。
+   RunningHub 那类画布之所以"一眼看得懂"，靠的不是线本身，而是端口 + 方向 + 标签。
+   这里只做展示层推导，不改变生成链路：真正影响生成的仍是镜头卡上的
+   image_prompt / video_prompt / ref_overrides（连线上的「套用」按钮写这些字段）。 */
+const CV_EDGE = {
+  face:   { lbl: '锁脸参考', cls: 'ref' },
+  scene:  { lbl: '场景参考', cls: 'ref' },
+  prop:   { lbl: '道具参考', cls: 'ref' },
+  drive:  { lbl: '首帧驱动', cls: 'drive' },
+  previz: { lbl: 'previz 驱动', cls: 'drive' },
+  white:  { lbl: '转白模', cls: 'drive' },
+  chain:  { lbl: '接力 / 承接', cls: 'seq' },
+  seq:    { lbl: '续接', cls: 'seq' },
+  misc:   { lbl: '关联', cls: 'misc' },
+}
+/* 端口：asset 只输出（参考源），final 只输入（终点），便签不参与连线 */
+const cvSides = kind => ({
+  in: kind !== 'asset' && kind !== 'note',
+  out: kind !== 'final' && kind !== 'note',
+})
+const cvPortOf = (n, side) => {
+  const b = cvBox(n)
+  return { x: side === 'in' ? b.x : b.x + b.w, y: b.y + b.h / 2 }
+}
+const cvEdgeOf = (a, b) => {
+  if (!a || !b) return CV_EDGE.misc
+  const ak = a.kind, bk = b.kind
+  if (ak === 'asset' && (bk === 'frame' || bk === 'video' || bk === 'note')) {
+    if (a.entityKind === 'character') return CV_EDGE.face
+    if (a.entityKind === 'scene') return CV_EDGE.scene
+    return CV_EDGE.prop
+  }
+  if (ak === 'frame' && bk === 'video') return CV_EDGE.drive
+  if (ak === 'white' && bk === 'video') return CV_EDGE.previz
+  if (ak === 'frame' && bk === 'white') return CV_EDGE.white
+  if (ak === 'frame' && bk === 'frame') return CV_EDGE.chain
+  if (ak === 'video' && bk === 'frame') return CV_EDGE.chain
+  if (ak === 'video' && bk === 'video') return CV_EDGE.seq
+  return CV_EDGE.misc
+}
+const cvCurve = (p1, p2) => {
+  const dx = Math.max(56, Math.abs(p2.x - p1.x) * 0.5)
+  return { d: `M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}`,
+           mx: (p1.x + p2.x) / 2, my: (p1.y + p2.y) / 2 }
 }
 
 function CanvasPage({ project }) {
@@ -3612,6 +3659,16 @@ function CanvasPage({ project }) {
   const [armedClear, setArmedClear] = useState(false)
   const [msg, setMsg] = useState('')
   const [tick, setTick] = useState(0)                  // 重出图后强制刷新缩略图
+  /* ---- 节点式画布交互态（#137）---- */
+  const [linking, setLinking] = useState(null)         // 拖拽中的连线 {from, side, cx, cy}
+  const [refPanel, setRefPanel] = useState(null)       // 参考面板 {shotId}
+  const [refsData, setRefsData] = useState(null)       // /shots/{sid}/refs 结果
+  const [draft, setDraft] = useState({})               // shotId -> {image_prompt, video_prompt}
+  const [upPath, setUpPath] = useState('')             // 刚上传的参考图（绝对路径）
+  const [upBusy, setUpBusy] = useState(false)
+  const linkingRef = useRef(null)
+  const viewRef = useRef({ x: 0, y: 0, z: 1 })
+  const fileRef = useRef(null)
   const stageRef = useRef(null)
   const dragRef = useRef(null)
   const panRef = useRef(null)
@@ -3780,6 +3837,171 @@ function CanvasPage({ project }) {
     return { ...old, edges: [...old.edges, { id: cvId('e'), from: a, to: b }] }
   }
 
+  /* ---- 端口拖拽连线（RunningHub 式：从节点边缘的圆点拉线到目标节点）---- */
+  const toWorld = (clientX, clientY) => {
+    const el = stageRef.current
+    const r = el ? el.getBoundingClientRect() : { left: 0, top: 0 }
+    const v = viewRef.current || { x: 0, y: 0, z: 1 }
+    return { x: (clientX - r.left - v.x) / v.z, y: (clientY - r.top - v.y) / v.z }
+  }
+  const portDown = (e, n, side) => {
+    e.stopPropagation(); e.preventDefault()
+    const p = cvPortOf(n, side)
+    const st = { from: n.id, side, x: p.x, y: p.y, cx: p.x, cy: p.y }
+    linkingRef.current = st
+    setLinking(st)
+  }
+  useEffect(() => {
+    if (!linking) return
+    const mv = e => {
+      const st = linkingRef.current
+      if (!st) return
+      const w = toWorld(e.clientX, e.clientY)
+      const nx = { ...st, cx: w.x, cy: w.y }
+      linkingRef.current = nx
+      setLinking(nx)
+    }
+    const up = e => {
+      const st = linkingRef.current
+      linkingRef.current = null
+      setLinking(null)
+      if (!st) return
+      const el = document.elementFromPoint(e.clientX, e.clientY)
+      const host = el && el.closest ? el.closest('[data-node-id]') : null
+      const tid = host ? host.getAttribute('data-node-id') : null
+      if (tid && tid !== st.from) setDoc(old => addEdgeTo(old, st.from, tid))
+    }
+    window.addEventListener('pointermove', mv)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', up)
+    return () => {
+      window.removeEventListener('pointermove', mv)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', up)
+    }
+  }, [linking && linking.from])
+
+  /* ---- 自动配对：镜头链 + 角色→镜头 ----
+     旧版只有「一键铺满」顺带连线；用户手动加的节点全是孤岛，看不出关系。
+     这里按语义补：首帧→白模→视频、上一镜视频→下一镜首帧、角色资产→出现该角色的首帧。 */
+  const autoLink = () => {
+    if (!doc) return
+    const edges = [...doc.edges]
+    const has = (a, b) => edges.some(e => (e.from === a && e.to === b) || (e.from === b && e.to === a))
+    const link = (a, b) => { if (a && b && a !== b && !has(a, b)) edges.push({ id: cvId('e'), from: a, to: b }) }
+    const byShot = {}
+    doc.nodes.forEach(n => {
+      if (!n.shotId) return
+      byShot[n.shotId] = byShot[n.shotId] || {}
+      if (!byShot[n.shotId][n.kind]) byShot[n.shotId][n.kind] = n.id
+    })
+    Object.values(byShot).forEach(p => {
+      if (p.white) { link(p.frame, p.white); link(p.white, p.video) } else link(p.frame, p.video)
+    })
+    const ordered = (shots || []).filter(s => byShot[s.id])
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const a = byShot[ordered[i].id], b = byShot[ordered[i + 1].id]
+      link(a.video || a.frame, b.frame)
+    }
+    const charName = {}
+    ;((assets && assets.characters) || []).forEach(c => { if ((c.image_ids || []).length) charName[c.id] = c.name })
+    doc.nodes.filter(n => n.kind === 'asset' && n.entityKind === 'character').forEach(an => {
+      const nm = charName[an.entityId]
+      if (!nm || !shots) return
+      shots.forEach(s => {
+        if ((s.characters || []).includes(nm) && byShot[s.id] && byShot[s.id].frame) link(an.id, byShot[s.id].frame)
+      })
+    })
+    const added = edges.length - doc.edges.length
+    setDoc({ ...doc, edges })
+    setMsg(added ? `已按镜头/角色关系补 ${added} 条连线` : '关系已经连好了（没有新的可连对）')
+  }
+
+  /* ---- 整理布局：按 资产 → 首帧 → 白模 → 视频 → 成片 分列，同列按镜头序号纵向排 ----
+     节点加了提示词/按钮区之后比以前高，旧画布的坐标会互相压住，一键重排最省事。 */
+  const layoutAll = () => {
+    if (!doc || !doc.nodes.length) return
+    const colOf = { asset: 0, frame: 1, white: 2, video: 3, final: 4, note: 5 }
+    const COL_W = 420, GAP = 34
+    const yTop = {}
+    const ordered = [...doc.nodes].sort((a, b) => {
+      const ca = colOf[a.kind] ?? 5, cb = colOf[b.kind] ?? 5
+      if (ca !== cb) return ca - cb
+      const ia = a.shotId ? ((shotOf(a.shotId) || {}).idx || 0) : 0
+      const ib = b.shotId ? ((shotOf(b.shotId) || {}).idx || 0) : 0
+      return ia - ib
+    })
+    const laid = ordered.map(n => {
+      const c = colOf[n.kind] ?? 5
+      const m = CV_META[n.kind] || CV_META.note
+      const y = yTop[c] || 0
+      yTop[c] = y + m.h + GAP
+      return { ...n, x: c * COL_W, y }
+    })
+    const pos = {}
+    laid.forEach(n => { pos[n.id] = n })
+    setDoc({ ...doc, nodes: doc.nodes.map(n => ({ ...n, x: pos[n.id].x, y: pos[n.id].y })) })
+    setSel([])
+    // 不 fit 全图：几十个节点全览会缩成蚂蚁，改成"左上角 50% 起步"，需要全貌时自己滚轮缩小
+    setDoc(old => (old ? { ...old, view: { x: 40, y: 40, z: 0.5 } } : old))
+    setMsg('已按 资产 → 首帧 → 白模 → 视频 → 成片 分列重排（滚轮缩小看全貌）')
+  }
+
+  /* ---- 提示词（节点内直接改，失焦写回镜头卡）---- */
+  const shotOf = sid => (shots || []).find(s => s.id === sid)
+  const promptVal = (sid, key) => {
+    const d = draft[sid]
+    if (d && d[key] !== undefined) return d[key]
+    return (shotOf(sid) || {})[key] || ''
+  }
+  const setPrompt = (sid, key, v) => setDraft(o => ({ ...o, [sid]: { ...(o[sid] || {}), [key]: v } }))
+  const savePrompt = async (sid, key) => {
+    const d = draft[sid]
+    if (!d || d[key] === undefined) return
+    const cur = (shotOf(sid) || {})[key] || ''
+    if (d[key] === cur) return
+    try {
+      await patch(`/shots/${sid}`, { [key]: d[key] })
+      setShots(arr => arr.map(s => (s.id === sid ? { ...s, [key]: d[key] } : s)))
+      setMsg(`s${(shotOf(sid) || {}).idx} 提示词已写回镜头卡（重新生成即生效）`)
+    } catch (e) { setMsg('提示词保存失败：' + e.message) }
+  }
+  const setTransition = async (sid, v) => {
+    try {
+      await patch(`/shots/${sid}`, { transition_in: v })
+      setShots(arr => arr.map(s => (s.id === sid ? { ...s, transition_in: v } : s)))
+    } catch (e) { setMsg('转场保存失败：' + e.message) }
+  }
+
+  /* ---- 参考面板：本镜实际引用了哪张图 + 换图 + 上传 ---- */
+  const openRefs = async sid => {
+    setRefPanel({ shotId: sid }); setRefsData(null); setUpPath('')
+    try { setRefsData(await get(`/shots/${sid}/refs`)) }
+    catch (e) { setMsg('参考溯源读取失败：' + e.message) }
+  }
+  const applyRef = async (sid, key, path) => {
+    try {
+      await patch(`/shots/${sid}`, { ref_overrides: { [key]: path } })
+      setMsg(path ? `已把参考换成 ${path.split(/[\\/]/).pop()}` : '已恢复自动选图')
+      const d = await get(`/shots/${sid}/refs`)
+      setRefsData(d)
+    } catch (e) { setMsg('换参考失败：' + e.message) }
+  }
+  const uploadRef = async file => {
+    if (!file) return
+    setUpBusy(true)
+    try {
+      const fd = new FormData()
+      fd.append('file', file)
+      const r = await fetch(`${API}/projects/${pid}/canvas/upload`, { method: 'POST', body: fd })
+      const j = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(j.detail || `HTTP ${r.status}`)
+      setUpPath(j.path || '')
+      setMsg('参考图已上传，下面选它挂给谁')
+    } catch (e) { setMsg('上传失败：' + e.message) }
+    finally { setUpBusy(false) }
+  }
+
   /* ---- 新增节点 ---- */
   const addNode = partial => {
     if (!doc || !stageRef.current) return
@@ -3833,7 +4055,7 @@ function CanvasPage({ project }) {
       x1 = Math.min(x1, b.x); y1 = Math.min(y1, b.y)
       x2 = Math.max(x2, b.x + b.w); y2 = Math.max(y2, b.y + b.h)
     })
-    const z = cvClamp(Math.min((r.width - 90) / Math.max(x2 - x1, 1), (r.height - 90) / Math.max(y2 - y1, 1)), 0.12, 1.2)
+    const z = cvClamp(Math.min((r.width - 90) / Math.max(x2 - x1, 1), (r.height - 90) / Math.max(y2 - y1, 1)), 0.28, 1.2)
     setDoc(old => (old ? {
       ...old, view: {
         z,
@@ -3848,9 +4070,9 @@ function CanvasPage({ project }) {
   const autoFill = () => {
     const items = []
     if (assets) {
-      ;(assets.characters || []).forEach(c => { const i = lastImg(c.image_ids); if (i) items.push({ kind: 'asset', title: `角色·${c.name}`, imageId: i }) })
-      ;(assets.scenes || []).forEach(s => { const i = lastImg(s.image_ids); if (i) items.push({ kind: 'asset', title: `场景·${s.name}`, imageId: i }) })
-      ;(assets.props || []).forEach(p => { const i = lastImg(p.image_ids); if (i) items.push({ kind: 'asset', title: `道具·${p.name}`, imageId: i }) })
+      ;(assets.characters || []).forEach(c => { const i = lastImg(c.image_ids); if (i) items.push({ kind: 'asset', entityKind: 'character', entityId: c.id, title: `角色·${c.name}`, imageId: i }) })
+      ;(assets.scenes || []).forEach(s => { const i = lastImg(s.image_ids); if (i) items.push({ kind: 'asset', entityKind: 'scene', entityId: s.id, title: `场景·${s.name}`, imageId: i }) })
+      ;(assets.props || []).forEach(p => { const i = lastImg(p.image_ids); if (i) items.push({ kind: 'asset', entityKind: 'prop', entityId: p.id, title: `道具·${p.name}`, imageId: i }) })
     }
     ;(shots || []).forEach(s => {
       if (s.first_frame_path) items.push({ kind: 'frame', title: `s${s.idx} 首帧`, shotId: s.id, episodeId: eid })
@@ -3933,6 +4155,22 @@ function CanvasPage({ project }) {
     } catch (e) { setMsg('白模任务失败：' + e.message) }
     setBusy(null)
   }
+  const regenGrid = async n => {
+    setBusy('g' + n.id)
+    try {
+      const r = await post(`/shots/${n.shotId}/grid`, {})
+      setMsg(`已派九宫格候选任务 #${r.task_id}（完成后到分镜页点选一格作首帧）`)
+    } catch (e) { setMsg('九宫格失败：' + e.message) }
+    finally { setBusy(null) }
+  }
+  const extendVideo = async n => {
+    setBusy('x' + n.id)
+    try {
+      const r = await post(`/shots/${n.shotId}/extend-video`, { seconds: 3 })
+      setMsg(`已派续写任务 #${r.task_id}（本镜末帧 → 再续 3 秒后拼接）`)
+    } catch (e) { setMsg('续写失败：' + e.message) }
+    finally { setBusy(null) }
+  }
   const genEpisodeWhites = async () => {
     setBusy('wm-all')
     try {
@@ -3995,7 +4233,19 @@ function CanvasPage({ project }) {
   const edges = doc ? doc.edges : []
   const byId = Object.fromEntries(nodes.map(n => [n.id, n]))
   const view = doc ? doc.view : { x: 0, y: 0, z: 1 }
+  viewRef.current = view
   const gridSize = 40 * view.z
+  /* 选中即聚焦：被选节点的邻居保留、其余淡化 —— 这是"一眼看出关系"的关键 */
+  const selSet = new Set(sel)
+  const near = new Set()
+  if (selSet.size) {
+    selSet.forEach(id => near.add(id))
+    edges.forEach(e => {
+      if (selSet.has(e.from)) near.add(e.to)
+      if (selSet.has(e.to)) near.add(e.from)
+    })
+  }
+  const nearEdge = e => selSet.size > 0 && (selSet.has(e.from) || selSet.has(e.to))
 
   const previewOf = n => {
     if (n.kind === 'video' || n.kind === 'final') {
@@ -4036,7 +4286,7 @@ function CanvasPage({ project }) {
       <div className="cv-head">
         <div>
           <div className="page-title" style={{ marginBottom: 4 }}>无限画布</div>
-          <div className="page-sub">拖拽平移 · 滚轮缩放 · 节点连线 · 双击看大图 · 布局自动存盘</div>
+          <div className="page-sub">拖节点 · 拖边缘圆点连线 · 滚轮缩放 · 节点内直接改提示词/参考 · 选中看关系</div>
         </div>
         <div className="cv-status">
           {saving === 'saving' && <span className="cv-dot saving">保存中…</span>}
@@ -4068,7 +4318,7 @@ function CanvasPage({ project }) {
                       const imgId = lastImg(it.image_ids)
                       return (
                         <button key={it.id} className="cv-side-item" disabled={!imgId}
-                          onClick={() => imgId && addNode({ kind: 'asset', title: `${label}·${it.name}`, imageId: imgId, entityId: it.id })}
+                          onClick={() => imgId && addNode({ kind: 'asset', entityKind: { characters: 'character', scenes: 'scene', props: 'prop' }[g], title: `${label}·${it.name}`, imageId: imgId, entityId: it.id })}
                           title={imgId ? '点击放到画布' : '还没有生成图'}>
                           <span className="cv-thumb">{imgId ? <img src={assetSrc(imgId)} alt="" /> : <i>无图</i>}</span>
                           <span className="cv-side-name">{it.name}</span>
@@ -4138,6 +4388,8 @@ function CanvasPage({ project }) {
             <button className="ghost" onClick={() => fitView()}>适配视图</button>
             <button className="ghost" onClick={() => setDoc(old => (old ? { ...old, view: { ...old.view, z: 1 } } : old))}>100%</button>
             <button className="ghost" onClick={autoFill}>✨ 铺满素材</button>
+            <button className="ghost" onClick={autoLink} title="按镜头链（首帧→白模→视频→下一镜）和角色出场关系自动补连线">🔗 自动连线</button>
+            <button className="ghost" onClick={layoutAll} title="按 资产→首帧→白模→视频→成片 分列重排，解决节点互相压住">🧹 整理布局</button>
             <button className="ghost" disabled={!eid || !!busy} onClick={genEpisodeWhites}
               title="给本集所有已有首帧、还没有白模的镜头排队（首帧→无贴图灰白 previz）">🧊 补白模</button>
             <button className="ghost" disabled={!eid || !!busy} onClick={genEpisodeMeshes}
@@ -4161,46 +4413,75 @@ function CanvasPage({ project }) {
             onDoubleClick={e => { if (e.target === e.currentTarget) addNode({ kind: 'note', title: '便签' }) }}>
             <div className="cv-world" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})` }}>
               <svg className="cv-edges" width="1" height="1">
+                <defs>
+                  {[['drive', 'rgba(91,147,255,.9)'], ['ref', 'rgba(245,166,35,.9)'],
+                    ['seq', 'rgba(53,211,153,.9)'], ['misc', 'rgba(150,160,180,.8)']].map(([k, c]) => (
+                    <marker key={k} id={`cvArrow-${k}`} viewBox="0 0 8 8" refX="7.2" refY="4"
+                      markerWidth="7" markerHeight="7" orient="auto">
+                      <path d="M0,0 L8,4 L0,8 z" fill={c} />
+                    </marker>
+                  ))}
+                </defs>
                 {edges.map(ed => {
                   const a = byId[ed.from], b = byId[ed.to]
                   if (!a || !b) return null
-                  const ab = cvBox(a), bb = cvBox(b)
-                  const x1 = ab.x + ab.w / 2, y1 = ab.y + ab.h / 2
-                  const x2 = bb.x + bb.w / 2, y2 = bb.y + bb.h / 2
-                  const mx = (x1 + x2) / 2, my = (y1 + y2) / 2 - Math.abs(x2 - x1) * 0.12 - 30
-                  const d = `M ${x1} ${y1} Q ${mx} ${my} ${x2} ${y2}`
+                  const info = cvEdgeOf(a, b)
+                  const p1 = cvPortOf(a, 'out'), p2 = cvPortOf(b, 'in')
+                  const cu = cvCurve(p1, p2)
+                  const on = nearEdge(ed)
+                  const z = view.z || 1
+                  const fs = 11 / z
+                  const pw = (info.lbl.length * 11 + 16) / z
+                  const ph = 17 / z
                   return (
-                    <g key={ed.id}>
-                      <path d={d} className="cv-edge-line" />
-                      <path d={d} className="cv-edge-hit" title="点击删除这条连线"
+                    <g key={ed.id} className={`cv-edge ${info.cls}${on ? ' on' : (selSet.size ? ' dim' : '')}`}>
+                      <path d={cu.d} className="cv-edge-line" markerEnd={`url(#cvArrow-${info.cls})`} />
+                      <path d={cu.d} className="cv-edge-hit" title="点击删除这条连线"
                         onPointerDown={e => e.stopPropagation()}
                         onClick={() => setDoc(old => (old ? { ...old, edges: old.edges.filter(x => x.id !== ed.id) } : old))} />
+                      <g className="cv-edge-lbl" transform={`translate(${cu.mx},${cu.my})`}
+                        onPointerDown={e => e.stopPropagation()}
+                        onClick={() => setDoc(old => (old ? { ...old, edges: old.edges.filter(x => x.id !== ed.id) } : old))}>
+                        <rect x={-pw / 2} y={-ph / 2} width={pw} height={ph} rx={ph / 2} />
+                        <text textAnchor="middle" dy={fs * 0.36} fontSize={fs}>{info.lbl}</text>
+                      </g>
                     </g>
                   )
                 })}
+                {linking && byId[linking.from] && (() => {
+                  const st = linking
+                  const a = byId[st.from]
+                  const p1 = cvPortOf(a, st.side === 'out' ? 'out' : 'in')
+                  const p2 = { x: st.cx, y: st.cy }
+                  const cu = st.side === 'out' ? cvCurve(p1, p2) : cvCurve(p2, p1)
+                  return <path d={cu.d} className="cv-edge-draft" />
+                })()}
               </svg>
               {nodes.map(n => {
                 const m = CV_META[n.kind] || CV_META.note
                 const isSel = sel.includes(n.id)
+                const sides = cvSides(n.kind)
+                const dimmed = selSet.size > 0 && !near.has(n.id)
+                const shot = n.shotId ? shotOf(n.shotId) : null
+                const dbl = e => {
+                  e.stopPropagation()
+                  if (editTitle === n.id) return
+                  const t = e.target
+                  if (t.closest && t.closest('.cv-node-title')) { setEditTitle(n.id); return }
+                  if (n.kind === 'note' || (t.closest && (t.closest('.cv-node-bar') || t.closest('button') ||
+                      t.closest('textarea') || t.closest('select') || t.closest('.cv-ctl')))) return
+                  if (n.kind === 'white' && meshes[n.shotId]) {
+                    setMeshFor(shots.find(x => x.id === n.shotId) || { id: n.shotId, idx: n.shotId })
+                    return
+                  }
+                  setPreview(previewOf(n))
+                }
                 return (
-                  <div key={n.id} className={`cv-node ${isSel ? 'sel' : ''} ${connecting === n.id ? 'linking' : ''}`}
-                    style={{ left: cvNum(n.x), top: cvNum(n.y), width: cvNum(n.w) || m.w }}
-                    onPointerDown={e => onNodeDown(e, n)}
-                    onPointerMove={onNodeMove} onPointerUp={onNodeUp} onPointerCancel={onNodeUp}
-                    onDoubleClick={e => {
-                      e.stopPropagation()
-                      if (editTitle === n.id) return
-                      const t = e.target
-                      if (t.closest && t.closest('.cv-node-title')) { setEditTitle(n.id); return }
-                      if (n.kind === 'note' || (t.closest && (t.closest('.cv-node-bar') || t.closest('button') || t.closest('textarea')))) return
-                      if (n.kind === 'white' && meshes[n.shotId]) {
-                        setMeshFor(shots.find(x => x.id === n.shotId) || { id: n.shotId, idx: n.shotId })
-                        return
-                      }
-                      setPreview(previewOf(n))
-                    }}>
-                    <div className="cv-node-bar">
-                      <span className="cv-node-tag">{m.tag}</span>
+                  <div key={n.id} data-node-id={n.id}
+                    className={`cv-node k-${n.kind} ${isSel ? 'sel' : ''} ${dimmed ? 'dim' : ''} ${linking && linking.from === n.id ? 'linking' : ''}`}
+                    style={{ left: cvNum(n.x), top: cvNum(n.y), width: cvNum(n.w) || m.w, height: m.h }}>
+                    <div className="cv-node-bar" onPointerDown={e => onNodeDown(e, n)} onDoubleClick={dbl}>
+                      <span className={`cv-node-tag ${n.kind}`}>{m.tag}</span>
                       {editTitle === n.id
                         ? <input autoFocus className="cv-title-input" value={n.title || ''}
                           onPointerDown={e => e.stopPropagation()}
@@ -4208,34 +4489,86 @@ function CanvasPage({ project }) {
                           onBlur={() => setEditTitle(null)}
                           onKeyDown={e => { if (e.key === 'Enter') setEditTitle(null) }} />
                         : <span className="cv-node-title" onDoubleClick={e => { e.stopPropagation(); setEditTitle(n.id) }} title="双击改名">{n.title}</span>}
-                      {(n.kind === 'frame' || n.kind === 'white' || n.kind === 'video') && n.shotId && (
-                        <button className="cv-mini" title={n.kind === 'frame' ? '重出首帧' : n.kind === 'white' ? '重出白模' : '重出视频'} disabled={!!busy}
-                          onPointerDown={e => e.stopPropagation()}
-                          onClick={e => { e.stopPropagation(); n.kind === 'frame' ? regenFrame(n) : n.kind === 'white' ? regenWhite(n) : regenVideo(n) }}>
-                          {n.kind === 'frame' || n.kind === 'white' ? '↻' : '▶'}
-                        </button>
-                      )}
+                      {n.shotId && shot && <span className="cv-node-shot">s{shot.idx}</span>}
                       {n.kind === 'white' && n.shotId && (
                         <button className="cv-mini" title={meshes[n.shotId] ? '打开可环绕 3D 视口' : '生成真 3D 白模（Hunyuan3D 重建）'}
                           disabled={!!busy} onPointerDown={e => e.stopPropagation()}
                           onClick={e => { e.stopPropagation(); genMeshCanvas(n) }}>{meshes[n.shotId] ? '🌐' : '3D'}</button>
                       )}
-                      <button className="cv-mini" title="从这里开始连线 → 点另一个节点" onPointerDown={e => e.stopPropagation()}
-                        onClick={e => { e.stopPropagation(); setConnecting(connecting === n.id ? null : n.id) }}>🔗</button>
                       <button className="cv-mini" title="删除节点" onPointerDown={e => e.stopPropagation()}
                         onClick={e => {
                           e.stopPropagation()
                           setDoc(old => old ? { ...old, nodes: old.nodes.filter(x => x.id !== n.id), edges: old.edges.filter(x => x.from !== n.id && x.to !== n.id) } : old)
                         }}>✕</button>
                     </div>
-                    <div className={`cv-node-body ${n.kind}`}>{renderBody(n)}</div>
-                    {(n.kind === 'frame' || n.kind === 'white' || n.kind === 'video') && <div className="cv-node-foot">
-                      {n.kind === 'frame' ? '双击看大图 · ↻ 重出首帧' : n.kind === 'white' ? (meshes[n.shotId] ? '双击开 3D 视口 · ↻ 重出白模' : '双击看大图 · 🌐 转真 3D') : '双击播放'}
-                    </div>}
+                    <div className={`cv-node-body ${n.kind}`} style={{ height: CV_BODY_H[n.kind] || 200 }}
+                      onPointerDown={e => onNodeDown(e, n)} onDoubleClick={dbl}>
+                      {renderBody(n)}
+                    </div>
+
+                    {/* 首帧节点：提示词 / 参考 / 生成 —— RunningHub 式"节点自带操作区" */}
+                    {n.kind === 'frame' && n.shotId && (
+                      <div className="cv-ctl" onPointerDown={e => e.stopPropagation()}>
+                        <textarea className="cv-prompt" value={promptVal(n.shotId, 'image_prompt')}
+                          placeholder="首帧提示词 · 失焦写回镜头卡"
+                          onChange={e => setPrompt(n.shotId, 'image_prompt', e.target.value)}
+                          onBlur={() => savePrompt(n.shotId, 'image_prompt')} />
+                        <div className="cv-ctl-row">
+                          <button className="cv-chip" title="看/换本镜的角色与场景参考图（可上传）" onClick={() => openRefs(n.shotId)}>
+                            🎭 参考{shot && (shot.characters || []).length ? ` ${shot.characters.length}` : ''}
+                          </button>
+                          <button className="cv-chip" title="重出首帧" disabled={!!busy} onClick={() => regenFrame(n)}>↻ 首帧</button>
+                          <button className="cv-chip" title="首帧 → 灰白体块 previz" disabled={!!busy} onClick={() => regenWhite(n)}>🧊 白模</button>
+                          <button className="cv-chip" title="生成九宫格候选（分镜页选格）" disabled={!!busy} onClick={() => regenGrid(n)}>⊞ 九宫</button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 视频节点：视频提示词 / 转场 / 生成 */}
+                    {n.kind === 'video' && n.shotId && (
+                      <div className="cv-ctl" onPointerDown={e => e.stopPropagation()}>
+                        <textarea className="cv-prompt" value={promptVal(n.shotId, 'video_prompt')}
+                          placeholder="视频提示词（动作 · 运镜）· 失焦写回"
+                          onChange={e => setPrompt(n.shotId, 'video_prompt', e.target.value)}
+                          onBlur={() => savePrompt(n.shotId, 'video_prompt')} />
+                        <div className="cv-ctl-row">
+                          <select className="cv-select" value={(shot && shot.transition_in) || ''}
+                            title="与上一镜的转场方式（写进视频提示词）"
+                            onChange={e => setTransition(n.shotId, e.target.value)}>
+                            <option value="">转场·未标</option>
+                            <option value="hard_cut">硬切</option>
+                            <option value="match_cut">动作接戏</option>
+                            <option value="whip_pan">甩镜</option>
+                            <option value="object_pass">遮挡</option>
+                            <option value="light_flash">闪光</option>
+                            <option value="dissolve">叠化</option>
+                          </select>
+                          <button className="cv-chip" title="按视频提示词重出视频" disabled={!!busy} onClick={() => regenVideo(n)}>▶ 生成</button>
+                          <button className="cv-chip" title="本镜再续 3 秒" disabled={!!busy} onClick={() => extendVideo(n)}>＋3s</button>
+                        </div>
+                      </div>
+                    )}
+
+                    {(n.kind === 'white' || n.kind === 'asset' || n.kind === 'final') && (
+                      <div className="cv-node-foot">
+                        {n.kind === 'white' ? (meshes[n.shotId] ? '双击开 3D 视口 · 右侧圆点连到视频' : '双击看大图 · 🌐 转真 3D')
+                          : n.kind === 'asset' ? '右侧圆点连到镜头 = 标注参考关系'
+                            : '成片终点（接收镜头链）'}
+                      </div>
+                    )}
+
+                    {sides.in && (
+                      <div className="cv-port in" title="输入端口：把上游节点的圆点拖到这里"
+                        onPointerDown={e => portDown(e, n, 'in')} />
+                    )}
+                    {sides.out && (
+                      <div className="cv-port out" title="输出端口：拖到另一个节点建立连线"
+                        onPointerDown={e => portDown(e, n, 'out')} />
+                    )}
                   </div>
                 )
               })}
-              {connecting && <div className="cv-link-tip">连线模式：点另一个节点完成连线（Esc 取消）</div>}
+              {linking && <div className="cv-link-tip">拖到目标节点松手即可连线（松在空白处取消）</div>}
             </div>
             {!nodes.length && (
               <div className="cv-empty">
@@ -4250,6 +4583,81 @@ function CanvasPage({ project }) {
 
       {meshFor && <MeshViewer shotId={meshFor.id} title={`第 ${meshFor.idx} 镜 · 真 3D 白模`}
         onClose={() => setMeshFor(null)} />}
+      {refPanel && (
+        <div className="cv-ref-mask" onPointerDown={() => setRefPanel(null)}>
+          <div className="cv-ref-box" onPointerDown={e => e.stopPropagation()}>
+            <div className="cv-ref-head">
+              <span>第 {(shotOf(refPanel.shotId) || {}).idx || '?'} 镜 · 参考图</span>
+              <button className="cv-mini" onClick={() => setRefPanel(null)}>✕</button>
+            </div>
+            <div className="cv-ref-tip">点候选图即换参考（写进镜头卡的 ref_overrides）；「自动」恢复角色脸锁 / 自动择优。</div>
+            {!refsData && <div className="cv-ref-tip">读取中…</div>}
+            {refsData && (
+              <div className="cv-ref-scroll">
+                {(refsData.characters || []).map(c => (
+                  <div key={c.name} className="cv-ref-group">
+                    <div className="cv-ref-title">角色·{c.name}
+                      <span>{c.source === 'manual' ? '手动指定' : c.source === 'locked' ? '角色脸锁' : c.source === 'auto' ? '自动择优' : '无参考'}</span>
+                    </div>
+                    <div className="cv-ref-row">
+                      <button className="cv-ref-auto" onClick={() => applyRef(refPanel.shotId, c.name, '')}>自动</button>
+                      {(c.candidates || []).map(cd => (
+                        <button key={cd.path} className={`cv-ref-thumb ${cd.path === c.used_path ? 'on' : ''}`}
+                          title={cd.path.split(/[\\/]/).pop()}
+                          onClick={() => applyRef(refPanel.shotId, c.name, cd.path)}>
+                          <img src={`${API}/asset-file-by-path?path=${encodeURIComponent(cd.path)}`} alt="" />
+                        </button>
+                      ))}
+                      {!(c.candidates || []).length && <span className="cv-ref-none">该角色还没有可用单人图</span>}
+                    </div>
+                  </div>
+                ))}
+                {refsData.scene && (
+                  <div className="cv-ref-group">
+                    <div className="cv-ref-title">场景·{refsData.scene.name || '未命名'} <span>{refsData.scene.source}</span></div>
+                    <div className="cv-ref-row">
+                      <button className="cv-ref-auto" onClick={() => applyRef(refPanel.shotId, '__scene__', '')}>自动</button>
+                      {(refsData.scene.candidates || []).map(cd => (
+                        <button key={cd.path} className={`cv-ref-thumb ${cd.path === refsData.scene.used_path ? 'on' : ''}`}
+                          title={cd.path.split(/[\\/]/).pop()}
+                          onClick={() => applyRef(refPanel.shotId, '__scene__', cd.path)}>
+                          <img src={`${API}/asset-file-by-path?path=${encodeURIComponent(cd.path)}`} alt="" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div className="cv-ref-group">
+                  <div className="cv-ref-title">上传自己的参考图</div>
+                  <div className="cv-ref-row">
+                    <input ref={fileRef} type="file" accept="image/*" style={{ display: 'none' }}
+                      onChange={e => { uploadRef(e.target.files && e.target.files[0]); e.target.value = '' }} />
+                    <button className="cv-chip" disabled={upBusy} onClick={() => fileRef.current && fileRef.current.click()}>
+                      {upBusy ? '上传中…' : '⬆ 选择图片'}
+                    </button>
+                    {upPath && <span className="cv-ref-none">已上传：{upPath.split(/[\\/]/).pop()}</span>}
+                  </div>
+                  {upPath && (
+                    <div className="cv-ref-row">
+                      {(refsData.characters || []).map(c => (
+                        <button key={c.name} className="cv-chip" onClick={() => applyRef(refPanel.shotId, c.name, upPath)}>
+                          挂给角色·{c.name}
+                        </button>
+                      ))}
+                      <button className="cv-chip" onClick={() => applyRef(refPanel.shotId, '__scene__', upPath)}>挂给场景</button>
+                      {upPath && (
+                        <button className="cv-ref-thumb on" onClick={() => setUpPath('')} title="取消这张上传图">
+                          <img src={`${API}/asset-file-by-path?path=${encodeURIComponent(upPath)}`} alt="" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       {preview && (
         <div className="cv-preview" onPointerDown={() => setPreview(null)}>
           <div className="cv-preview-box" onPointerDown={e => e.stopPropagation()}>
