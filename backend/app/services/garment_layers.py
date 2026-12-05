@@ -296,6 +296,34 @@ def _head_metrics(body: trimesh.Trimesh) -> tuple[np.ndarray, np.ndarray]:
     return center, radii
 
 
+def _snap_hair_boundary(unit: np.ndarray) -> np.ndarray:
+    """把开窗/下颌边界顶点夹到窗框曲线上，消除发缘锯齿。
+
+    窗口在单位球上是「方位角 × 高度」的矩形：|a| < 0.95、-0.80 < y < 0.75。
+    逐面裁切时边界顶点落在三角形上，会形成一圈梳齿；把边界点投影到矩形边界后，
+    外/内两层边界重合于同一条光滑曲线，封边条带就整齐了。
+    """
+    y = float(unit[1])
+    a = math.atan2(abs(float(unit[0])), float(unit[2]))
+    y_lo, y_hi, a_hi = -0.80, 0.75, 0.95
+    if not (y_lo < y < y_hi and a < a_hi):
+        y = min(max(y, y_lo), y_hi)
+        a = min(a, a_hi)
+    else:
+        # 顶点本身在窗内但被保留面带着：推到最近的一条窗边
+        cand = [(y_hi - y, "y"), (y - y_lo, "yb"), (a_hi - a, "a")]
+        cand.sort()
+        if cand[0][1] == "y":
+            y = y_hi
+        elif cand[0][1] == "yb":
+            y = y_lo
+        else:
+            a = a_hi
+    n = math.sqrt(max(1e-6, 1.0 - y * y))
+    sx = 1.0 if float(unit[0]) >= 0 else -1.0
+    return np.array([sx * n * math.sin(a), y, n * math.cos(a)], dtype=float)
+
+
 def _hair_cap(center, radii, thickness=0.008) -> trimesh.Trimesh:
     """顺着头型的短发壳：外层椭球 + 内层 + 边界封边，前脸挖洞、下颌以下裁掉。
 
@@ -308,12 +336,10 @@ def _hair_cap(center, radii, thickness=0.008) -> trimesh.Trimesh:
     sph = trimesh.creation.icosphere(subdivisions=5)
     inner_radii = np.maximum(0.015, radii - thickness)
     sv = sph.vertices
-    outer = sv * radii + center
-    inner = sv * inner_radii + center
     faces = sph.faces
-    cen = outer[faces].mean(axis=1)
+    cen = (sv[faces].mean(axis=1)) * radii + center
     face_hole = ((np.abs(cen[:, 1] - cy) < 0.75 * ry)
-                 & (cen[:, 1] > cy - 0.78 * ry)
+                 & (cen[:, 1] > cy - 0.80 * ry)
                  & (np.arctan2(np.abs(cen[:, 0] - cx), cen[:, 2] - cz) < 0.95))
     low = cen[:, 1] < cy - 0.80 * ry
     keep = ~(face_hole | low)
@@ -322,18 +348,22 @@ def _hair_cap(center, radii, thickness=0.008) -> trimesh.Trimesh:
     remap = {int(v): i for i, v in enumerate(ids)}
     f = np.vectorize(remap.get)(kept_faces).astype(np.int64)
     n = len(ids)
-    v = np.vstack([outer[ids], inner[ids]])
-    fs = [f, f[:, ::-1] + n]
+    # 先把边界顶点夹到窗框曲线上，再做外/内两层与封边
+    unit = sv[ids].copy()
     es = np.sort(np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
     uniq, cnt = np.unique(es, axis=0, return_counts=True)
     boundary = uniq[cnt == 1]
+    for vi in np.unique(boundary):
+        unit[int(vi)] = _snap_hair_boundary(unit[int(vi)])
+    outer = unit * radii + center
+    inner = unit * inner_radii + center
+    v = np.vstack([outer, inner])
+    fs = [f, f[:, ::-1] + n]
     for a, b in boundary:
         fs.append([[a, b, b + n], [a, b + n, a + n]])
-    if len(fs) > 2:
-        fs = np.vstack(fs)
-    else:
-        fs = np.vstack(fs)
-    m = trimesh.Trimesh(v, np.asarray(fs, dtype=np.int64), process=True)
+    fs = np.vstack(fs)
+    # 不能 process=True：吸附后相邻边界点会被按容差焊在一起，焊出多重边（非流形）
+    m = trimesh.Trimesh(v, np.asarray(fs, dtype=np.int64), process=False)
     trimesh.repair.fix_normals(m)
     return m
 
@@ -383,7 +413,7 @@ def _boundary_count(m: trimesh.Trimesh) -> int:
 
 
 def _validate_layers(layers: dict[str, trimesh.Trimesh]):
-    """衣层必须是闭合实体；body_skin 是 SAM3D 原拓扑（非水密），单独放行。"""
+    """衣层必须是闭合实体；body_skin 直接沿用素体拓扑，允许开口（SAM3D 原始壳就不闭合）。"""
     for name, m in layers.items():
         if name == "body_skin":
             continue
@@ -543,21 +573,41 @@ def _pose_feet(body: trimesh.Trimesh, frame: dict):
     body.vertices = v
 
 
-def build_layers(body_path: str, out_path: str) -> dict:
-    # 若同目录存在离线精修过的 _preposed 素体，优先使用它（已烘焙姿态/实体手）
-    from pathlib import Path
+def _pick_body(body_path: str) -> tuple[str, str]:
+    """挑素体：同目录 `<stem>_preposed.glb` 更新或同样新才用，否则用原始素体。
 
+    直接“存在即优先”会让素体重建后的旧 _preposed 静默盖住新素体（本轮踩过）。
+    `DRAMA_BODY_PREPOSED=0` 可强制忽略精修件。
+    """
     p = Path(body_path)
     alt = p.with_name(p.stem + "_preposed.glb")
-    if alt.exists():
-        body_path = str(alt)
+    if not alt.exists() or os.environ.get("DRAMA_BODY_PREPOSED", "1") == "0":
+        return str(p), "raw"
+    try:
+        if alt.stat().st_mtime + 1.0 < p.stat().st_mtime:
+            return str(p), "raw"
+    except OSError:
+        pass
+    return str(alt), "preposed"
+
+
+def build_layers(body_path: str, out_path: str) -> dict:
+    """素体 + 程序化衣层 → 单个 GLB（每层一个节点）。
+
+    body_path 同目录若存在 `<stem>_preposed.glb`（离线精修/摆好姿态的素体），
+    且它不比原素体旧，则优先用它；否则回退到原始素体。`DRAMA_BODY_PREPOSED=0`
+    可强制走原始素体。
+    """
+    body_path, body_source = _pick_body(body_path)
     body = trimesh.load(body_path, force="mesh")
     if not hasattr(body, "faces") or len(body.faces) < 5000:
         raise RuntimeError("人体网格为空或面数不足")
-    preposed = "preposed" in str(body_path).lower()
+    preposed = body_source == "preposed"
     # 素体已在离线脚本里 merge 过；这里再 merge 会把细分后的共享顶点焊接出折痕（法线断裂）
     body = _clean_body(body)
-    _smooth_face(body)
+    if not preposed:
+        # 只有 SAM3D 原始壳的碎面脸需要补救；精修素体的脸已经是干净拓扑，再平滑会把五官磨平
+        _smooth_face(body)
     pre = _body_frame(body)
     if not preposed:
         _pose_arms(body, pre)
@@ -700,8 +750,9 @@ def build_layers(body_path: str, out_path: str) -> dict:
     stats = {
         "faces": int(sum(len(m.faces) for m in layers.values())),
         "vertices": int(sum(len(m.vertices) for m in layers.values())),
+        "body_source": body_source,
         "layers": [{"name": k, "faces": int(len(v.faces)), "vertices": int(len(v.vertices)),
-                    "watertight": bool(v.is_watertight) if k != "body_skin" else None}
+                    "watertight": bool(v.is_watertight)}
                    for k, v in layers.items()],
     }
     return stats

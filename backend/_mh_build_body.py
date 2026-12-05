@@ -46,7 +46,11 @@ def smoothstep(x):
 
 
 def rodrigues(axis, ang):
-    a = axis / np.linalg.norm(axis)
+    """轴角 → 旋转矩阵；轴退化成零向量时返回单位阵（否则归一化会除零出 NaN）。"""
+    n = float(np.linalg.norm(axis))
+    if not np.isfinite(n) or n < 1e-9 or abs(ang) < 1e-9:
+        return np.eye(3)
+    a = np.asarray(axis, dtype=float) / n
     c, s = math.cos(ang), math.sin(ang)
     K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
     return np.eye(3) * c + s * K + (1 - c) * np.outer(a, a)
@@ -59,12 +63,22 @@ def pose(tip, pivot, target, a_frac=0.10, b_frac=0.24, m1=0.88, m2=1.04, label='
     遮罩窗口贴着 pivot 那一端（0.88~1.04 倍肩部测地距离），只在关节处起作用，
     腕/掌/指整圈都是满权重，不会被拧成锯齿。
     """
-    u = tip - pivot
+    u = np.asarray(tip, dtype=float) - np.asarray(pivot, dtype=float)
     L = float(np.linalg.norm(u))
-    u /= L
+    if not np.isfinite(L) or L < 1e-6:
+        print(f'{label} 跳过：tip 与 pivot 重合')
+        return V.copy(), np.zeros(len(V))
+    u = u / L
     v = np.asarray(target, dtype=float)
-    v /= np.linalg.norm(v)
+    vn = float(np.linalg.norm(v))
+    if not np.isfinite(vn) or vn < 1e-9:
+        print(f'{label} 跳过：target 方向为零')
+        return V.copy(), np.zeros(len(V))
+    v = v / vn
     ang = math.acos(float(np.clip(u @ v, -1.0, 1.0)))
+    if ang < 1e-4:
+        print(f'{label} 跳过：角度≈0')
+        return V.copy(), np.zeros(len(V))
     R = rodrigues(np.cross(u, v), ang)
 
     tip_id = int(np.argmin(np.linalg.norm(V - tip, axis=1)))

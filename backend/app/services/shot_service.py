@@ -1517,11 +1517,15 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
     update_progress(db, task, 0.94, "写入分层服装白模资产")
     body_meta = json.loads(body.meta_json or "{}")
     src = body_meta.get("source_design") or body.file_path
+    body_src = stats.get("body_source") or "raw"
+    topology = ("精修素体（离线摆姿/细分）+ 程序化衣层" if body_src == "preposed"
+                else "人体素体 + 程序化衣层")
     meta = {"entity_type": "character", "entity_id": cid,
             "character_name": character.name, "source_design": src,
             "layered_mesh": True, "body_base": False,
             "body_mesh_id": body.id,
-            "topology": "SAM3D Body + procedural garment layers",
+            "topology": topology,
+            "body_source": body_src,
             "layer_count": len(stats.get("layers") or []),
             "layer_names": [x["name"] for x in (stats.get("layers") or [])],
             "thumbnail": src}
@@ -1529,7 +1533,7 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
     meta["layers"] = stats.get("layers")
     row = AssetImage(project_id=character.project_id, kind="white_mesh",
                      file_path=str(glb),
-                     prompt="sam3d body + separable garment layers, untextured",
+                     prompt="human body + separable garment layers, untextured",
                      meta_json=json.dumps(meta, ensure_ascii=False))
     db.add(row)
     db.commit()
