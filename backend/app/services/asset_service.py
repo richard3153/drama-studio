@@ -856,6 +856,238 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
     return {"assets": saved, "model_key": model_key, "compose": "A"}
 
 
+def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
+    """设计板分格提示词（board 通道）。
+
+    【为什么不写 design sheet】2026-12-06 用户现场：设计板上的文字说明永远是伪字。
+    根因是 `CHAR_SHEET_SPEC` 里 `design sheet` + 一堆 annotation 语汇，
+    模型学到的是"带手写标注的设定板"这个整体语义 —— 删掉标注词它照样画伪字。
+    所以这里彻底不提 design sheet / annotation，每格只描述**一件具体的事**
+    （平铺的衣服 / 三张脸 / 一块布 / 几个小物），文字和版式全部交给程序。
+    """
+    from ..style_presets import ethnicity_token, get_style
+    s = get_style(preset)
+    style = s["style_lock"]
+    eth = ethnicity_token(slots)
+
+    def clip(key: str, n: int) -> str:
+        return " ".join(str(slots.get(key) or "").split()[:n])
+
+    cloth, hair, face, acc = clip("clothing", 12), clip("hair", 8), clip("face", 10), clip("accessories", 8)
+
+    if part == "outfit":
+        return (f"flat lay of the clothes worn by one person, the outfit disassembled into "
+                f"separate pieces laid flat neatly on warm beige parchment, top-down view: "
+                f"{cloth}, outer garment, inner shirt, trousers, belt, footwear arranged in a "
+                f"neat row, no person, no mannequin, no body parts, empty parchment background, "
+                f"{style}, studio product lighting, consistent design")
+    if part == "heads":
+        return (f"three head close-ups of the SAME person in a row, calm, frowning and "
+                f"surprised expressions, identical hairstyle and identical face, "
+                f"{face}, {hair}, {eth}, plain warm beige background, "
+                f"{style}, clean character expression study, no other people")
+    if part == "detail":
+        # 实测踩坑 1：写 "clothing material" 时 Qwen 会补一个"穿着这身衣服的人"进来，
+        # 于是出成皮靴特写 → 镜头钉死在布料本身。
+        # 实测踩坑 2：正向里写 "no eyes / no person" 反而把眼睛画出来了 ——
+        # 扩散模型读不懂否定，只会强化那个名词。所有排除项只放负面。
+        return (f"extreme macro texture of woven fabric filling the whole frame: "
+                f"the grey cotton uniform cloth, visible weave threads, a stitched seam "
+                f"and one button, raking side light, plain warm beige background, {style}, "
+                f"texture swatch")
+    return (f"four small everyday objects belonging to a bus driver, laid out separately "
+            f"with space between them on empty parchment, top-down flat lay: "
+            f"a red corporate ID badge on a lanyard, a ring of metal keys, "
+            f"a black ballpoint pen, a folded paper bus ticket, "
+            f"{style}, empty parchment background, object study")
+
+
+def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: str):
+    """把 5 张分图拼成一张竖版角色设计板。
+
+    版式（1400×1360）：
+        顶部  角色名 + 「角色设计板」+ 国家形象
+        左列  服装（分层拆解） / 材质细节 / 配色色卡
+        中列  全身立绘（大） / 面部特写
+        右列  表情（同一张脸，三头竖排） / 随身道具
+    框线、标签、色卡全部由程序绘制 —— 这是"文字不再交给模型"的落点。
+    单独拆出来是为了调版式时能直接用分图重拼（`_rebuild_board.py`），
+    不必再等 5 次出图。
+    """
+    from PIL import Image, ImageDraw
+    CW, CH = 1400, 1360
+    PARCH = (243, 236, 221)
+    LINE = (206, 194, 174)
+    INK = (58, 50, 42)
+    board = Image.new("RGB", (CW, CH), PARCH)
+    draw = ImageDraw.Draw(board)
+    f_t = _cjk_font(30)
+
+    def paste_contain(key: str, box, label: str):
+        """一张图 contain 进 box（不裁内容，留羊皮纸底），下方写中文标签。"""
+        x, y, bw, bh = box
+        draw.rectangle([x, y, x + bw, y + bh], outline=LINE, width=2)
+        src = got.get(key)
+        if src:
+            try:
+                with Image.open(src) as im:
+                    im = im.convert("RGB")
+                    sc = min(bw / im.width, bh / im.height)
+                    im = im.resize((max(1, int(im.width * sc)), max(1, int(im.height * sc))),
+                                   Image.LANCZOS)
+                    board.paste(im, (x + (bw - im.width) // 2, y + (bh - im.height) // 2))
+            except Exception as e:
+                print(f"[board] paste {key} failed: {e}")
+        tw = draw.textlength(label, font=f_t)
+        draw.text((x + (bw - tw) / 2, y + bh + 10), label, font=f_t, fill=INK)
+
+    main = got["main"]
+    with Image.open(main) as im:
+        im = im.convert("RGB")
+        fw, fh = im.size
+        face = im.crop((int(fw * 0.28), 0, int(fw * 0.72), int(fh * 0.36)))
+    face = face.copy()
+    sc = min(564 / face.width, 300 / face.height)
+    face = face.resize((int(face.width * sc), int(face.height * sc)), Image.LANCZOS)
+
+    paste_contain("main", (418, 96, 564, 846), "全身立绘")
+    draw.rectangle([418, 986, 418 + 564, 986 + 300], outline=LINE, width=2)
+    board.paste(face, (418 + (564 - face.width) // 2, 986 + (300 - face.height) // 2))
+    _tw = draw.textlength("面部特写", font=f_t)
+    draw.text((418 + (564 - _tw) / 2, 1292), "面部特写", font=f_t, fill=INK)
+
+    paste_contain("outfit", (24, 96, 372, 248), "服装（分层拆解）")
+    paste_contain("detail", (24, 416, 372, 372), "材质细节")
+    paste_contain("heads", (1004, 96, 372, 558), "表情（同一张脸）")
+    paste_contain("props", (1004, 716, 372, 372), "随身道具")
+
+    # 配色色卡：取主立绘服装区平均色，程序算 + 程序画，不依赖模型
+    with Image.open(main) as im:
+        im = im.convert("RGB")
+        fw, fh = im.size
+        base = im.crop((int(fw * 0.3), int(fh * 0.45),
+                        int(fw * 0.7), int(fh * 0.75))).resize((1, 1)).getpixel((0, 0))[:3]
+    swatch = [base,
+              tuple(min(255, c + 40) for c in base),
+              tuple(max(0, c - 40) for c in base),
+              (46, 44, 44)]
+    draw.rectangle([24, 828, 24 + 372, 828 + 190], outline=LINE, width=2)
+    for i, c in enumerate(swatch):
+        sx = 24 + 42 + i * 78
+        draw.rectangle([sx, 876, sx + 62, 938], fill=c, outline=(176, 164, 146))
+    _tw = draw.textlength("配色", font=f_t)
+    draw.text((24 + (372 - _tw) / 2, 1028), "配色", font=f_t, fill=INK)
+
+    f_name = _cjk_font(56)
+    draw.text((24, 20), name or "角色", font=f_name, fill=INK)
+    _nw = draw.textlength(name or "角色", font=f_name)
+    draw.text((24 + _nw + 24, 40), "角色设计板", font=_cjk_font(28), fill=(122, 108, 90))
+    if eth_label:
+        _f_e = _cjk_font(28)
+        _etw = draw.textlength(f"国家形象 · {eth_label}", font=_f_e)
+        draw.text((1376 - _etw, 42), f"国家形象 · {eth_label}", font=_f_e, fill=(122, 108, 90))
+
+    board_path = ASSETS_ROOT / str(pid) / "assets" / f"p{pid}_portrait{eid}_board_{seed}.png"
+    board_path.parent.mkdir(parents=True, exist_ok=True)
+    board.save(board_path)
+    face_path = board_path.with_name(f"p{pid}_portrait{eid}_face_{seed}.png")
+    face.save(face_path)
+    return board_path, face_path
+
+
+async def generate_portrait_board(db, task, params: dict) -> dict:
+    """角色设计板（board 通道）：分格出图 + 程序拼成版。
+
+    用户 2026-12-06 拍板的方向：**设计图的整体形态要保留**（主立绘居中 + 服装平铺 +
+    表情头 + 材质 + 道具），但画面里的文字必须由程序写，不能让模型画。
+    所以拆成 5 次单主题出图（每次只画一件具体的事，不出现 design sheet 语汇），
+    再用 PIL 拼成一张竖版设计板：框线、标签、色卡、信息栏全是程序渲染的真字。
+    """
+    from ..scheduler.queue import update_progress
+    from ..style_presets import ETHNICITY_PRESETS, get_style
+
+    slots = params.get("slots") or {}
+    preset = params.get("style_preset") or "anime_2d"
+    lifelike = params.get("lifelike", True)
+    full = params.get("lifelike_full", False)
+
+    model_key, model = await pick_model("portrait", params.get("prefer_tier"),
+                                        params.get("model_key"),
+                                        allowed_families=_supported_families("portrait"))
+    task.model_key = model_key
+    task.vram_gb = model["vram_gb"]
+    family = model.get("family", "sdxl")
+    template_name = FAMILY_TEMPLATE.get(family, {}).get("portrait", "char_portrait.json")
+
+    seed = random.randint(0, 2**31 - 1)
+    comfy = ComfyUIAdapter()
+    save_root = ASSETS_ROOT / str(params["project_id"]) / "assets"
+    pid = params["project_id"]
+    eid = params.get("entity_id")
+
+    jobs = [
+        ("main", character_view_prompt(slots, preset, "front", lifelike, full), 640, 960),
+        ("outfit", _board_part_prompt(slots, preset, "outfit"), 960, 640),
+        ("heads", _board_part_prompt(slots, preset, "heads"), 640, 960),
+        ("detail", _board_part_prompt(slots, preset, "detail"), 768, 768),
+        ("props", _board_part_prompt(slots, preset, "props"), 768, 768),
+    ]
+    got: dict[str, Path] = {}
+    for i, (key, prompt, pw, ph) in enumerate(jobs):
+        update_progress(db, task, 0.04 + i * 0.18, f"设计板 {i + 1}/5：{key}")
+        overrides = {
+            "positive_text": prompt,
+            "negative_text": f"{NEGATIVE}, {CHAR_VIEW_NEG}, two people, multiple figures, "
+                             f"collage, panel grid, text, letters, chinese characters, "
+                             f"watermark, mannequin, headless body, "
+                             f"close-up of an eye, disembodied eyes, floating facial "
+                             f"features, hands, face, portrait, tablet, phone, screen, "
+                             f"shoes, boots, feet",
+            "EmptyLatentImage.width": pw,
+            "EmptyLatentImage.height": ph,
+            "KSampler.seed": seed,
+        }
+        if family == "sdxl":
+            overrides["CheckpointLoaderSimple.ckpt_name"] = model["weight"]
+        else:
+            overrides["UNETLoader.unet_name"] = model["weight"]
+        try:
+            wf = comfy.apply_overrides(comfy.load_template(template_name), overrides)
+            out = await comfy.run(wf, filename_prefix=f"drama_studio/p{pid}_board_{key}",
+                                  save_root=save_root, timeout=600)
+            if out:
+                got[key] = out[0]
+        except Exception as e:                      # 单格失败不毁整张板
+            print(f"[board] {key} failed: {e}")
+
+    if "main" not in got:
+        raise RuntimeError("设计板主立绘生成失败")
+
+    update_progress(db, task, 0.92, "PIL 拼版：主立绘 + 服装 / 表情 / 材质 / 道具")
+    name = params.get("entity_name") or ""
+    eth_label = ""
+    eth_v = (slots.get("ethnicity") or "").strip().lower()
+    if eth_v:
+        eth_label = ETHNICITY_PRESETS.get(eth_v, (eth_v, ""))[0]
+    board_path, face_path = _compose_board_image(got, pid, eid, seed, name, eth_label)
+    await comfy.free_memory()
+
+    saved = []
+    for path, kind in ((board_path, "base_look"), (face_path, "face_ref")):
+        img = AssetImage(project_id=pid, kind=kind, character_id=eid, file_path=str(path),
+                         prompt=character_view_prompt(slots, preset, "front", lifelike, full),
+                         meta_json=json.dumps({"compose": "board",
+                                               "parts": list(got.keys()), "seed": seed,
+                                               "entity_type": "character", "entity_id": eid,
+                                               "model_key": model_key},
+                                              ensure_ascii=False))
+        db.add(img)
+        db.commit()
+        db.refresh(img)
+        saved.append({"asset_id": img.id, "file_path": img.file_path, "kind": kind})
+    return {"assets": saved, "model_key": model_key, "compose": "board"}
+
+
 async def refine_asset(db, task, params: dict) -> dict:
     """初图 → img2img 低幅度微调（默认 denoise 0.12），修复塑料感/增加自然质感。"""
     from ..scheduler.queue import update_progress

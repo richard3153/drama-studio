@@ -660,6 +660,7 @@ async def _run_task(task_id: int):
             "portrait": lambda: generate_portrait(db, t, params),
             "asset": lambda: generate_asset(db, t, params),
             "asset_compose": lambda: generate_portrait_composed(db, t, params),
+            "asset_board": lambda: asset_service.generate_portrait_board(db, t, params),
             "rebuild_slots": lambda: script_service.rebuild_slots(db, t, params),
             "ref_redraw": lambda: asset_service.generate_from_reference(db, t, params),
             "upscale": lambda: asset_service.upscale_asset(db, t, params),
@@ -1938,19 +1939,24 @@ def _character_task_params(db, pid, entity, preset, lifelike, lifelike_full,
     slots = _json.loads(getattr(entity, "prompt_json", "{}") or "{}")
     gm = getattr(entity, "gen_mode", "auto") or "auto"
     if gm == "auto":
-        # 2026-12-06 用户拍板：默认改走**程序拼版**（compose）。
-        # 原默认 auto→layout/sheet 是"Qwen 一次出整张概念设计板"，画面元素确实丰富，
-        # 但板面上的手写标注 100% 是伪字（"东朔肘本忖待"），且提示词里删掉
-        # handwritten labels、负面补 text/letters/chinese characters 都压不住 ——
-        # "design sheet + outfit pieces" 这套语汇在底模里就和"带标注的设定板"绑死了。
-        # compose 走"三次单视角出图 → PIL 拼版"，画面里没有任何字，
-        # 文字全部由程序渲染，永不乱码。代价是 1 次生成变 3 次（约 3 倍耗时）。
-        gm = "compose" if slots else "sheet"
+        # 2026-12-06 用户二次拍板：**设计图的整体形态必须保留**。
+        # 上一轮把默认改成了 compose（三视图 + 特写），画面里确实没有字了，
+        # 但那是"三视图"不是"设计板"——服装分层、表情头、材质、道具全丢，
+        # 用户明确否决："从根本上回到了三视图+特写的原图上，这不是我想要的"。
+        # 现在的默认是 board：5 次单主题出图（主立绘/服装平铺/表情头/材质/道具）
+        # + PIL 拼成一张竖版设计板，框线标签色卡全部程序渲染。
+        # 关键在于提示词里**不再出现 design sheet / annotation 语汇**，
+        # 模型只被要求"画一件具体的事"，也就不再往里塞伪字。
+        gm = "board" if slots else "sheet"
     base = {"project_id": pid, "role": "portrait", "entity_type": "character",
             "entity_id": entity.id, "entity_name": entity.name,
             "style_preset": preset,
             "lifelike": lifelike, "lifelike_full": lifelike_full,
             "auto_polish": auto_polish}
+    if gm == "board" and slots:
+        base.update({"task_type": "asset_board", "slots": slots,
+                     "prefer_tier": tier, "model_key": model_key})
+        return "asset_board", base
     if gm == "compose" and slots:
         base.update({"task_type": "asset_compose", "slots": slots,
                      "prefer_tier": tier, "model_key": model_key})
