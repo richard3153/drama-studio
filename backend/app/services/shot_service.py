@@ -11,6 +11,7 @@ import asyncio
 import json
 import math
 import random
+import re
 import shutil
 from pathlib import Path
 
@@ -106,6 +107,12 @@ CN_MODE_DEFAULT = "depth"    # 默认只开 depth。openpose 实测副作用大�
 # 尾帧续接首帧的重绘强度（2026-12-05）：0.42 时脸/服装/站位/光线基本不动，
 # 只有姿态与表情能小幅推进；再高就会换脸换景（等于又变成两次独立生成）。
 END_FRAME_DENOISE = 0.42
+
+# 首帧引擎分流（2026-12-07 折中方案）：单人 + 中景/近景/特写 → Qwen（与角色设计板同底模），
+# 其余（空镜/多人/全景/动作）→ SDXL + IPAdapter + ControlNet。可用 frame_engine=sdxl/qwen 强制。
+QWEN_FRAME_SIZES = ("特写", "近景", "中景")
+# 以同场景上一镜为 init 时的重绘强度：构图承接，姿态小幅推进
+QWEN_CHAIN_DENOISE = 0.55
 
 # 2026-12-06：竖屏首帧被 anime 底模画成"上下两格漫画分镜"（480x832 实测：白边框 + 同一张脸
 # 上下各画一遍）。提示词里并没有 panel 类词，是 "TV anime + 竖向窄画幅" 的常见退化解；
@@ -757,8 +764,62 @@ def _motion_video_tokens(shot: Shot) -> str:
     return ", ".join(x for x in parts if x)
 
 
+def _vocab_already_in(prompt: str, vtok: str, ratio: float = 0.6) -> bool:
+    """词库串是否已经（基本）在提示词里。
+
+    不能用"第一段整体子串匹配"：风格词库给的是 `modern TV anime style`，
+    而镜头模板写的是 `modern TV anime`（少了 style）——整串匹配失败，
+    于是整条风格词被**再注入一遍**（实测 s5：`modern TV anime, 3-tone cel shading`
+    在提示词里出现两次）。重复的风格词会把 Qwen 推向"角色设定卡 / 多格展示"，
+    这是竖屏出三格的直接诱因之一。改为按词覆盖率判断。
+    """
+    segs = [s.strip().lower() for s in (vtok or "").split(",") if s.strip()]
+    if not segs:
+        return True
+    low = prompt.lower()
+    words_low = set(w.strip(".,;:()") for w in low.replace(",", " ").split())
+    hit = 0
+    for seg in segs:
+        ws = [w.strip(".,;:()") for w in seg.split() if w.strip()]
+        if not ws:
+            hit += 1
+            continue
+        if all(w in words_low for w in ws) or seg in low:
+            hit += 1
+    return hit / len(segs) >= ratio
+
+
+def _append_vocab_unique(prompt: str, vtok: str) -> str:
+    """逐段去重追加：已经在提示词里的片段不再重复。"""
+    low = prompt.lower()
+    add = [s.strip() for s in (vtok or "").split(",")
+           if s.strip() and s.strip().lower() not in low]
+    if not add:
+        return prompt
+    return prompt + ", " + ", ".join(add)
+
+
+def _vocab_kinds(shot) -> tuple:
+    """风格词库该取哪几类：fx（速度线/粒子/光斑）只在**真有动作或有特效**的镜注入。
+
+    【2026-12-07 事故】s5（"陈默转头"特写、零动作）被无条件注入了 `anime_2d` 的
+    `fx: speed lines on fast motion`。9:16 竖长画幅 + 速度线 + 动漫底模，
+    模型直接理解成"漫画分镜页"，输出上下三格分镜条（`p6_s5_first_00001~00005`，
+    Qwen 与 animaginexl 两个家族都中招）。原本 #105 的结论就是"调用方按镜头只传 style"，
+    但 `_vocab_positive` 一直用默认三件套，这条收敛从来没真正生效。
+    """
+    kinds = ["style", "atmosphere"]
+    try:
+        if _vfx_tokens(shot, "image") or _action_level(shot):
+            kinds.append("fx")
+    except Exception:
+        kinds.append("fx")  # 判定失败时保守回退到老行为
+    return tuple(kinds)
+
+
 def _vocab_positive(preset: str, genre: str = "", idx: int = 0,
-                    max_hooks: int | None = 1, hook_hint: str = "") -> str:
+                    max_hooks: int | None = 1, hook_hint: str = "",
+                    preset_kinds: tuple = ("style", "atmosphere", "fx")) -> str:
     """风格词库 + 题材词库正向 token（anime cel 词系 / xianxia 仙侠词系 / 特效词系…
     + 红果爆款题材层：战神/赘婿/霸总/宫斗… 的 mood+hooks 名场面视觉）。
 
@@ -768,6 +829,7 @@ def _vocab_positive(preset: str, genre: str = "", idx: int = 0,
     from ..style_vocab import combined_shot_vocab
     gk = ("mood", "hooks") if (max_hooks is None or max_hooks > 0) else ()
     return combined_shot_vocab(preset, genre, rotate=idx or 0, genre_kinds=gk,
+                               preset_kinds=preset_kinds,
                                max_hooks=max_hooks, hook_hint=hook_hint)
 
 
@@ -1171,6 +1233,126 @@ def _scene_anchor(db, shot: Shot, save_root: Path | None = None) -> str | None:
     return None
 
 
+def _qwen_hires(w: int, h: int, target: int = 1344) -> tuple[int, int]:
+    """Qwen 的出图尺寸：长边拉到 1344（约 1MP）再缩回项目画幅。
+
+    【实测】竖屏按项目画幅 480×832（0.4MP）出图，Qwen 会退化成"上下三格分镜条"；
+    拉到长边 592×1024（0.6MP）**仍然**分格（`p6_s5_first_00001/00002`）；
+    768×1344（0.98MP）一次就正常（`qdiag_768x1344`：单幅竖构图、无边框、画风与资产板一致）。
+    同一句提示词出横图 832×480 也正常（`qdiag_832x480`），所以问题不是 prompt、
+    也不是"竖构图"本身，而是**竖屏下的像素不足**。阈值取 1MP。
+    """
+    scale = target / max(w, h)
+    qw = max(512, int(round(w * scale / 16.0)) * 16)
+    qh = max(512, int(round(h * scale / 16.0)) * 16)
+    return qw, qh
+
+
+async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, neg: str,
+                      frame_type: str, save_root: Path, prefix: str,
+                      w: int, h: int, seed: int, comfy) -> Path:
+    """人物中近景 / 特写首帧走 Qwen-Image —— 与角色设计板同底模、同风格锁。
+
+    【为什么】角色资产 100% 走 `img_qwen_image`（设计板 5 格同族才可能严格同脸），
+    而首帧历来硬锁 SDXL（IPAdapter 只存在于 SDXL）。两个底模家族的画风不同源，
+    资产板的陈默和分镜里的陈默"不是一个人"——这才是用户反复投诉的真因。
+    折中方案（用户 2026-12-07 拍板）：中近景/特写切 Qwen，全景/多人/动作仍留 SDXL。
+
+    【为什么不用锁脸】Qwen 通道没有 IPAdapter，也没有 openpose/depth。
+    【实测：脸特写不能当 init 重新构图】以 `face_lock_path` 为 init、denoise 0.70 与
+    0.76 各跑一次（`qframe_face070` / `qframe_face076`）—— 构图被死锁成"正面大头 + 白底"，
+    还带进 init 右上角那块红色噪点，根本出不来"转头特写"。与 img2img 转身失败同病：
+    改构图和守脸共用一个旋钮。所以**重新构图的镜头一律纯文生图**；
+    img2img 只在"构图相同、只承接/微调"时用（本函数里就是跨镜接力与重出）。
+    【五官靠什么对上】`_look_tokens` 已把 hair / face / clothing 槽位锚词插进提示词前段，
+    同底模下这组锚词足以复现同一个角色（实测 `qframe_t2i`：黑乱发、左眉上方疤、
+    灰衬衫、霓虹车窗，与设计板是同一张脸），比 SDXL IPA 更贴资产板。
+    """
+    model_key, model = await pick_model("scene", "high", model_key="img_qwen_image",
+                                        allowed_families=frozenset(("qwen_image",)))
+    task.model_key = model_key
+    task.vram_gb = model["vram_gb"]
+    qw, qh = _qwen_hires(w, h)
+    # 手部/物件特写：镜号说明写的"特写"是手，但 Qwen 倾向画成半身举物。
+    # 只在画面主体确实不是脸时补一句紧构图（正向、短、不超 token）。
+    _low = (prompt or "").lower()
+    if "hand" in _low and not any(k in _low for k in ("face", "eyes", "expression")):
+        prompt = prompt + ", extreme close-up on the hand, hand fills most of the frame"
+
+    try:
+        _p = json.loads(task.params_json or "{}")
+    except Exception:
+        _p = {}
+    init, denoise, init_from = None, 0.0, ""
+    if frame_type == "end" and shot.first_frame_path and Path(shot.first_frame_path).exists():
+        init, denoise, init_from = shot.first_frame_path, END_FRAME_DENOISE, "本镜首帧"
+    elif frame_type == "first" and _p.get("chain_from_prev"):
+        prev = db.scalars(select(Shot).where(
+            Shot.episode_id == shot.episode_id, Shot.idx == shot.idx - 1)).first()
+        if prev is not None and (prev.scene_name or "") == (shot.scene_name or ""):
+            for cand in (prev.end_frame_path, prev.first_frame_path):
+                if cand and Path(cand).exists():
+                    init, denoise, init_from = cand, QWEN_CHAIN_DENOISE, f"上一镜 s{prev.idx}"
+                    break
+    elif frame_type == "first" and _p.get("keep_composition") \
+            and shot.first_frame_path and Path(shot.first_frame_path).exists():
+        init, denoise, init_from = shot.first_frame_path, 0.5, "本镜上一版"
+    # 【2026-12-07】首帧默认**纯文生图**，不拿任何已有帧当 init。
+    # 原来无条件"上一镜帧 → 本镜上一版"两级回退，导致一次坏图（分格/畸形）被
+    # 逐版继承、越修越像，永远回不来：s5 的 00007/00008/00009 三版构图几乎逐像素一致，
+    # 而同一提示词纯文生图（诊断 `qdiagp_A`）一次就正常。
+    # 需要保持构图/承接上一镜时，用 params.keep_composition / params.chain_from_prev 显式开启。
+
+    if init:
+        update_progress(db, task, 0.18,
+                        f"Qwen 首帧（init={init_from}，denoise {denoise}，构图承接）")
+        uploaded = await comfy.upload_image(init)
+        wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
+            "positive_text": prompt, "negative_text": neg,
+            "LoadImage.image": uploaded,
+            "ImageScale.width": qw, "ImageScale.height": qh,
+            "KSampler.denoise": denoise, "KSampler.seed": seed,
+            "UNETLoader.unet_name": model["weight"],
+        })
+    else:
+        update_progress(db, task, 0.18, f"Qwen 首帧文生图（{model_key}，同资产板底模）")
+        wf = comfy.apply_overrides(comfy.load_template("char_portrait_qwen.json"), {
+            "positive_text": prompt, "negative_text": neg,
+            "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
+            "KSampler.seed": seed,
+            "UNETLoader.unet_name": model["weight"],
+        })
+    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
+    if not out:
+        raise ComfyUIError("Qwen 首帧生成没有返回文件")
+    if (qw, qh) != (w, h):
+        from PIL import Image
+        with Image.open(out[0]) as im:
+            im.convert("RGB").resize((w, h), Image.LANCZOS).save(out[0])
+    return out[0]
+
+
+def _qwen_frame_ok(shot: Shot, chars, prompt: str) -> bool:
+    """哪些镜头切 Qwen：单人 + 中景/近景/特写 + 画面上确实有这个人。
+
+    排除项都是"Qwen 干不了"的：空镜要走场景锚图 img2img（SDXL 通道），
+    多人镜要靠双路 IPAdapter 分别锁两张脸（Qwen 没有 IPA，两张脸必然串），
+    全景要 ControlNet 控空间关系。
+
+    【2026-12-07 收紧过一轮，又放开】
+    最早要求"提示词里必须有这张脸"才放行，本意是防物件特写被外形锚词顶成大头照。
+    但那条风险源于"以 face_lock 作 init"，而首帧已改为默认纯文生图，风险不再存在；
+    同时 SDXL 版实测更差（`p6_s1_first_00017`：手部畸形、白衬衫跑装、画面脏）。
+    所以现在只剩两个硬条件：**单人** + **中景/近景/特写**。
+    手部特写的构图偏差改由 `_qwen_frame` 里的紧构图补词处理。
+    """
+    names = [str(x).strip() for x in (chars or []) if str(x).strip()]
+    if not names or len(names) > 1:
+        return False
+    size = str(getattr(shot, "shot_size", "") or "")
+    return any(k in size for k in QWEN_FRAME_SIZES)
+
+
 async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
                      params: dict | None = None) -> Path:
     params = params or {}
@@ -1207,8 +1389,13 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             Shot.episode_id == shot.episode_id,
             Shot.idx == shot.idx - 1)).first()
         if prev is not None and (prev.scene_name or "") == (shot.scene_name or "") \
-                and "continuous" not in prompt:
-            prompt = (prompt + ", continuous scene from the previous shot, same location, "
+                and "same location" not in prompt.lower():
+            # 【2026-12-07】这里原来写的是 "continuous scene from the previous shot"。
+            # Qwen-Image 把 "continuous ... from the previous shot" 读成"连续多帧"，
+            # 直接在竖长画幅里画成上下三格、而且第 2/3 格几乎是同一构图的两个变体
+            # （`p6_s5_first_00007/00008`）。它对应的 SDXL 无此问题，但同一句提示词
+            # 两个通道共用，只能在词面上避开"连续帧"语义：改说"同一地点、同一光照"。
+            prompt = (prompt + ", same location as the previous shot, "
                       "consistent lighting and character appearance")
     # 运行时兜底：motion_json 里存了动作控制但提示词未含 → 生成前补上（编辑即时生效）
     mtok = _motion_static_tokens(shot)
@@ -1216,9 +1403,10 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         prompt = prompt + ", " + mtok
     # 运行时兜底：风格词库（按风格锁挂载的领域词）未进提示词时补上
     _hm, _hh = _vf_hook(shot)
-    vtok = _vocab_positive(preset, genre, shot.idx, max_hooks=_hm, hook_hint=_hh)
-    if vtok and vtok.split(",")[0].strip().lower() not in prompt.lower():
-        prompt = prompt + ", " + vtok
+    vtok = _vocab_positive(preset, genre, shot.idx, max_hooks=_hm, hook_hint=_hh,
+                              preset_kinds=_vocab_kinds(shot))
+    if vtok and not _vocab_already_in(prompt, vtok):
+        prompt = _append_vocab_unique(prompt, vtok)
     # 运行时兜底：打斗词库（动作镜动态姿态词，负面词在 neg 定义后追加）
     atok = _action_tokens(shot, "image")
     if atok and atok[:24].lower() not in prompt.lower():
@@ -1266,6 +1454,18 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # （prompt 写 "close-up, chen mo stares" 不含 face 词就会被压成空镜），已撤除。
     seed = random.randint(0, 2**31 - 1)
     prefix = f"drama_studio/p{shot.project_id}_s{shot.idx}_{frame_type}"
+
+    # ── 首帧引擎分流（2026-12-07，用户拍板的折中方案）─────────────────────
+    # 中近景/特写单人镜 → Qwen（与资产板同底模同风格锁，画风与五官对得上）；
+    # 全景/多人/空镜/动作 → 原 SDXL 通道（要双 IPA 分人、要 ControlNet 控构图）。
+    # 强制切换：params.frame_engine = "qwen" | "sdxl"。
+    engine = str(params.get("frame_engine") or "auto").lower()
+    if engine == "auto":
+        engine = "qwen" if _qwen_frame_ok(shot, _shot_chars, prompt) else "sdxl"
+    if engine == "qwen":
+        return await _qwen_frame(db, task, shot, project, prompt=prompt, neg=neg,
+                                 frame_type=frame_type, save_root=save_root,
+                                 prefix=prefix, w=w, h=h, seed=seed, comfy=comfy)
 
     # 一致性第一保险：SDXL IPAdapter 锁脸，默认开。
     # 有角色参考图就走 IPA（脸/发型/服装基调锁住，构图交给提示词）；
@@ -2768,7 +2968,8 @@ async def extend_shot_video(db, task, params: dict) -> dict:
     if mtok and "no morphing" not in prompt:
         prompt = f"{prompt}, {mtok}"
     _hm, _hh = _vf_hook(shot)
-    vtok = _vocab_positive(preset, genre, shot.idx, max_hooks=_hm, hook_hint=_hh)
+    vtok = _vocab_positive(preset, genre, shot.idx, max_hooks=_hm, hook_hint=_hh,
+                              preset_kinds=_vocab_kinds(shot))
     if vtok and vtok.split(",")[0].strip().lower() not in prompt.lower():
         prompt = f"{prompt}, {vtok}"
     seed = random.randint(0, 2**31 - 1)
@@ -2942,7 +3143,8 @@ async def generate_shot_talk(db, task, params: dict) -> dict:
     if mtok:
         prompt = f"{prompt}, {mtok}"
     _hm, _hh = _vf_hook(shot)
-    vtok = _vocab_positive(preset, genre, shot.idx, max_hooks=_hm, hook_hint=_hh)
+    vtok = _vocab_positive(preset, genre, shot.idx, max_hooks=_hm, hook_hint=_hh,
+                              preset_kinds=_vocab_kinds(shot))
     if vtok and vtok.split(",")[0].strip().lower() not in prompt.lower():
         prompt = f"{prompt}, {vtok}"
     from .model_vocab import model_tokens, model_negative   # 说话镜方言：微动作+口型同步，负面挡大动作

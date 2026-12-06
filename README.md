@@ -445,6 +445,12 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
     - `_rebuild_board.py` 支持只有整图、没有裁好三格的情况：会先调 `_cut_turnaround` 现裁一份再拼。
 18. **服装拆解格自己加件数**：outfit 提示词原本写死 `outer garment, inner shirt, trousers, belt, footwear` 这份清单，模型照着清单编——只穿一件短袖制服的角色，被补出深色外套 + 白衬衫、两条裤子、三双鞋。改法：① 删掉固定清单，衣物只由 `clothing` 槽位决定；② 正向点名 `exactly three items: one shirt, one pair of trousers, one pair of shoes`，新增独立负面 `BOARD_OUTFIT_NEG` 压 `duplicate / two shirts / extra shoes / two columns`（不能复用 `BOARD_OBJ_NEG`，那里面的 `shoes, boots, feet` 会把鞋压掉）。实测一衬衫一裤一鞋、零重复。
     - 单格验证工具：`_test_part.py <outfit|detail|props|heads> [seed]`，提示词与负面直接 import 生产代码，产物前缀 `p6_board_<part>` 可被 `_rebuild_board.py` 直接取用，改一格不用跑整板 5 次出图。
+19. **首帧被画成"上下三格漫画分镜"（本轮的坑，查了三层才见底）**：竖屏首帧连续多个版本是上下三格、每格一个构图，Qwen 和 SDXL（animaginexl）**两个家族都中招**，所以一开始以为是底模问题。真实原因有三层，逐层修：
+    - **诱因 1：风格词库无条件注入 fx**。`anime_2d` 风格包的 `fx` 里有 `speed lines on fast motion`，`_vocab_positive` 一直用默认三件套（`style/atmosphere/fx`），于是**零动作的转头特写**也被要求画速度线 —— 竖长画幅 + 速度线，模型直接理解成「漫画分镜页」。#105 早就写过"调用方应按镜头只传 style"，但那条收敛从没生效。现在 `_vocab_kinds()` 按镜头决定：只有真有动作镜或特效镜才给 `fx`。
+    - **诱因 2：风格词重复注入**。判重只看「第一段整体子串」，词库给的是 `modern TV anime style`、模板写的是 `modern TV anime`，差一个 `style` 就判成"未注入"，整串又追加一遍（同一句里 `3-tone cel shading` 出现两次）。重复的风格词会把 Qwen 推向"角色设定卡 / 多格展示"。现在 `_vocab_already_in()` 按**词覆盖率**判断、`_append_vocab_unique()` 逐段去重。
+    - **主因：坏图被当 init 反复继承**。`_qwen_frame` 原来无条件做"上一镜帧 → 本镜上一版"两级回退，首帧基本从不走纯文生图。第一版出成三格之后，后面每一版都拿上一版三格当 init（denoise 0.5）→ 构图被锁死，越修越像（实测 `p6_s5_first_00007/00008/00009` 三版几乎逐像素一致）。**改成首帧默认纯文生图**，只有 `params.keep_composition`（保持构图微调）或 `params.chain_from_prev`（承接上一镜）显式开启才用 init。同一提示词纯文生图一次就正常。
+    - **定位手法**（可复用）：先把最终提示词落盘，再用 `_diag_prompt.py A|B|C|D|E` 在**同一尺寸 784×1344** 下逐个剥块做单变量对照——A 完整、B 去外形锚词、C 去风格词、D 只剩核心句、E 同步 `TextEncode.resolution`。结论是 A 也正常，于是嫌疑从提示词转到 init 链，才挖出主因。**教训**：`task.model_key` 一定要核，本轮前三次判断全错，就是因为没先看任务表——512~516 其实全落在 `img_animaginexl`，不是 Qwen。
+20. **`overhead` 被当成 `head`**：分流判定里用 `"head" in blob` 判断"画面主体是人脸"，而 s1 提示词含 `overhead bulb`，把纯手部特写误判成人物镜。改按词边界匹配后仍被服装槽位里的 `shoulders` 命中，最终判定收紧为「单人 + 中景/近景/特写」两个硬条件 —— 因为首帧已改纯文生图，不再有"被脸锁 init 顶成大头照"的风险，而 SDXL 版实测更差（手部畸形、白衬衫跑装）。手部特写的构图偏差改由 `_qwen_frame` 里的紧构图补词处理。
 
 ### 当前设计板成品（1480×1250，全部文字程序渲染）
 
