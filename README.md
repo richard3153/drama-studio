@@ -52,7 +52,7 @@
 
 | 模块 | 功能 | 技术 |
 |---|---|---|
-| 角色资产 | **设计板**版式（保留 RunningHub 概念设定稿的整体形态，文字全部程序渲染）：三视图（正/侧/背）+ 面部特写 + 服装拆解 + 材质细节 + 配色色卡 + 随身道具 + **8 个常用表情**（平静 / 微笑 / 皱眉 / 惊讶 / 愤怒 / 悲伤 / 思考 / 疲惫，板底横排），1480×1250 米黄纸底。出图拆成 **5 次单主题出图**（三视图整图 / 服装平铺 / 8 表情 4×2 / 布料微距 / 随身物件）+ `_compose_board_image()` 拼版；**三视图一次出图后按三等分裁切**，同画布三个角度天然同脸、真转身（独立采样会变成三个不同的人）。面部特写从正面格裁 + 自动找主体居中，同时作为 `face_lock_path` 喂分镜 IPAdapter。道具/表情不混入三视图与特写（提示词摘掉 accessories/pose/expression + 按格区分负面） | Qwen-Image 2.1 int8 / SDXL |
+| 角色资产 | **设计板**版式（保留 RunningHub 概念设定稿的整体形态，文字全部程序渲染）：三视图（正/侧/背）+ 面部特写 + 服装拆解 + 材质细节 + 配色色卡 + 随身道具 + **8 个常用表情**（平静 / 微笑 / 皱眉 / 惊讶 / 愤怒 / 悲伤 / 思考 / 疲惫，板底横排），1480×1250 米黄纸底。出图拆成 **5 次单主题出图**（三视图整图 / 服装平铺 / 8 表情 4×2 / 布料微距 / 随身物件）+ `_compose_board_image()` 拼版；**三视图一次出图后按三等分裁切**，同画布三个角度天然同脸、真转身（独立采样会变成三个不同的人）。面部特写从正面格裁 + 自动找主体居中，同时作为 `face_lock_path` 喂分镜 IPAdapter。**表情格以面部特写为 init 走 img2img（denoise 0.68）**，8 格与三视图严格同脸、同服装（纯文生图跨图做不到）。道具/表情不混入三视图与特写（提示词摘掉 accessories/pose/expression + 按格区分负面） | Qwen-Image 2.1 int8 / SDXL |
 | 一致性锁 | IPAdapter 锁脸（单人/双人链式双 IPA）+ **锁脸治理**（meta 感知判定不再误拒裁脸图、特写/像素面积择优喂参考、角色级默认脸锁钉死参考版本） | ComfyUI |
 | 场景锚定 | 场景锚定图**三级回退**（手动锚→iso 布局图→最新场景图，一键批量补齐）+ 末帧接力，跨镜背景漂移压制 | ComfyUI |
 | 场景资产（**场景设计图**） | 从"一张效果图"升级为**环境设计板**（对齐 RunningHub 无限画布 RHTV）：上半大幅主 establishing view 居中 + 左下第二角度 + 中部三块材质/符文/陈设特写 + 右侧手绘俯视平面草图（线稿）+ 箭头连接 + 手写标注 + 底部色卡 + 米黄纸纹底、无人物留白。版式常量 `SCENE_DESIGN_SPEC` 由 `assemble_scene_prompt(design_sheet=True)` 插在**主体词之后、风格锁之前**；`text_content` 写进牌匾/招牌。**防污染**：`POSITIVE_SUFFIX` 去掉 `clean plain background`（会顶掉纸纹底）、`auto_scene_anchors` 的 iso 布局图强制 `design_sheet=False`、`regenerate` 的 iso 分支先 `strip_design_spec()`、`shot_service._scene_anchor` 自动回退跳过设计图（防箭头/标注被当环境参考画进首帧） | Qwen-Image 2.1 |
@@ -440,7 +440,8 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
     - 试过的两条死路：① Qwen img2img 锁脸转身 —— `denoise 0.55` 根本不转身、`0.45` 脸被磨成熟，与 SDXL 同病（转身与守脸共用一个旋钮）；② 单独出"面部特写"再和三视图拼 —— 两张脸必然不同。
     - **正解：三视图一次出图、程序等分裁切**。一张 1216×832 的画布上排三个人（左正面 / 中侧脸朝左 / 右背面），同一画布内的三个角度天然同脸、真转身、同服装；`_cut_turnaround()` 按三等分（两侧留 3% 余量防邻格串入）裁成 front / side / back 三格。面部特写直接从正面格裁，`_subject_bbox()` 按实际像素找主体再居中（人物不会精确落在格正中，固定比例裁会一半白底一半截耳朵）。
     - **道具格的伪字**：写 `corporate ID badge` 时模型一定往卡面上排小字。事后加负面压不住（`text/letters` 本来就在负面里），因为"工牌"这个语义自带文字 → 改在**正向**里把卡面描述成 `blank unprinted surface`，并补回 `soft cast shadow / material sheen` 保住画风。实测伪字归零且不再退化成扁平图标。
-    - **诚实标注**：表情格仍是独立采样，与三视图不是同一张脸（纯文生图跨图锁不住），标签写「表情 · 8 种常用」而不是「同一张脸」，避免版面上自相矛盾。严格同脸时以「面部特写」为准，它同时作为 `face_lock_path` 喂给分镜的 IPAdapter。
+    - **表情格严格同脸（#148）**：表情格原来是第 5 次独立采样，必然与三视图不是同一张脸。用户要求「严格同脸，以面部特写为准；服装与三视图一致」→ 改成**以面部特写为 init 的 img2img**：把特写复制成 4 列×2 行 1216×832 的网格当初始图，`denoise 0.68` 只在该结构上改表情。脸型、眉线、发际线、领口衬衫全部继承，8 格之间也是同一张脸。denoise 实测：0.52 表情几乎不动（8 张一样的脸）、0.60 仍偏弱、0.68 起眉眼嘴才有明确区分，再往上开始脱离 init。
+  - 服装一致性不再靠提示词描述：init 里就是三视图那件灰衬衫的领口，串味风险被结构本身消掉；`BOARD_OUTFIT_NEG` 那套只用于服装平铺格。
     - `_rebuild_board.py` 支持只有整图、没有裁好三格的情况：会先调 `_cut_turnaround` 现裁一份再拼。
 18. **服装拆解格自己加件数**：outfit 提示词原本写死 `outer garment, inner shirt, trousers, belt, footwear` 这份清单，模型照着清单编——只穿一件短袖制服的角色，被补出深色外套 + 白衬衫、两条裤子、三双鞋。改法：① 删掉固定清单，衣物只由 `clothing` 槽位决定；② 正向点名 `exactly three items: one shirt, one pair of trousers, one pair of shoes`，新增独立负面 `BOARD_OUTFIT_NEG` 压 `duplicate / two shirts / extra shoes / two columns`（不能复用 `BOARD_OBJ_NEG`，那里面的 `shoes, boots, feet` 会把鞋压掉）。实测一衬衫一裤一鞋、零重复。
     - 单格验证工具：`_test_part.py <outfit|detail|props|heads> [seed]`，提示词与负面直接 import 生产代码，产物前缀 `p6_board_<part>` 可被 `_rebuild_board.py` 直接取用，改一格不用跑整板 5 次出图。
@@ -449,7 +450,7 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 
 ![角色设计板](docs/screenshots/79_character_board_8expressions.png)
 
-左列服装拆解 + 材质微距，中列三视图（正/侧/背，同画布一次出图）+ 面部特写（从正面格裁，同源锁脸），右列随身道具 + 配色色卡，底部 **8 格表情条**（平静 / 微笑 / 皱眉 / 惊讶 / 愤怒 / 悲伤 / 思考 / 疲惫）。画面内零伪字——所有中文标签、框线、色块由 PIL 画，模型只负责画画。
+左列服装拆解 + 材质微距，中列三视图（正/侧/背，同画布一次出图）+ 面部特写（从正面格裁，同源锁脸），右列随身道具 + 配色色卡，底部 **8 格表情条**（平静 / 微笑 / 皱眉 / 惊讶 / 愤怒 / 悲伤 / 思考 / 疲惫）——表情格以这张面部特写为 init 走 img2img，所以版面上的三视图、特写、8 个表情是**同一张脸，服装也一致**。画面内零伪字——所有中文标签、框线、色块由 PIL 画，模型只负责画画。
 
 ## 许可与声明
 

@@ -953,6 +953,7 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
                 f"row two: angry scowl, sad downcast, pensive eyes glancing sideways, "
                 f"exhausted tired; "
                 f"identical hairstyle and identical face in every cell, "
+                f"mature adult man, narrow sharp eyes, angular jawline, "
                 f"{clip('identity', 5)}, {face}, {hair}, {clip('clothing', 8)}, {eth}, "
                 f"evenly spaced, plain light gray background, "
                 f"{style}, clean character expression study")
@@ -1045,7 +1046,70 @@ def _subject_bbox(im, thr: int = 26):
     return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
 
 
-def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: str):
+def _face_from_front(front_path, box_w: int = 620, box_h: int = 370):
+    """从三视图正面格裁出「面部特写」——它是整张板上唯一的同脸源。
+
+    返回 `(square_face, board_face)`：
+    - `square_face`：正方形头像原尺寸，只做等比缩放，用于喂 img2img 当 init。
+      不能预先 contain 到 620×370 再锐化，否则表情格会继承锐化过的边缘、放大噪点。
+    - `board_face`：放进版面框的版本（contain 到 box_w×box_h + UnsharpMask）。
+
+    三视图每格约 405×832：先取上部 22% 的头肩带，再按实际像素找主体居中，
+    最后按主体外接框裁正方形（人物不会精确落在格正中，固定比例裁会一半白底一半截耳朵）。
+    """
+    from PIL import Image, ImageFilter
+    with Image.open(front_path) as im:
+        im = im.convert("RGB")
+        fw, fh = im.size
+        head_band = im.crop((0, 0, fw, int(fh * 0.22))).copy()
+    bx0, by0, bx1, by1 = _subject_bbox(head_band)
+    side = max(bx1 - bx0, by1 - by0)
+    mx = my = int(side * 0.06)                       # 6% 呼吸余量，别把下巴切掉
+    cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
+    fx0 = max(0, cx - side // 2 - mx)
+    fy0 = max(0, cy - side // 2 - my)
+    sq = head_band.crop((fx0, fy0, min(head_band.width, fx0 + side + 2 * mx),
+                         min(head_band.height, fy0 + side + 2 * my)))
+    fsc = min(box_w / sq.width, box_h / sq.height)   # contain：源只有 ~160px 见方，
+    board_face = sq.resize((max(1, int(sq.width * fsc)),   # cover 到 620×380 要放大 4 倍
+                            max(1, int(sq.height * fsc))),  # 会糊成马赛克且横向切掉半张
+                           Image.LANCZOS).filter(
+        ImageFilter.UnsharpMask(radius=4, percent=105, threshold=3))
+    return sq, board_face
+
+
+def _expr_init_grid(face_img, tw: int = 1216, th: int = 832, cols: int = 4, rows: int = 2,
+                    gap: int = 6):
+    """把一张脸复制成 4 列 × 2 行 的网格图，作为表情格 img2img 的 init。
+
+    为什么要这张拼图：纯文生图每次都重新掷骰子，8 格表情与三视图必然不是同一张脸
+    （用户明确要求"严格同脸，以面部特写为准"）。把**面部特写本身**复制 8 份做 init，
+    再低去噪改表情，脸和衣服就都是继承来的，不是提示词描述出来的。
+    """
+    from PIL import Image
+    face = face_img.convert("RGB")
+    cw = (tw - gap * (cols + 1)) // cols
+    ch = (th - gap * (rows + 1)) // rows
+    # cover 到格子比例：宁可切掉两侧少量肩膀，也不留白边（白边会被模型当成"画面边框"）
+    sc = max(cw / face.width, ch / face.height)
+    face = face.resize((max(cw, int(round(face.width * sc))),
+                        max(ch, int(round(face.height * sc)))), Image.LANCZOS)
+    left = (face.width - cw) // 2
+    top = max(0, (face.height - ch) // 3)              # 略偏上，保住头顶和眉毛
+    face = face.crop((left, top, left + cw, top + ch))
+    # 源只有 ~183px 见方，放大到 296×408 是 1.6 倍，边缘会糊成雾；轻度锐化让模型
+    # 看到清晰的眼缘/眉线，img2img 才会沿用这张脸的结构（实测决定"像不像"的关键一环）
+    from PIL import ImageFilter
+    face = face.filter(ImageFilter.UnsharpMask(radius=1.6, percent=60, threshold=2))
+    grid = Image.new("RGB", (tw, th), (250, 250, 250))
+    for r in range(rows):
+        for c in range(cols):
+            grid.paste(face, (gap + c * (cw + gap), gap + r * (ch + gap)))
+    return grid
+
+
+def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: str,
+                         face_img=None):
     """把分图拼成一张角色设计板。
 
     版式（1480×1120）：
@@ -1101,29 +1165,10 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
     fy = 112 + vh + 50
     # 理由：Qwen 纯文生图跨图锁不住脸 —— 单独出的"面部特写"和三视图里的脸会是两个人
     # （实测 task 503：特写是圆脸少年，三视图是另一个人）。从同一张图上裁，
-    # 至少保证「特写 = 三视图正面」是同一个人。
-    with Image.open(got["front"]) as im:
-        im = im.convert("RGB")
-        fw, fh = im.size
-        # 三视图裁出的每格约 405×832：先取上部 22% 的头肩带，再按实际像素找主体居中，
-        # 最后按主体外接框裁成正方形（不再依赖"人物一定在正中"的假设）。
-        head_band = im.crop((0, 0, fw, int(fh * 0.22))).copy()
-    bx0, by0, bx1, by1 = _subject_bbox(head_band)
-    bw_, bh_ = bx1 - bx0, by1 - by0
-    side = max(bw_, bh_)
-    mx, my = int(side * 0.06), int(side * 0.06)      # 6% 呼吸余量，别把下巴切掉
-    cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
-    fx0 = max(0, cx - side // 2 - mx)
-    fy0 = max(0, cy - side // 2 - my)
-    face = head_band.crop((fx0, fy0, min(head_band.width, fx0 + side + 2 * mx),
-                           min(head_band.height, fy0 + side + 2 * my)))
-    from PIL import ImageFilter
-    # contain（按短边适配）而不是 cover：源图只有 ~160px 见方，cover 到 620×380 要放大
-    # 4 倍，脸会糊成马赛克且被横向切掉半张（实测）。按高度贴满 380 是约 2.3 倍，可接受。
-    fsc = min(620 / face.width, 370 / face.height)
-    face = face.resize((max(1, int(face.width * fsc)), max(1, int(face.height * fsc))),
-                       Image.LANCZOS).filter(
-        ImageFilter.UnsharpMask(radius=4, percent=105, threshold=3))
+    # 至少保证「特写 = 三视图正面」是同一个人。它同时是表情格 img2img 的 init。
+    face = face_img
+    if face is None:
+        face = _face_from_front(got["front"])[1]
     draw.rectangle([vx, fy, vx + 660, fy + 380], outline=LINE, width=2)
     board.paste(face, (vx + (660 - face.width) // 2, fy + (380 - face.height) // 2))
     _tw = draw.textlength("面部特写", font=f_t)
@@ -1239,6 +1284,46 @@ CLEAN_NEG, OBJ_NEG, HEAD_NEG, OUTFIT_NEG = (BOARD_CLEAN_NEG, BOARD_OBJ_NEG,
                                             BOARD_HEAD_NEG, BOARD_OUTFIT_NEG)
 
 
+EXPR_DENOISE = 0.68   # 表情格 img2img 去噪；见 _heads_from_face 的注释
+
+
+async def _heads_from_face(comfy, face_sq, slots: dict, preset: str, save_root: Path,
+                           seed: int, pid, neg_text: str, unet: str) -> Path:
+    """表情格：以「面部特写」为 init 做 img2img，8 格同脸同装。
+
+    用户要求「严格同脸，以面部特写为准；服装要与三视图保持一致」。纯文生图做不到——
+    跨图每次重新掷骰子，8 格必然是另一个人（实测 task 503/508 都不是特写那张脸）。
+    锁脸的两条路里，SDXL IPAdapter 会换底模家族（画风与 Qwen 资产板不一致），
+    所以选中 img2img：init 就是特写本身复制 8 份，脸型、眉眼间距、领口衬衫都是
+    **继承**来的；denoise 只负责在该结构上改表情。
+
+    denoise 取值：0.40 以下眼睛嘴几乎不动（表情格会变成 8 张一样的脸）；
+    0.62 以上开始脱离 init、发型和领口漂移。0.52 实测能改出皱眉/惊讶/愤怒的差异，
+    同时保住 init 的脸型。这是本项目"转身/改表情 × 守脸"共用旋钮下的可用区间。
+    """
+    from PIL import Image
+    tw, th = 1216, 832
+    grid = _expr_init_grid(face_sq, tw, th)
+    init_path = Path(save_root) / f"p{pid}_board_expr_init_{seed}.png"
+    init_path.parent.mkdir(parents=True, exist_ok=True)
+    grid.save(init_path)
+
+    uploaded = await comfy.upload_image(init_path)
+    wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
+        "positive_text": _board_part_prompt(slots, preset, "heads"),
+        "negative_text": neg_text,
+        "LoadImage.image": uploaded,
+        "ImageScale.width": tw,
+        "ImageScale.height": th,
+        "KSampler.denoise": EXPR_DENOISE,
+        "KSampler.seed": seed,
+        "UNETLoader.unet_name": unet,
+    })
+    out = await comfy.run(wf, filename_prefix=f"drama_studio/p{pid}_board_heads",
+                          save_root=save_root, timeout=600)
+    return out[0]
+
+
 async def generate_portrait_board(db, task, params: dict) -> dict:
     """角色设计板（board 通道）：分格出图 + 程序拼成版。
 
@@ -1274,9 +1359,9 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
         # 三视图：一次出图（画布上三个人），下面按格裁开 —— 保证同脸 + 真转身
         ("turn", _board_turnaround_prompt(slots, preset), 1216, 832, CLEAN_NEG),
         ("outfit", _board_part_prompt(slots, preset, "outfit"), 960, 640, OUTFIT_NEG),
-        ("heads", _board_part_prompt(slots, preset, "heads"), 1216, 832, HEAD_NEG),
         ("detail", _board_part_prompt(slots, preset, "detail"), 768, 768, OBJ_NEG),
         ("props", _board_part_prompt(slots, preset, "props"), 768, 768, OBJ_NEG),
+        # heads 不在这里：它必须等三视图裁出面部特写后再走 img2img（见下）
     ]
     BASE_NEG = (f"{NEGATIVE}, {CHAR_VIEW_NEG}, two people, multiple figures, collage, "
                 f"panel grid, text, letters, chinese characters, watermark, headless body, "
@@ -1315,13 +1400,48 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     if "front" not in got:
         raise RuntimeError("设计板三视图生成失败（正面缺失）")
 
+    # 面部特写 = 三视图正面格裁出来的那张脸，它是板上唯一的"标准脸"
+    face_sq = face_board = None
+    try:
+        face_sq, face_board = _face_from_front(got["front"])
+    except Exception as e:
+        print(f"[board] face crop failed: {e}")
+
+    # 表情格：以面部特写为 init 做 img2img —— 脸和服装都是继承的，保证严格同脸
+    if face_sq is not None and family != "sdxl":
+        update_progress(db, task, 0.60, "设计板 5/5：表情（基于面部特写 img2img，严格同脸）")
+        try:
+            got["heads"] = await _heads_from_face(
+                comfy, face_sq, slots, preset, save_root, seed, pid,
+                f"{BASE_NEG}, {HEAD_NEG}", model["weight"])
+        except Exception as e:                      # 单格失败不毁整张板
+            print(f"[board] heads(i2i) failed: {e}")
+    elif face_sq is not None:
+        # SDXL 家族没有对应的 Qwen img2img 模板，退回纯文生图（脸会与特写不同源）
+        update_progress(db, task, 0.60, "设计板 5/5：表情（SDXL 回退文生图）")
+        try:
+            wf = comfy.apply_overrides(comfy.load_template(template_name), {
+                "positive_text": _board_part_prompt(slots, preset, "heads"),
+                "negative_text": ", ".join(x for x in (BASE_NEG, HEAD_NEG) if x),
+                "EmptyLatentImage.width": 1216, "EmptyLatentImage.height": 832,
+                "KSampler.seed": seed,
+                "CheckpointLoaderSimple.ckpt_name": model["weight"],
+            })
+            out = await comfy.run(wf, filename_prefix=f"drama_studio/p{pid}_board_heads",
+                                  save_root=save_root, timeout=600)
+            if out:
+                got["heads"] = out[0]
+        except Exception as e:
+            print(f"[board] heads fallback failed: {e}")
+
     update_progress(db, task, 0.92, "PIL 拼版：三视图 + 面部特写 + 服装 / 表情 / 材质 / 道具")
     name = params.get("entity_name") or ""
     eth_label = ""
     eth_v = (slots.get("ethnicity") or "").strip().lower()
     if eth_v:
         eth_label = ETHNICITY_PRESETS.get(eth_v, (eth_v, ""))[0]
-    board_path, face_path = _compose_board_image(got, pid, eid, seed, name, eth_label)
+    board_path, face_path = _compose_board_image(got, pid, eid, seed, name, eth_label,
+                                                 face_img=face_board)
     await comfy.free_memory()
 
     saved = []

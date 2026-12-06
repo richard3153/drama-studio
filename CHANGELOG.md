@@ -74,3 +74,18 @@
 **验证**：完整 `POST /api/regenerate`（task 508，5 次出图，约 4 分钟 `done`，asset 90/91）跑通版式；修完服装格后用 `_rebuild_board.py` 重拼 → `p6_portrait1_board_20261213.png` + `face_20261213.png` 落库（asset 92/93），`face_lock_path` 指向新脸，全部为 `resolve()` 绝对路径。
 **诚实边界**：表情格是独立采样，与三视图不是同一张脸（纯文生图跨图锁不住），标签写作「表情 · 8 种常用」而非「同一张脸」；严格同脸以「面部特写」为准，它同时作为 `face_lock_path` 喂分镜 IPAdapter。
 **工具**：新增 `_test_part.py <part> [seed]`，可单独重出 outfit / detail / props / heads 任意一格（提示词与负面直接 import 生产代码），产物前缀 `p6_board_<part>` 可被 `_rebuild_board.py` 直接取用。
+
+### #148 表情格严格同脸：以面部特写为 init 的 img2img（并解决服装串味）
+**需求**：用户要求「严格同脸，以面部特写为准；服装要与三视图保持一致」。#147 的 8 表情是第 5 次独立采样，纯文生图每次重新掷骰子，8 格必然不是特写那张脸（同一版面上三视图瘦长脸、表情格圆脸）。
+**为什么不用 IPAdapter**：项目里 SDXL IPAdapter 链路是现成的，但它要换底模家族——资产板其余 4 格走 `img_qwen_image`，SDXL 的设定稿质感会明显掉档，等于用一个新问题换掉旧问题。
+**正解：img2img，init 就是那张脸**。`_face_from_front()` 把三视图正面格上部 22% 头肩带按像素找主体、裁正方形（唯一同脸源，同时是 `face_lock_path`）；`_expr_init_grid()` 把它复制成 4 列 × 2 行 1216×832 网格当 init；`_heads_from_face()` 跑 `char_qwen_img2img.json`，`denoise 0.68`。脸型、眉线、发际线、领口衬衫全是**继承**来的，不是提示词描述出来的 —— 8 格之间同脸，与三视图/特写也同脸（`p6_portrait1_board_525596813.png`）。
+**denoise 实测曲线**（同 seed、同 init，各跑一次）：
+- `0.52` → 8 格表情几乎一样，只有嘴角微小偏移，全部是「微皱眉」同一个表情。
+- `0.60` → 只有微笑格和轻微张口格有变化，其余仍雷同。
+- `0.68` → 平静 / 微笑 / 皱眉 / 惊讶（瞪眼张口）/ 愤怒（怒眉）/ 悲伤（泪眼）/ 思考（侧目）/ 疲惫（眼皮下垂）八种全部可辨，且脸没有脱离 init。
+- 结论：0.68 起表情才"活"，0.72 以上开始发型与领口漂移，所以取 0.68。
+**init 的两个细节**：① 源脸只有 ~183px 见方，放大到 296×408 会糊成雾，给 init 做一次温和 UnsharpMask（radius 1.6 / percent 60）让模型看清眼缘眉线；② cover 裁切时纵向取 `(h-ch)//3` 而不是居中，保住头顶发梢和眉毛，居中会切掉额头。
+**服装一致性不再靠提示词**：init 里就是三视图那件灰衬衫的领口，串味被结构消掉；`BOARD_OUTFIT_NEG`（去重件数）只管服装平铺格。此前 outfit 格硬写 `outer garment, inner shirt, belt, footwear` 会照清单编出外套 + 白衬衫 + 两条裤子 + 三双鞋，已改为「正好三件」+ 独立负面，实测一衬衫一裤一鞋。
+**链路顺序调整**：`generate_portrait_board` 的 jobs 变成 4 项（turn / outfit / detail / props），heads 从 jobs 移出——必须等三视图裁出特写后才能跑，进度 0.60 单独报「设计板 5/5：表情（基于面部特写 img2img，严格同脸）」。SDXL 家族没有对应 Qwen img2img 模板，保留一条纯文生图回退分支（并在注释里标明它会掉同脸保证）。
+**验证**：完整 `POST /api/regenerate`（task 509，约 4.5 分钟 `done`）→ `p6_portrait1_board_525596813.png` + `face_525596813.png` 落库（asset 96/97），`face_lock_path` 指向新特写；`GET /api/shots/1/refs` 返回 `used_path=.../p6_portrait1_face_525596813.png, used_kind=face_lock, source=locked`，分镜吃的是同一张脸。
+**工具**：新增 `_test_expr.py [denoise] [front图]`，可单独跑"裁脸 → 拼 init → img2img"整条表情链，产物前缀 `p6_board_heads` 能被 `_rebuild_board.py` 直接取用。
