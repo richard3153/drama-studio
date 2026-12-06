@@ -445,11 +445,12 @@ def _fnum(params: dict, key: str, default: float) -> float:
         return default
 
 
-def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool) -> dict:
+def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool,
+             save_root: Path | None = None) -> dict:
     """决定本镜要不要开 ControlNet、用哪张图当构图 hint。
 
     优先级：显式指定 cn_hint > 本镜已定妆的首帧（重刷时保构图换脸）
-            > 3D 白模渲染图（最中性的构图载体）> 场景锚图。
+            > 3D 白模渲染图（最中性的构图载体）> 场景主视图（仅全景/远景）。
     没有 hint 就不开——凭空开 ControlNet 等于给模型一张随机地图。
     """
     mode = str(params.get("cn_mode") or CN_MODE_DEFAULT).lower()
@@ -476,14 +477,28 @@ def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool) -> dict:
                 hint, src = wm.file_path, "3D 白模"
         except Exception:
             pass
+    if not hint and save_root is not None and not has_chars:
+        # 2026-12-06：**无人镜 / 全景空镜**补一条「场景主视图」结构通道。
+        # 上面的兜底是整张设计图（多格拼版，已废）；这里喂的是 `_scene_main_crop`
+        # 裁出来的**单幅主视图**，只有一块画面，不会把版面结构带进来。
+        # 只给无人镜：实测双人全景镜（s3）挂上这条 depth 之后，结构完全被空车厢占满，
+        # 两张脸被压没、出成纯空景（00004 版），人物镜要的是"人在景里"，
+        # 空景结构只能给无人镜用。人物镜的景靠双路 IPA 场景槽 + 提示词环境词。
+        try:
+            ref = _scene_anchor(db, shot, save_root)
+        except Exception:
+            ref = None
+        if ref and Path(ref).exists():
+            hint, src = str(ref), "场景主视图（单幅）"
+            mode = "depth"
     if not hint:
-        # 2026-12-06 去掉「场景锚图」兜底：场景锚用的是**场景设计图**（主 establishing view +
-        # 左下第二角度 + 中部材质特写 + 右上手绘平面草图的多格拼版）。拿它当 depth hint，
+        # 2026-12-06 去掉「整张场景设计图」兜底：设计图是**多格拼版**（主 establishing view +
+        # 左下第二角度 + 中部材质特写 + 右上手绘平面草图）。拿它当 depth hint，
         # 等于把"多格拼版"的版面结构直接灌进镜头首帧 —— 实测 s1/s2/s3 首帧全部变成
         # "上下两格漫画分镜"（同一张脸画两遍、白边框），换 seed、加 comic panel 负面都压不住，
-        # 因为结构是 ControlNet 给的，不是提示词给的。场景一致性已由双路 IPA 的
-        # 「角色 + 场景参考」负责，不需要结构图再兜一次底。
-        return {"mode": "off", "hint": None, "reason": "没有可用的构图 hint 图（场景设计图不作结构 hint）"}
+        # 因为结构是 ControlNet 给的，不是提示词给的。
+        # 场景一致性由双路 IPA 的「角色 + 场景参考」负责；需要结构的全景镜走上面那条单幅裁切。
+        return {"mode": "off", "hint": None, "reason": "没有可用的构图 hint 图（多格设计图不作结构 hint）"}
 
     return {
         "mode": mode,
@@ -565,19 +580,30 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
             # 槽1 = FACEID PLUS V2（只搬身份向量、不搬构图）负责第二个人的脸。
             # 之前两路都是 PLUS high strength，等于把"一张脸占满画面"的版式搬两遍——
             # 提示词写 "medium shot / three people in frame" 也稳定出贴脸特写。
+            # 2026-12-06 二次收紧：角色定妆图是**米色背景板**，PLUS 会把这层底色一起搬进来，
+            # 双人全景镜（s3）背景稳定出成纯米色、提示词里的 "bus interior with seats..."
+            # 完全压不住（+ depth 空景也会把人压没）。权重再降一档、40% 步数就交棒给提示词，
+            # 并在负面里显式压掉"纯色背景板"。
+            negative = (negative or "") + (", plain background, blank background, beige background, "
+                                           "studio backdrop, flat color background")
             ipa_ov = {
                 "easy ipadapterApply@0.preset": IPA_PRESET_LAYOUT,
-                "easy ipadapterApply@0.weight": round(weight * 0.7, 3),
-                "easy ipadapterApply@0.end_at": 0.55,
+                "easy ipadapterApply@0.weight": round(weight * 0.55, 3),
+                "easy ipadapterApply@0.end_at": 0.4,
                 "easy ipadapterApply@1.preset": IPA_PRESET_MULTI,
-                "easy ipadapterApply@1.weight": 1.0,
-                "easy ipadapterApply@1.end_at": 0.75,
+                "easy ipadapterApply@1.weight": 0.9,
+                "easy ipadapterApply@1.end_at": 0.65,
             }
         else:
             # 角色 + 场景锚的组合：槽1 吃的是场景图，不能走 FACEID（没有脸）
+            # 2026-12-06：场景路补 end_at。两路都一路作用到采样结束，等于拿"室内大光比
+            # 的场景图"反复重绘人脸 —— 实测接上场景参考后 s1 人物眼睛从深棕变成亮蓝、
+            # 脸型也漂了（同一张角色板）。场景只该负责前段把环境色调/元素铺进去，
+            # 后段交回提示词与角色路，所以 50% 步数后停手。
             ipa_ov = {
                 "easy ipadapterApply@0.weight": weight,
                 "easy ipadapterApply@1.weight": weight2 if weight2 is not None else weight,
+                "easy ipadapterApply@1.end_at": 0.5,
             }
         # 2026-12-06：负面串是一路拼出来的（基础负面 + 动漫抑制 + 多人抑制 + 方言层），
         # 现场取回实际提交的 node3 发现 `text, watermark` / `anime` 各出现两次——
@@ -862,14 +888,101 @@ def _scene_env_tokens(db, shot: Shot) -> str:
     return txt
 
 
-def _scene_anchor(db, shot: Shot) -> str | None:
+def _localize_props(db, shot: Shot, text: str) -> str:
+    """把提示词里混进来的**中文道具名**换成英文主体词。
+
+    2026-12-06：道具资产名统一改成中文（乘客名单/圆珠笔/车内后视镜）之后，
+    镜头卡里的 `subject_action` / `image_prompt` 里也同步成了中文
+    —— 实测提示词变成 "the hand grips the 圆珠笔 tightly"，SDXL 读不懂中文，
+    这半句直接作废（主体词失效 = 又回到"拿名字当主体"的老毛病）。
+    这里按 props 表把中文名映射回它的英文 subject 前半句。
+    """
+    if not text:
+        return text
+    if not any("\u4e00" <= c <= "\u9fff" for c in text):
+        return text
+    # 镜头提示词吃 77 token，道具换成 subject 全句会把主体词挤没
+    # （实测替换后变成 "the hand grips the a sleek black ballpoint pen with a silver clip..."）。
+    # 所以优先用短名词；没有内置映射时再回退到 subject 首段的核心词。
+    SHORT = {
+        "乘客名单": "passenger manifest",
+        "皱褶车票": "crumpled bus ticket",
+        "沾血匕首": "blood-stained knife",
+        "圆珠笔": "ballpoint pen",
+        "车内后视镜": "rearview mirror",
+    }
+    try:
+        from ..db import Prop
+        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+    except Exception:
+        rows = []
+    for p in rows:
+        nm = (p.name or "").strip()
+        if not nm or nm not in text:
+            continue
+        rep = SHORT.get(nm)
+        if not rep:
+            try:
+                slots = json.loads(p.prompt_json or "{}")
+            except Exception:
+                slots = {}
+            seg = (slots.get("subject") or "").split(",")[0].strip()
+            words = [w for w in seg.split() if w.lower() not in
+                     ("a", "an", "the", "sleek", "black", "white", "old", "small", "large")]
+            rep = " ".join(words[-2:]) if words else ""
+        text = text.replace(nm, rep)
+    # 清掉替换后可能出现的双冠词（"the a xxx" / "a a xxx"）
+    for bad in ("the a ", "a a ", "the the ", "the  "):
+        while bad in text:
+            text = text.replace(bad, "the " if bad.startswith("the") else "a ")
+    return " ".join(text.split())
+
+
+def _scene_main_crop(ref: str, save_root: Path) -> str | None:
+    """从「场景设计图」裁出主 establishing view，当作场景参考图喂 IPA。
+
+    2026-12-06：`_scene_anchor` 以前对设计图一律跳过，而这个项目所有场景资产**都**是
+    设计图（`design_sheet=True`）→ 场景参考恒为 None → 首帧背景彻底不受资产约束，
+    出成一片浅色空白（用户看到的"资产库的图在分镜里完全没用上"）。
+
+    但整张设计图也不能直接喂：它是 `主视图 + 第二角度 + 材质特写 + 平面草图 + 色卡`
+    的多格拼版，IPA 会把版式一起学走（历史实测：首帧出成设定板、四角全是手写标注）。
+    所以先裁主视图：设计图的主 establishing view 固定在**上部整宽区**
+    （x 6%~80%、y 1%~48%，右侧留给材质小格、下方留给其他角度与色卡）。
+    """
+    from PIL import Image as PImage
+    try:
+        src = Path(ref)
+        st = src.stat()
+        key = "scenemain_" + str(abs(hash((str(src).lower(), st.st_mtime_ns, st.st_size))) % (10 ** 12))
+        out = save_root.parent / "tmp_ref" / f"{key}.png"
+        if out.exists():
+            return str(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        im = PImage.open(src).convert("RGB")
+        w, h = im.size
+        box = (int(w * 0.06), int(h * 0.01), int(w * 0.80), int(h * 0.48))
+        crop = im.crop(box)
+        # 兜底：裁完太细长（说明版式和预期不符）就退回中心裁 70%×45%
+        cw, ch = crop.size
+        if ch == 0 or not (0.8 <= (cw / ch) <= 2.4):
+            crop = im.crop((int(w * 0.15), int(h * 0.05), int(w * 0.85), int(h * 0.50)))
+        crop.save(out)
+        return str(out)
+    except Exception:
+        return None
+
+
+def _scene_anchor(db, shot: Shot, save_root: Path | None = None) -> str | None:
     """场景参考图三级回退（2026-11-22 治理：此前只认手动锚图，覆盖率≈0）：
 
     1. 镜头卡 ref_overrides_json 的 "__scene__"（溯源窗口手动指定，优先级最高）；
     2. Scene.anchor_path 手动锚图（资产页「设为锚点」）；
-    3. 自动回退：该场景名下的单张成图（非设计图）最新一张。
+    3. 自动回退：该场景名下的单张成图（非设计图）最新一张；
+       只有设计图时（当前默认情况）→ 裁它的主视图当参考（见 `_scene_main_crop`）。
 
-    2026-11-29：设计图/版式板（含 refine 衍生）一律不进场景槽 —— 喂进去等于让首帧学版式。
+    2026-11-29：设计图整张不进场景槽 —— 喂进去等于让首帧学版式。
+    2026-12-06：改成"裁主图再喂"——一律不喂会让场景资产彻底失效（背景空白）。
     """
     from ..db import AssetImage
     ov = _ref_overrides(shot).get("__scene__")
@@ -885,6 +998,7 @@ def _scene_anchor(db, shot: Shot) -> str | None:
         AssetImage.project_id == shot.project_id,
         AssetImage.kind == "scene").order_by(AssetImage.id.desc())).all()
     plain = None
+    sheet = None
     for r in imgs:
         try:
             meta = json.loads(r.meta_json or "{}")
@@ -897,12 +1011,19 @@ def _scene_anchor(db, shot: Shot) -> str | None:
             continue
         # 【2026-11-29】场景资产本身就出「场景设计图」（多面板+箭头标注+色卡+羊皮纸），
         # 它的 refine 衍生图以前没继承 design_sheet 标记，被当成普通成图喂进场景 IPA 槽
-        # （weight 0.3）→ 首帧画成设定板、边上全是手写标注乱码。设计图一律不喂。
+        # （weight 0.3）→ 首帧画成设定板、边上全是手写标注乱码。设计图整张一律不喂。
         if _is_design_image(db, r):
+            if sheet is None:
+                sheet = r.file_path
             continue
         if plain is None:
             plain = r.file_path
-    return plain
+    if plain:
+        return plain
+    if sheet:
+        root = save_root or (ASSETS_ROOT / str(shot.project_id) / "shots")
+        return _scene_main_crop(sheet, root)
+    return None
 
 
 async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
@@ -966,6 +1087,8 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     etok = _scene_env_tokens(db, shot)
     if etok and etok[:16].lower() not in prompt.lower():
         prompt = prompt + ", " + etok
+    # 中文道具名 → 英文主体词（道具改名后镜头卡里会残留中文名，SDXL 不认）
+    prompt = _localize_props(db, shot, prompt)
 
     update_progress(db, task, 0.15, f"生成{ '尾帧' if frame_type=='end' else '首帧' }（{model_key}）")
     comfy = ComfyUIAdapter()
@@ -992,7 +1115,7 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # use_ref=0 的镜（纯空镜、群像、无人镜）才走纯文生图。
     refs = [] if params.get("use_ref") is False else _char_ref_paths(db, shot, limit=2)
     ipa_weight = float(params.get("ipa_weight") or IPA_WEIGHT)
-    scene_ref = None if params.get("use_scene_ref") is False else _scene_anchor(db, shot)
+    scene_ref = None if params.get("use_scene_ref") is False else _scene_anchor(db, shot, save_root)
     scene_ipa_w = float(params.get("scene_ipa_weight") or 0.3)
     # 2026-11-26 实测：3D 族把脸权重抬到 0.85 后，IPA 直接连参考图的纯白底都抄了回来
     # （角色资产是白底定妆照）→ 画面背景全白、构图崩。锁脸强度保持 0.75/0.4 不变。
@@ -1025,7 +1148,7 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 白裁一张 hint 副本（tmp_ref 里越堆越多）、还在进度条上谎报"构图控制：depth+openpose"。
     # 挪到续接之后，尾帧直接 return 就不算了。
     _has_chars = bool([x for x in _shot_chars if str(x).strip()])
-    cn = _cn_plan(db, shot, params, has_chars=_has_chars)
+    cn = _cn_plan(db, shot, params, has_chars=_has_chars, save_root=save_root)
     if cn.get("hint"):
         cn["hint"] = _cn_hint_fit(cn["hint"], w, h, save_root)
         if not cn.get("hint"):
