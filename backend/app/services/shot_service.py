@@ -888,6 +888,47 @@ def _scene_env_tokens(db, shot: Shot) -> str:
     return txt
 
 
+def _look_tokens(db, shot: Shot, max_chars: int = 120) -> str:
+    """从角色资产的九段式槽位里取「外形锚词」注入镜头提示词。
+
+    2026-12-06 用户现场：资产库里的陈默（浓眉、短脸、灰色工装衬衫）和分镜首帧里的陈默
+    （长脸、细平眉、嘴角下垂）**完全不是一个人**。查下来不是 IPA 参考图错（`face3_*`
+    裁出来的确实是陈默的脸），而是提示词里**一个外貌词都没有**：
+    镜头卡只有 "medium shot, chen mo slams the bar down" 这类动作描述，
+    角色长相全靠 IPA（weight 0.5）和底模自己的先验——动漫底模的先验就是
+    "标准帅脸"，IPA 0.5 压不住。所以把 hair / clothing 第一段当锚词补进前段提示词。
+    只取前两人、每人两个短语：镜头提示词吃 77 token，锚词要给场景/动作留位置。
+    """
+    try:
+        from ..db import Character
+        names = json.loads(shot.characters_json or "[]") \
+            if isinstance(shot.characters_json, str) else (shot.characters_json or [])
+        names = [str(x).strip() for x in names if str(x).strip()]
+        if not names:
+            return ""
+        chars = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id)).all()
+        by_name = {c.name: c for c in chars}
+        bits: list[str] = []
+        for n in names[:2]:
+            c = by_name.get(n)
+            if not c:
+                continue
+            try:
+                slots = json.loads(c.prompt_json or "{}")
+            except Exception:
+                slots = {}
+            for key in ("hair", "clothing"):
+                seg = str(slots.get(key) or "").split(",")[0].strip()
+                words = [w for w in seg.split() if w.lower() not in ("a", "an", "the")]
+                seg = " ".join(words)
+                if seg and seg.lower() not in ", ".join(bits).lower():
+                    bits.append(seg)
+        return ", ".join(bits)[:max_chars]
+    except Exception:
+        return ""
+
+
 def _localize_props(db, shot: Shot, text: str) -> str:
     """把提示词里混进来的**中文道具名**换成英文主体词。
 
@@ -1082,6 +1123,15 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     xtok = _vfx_tokens(shot, "image")
     if xtok and xtok[:24].lower() not in prompt.lower():
         prompt = prompt + ", " + xtok
+    # 运行时兜底：角色外形锚词。**必须插进前段**，不能追加到末尾——
+    # 镜头提示词吃 77 token，CLIP 超长直接截尾，末尾追加等于没写。
+    ltok = _look_tokens(db, shot)
+    if ltok and ltok.split(",")[0].strip().lower() not in prompt.lower():
+        parts = [p.strip() for p in prompt.split(",") if p.strip()]
+        if len(parts) >= 2:
+            prompt = ", ".join(parts[:2] + [ltok] + parts[2:])
+        else:
+            prompt = prompt + ", " + ltok
     # 运行时兜底：场景英文环境词（场景只有设计图、场景 IPA 槽空着时，
     # 靠提示词里的中文场景名 "ICU 病房" 底模读不懂 → 补英文环境短语）
     etok = _scene_env_tokens(db, shot)
@@ -1107,6 +1157,9 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         neg += (", people, person, human, human figure, man, woman, child, girl, boy, "
                 "character, characters, face, portrait, portrait photography, "
                 "silhouette, back view, hands, arms, legs, body")
+    # 2026-12-06 注：这里曾加过「close-up 且无 face 词 → 负面压 face」的规则，
+    # 实测对 s1（"the hand grips the pen"）无效，且会误伤正常的人物特写镜
+    # （prompt 写 "close-up, chen mo stares" 不含 face 词就会被压成空镜），已撤除。
     seed = random.randint(0, 2**31 - 1)
     prefix = f"drama_studio/p{shot.project_id}_s{shot.idx}_{frame_type}"
 
@@ -1114,7 +1167,17 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 有角色参考图就走 IPA（脸/发型/服装基调锁住，构图交给提示词）；
     # use_ref=0 的镜（纯空镜、群像、无人镜）才走纯文生图。
     refs = [] if params.get("use_ref") is False else _char_ref_paths(db, shot, limit=2)
-    ipa_weight = float(params.get("ipa_weight") or IPA_WEIGHT)
+    # 2026-12-06 记录（**结论：这条路走不通，已回退**）：
+    # 试过让"手/物件特写镜"不吃人脸参考（refs=[]）→ 出成纯空车厢（场景图里没有手）；
+    # 再试连场景锚图也不吃（纯文生图）→ 出成雨窗空镜。两种都丢了主体动作，
+    # 还不如"出一张脸特写"。要真正出手，得给这类镜头单独喂**手部裁切参考**，
+    # 属于后续工作，不在当前链路里硬塞。
+    # 2026-12-06：动漫/绘画底模的身份锁要更强。IPA_WEIGHT=0.5 是在 **RealVisXL 写实**上
+    # 三组对照调出来的（0.75 会把参考图的旧衣服一起搬）；换到 AnimagineXL 动漫底模后，
+    # 0.5 完全压不住动漫模型自带的"标准帅脸"先验 —— 实测资产库的陈默浓眉短脸，
+    # 分镜首帧却是长脸细眉，用户直接判定"不是一个人"。写真族保持 0.5，动漫/绘画族提到 0.72。
+    _default_w = IPA_WEIGHT if fam == "photo" else round(IPA_WEIGHT * 1.44, 3)
+    ipa_weight = float(params.get("ipa_weight") or _default_w)
     scene_ref = None if params.get("use_scene_ref") is False else _scene_anchor(db, shot, save_root)
     scene_ipa_w = float(params.get("scene_ipa_weight") or 0.3)
     # 2026-11-26 实测：3D 族把脸权重抬到 0.85 后，IPA 直接连参考图的纯白底都抄了回来
