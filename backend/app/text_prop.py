@@ -86,13 +86,19 @@ def surface_text(name: str = "", slots: dict | None = None) -> str:
     """要写在道具表面上的字：优先 text_content 槽位，否则用道具名兜底。
 
     中文名 ≤12 字；英文名按词算 ≤6 词（"QING YUN SECT TOKEN" 这类 4 词长名也要收）。
+
+    2026-12-06 修正：兜底**只看名字自己**是不是牌面类，不再看 slots。
+    旧写法 `looks_textual(n, s)` 会把任何槽位里的 manifest/ledger 字样算进来——
+    「圆珠笔」的 purpose 里写了 "marks the name on the manifest"（说的是**名单**要写字，
+    不是笔要写字），于是笔被判成文字道具、名字 "pen" 被当牌面文字写进提示词，
+    出图就往笔杆上刻了 "pen" 三个字母。文字是否要渲染由 text_content 明确决定。
     """
     s = slots or {}
     explicit = str(s.get("text_content") or s.get("text") or "").strip()
     if explicit:
         return explicit
     n = str(name or "").strip()
-    if not n or not looks_textual(n, s):
+    if not n or not looks_textual(n):
         return ""
     if len(n) <= 12:
         return n

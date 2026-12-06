@@ -546,6 +546,55 @@ PROP_DESIGN_SPEC_SHORT = ("prop design sheet, main three-quarter view centered, 
                           "and top view panels, material close-ups, dimension lines, handwritten "
                           "labels, parchment board")
 
+# —— 扁平道具设计板（2026-12-06）——
+# 上面那套 PROP_DESIGN_SPEC 是"立体器物"的语汇：three-quarter view（四分之三视角）、
+# surface ornament, carving（表面雕花）、dimension lines with measurement ticks（尺寸线）。
+# 对"一张纸/一份名单/一张车票"这种 0.1mm 厚的扁平物件，它会把底模带到"雕花陶瓷器皿"
+# 的语义空间：实测「乘客名单」出成一只带尺寸标注和色卡的古董花瓶，换 seed、加负面都无效
+# —— 因为模板本身在描述一件"有体积、有雕花、要量尺寸"的东西。
+# 扁平道具要的是"正面俯视摊平、纸面内容可读、只量边长"。
+PROP_FLAT_DESIGN_SPEC = ("prop design sheet for a flat paper item, one large top-down front view "
+                         "of the single sheet lying flat and centered, the printed layout, the "
+                         "handwritten rows and the stamp marks all clearly legible, a smaller inset "
+                         "showing the paper edge thickness and fibre texture at a shallow angle, "
+                         "thin dimension lines marking only the sheet width and height, small "
+                         "handwritten annotation labels beside the panel, a short row of paper "
+                         "colour swatches at the bottom, warm beige parchment concept-board "
+                         "background, identical paper stock, same printing and same wear in every "
+                         "panel, flat printed artwork, no three-dimensional body, no sculptural "
+                         "volume")
+PROP_FLAT_DESIGN_SPEC_SHORT = ("flat paper item design sheet, one top-down front view centered, "
+                               "paper edge and fibre inset panel, width and height dimension lines, "
+                               "handwritten labels, parchment board, no sculptural volume")
+
+# 扁平道具判定词：命中即认为"这张图上该看到的是一张平面的纸/卡/票/照片"，
+# 而不是一只有体积的器物。刻意不收 bottle/bag/box 这类本身有立体的形状词之外的东西。
+FLAT_PROP_WORDS = (
+    "paper", "sheet", "list", "document", "documents", "letter", "note", "notes",
+    "ticket", "card", "photo", "photograph", "polaroid", "book", "booklet", "notebook",
+    "manuscript", "map", "poster", "form", "ledger", "receipt", "newspaper", "flyer",
+    "certificate", "manifest", "roster", "page", "leaflet", "sticker", "label",
+)
+# 反例：出现这些说明是"纸做的东西但本身是立体/被装裱"，别按扁平处理
+FLAT_PROP_EXCLUDE = ("bookend", "bookshelf", "bottle", "bag", "box", "case", "frame",
+                     "album", "chest", "stand", "holder")
+
+
+def is_flat_prop(subject: str = "", details: str = "", name: str = "") -> bool:
+    """道具是不是"扁平纸面类"（纸/卡/票/照/书页/地图）。
+
+    只看 subject/details/name 三个槽位，不看 purpose/interaction——
+    purpose 里常出现 "marks the name on the manifest" 这种"引用别的道具"的句子，
+    拿它判定会把圆珠笔、匕首也判成纸。
+    """
+    blob = " ".join(str(x or "") for x in (subject, details, name)).lower()
+    if not blob.strip():
+        return False
+    if any(w in blob for w in FLAT_PROP_EXCLUDE):
+        return False
+    import re as _re
+    return any(_re.search(rf"\b{_re.escape(w)}\b", blob) for w in FLAT_PROP_WORDS)
+
 # 设计图负向：拦"多物件重复/两套主角"和"衣物目录拼贴"。
 # 注意不能把裸 text 放进来——设计图本来就要写标注（与角色设计图同一处理）。
 DESIGN_SHEET_NEG = ("two different objects, duplicated main object, clone of the same item "
@@ -557,7 +606,8 @@ DESIGN_SHEET_NEG = ("two different objects, duplicated main object, clone of the
 def strip_design_spec(text: str) -> str:
     t = text or ""
     for spec in (SCENE_DESIGN_SPEC, PROP_DESIGN_SPEC,
-                 SCENE_DESIGN_SPEC_SHORT, PROP_DESIGN_SPEC_SHORT):
+                 SCENE_DESIGN_SPEC_SHORT, PROP_DESIGN_SPEC_SHORT,
+                 PROP_FLAT_DESIGN_SPEC, PROP_FLAT_DESIGN_SPEC_SHORT):
         t = t.replace(spec, "")
     return ", ".join(x.strip() for x in t.split(",") if x.strip())
 
@@ -1391,7 +1441,10 @@ def assemble_prop_prompt(slots: dict, preset_key: str, lifelike: bool = True,
     head = [subject] if subject else []
     parts = head
     if design_sheet:
-        parts.append(PROP_DESIGN_SPEC)
+        # 扁平纸面道具（名单/车票/照片/信）不能套用"立体器物设计板"——
+        # 那套 three-quarter view + carving 会把纸画成雕花器皿（实测「乘客名单」→ 古董花瓶）
+        flat = is_flat_prop(subject, str(_take(slots, "details") or ""), fallback_subject)
+        parts.append(PROP_FLAT_DESIGN_SPEC if flat else PROP_DESIGN_SPEC)
     parts.append(style_lock_for("prop", preset_key))
     purpose = _take(slots, "purpose")
     if purpose:

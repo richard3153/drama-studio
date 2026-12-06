@@ -2013,7 +2013,12 @@ async def regenerate(body: RegenerateIn):
             from .text_prop import looks_textual
             if not str(slots.get("text_content") or "").strip():
                 tname = (getattr(entity, "name", "") or "").strip()
-                if tname and len(tname) <= 12 and looks_textual(tname, slots):
+                # 2026-12-06 修正：判定只看**名字自己**是不是牌面类，不要再传 slots。
+                # 传 slots 时，任何槽位里出现 manifest/ledger/ticket 字样都会让判定为真
+                # ——「圆珠笔」的 purpose 写着 "mark the name on the manifest"（写字的是名单、
+                # 不是笔），于是笔被判成文字道具，"pen"/"圆珠笔" 被当成牌面文字写进画面，
+                # 实测笔杆上印出了 "pebn" 三个大字。
+                if tname and len(tname) <= 12 and looks_textual(tname):
                     slots["text_content"] = tname
                     entity.prompt_json = json.dumps(slots, ensure_ascii=False)
                     db.commit()
