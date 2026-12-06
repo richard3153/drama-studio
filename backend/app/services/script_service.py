@@ -33,7 +33,7 @@ LLM_TEMP = 0.3
 
 CANDIDATE_SCHEMA = {
     "characters": [{
-        "name": "角色名", "description": "身份定位+性格反差点（中文）",
+        "name": "角色名（简体中文，如「陈默」）", "description": "身份定位+性格反差点（中文）",
         "identity": "性别,年龄段,职业/身份（英文填写）",
         "appearance": "身高参照+体型+年龄感（英文填写，如 tall and slim, looks younger than actual age）",
         "face": "脸型+五官特征+记忆点（英文填写，如 oval face, sharp brows, mole under left eye）",
@@ -47,7 +47,7 @@ CANDIDATE_SCHEMA = {
         "palette": "主色+辅助色（英文填写，如 olive green with black accents）",
     }],
     "scenes": [{
-        "name": "场景名", "description": "功能说明（中文）",
+        "name": "场景名（简体中文，如「末班 47 路公交」）", "description": "功能说明（中文）",
         "space": "空间类型+主要结构与物件（英文填写）",
         "era": "时代与风格（英文填写）",
         "elements": "关键陈设元素（英文填写）",
@@ -55,7 +55,7 @@ CANDIDATE_SCHEMA = {
         "mood": "氛围情绪（英文填写）",
     }],
     "props": [{
-        "name": "道具名", "description": "叙事功能（中文）",
+        "name": "道具名（简体中文，如「乘客名单」「车票」，禁止写成 system_list / bus_ticket 这类英文 key）", "description": "叙事功能（中文）",
         "category": "core=核心叙事道具 / bond=角色连接道具 / ambient=环境氛围道具",
         "subject": "物品本体（英文填写）",
         "purpose": "剧情功能（英文填写）",
@@ -1618,16 +1618,32 @@ async def breakdown_episode(db, task, params: dict) -> dict:
 
 
 _SCENE_NO_RE = re.compile(r"^\s*\d+\s*[-\u2013\u2014_]\s*\d+\s*[-\u2013\u2014\s.\u3001]*")
+# 尾部内景/外景/时段标注：[内][夜] / 【外景·日】 / （夜景） / (INT. NIGHT)
+_SCENE_TAG_RE = re.compile(r"\s*[\[【(（][^\]】)）]{0,14}[\]】)）]\s*$")
+_SCENE_TAG_KW = ("内", "外", "日", "夜", "晨", "昏", "景", "int", "ext", "day", "night", "dawn", "dusk")
 
 
 def _norm_scene_name(name: str) -> str:
-    """去掉剧本场号前缀（"1-1 公司年会大厅" / "1-1-公司年会大厅" → "公司年会大厅"）。
+    """去掉剧本场号前缀与尾部内外景/时段标注（"1-1 公司年会大厅" → "公司年会大厅"）。
 
-    剧本题头本身就是 "场号 场景名"，拆解会把它当场景名，而 LLM 声明的候选又是
-    不带场号的同名场景 → 同一场景建两份资产（实测 "1-1-公司年会大厅" 与
-    "公司年会大厅" 并存，一张有槽位一张是空占位）。
+    剧本题头本身就是 "场号 场景名 [内][夜]"，拆解会把它整个当场景名，而 LLM 声明的
+    候选又是剥掉标注的同名场景 → 同一场景建两份资产（实测 "末班 47 路公交 [内][夜]"
+    与 "末班 47 路公交" 并存：一份有 2 张图、一份是空占位，而镜头 scene_name 恰好
+    指向空占位那份，场景锚图因此永远解析不到）。
     """
-    return _SCENE_NO_RE.sub("", (name or "").strip()).strip(" -_.")
+    s = _SCENE_NO_RE.sub("", (name or "").strip()).strip(" -_.")
+    changed = True
+    while changed:
+        changed = False
+        m = _SCENE_TAG_RE.search(s)
+        if not m:
+            break
+        inner = m.group(0).strip("[]【】()（） ")
+        # 只剥带"内外景/时段"语义的尾巴；"医院（旧楼）"这类实质限定保留
+        if any(k in inner.lower() for k in _SCENE_TAG_KW):
+            s = s[:m.start()].strip(" -_.")
+            changed = True
+    return s
 
 
 def norm_scene_name(name: str) -> str:

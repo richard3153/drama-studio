@@ -3953,33 +3953,41 @@ function CanvasPage({ project }) {
   }
 
   /* ---- 整理布局：按 资产 → 首帧 → 白模 → 视频 → 成片 分列，同列按镜头序号纵向排 ----
-     节点加了提示词/按钮区之后比以前高，旧画布的坐标会互相压住，一键重排最省事。 */
+     节点加了提示词/按钮区之后比以前高，旧画布的坐标会互相压住，一键重排最省事。
+     同类节点多时**向右折行**：单列纵向超过 COL_H 就开下一列，否则 11 个资产节点会排成
+     一条 4600px 的长龙，缩到 28% 才看全，等于又回到"看不出关系"。 */
   const layoutAll = () => {
     if (!doc || !doc.nodes.length) return
-    const colOf = { asset: 0, frame: 1, white: 2, video: 3, final: 4, note: 5 }
-    const COL_W = 420, GAP = 34
-    const yTop = {}
+    const baseCol = { asset: 0, frame: 1, white: 2, video: 3, final: 4, note: 5 }
+    const COL_W = 420, GAP = 34, COL_H = 1240
     const ordered = [...doc.nodes].sort((a, b) => {
-      const ca = colOf[a.kind] ?? 5, cb = colOf[b.kind] ?? 5
+      const ca = baseCol[a.kind] ?? 5, cb = baseCol[b.kind] ?? 5
       if (ca !== cb) return ca - cb
       const ia = a.shotId ? ((shotOf(a.shotId) || {}).idx || 0) : 0
       const ib = b.shotId ? ((shotOf(b.shotId) || {}).idx || 0) : 0
       return ia - ib
     })
+    const used = {}
+    let maxX = 0, maxY = 0
     const laid = ordered.map(n => {
-      const c = colOf[n.kind] ?? 5
       const m = CV_META[n.kind] || CV_META.note
-      const y = yTop[c] || 0
-      yTop[c] = y + m.h + GAP
-      return { ...n, x: c * COL_W, y }
+      let c = baseCol[n.kind] ?? 5
+      while ((used[c] || 0) + m.h > COL_H) c += 1
+      const y = used[c] || 0
+      used[c] = y + m.h + GAP
+      const x = c * COL_W
+      maxX = Math.max(maxX, x + m.w)
+      maxY = Math.max(maxY, y + m.h)
+      return { ...n, x, y }
     })
     const pos = {}
     laid.forEach(n => { pos[n.id] = n })
-    setDoc({ ...doc, nodes: doc.nodes.map(n => ({ ...n, x: pos[n.id].x, y: pos[n.id].y })) })
     setSel([])
-    // 不 fit 全图：几十个节点全览会缩成蚂蚁，改成"左上角 50% 起步"，需要全貌时自己滚轮缩小
-    setDoc(old => (old ? { ...old, view: { x: 40, y: 40, z: 0.5 } } : old))
-    setMsg('已按 资产 → 首帧 → 白模 → 视频 → 成片 分列重排（滚轮缩小看全貌）')
+    // 视图按实际包围盒给一个能看全的比例（限 15%~60%，再大就是蚂蚁/再小就滚屏）
+    const z = Math.max(0.15, Math.min(0.6, Math.min(1280 / (maxX || 1), 880 / (maxY || 1))))
+    setDoc({ ...doc, nodes: doc.nodes.map(n => ({ ...n, x: pos[n.id].x, y: pos[n.id].y })),
+             view: { x: 40, y: 40, z } })
+    setMsg(`已分列重排：${laid.length} 个节点（同类过多会向右折行，滚轮可缩放）`)
   }
 
   /* ---- 提示词（节点内直接改，失焦写回镜头卡）---- */
@@ -4587,7 +4595,7 @@ function CanvasPage({ project }) {
                     {(n.kind === 'white' || n.kind === 'asset' || n.kind === 'final') && (
                       <div className="cv-node-foot">
                         {n.kind === 'white' ? (meshes[n.shotId] ? '双击开 3D 视口 · 右侧圆点连到视频' : '双击看大图 · 🌐 转真 3D')
-                          : n.kind === 'asset' ? '右侧圆点连到镜头 = 标注参考关系'
+                          : n.kind === 'asset' ? '拖右侧圆点 → 镜头（参考关系）'
                             : '成片终点（接收镜头链）'}
                       </div>
                     )}

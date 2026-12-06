@@ -107,9 +107,16 @@ CN_MODE_DEFAULT = "depth"    # 默认只开 depth。openpose 实测副作用大�
 # 只有姿态与表情能小幅推进；再高就会换脸换景（等于又变成两次独立生成）。
 END_FRAME_DENOISE = 0.42
 
+# 2026-12-06：竖屏首帧被 anime 底模画成"上下两格漫画分镜"（480x832 实测：白边框 + 同一张脸
+# 上下各画一遍）。提示词里并没有 panel 类词，是 "TV anime + 竖向窄画幅" 的常见退化解；
+# 首帧是 i2v 的驱动图，一旦分成两格，视频会照着两格运动。这里统一从负向挡掉分格/边框/拼贴。
+NO_PANEL_NEG = ("comic panel, manga page, multiple panels, split screen, two panels, "
+                "stacked panels, frame border, white border, black border, "
+                "collage, contact sheet, storyboard grid, film strip")
+
 NEGATIVE = ("nsfw, lowres, bad anatomy, bad hands, text, watermark, "
             "signature, jpeg artifacts, worst quality, blurry, deformed, "
-            + ANTI_OVER_RENDER_NEG)
+            + NO_PANEL_NEG + ", " + ANTI_OVER_RENDER_NEG)
 
 
 def negative_for(preset_key: str, genre: str = "") -> str:
@@ -117,7 +124,7 @@ def negative_for(preset_key: str, genre: str = "") -> str:
     否则 3D 国风被硬拽成写实电影风。"""
     return ("nsfw, lowres, bad anatomy, bad hands, text, watermark, "
             "signature, jpeg artifacts, worst quality, blurry, deformed, "
-            + anti_over_render_neg(preset_key))
+            + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key))
 
 # 基础设施类错误（ComfyUI 进程不在 / 正在重启）：回落文生图同样是向同一个 8188 提交，
 # 必然再失败一次、白等一轮 timeout，所以这类错误直接上抛让任务落 interrupted。
@@ -470,14 +477,13 @@ def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool) -> dict:
         except Exception:
             pass
     if not hint:
-        try:
-            anchor = _scene_anchor(db, shot)
-        except Exception:
-            anchor = None
-        if anchor and Path(anchor).exists():
-            hint, src = anchor, "场景锚图"
-    if not hint:
-        return {"mode": "off", "hint": None, "reason": "没有可用的构图 hint 图"}
+        # 2026-12-06 去掉「场景锚图」兜底：场景锚用的是**场景设计图**（主 establishing view +
+        # 左下第二角度 + 中部材质特写 + 右上手绘平面草图的多格拼版）。拿它当 depth hint，
+        # 等于把"多格拼版"的版面结构直接灌进镜头首帧 —— 实测 s1/s2/s3 首帧全部变成
+        # "上下两格漫画分镜"（同一张脸画两遍、白边框），换 seed、加 comic panel 负面都压不住，
+        # 因为结构是 ControlNet 给的，不是提示词给的。场景一致性已由双路 IPA 的
+        # 「角色 + 场景参考」负责，不需要结构图再兜一次底。
+        return {"mode": "off", "hint": None, "reason": "没有可用的构图 hint 图（场景设计图不作结构 hint）"}
 
     return {
         "mode": mode,

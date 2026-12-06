@@ -140,8 +140,11 @@ def _parse_lines(dialogue: str) -> list[tuple[str, str, str]]:
         line = raw.strip().strip("。")
         if not line:
             continue
-        m = re.match(r"^([^\u4e00-\u9fa5\w]{0,4})([\u4e00-\u9fa5\w]{1,8})"
-                     r"(?:（([^）]{1,6})）)?[:：]\s*(.+)$", line)
+        # 2026-12-06：拆解产出的台词是「司机 (惊恐): 台词」——半角括号 + 括号前有空格，
+        # 旧正则只认全角「（语气）：」且要求冒号紧贴名字，整行会掉进 else 归成旁白，
+        # 于是配音在「旁白未选音色」处直接报错，而真正说话的角色音色其实早就锁好了。
+        m = re.match(r"^([^\u4e00-\u9fa5\w]{0,4})([\u4e00-\u9fa5\w]{1,8})\s*"
+                     r"(?:[（(]\s*([^）)]{1,8})\s*[）)])?\s*[:：]\s*(.+)$", line)
         if m and len(m.group(2)) <= 6:
             out.append((m.group(2), (m.group(3) or "").strip(), m.group(4).strip()))
         else:
@@ -438,14 +441,42 @@ def _make_fade_seg(a_video: Path, b_img: str, out_dir: Path, style: str,
     return out if out.exists() else None
 
 
+SEG_STILL_DEFAULT = 3.0
+
+
+def _make_still_seg(frame: Path, dur: float, out: Path) -> Path | None:
+    """首帧 → 静图段（2026-12-06）。
+
+    原来 `export_final` 只收 `video_path` 存在的镜头，**有首帧但还没出视频的镜头被整段丢掉**：
+    16 镜只出了 1 条视频时，成片只有 3 秒，成片页时间线明明把"仅首帧"标成黄色。
+    现在没视频但有首帧的镜头用首帧编码一段静图（时长取镜头卡 duration），
+    宁可画面是静的，也不要在成片里"缺一场"。产物按 mtime 幂等复用。
+    """
+    try:
+        if out.exists() and out.stat().st_mtime >= frame.stat().st_mtime:
+            return out
+        _run_ff([str(FFMPEG), "-y", "-loop", "1", "-i", str(frame),
+                 "-t", f"{max(float(dur), 1.0):.2f}",
+                 "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=24,setsar=1",
+                 "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "6M",
+                 "-pix_fmt", "yuv420p", str(out)], "生成静图段")
+        return out if out.exists() else None
+    except Exception as e:      # 静图段失败不该炸整条成片
+        print(f"[export_final] 静图段生成失败 {frame.name}: {e}", flush=True)
+        return None
+
+
 def export_final(db, t: TaskRecord, params: dict) -> dict:
     """成片合成：拼接 → 混音 → SRT → NVENC 烧字幕。全同步 ffmpeg，fn 内直接跑。"""
     update_progress(db, t, 0.02, "收集镜头")
     eid, pid = params["episode_id"], params["project_id"]
     shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
                        .order_by(Shot.idx)).all()
+    export_dir0 = _proj_dir(pid) / "export"       # 静图段/转场段都落这里，收集阶段就要用
+    export_dir0.mkdir(parents=True, exist_ok=True)
     segs = []   # {idx, video, dur, lines:[(seq,text)], scene}
     skipped = []
+    stills = 0
     for sh in shots:
         if sh.video_path and Path(sh.video_path).exists():
             segs.append({"idx": sh.idx, "video": Path(sh.video_path),
@@ -453,10 +484,24 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
                          "scene": sh.scene_name or "",
                          "first_frame": sh.first_frame_path or "",
                          "lines": _parse_lines(sh.dialogue or "")})
+        elif sh.first_frame_path and Path(sh.first_frame_path).is_file():
+            # 还没出视频但有首帧：补一段静图，保证成片覆盖到这一镜
+            dur = max(float(sh.duration or 0) or SEG_STILL_DEFAULT, 1.0)
+            still = export_dir0 / f"still_ep{eid}_s{sh.idx}.mp4"
+            made = _make_still_seg(Path(sh.first_frame_path), dur, still)
+            if made:
+                segs.append({"idx": sh.idx, "video": made,
+                             "dur": _ffprobe_duration(made) or dur,
+                             "scene": sh.scene_name or "",
+                             "first_frame": sh.first_frame_path,
+                             "lines": _parse_lines(sh.dialogue or "")})
+                stills += 1
+            else:
+                skipped.append(sh.idx)
         elif (sh.dialogue or "").strip() or sh.video_path:
             skipped.append(sh.idx)
     if not segs:
-        raise RuntimeError("本集没有任何可用镜头视频，先去分镜页生成镜头视频")
+        raise RuntimeError("本集没有任何可用素材（既没有镜头视频也没有首帧），先去分镜页生成首帧或视频")
     total_dur = sum(s["dur"] for s in segs)
 
     # 转场插入（方案二/四）：场景切换边界优先用已生成的双帧转场镜；
@@ -466,7 +511,6 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
     proj = db.get(Project, pid)
     fx = (getattr(proj, "transition_fx", "") or "").strip().lower() if proj else ""
     inserts = 0
-    export_dir0 = _proj_dir(pid) / "export"
     i = 0
     while i < len(segs) - 1:
         a, b = segs[i], segs[i + 1]
@@ -712,7 +756,7 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
 
     update_progress(db, t, 1.0, f"成片完成 {_ffprobe_duration(final):.1f}s")
     return {"file": str(final), "srt": str(srt_path), "segments": len(segs),
-            "subtitles": len(srt_rows), "skipped_shots": skipped,
+            "stills": stills, "subtitles": len(srt_rows), "skipped_shots": skipped,
             "duration": round(_ffprobe_duration(final), 2)}
 
 

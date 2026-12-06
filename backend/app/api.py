@@ -1128,6 +1128,27 @@ def _portrait_dims(mode: str | None) -> tuple[int, int]:
     return (768, 1024)
 
 
+# 槽位里属于"分类元数据"、单独存在等于没内容的键。拆解兜底晋升的道具经常只有
+# {"category": "core"}——字典非空但主体词/材质/用途全无，组装出来的提示词只剩一个
+# 英文名（"rearview mirror" 出成整车、"system list" 出成盔甲），所以判空要穿透它。
+_SLOT_META_KEYS = {"category", "etype", "kind", "role"}
+
+
+def _slots_weak(slots) -> bool:
+    """槽位是否"实质为空"：没有 dict、或去掉元数据键后没有任何非空值。"""
+    if not isinstance(slots, dict) or not slots:
+        return True
+    for k, v in slots.items():
+        if k in _SLOT_META_KEYS:
+            continue
+        if isinstance(v, str):
+            if v.strip():
+                return False
+        elif v not in (None, "", [], {}):
+            return False
+    return True
+
+
 @router.post("/projects/{pid}/confirm-candidates")
 async def confirm_candidates(pid: int, body: ConfirmIn):
     """确认拆解候选：槽位 → 代码组装提示词 → 写入资产表 → 可选批量生图（串行队列）。
@@ -1156,17 +1177,27 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
         for etype, lst in (("character", body.characters), ("scene", body.scenes),
                            ("prop", body.props)):
             for c in lst:
-                if not (isinstance(c.slots, dict) and c.slots):
+                if _slots_weak(c.slots):
                     missing.append({"entity_type": etype, "name": c.name,
                                     "description": c.description})
         filled: dict = {}
         if missing:
             # 注意：补全与「是否生图」无关——建资产就需要 base_prompt（资产页随时可渲染），
             # 而且不补全的占位实体永远渲染失败。
-            filled = await script_service.prefill_candidates_batch(
-                db, pid, missing, genre=getattr(project, "genre", "") or "",
-                style_hint=preset)
+            # 分批调用：单次 LLM 出太多实体会被截断/漏项（实测 11 个候选时后两个静默丢失），
+            # 每批 6 个、逐批合并。
+            for i in range(0, len(missing), 6):
+                got = await script_service.prefill_candidates_batch(
+                    db, pid, missing[i:i + 6],
+                    genre=getattr(project, "genre", "") or "",
+                    style_hint=preset)
+                if got:
+                    filled.update(got)
             created["filled_slots"] = [f"{t}:{n}" for (t, n) in filled.keys()]
+            lost = [f"{m['entity_type']}:{m['name']}" for m in missing
+                    if (m["entity_type"], m["name"]) not in filled]
+            if lost:
+                created["slots_missing"] = lost
 
         def _fb(name: str, desc: str) -> str:
             """兜底主体词：占位描述不进提示词，只留名字（Qwen-Image 吃中文）。"""
@@ -1176,9 +1207,14 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             return f"{name}，{d}"[:60]
 
         def _slots_for(etype: str, c: CandidateList) -> dict:
-            if isinstance(c.slots, dict) and c.slots:
+            if not _slots_weak(c.slots):
                 return c.slots
-            return filled.get((etype, c.name), {}) or {}
+            got = filled.get((etype, c.name), {}) or {}
+            # 批量补全漏项时，退回原槽位里的非空字段（category 之类）不至于丢，
+            # 主体词由调用方 fallback_subject 兜底
+            if got:
+                return got
+            return c.slots if isinstance(c.slots, dict) else {}
 
         for c in body.characters:
             slots = _slots_for("character", c)
