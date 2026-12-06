@@ -330,7 +330,12 @@ def _cn_hint_fit(hint: str, w: int, h: int, save_root: Path) -> str:
             sw, sh = probe.size
         if abs(sw / sh - want) < 0.01:      # 比例本来就对，原图直接用
             return str(src)
-        key = abs(hash((str(src).lower(), st.st_mtime_ns, st.st_size, w, h))) % (10 ** 12)
+        # 2026-12-06 修正：原来用内置 hash() 做 key，字符串 hash 每个进程带随机种子，
+        # 后端一重启就换名 → tmp_ref 里堆一堆内容相同的 hint 副本（一次生成一张）。
+        # 改 md5，跨进程稳定，可复现。
+        import hashlib
+        key = hashlib.md5(f"{src.resolve()}|{st.st_mtime_ns}|{st.st_size}|{w}x{h}"
+                          .encode("utf-8")).hexdigest()[:16]
         out = save_root.parent / "tmp_ref" / f"hint_{key}.png"
         if out.exists():
             return str(out)
@@ -389,6 +394,21 @@ async def _pose_preflight(comfy, hint_path: str, save_root: Path) -> float:
     return _pose_ratio(out[0])
 
 
+def _fnum(params: dict, key: str, default: float) -> float:
+    """读浮点参数，显式 0 要生效。
+
+    2026-12-06 修正：原写法 `float(params.get(k) or DEFAULT)` 把 0 当假值吞掉 ——
+    用户传 `cn_depth=0`（想彻底关掉 depth）会被换回 0.68，等于关不掉。
+    """
+    v = params.get(key)
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return default
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool) -> dict:
     """决定本镜要不要开 ControlNet、用哪张图当构图 hint。
 
@@ -434,10 +454,10 @@ def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool) -> dict:
         "mode": mode,
         "hint": hint,
         "hint_from": src,
-        "depth_strength": float(params.get("cn_depth") or CN_DEPTH_W),
-        "pose_strength": float(params.get("cn_pose") or CN_POSE_W),
-        "depth_end": float(params.get("cn_depth_end") or CN_DEPTH_END),
-        "pose_end": float(params.get("cn_pose_end") or CN_POSE_END),
+        "depth_strength": _fnum(params, "cn_depth", CN_DEPTH_W),
+        "pose_strength": _fnum(params, "cn_pose", CN_POSE_W),
+        "depth_end": _fnum(params, "cn_depth_end", CN_DEPTH_END),
+        "pose_end": _fnum(params, "cn_pose_end", CN_POSE_END),
     }
 
 
@@ -538,13 +558,22 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
             # 双模板的 LoadImage 顺序：@0=角色1 @1=角色2 @2=构图 hint
             overrides["LoadImage@2.image"] = await comfy.upload_image(cn["hint"])
             # ControlNetApplyAdvanced 顺序：@0=depth @1=openpose。
-            # 关掉的那一路把 strength 压到 0（conditioning 原样透传 = 该路不生效）。
             overrides["ControlNetApplyAdvanced@0.strength"] = (
                 cn["depth_strength"] if depth_on else 0.0)
             overrides["ControlNetApplyAdvanced@1.strength"] = (
                 cn["pose_strength"] if pose_on else 0.0)
             overrides["ControlNetApplyAdvanced@0.end_percent"] = cn.get("depth_end", CN_DEPTH_END)
             overrides["ControlNetApplyAdvanced@1.end_percent"] = cn.get("pose_end", CN_POSE_END)
+            # 2026-12-06 修正：只把 strength 压到 0 是不够的——节点仍在图里，
+            # ComfyUI 照样执行它、照样把那份 2.5GB ControlNet 权重塞进显存。
+            # 改成直接改连线：没开的那一层不被 KSampler 依赖 → 整条支路被跳过。
+            # 模板默认 KSampler 就接 @0(depth)，所以只有"要 openpose"时才动连线。
+            if pose_on:
+                overrides["KSampler.positive"] = ["45", 0]
+                overrides["KSampler.negative"] = ["45", 1]
+                if not depth_on:   # 只开 openpose：让它直接吃提示词，别经 depth 层
+                    overrides["ControlNetApplyAdvanced@1.positive"] = ["2", 0]
+                    overrides["ControlNetApplyAdvanced@1.negative"] = ["3", 0]
         if model.get("family") == "sdxl":
             overrides["CheckpointLoaderSimple.ckpt_name"] = model["weight"]
         wf = comfy.apply_overrides(wf, overrides)
@@ -599,6 +628,13 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
             cn["pose_strength"] if pose_on else 0.0)
         overrides["ControlNetApplyAdvanced@0.end_percent"] = cn.get("depth_end", CN_DEPTH_END)
         overrides["ControlNetApplyAdvanced@1.end_percent"] = cn.get("pose_end", CN_POSE_END)
+        # 同 multi 分支：未启用的那一层直接断连线，别白加载 2.5GB 权重
+        if pose_on:
+            overrides["KSampler.positive"] = ["45", 0]
+            overrides["KSampler.negative"] = ["45", 1]
+            if not depth_on:
+                overrides["ControlNetApplyAdvanced@1.positive"] = ["2", 0]
+                overrides["ControlNetApplyAdvanced@1.negative"] = ["3", 0]
     if model.get("family") == "sdxl":
         overrides["CheckpointLoaderSimple.ckpt_name"] = model["weight"]
     wf = comfy.apply_overrides(wf, overrides)
