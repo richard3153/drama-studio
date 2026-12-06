@@ -888,7 +888,117 @@ def _scene_env_tokens(db, shot: Shot) -> str:
     return txt
 
 
-def _look_tokens(db, shot: Shot, max_chars: int = 120) -> str:
+PROP_SHORT_EN = {
+    "乘客名单": "passenger manifest",
+    "皱褶车票": "crumpled bus ticket",
+    "沾血匕首": "blood-stained knife",
+    "圆珠笔": "ballpoint pen",
+    "车内后视镜": "rearview mirror",
+}
+
+
+def _prop_anchor(db, shot: Shot, save_root: Path) -> str | None:
+    """取镜头里**第一个有资产图的道具**，裁成主体方形，供 IPA 槽使用。
+
+    2026-12-06 用户质问：「资产里已经生成了角色所有细节，为什么没直接当参考图？」
+    查下来道具是最彻底的一条 —— `shot_service` 里**从来没有引用过 props 的任何一张图**，
+    只有 `_prop_tokens_for()` 往提示词里塞英文文本（"blank system list with red pen circle"）。
+    道具设计图躺在资产库里，对分镜生成零贡献。
+
+    道具设计图和场景设计图一样是**多面板版式**（主视图 + 材质特写 + 色卡 + 尺寸线），
+    整张喂 IPA 会重演"学走版式"的老问题，所以这里先裁出中心主体区。
+    扁平纸面道具（名单/车票）整张就是主图，裁松一点；立体器物（笔/刀/镜）主体在中央。
+    """
+    try:
+        from ..db import Prop, AssetImage
+        names = json.loads(shot.props_json or "[]") \
+            if isinstance(shot.props_json, str) else (shot.props_json or [])
+        names = [str(x).strip() for x in names if str(x).strip()]
+        if not names:
+            return None
+        props = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+        by_name = {p.name: p for p in props}
+        # 顺序很关键：props_json 里第一个道具往往只是"场景里有的东西"，
+        # 真正的主体写在提示词里（s1 = "the hand grips the ballpoint pen tightly"）。
+        # 所以按"英文短名在提示词里是否出现、出现得多靠后"重排，命中的当参考图。
+        _plow = f"{shot.image_prompt or ''} {shot.subject_action or ''}".lower()
+        _scored = []
+        for _n in names:
+            _p = by_name.get(_n)
+            _subj = ""
+            if _p is not None:
+                try:
+                    _subj = (json.loads(_p.prompt_json or "{}").get("subject") or "").lower()
+                except Exception:
+                    _subj = ""
+            _pos = _plow.find(PROP_SHORT_EN.get(_n, "").lower()) if PROP_SHORT_EN.get(_n) else -1
+            if _pos < 0 and _subj:
+                _pos = _plow.find(_subj.split(",")[0].strip())
+            _scored.append((0 if _pos >= 0 else 1, _pos if _pos >= 0 else 10 ** 6, _n))
+        names = [x[2] for x in sorted(_scored)]
+        rows = db.scalars(select(AssetImage).where(
+            AssetImage.project_id == shot.project_id,
+            AssetImage.kind == "prop").order_by(AssetImage.id.desc())).all()
+        pick = None
+        for n in names:
+            p = by_name.get(n)
+            if not p:
+                continue
+            for r in rows:
+                try:
+                    meta = json.loads(r.meta_json or "{}")
+                except Exception:
+                    meta = {}
+                if int(meta.get("entity_id") or 0) != int(p.id):
+                    continue
+                if r.file_path and Path(r.file_path).exists():
+                    pick = r.file_path
+                    break
+            if pick:
+                break
+        if not pick:
+            return None
+        from ..style_presets import is_flat_prop
+        p_obj = by_name.get(names[0]) if names else None
+        flat = False
+        if p_obj is not None:
+            try:
+                slots = json.loads(p_obj.prompt_json or "{}")
+            except Exception:
+                slots = {}
+            flat = is_flat_prop(slots.get("subject", ""), slots.get("details", ""), p_obj.name)
+        return _prop_main_crop(pick, save_root, flat=flat)
+    except Exception:
+        return None
+
+
+def _prop_main_crop(ref: str, save_root: Path, flat: bool = False, size: int = 640) -> str:
+    """把道具设计板裁成主体方形（缓存）。扁平纸面裁得松，立体器物裁得紧。"""
+    try:
+        from PIL import Image as PImage
+        src = Path(ref)
+        st = src.stat()
+        import hashlib
+        key = hashlib.md5(f"prop|{src.resolve()}|{st.st_mtime_ns}|{st.st_size}|{flat}"
+                          .encode("utf-8")).hexdigest()[:16]
+        out = save_root.parent / "tmp_ref" / f"propmain_{key}.png"
+        if out.exists():
+            return str(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        im = PImage.open(src).convert("RGB")
+        w, h = im.size
+        side = int(min(w, h) * (0.86 if flat else 0.62))
+        cx, cy = w // 2, int(h * (0.46 if flat else 0.44))
+        box = (max(0, cx - side // 2), max(0, cy - side // 2),
+               min(w, cx + side // 2), min(h, cy + side // 2))
+        im = im.crop(box).resize((size, size), PImage.LANCZOS)
+        im.save(out)
+        return str(out)
+    except Exception:
+        return ref
+
+
+def _look_tokens(db, shot: Shot, max_chars: int = 150) -> str:
     """从角色资产的九段式槽位里取「外形锚词」注入镜头提示词。
 
     2026-12-06 用户现场：资产库里的陈默（浓眉、短脸、灰色工装衬衫）和分镜首帧里的陈默
@@ -918,7 +1028,7 @@ def _look_tokens(db, shot: Shot, max_chars: int = 120) -> str:
                 slots = json.loads(c.prompt_json or "{}")
             except Exception:
                 slots = {}
-            for key in ("hair", "clothing"):
+            for key in ("hair", "face", "clothing"):
                 seg = str(slots.get(key) or "").split(",")[0].strip()
                 words = [w for w in seg.split() if w.lower() not in ("a", "an", "the")]
                 seg = " ".join(words)
@@ -945,13 +1055,7 @@ def _localize_props(db, shot: Shot, text: str) -> str:
     # 镜头提示词吃 77 token，道具换成 subject 全句会把主体词挤没
     # （实测替换后变成 "the hand grips the a sleek black ballpoint pen with a silver clip..."）。
     # 所以优先用短名词；没有内置映射时再回退到 subject 首段的核心词。
-    SHORT = {
-        "乘客名单": "passenger manifest",
-        "皱褶车票": "crumpled bus ticket",
-        "沾血匕首": "blood-stained knife",
-        "圆珠笔": "ballpoint pen",
-        "车内后视镜": "rearview mirror",
-    }
+    SHORT = PROP_SHORT_EN
     try:
         from ..db import Prop
         rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
@@ -1180,6 +1284,14 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     ipa_weight = float(params.get("ipa_weight") or _default_w)
     scene_ref = None if params.get("use_scene_ref") is False else _scene_anchor(db, shot, save_root)
     scene_ipa_w = float(params.get("scene_ipa_weight") or 0.3)
+    # 2026-12-06：**道具特写镜把槽1 让给道具图**。
+    # 单角色镜的两槽本来是「脸 + 场景」，道具图根本挤不进来（这就是"资产库的图没用上"
+    # 最彻底的一条）。但特写/近景镜的画面中心是那个物件，背景只需要一个虚化的环境色，
+    # 拿槽位喂场景图是浪费 —— 所以特写/近景 + 有道具资产 → 槽1 = 道具主体裁切，
+    # 场景退化为提示词里的环境词。中景/全景仍保持「脸 + 场景」，因为空间关系更重要。
+    _size_s = str(getattr(shot, "shot_size", "") or "")
+    _prop_close = any(k in _size_s for k in ("特写", "近景", "close", "detail"))
+    prop_ref = _prop_anchor(db, shot, save_root) if _prop_close else None
     # 2026-11-26 实测：3D 族把脸权重抬到 0.85 后，IPA 直接连参考图的纯白底都抄了回来
     # （角色资产是白底定妆照）→ 画面背景全白、构图崩。锁脸强度保持 0.75/0.4 不变。
     # real：photo 走全量写实锁脸负面；3d 走"只锁脸型 + 反写实"版（见 _ipa_gen）
@@ -1242,9 +1354,12 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
                             f"{Path(refs[1]).name}，weight {ipa_weight}）")
         else:
             ref = refs[0]
+            extra = ""
+            if match := (prop_ref or scene_ref):
+                extra = (f" + 道具主体（weight 0.45）" if prop_ref
+                         else f" + 场景锚图（weight {scene_ipa_w}）")
             update_progress(db, task, 0.2,
-                            f"IPAdapter 锁脸（{Path(ref).name}，weight {ipa_weight}）"
-                            + (f" + 场景锚图（weight {scene_ipa_w}）" if scene_ref else ""))
+                            f"IPAdapter 锁脸（{Path(ref).name}，weight {ipa_weight}）{extra}")
         # 骨架预检（2026-12-06）：hint 里没人时 OpenposePreprocessor 出全黑图，
         # ControlNet 会把它当"画面里没有人"强推，反而把人物抹掉 —— 先验一次占比。
         if cn.get("hint") and cn["mode"] in ("both", "pose") and not cn.get("pose_skip"):
@@ -1257,13 +1372,15 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             except Exception as e:
                 cn["pose_skip"] = True
                 update_progress(db, task, 0.21, f"骨架预检失败 → 只开 depth：{e}")
+        # 槽1 的优先级：双人镜的第二张脸 > 特写镜的道具主体 > 场景锚图
+        slot2 = refs[1] if multi else (prop_ref or scene_ref)
+        slot2_w = ipa_weight if multi else (0.45 if prop_ref else scene_ipa_w)
         try:
-            # 单角色 + 场景锚图 → 双 IPA：槽0=角色脸，槽1=场景环境（独立低权重）
-            use_dual = multi or bool(scene_ref)
+            use_dual = multi or bool(slot2)
             out = await _ipa_gen(comfy, model, prompt, neg, ref, w, h, seed, 26, 6.0,
                                  ipa_weight, save_root, prefix, multi=use_dual, real=real,
-                                 ref_path2=(refs[1] if multi else scene_ref),
-                                 weight2=(ipa_weight if multi else scene_ipa_w),
+                                 ref_path2=slot2,
+                                 weight2=slot2_w,
                                  people=multi, cn=cn)
             if out:
                 return out[0]
