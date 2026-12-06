@@ -2084,6 +2084,10 @@ async def regenerate(body: RegenerateIn):
                       "role": ROLE_BY_ENTITY[body.entity_type],
                       "entity_type": body.entity_type, "entity_id": body.entity_id,
                       "base_prompt": prompt,
+                      # 槽位给 board 通道用：场景/道具设计图已改为分格出图 + 程序拼版，
+                      # 每格的提示词由槽位（space/subject/material/light…）单独组装
+                      "slots": slots,
+                      "entity_name": getattr(entity, "name", "") or "",
                       "model_key": body.model_key, "prefer_tier": body.prefer_tier,
                       "width": width, "height": height, "auto_polish": auto_polish,
                       # iso 布局图是"单张成图"通道，不参与设计图版式/标记

@@ -369,6 +369,19 @@ async def generate_asset(db, task, params: dict) -> dict:
         project = db.get(Project, params.get("project_id"))
         w, h = asset_dims(project.aspect_ratio if project else None)
 
+    # 【2026-12-07】场景/道具设计图改走「分格出图 + 程序拼版」（与角色设计板同一套分工）：
+    # 模型只画单主题画面，框线/标签/信息栏/色卡全部由 PIL 写。旧的单张成图通道
+    # （把 design sheet 版式写进提示词、逼模型画手写标注）只在两种情况保留：
+    #   · `design_sheet=False`（iso 布局图等单张成图通道）
+    #   · 槽位还没重铸（没有 space/subject 就没有主体词，拆格只会出空画面）
+    if role in ("scene", "prop") and params.get("design_sheet", True):
+        _slots = params.get("slots") or {}
+        _key = "space" if role == "scene" else "subject"
+        if str(_slots.get(_key) or "").strip():
+            if role == "scene":
+                return await generate_scene_board(db, task, params)
+            return await generate_prop_board(db, task, params)
+
     # 自动选档已由 models.yaml defaults.default_models 承担（2026-11-24 全局拍板：
     # 图片=Qwen-Image）。此前的 photo→flux2 / 3d→qwen 自动规则删除——用户显式传
     # model_key/prefer_tier 时仍走各自通道（如首帧 IPA 锁 SDXL、微调锁 low）。
@@ -1458,6 +1471,210 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
         db.refresh(img)
         saved.append({"asset_id": img.id, "file_path": img.file_path, "kind": kind})
     return {"assets": saved, "model_key": model_key, "compose": "board"}
+
+
+def _model_family_overrides(model: dict, family: str) -> dict:
+    """按家族给出「权重类」覆盖项（board 通道的每格出图共用）。"""
+    if family == "sdxl":
+        return {"CheckpointLoaderSimple.ckpt_name": model["weight"]}
+    if family == "qwen_image_2512":
+        return {"UNETLoader.unet_name": model["weight"],
+                "CLIPLoader.clip_name": model["clip_weight"],
+                "VAELoader.vae_name": model["vae_weight"],
+                "LoraLoaderModelOnly.lora_name": model["lora_weight"]}
+    if family == "moss_image":
+        return {"UNETLoader.unet_name": model["weight"],
+                "CLIPLoader.clip_name": model["clip_weight"],
+                "LoraLoaderModelOnly.lora_name": model["lora_weight"]}
+    return {"UNETLoader.unet_name": model["weight"]}
+
+
+async def _run_board_parts(comfy, model, family, template_name, jobs, save_root: Path,
+                           pid, seed: int, db, task, tag: str, fname_tag: str = "") -> dict:
+    """按格出图。jobs: `[(key, prompt, w, h, neg)]` → `{key: Path}`。
+
+    单格失败只跳过该格（拼版那边 paste 不到就留空框），不毁整张板。
+
+    `fname_tag` 必须带实体 id（`prop4_board`）。**踩坑**：一开始直接用 tag
+    （`prop_board`）当文件名，结果所有道具的主视格全叫 `p6_prop_board_hero`，
+    ComfyUI 靠自增后缀勉强不覆盖，但资产目录里堆一堆 `p6_prop_board_hero_00005_`
+    完全分不清属于哪个道具，人工排查和下游引用都会串。（2026-12-07）
+    """
+    from ..scheduler.queue import update_progress
+    got: dict[str, Path] = {}
+    step = 0.72 / max(1, len(jobs))
+    for i, (key, prompt, pw, ph, neg) in enumerate(jobs):
+        update_progress(db, task, 0.05 + i * step, f"{tag} {i + 1}/{len(jobs)}：{key}")
+        overrides = {
+            "positive_text": prompt,
+            "negative_text": neg,
+            "EmptyLatentImage.width": max(256, int(pw) // 16 * 16),
+            "EmptyLatentImage.height": max(256, int(ph) // 16 * 16),
+            "KSampler.seed": seed,
+        }
+        overrides.update(_model_family_overrides(model, family))
+        try:
+            wf = comfy.apply_overrides(comfy.load_template(template_name), overrides)
+            out = await comfy.run(wf, filename_prefix=f"drama_studio/p{pid}_{fname_tag or tag}_{key}",
+                                  save_root=save_root, timeout=900)
+            if out:
+                got[key] = out[0]
+        except Exception as e:
+            print(f"[{tag}] {key} failed: {e}")
+    return got
+
+
+def _board_part_negative(role: str, preset: str, extra: str = "", part: str = "") -> str:
+    """设计板分格的负面：人形排除（场景/道具老规矩）+ 该格专属的版式压制。
+
+    `design_board.part_negative` 按格给词：三视格/场景格连字母都压掉；道具主视/细节格
+    只压"版面标注"（箭头、尺寸线、色卡、design sheet 语汇），因为那里的手写与字是画面内容。
+    """
+    from .design_board import part_negative
+    return ", ".join(x for x in (_negative_for(role, preset), part_negative(role, part), extra) if x)
+
+
+async def generate_scene_board(db, task, params: dict) -> dict:
+    """场景设计板：4 格单主题出图 → 程序拼版（框线、标签、信息栏、色卡全程序画）。
+
+    用户 2026-12-07 要求：场景设计图也仿照角色设计板，文字部分完全交给代码渲染。
+    旧通道一整段 `SCENE_DESIGN_SPEC`（主图 + 二角度 + 平面草图 + 材质 + 手绘箭头 +
+    手写标注 + 色卡）逼着底模写中文标注，出来的全是伪字。
+    """
+    from ..scheduler.queue import update_progress
+    from .design_board import compose_scene_board, scene_part_prompt
+
+    slots = params.get("slots") or {}
+    preset = params.get("style_preset") or "anime_2d"
+    lifelike = params.get("lifelike", True)
+    pid = params["project_id"]
+    eid = params.get("entity_id")
+
+    model_key, model = await pick_model("scene", params.get("prefer_tier"),
+                                        params.get("model_key"),
+                                        style_family=style_family(preset),
+                                        allowed_families=_supported_families("scene"))
+    task.model_key = model_key
+    task.vram_gb = model["vram_gb"]
+    family = model.get("family", "sdxl")
+    template_name = FAMILY_TEMPLATE.get(family, {}).get("scene")
+    if not template_name:
+        raise RuntimeError(f"family={family} role=scene 尚无模板")
+
+    comfy = ComfyUIAdapter()
+    save_root = ASSETS_ROOT / str(pid) / "assets"
+    save_root.mkdir(parents=True, exist_ok=True)
+    seed = random.randint(0, 2 ** 31 - 1)
+
+    jobs = [
+        # 主/二角度/平面图统一 16:9 横画 —— 拼版的三个位置都接近这个比例
+        ("main", scene_part_prompt(slots, preset, "main", lifelike), 1216, 688, ""),
+        ("angle2", scene_part_prompt(slots, preset, "angle2", lifelike), 1216, 688, ""),
+        ("plan", scene_part_prompt(slots, preset, "plan", lifelike), 1216, 688, ""),
+        ("detail", scene_part_prompt(slots, preset, "detail", lifelike), 1024, 768, ""),
+    ]
+    jobs = [(k, p, w, h, _board_part_negative("scene", preset, n, k)) for k, p, w, h, n in jobs]
+    # 分格原图落到 `assets/_parts/`：它们是拼版原料，不是成品资产图。
+    # 混在 assets/ 顶层会被人工和脚本当成"第 N 版资产图"，之前已经造成过误选。
+    got = await _run_board_parts(comfy, model, family, template_name, jobs,
+                                 save_root / "_parts",
+                                 pid, seed, db, task, "scene_board",
+                                 fname_tag=f"scene{eid}_board")
+    if "main" not in got:
+        raise RuntimeError("场景设计板主视角生成失败")
+
+    update_progress(db, task, 0.86, "程序拼版：主视角 + 第二角度 + 平面布局 + 材质 / 信息栏 / 色卡")
+    board_path, main_path = compose_scene_board(
+        got, pid, eid, seed, params.get("entity_name") or "", slots, save_root)
+    await comfy.free_memory()
+
+    saved = []
+    rows = [(board_path, {"design_sheet": True, "design_kind": "scene", "compose": "board",
+                          "parts": list(got.keys()), "seed": seed, "model_key": model_key,
+                          "entity_type": "scene", "entity_id": eid})]
+    if main_path is not None:
+        # 主视角纯图单独立一条：分镜场景参考拿它（整张板带 design_sheet，会被跳过）
+        rows.append((main_path, {"plain_view": True, "scene_main": True, "seed": seed,
+                                 "model_key": model_key, "entity_type": "scene",
+                                 "entity_id": eid, "from_board": True}))
+    for path, meta in rows:
+        img = AssetImage(project_id=pid, kind="scene", file_path=str(path),
+                         prompt=params.get("base_prompt") or "",
+                         meta_json=json.dumps(meta, ensure_ascii=False))
+        db.add(img)
+        db.commit()
+        db.refresh(img)
+        saved.append({"asset_id": img.id, "file_path": img.file_path, "kind": "scene"})
+    return {"assets": saved, "model_key": model_key, "compose": "board"}
+
+
+async def generate_prop_board(db, task, params: dict) -> dict:
+    """道具设计板：3 格单主题出图 → 程序拼版。
+
+    与场景同一套分工。立体道具出「3/4 主视 + 正侧顶三视（一张横图切三格）+ 材质微距」；
+    扁平纸面道具（名单/车票/照片）换「俯视平铺 + 正反两面 + 纸纹墨迹」——
+    沿用 `is_flat_prop` 判定，因为"立体器物"的语汇会把一张纸画成雕花器皿（历史事故）。
+    """
+    from ..scheduler.queue import update_progress
+    from .design_board import compose_prop_board, prop_part_prompt
+    from ..style_presets import is_flat_prop
+
+    slots = params.get("slots") or {}
+    preset = params.get("style_preset") or "anime_2d"
+    lifelike = params.get("lifelike", True)
+    pid = params["project_id"]
+    eid = params.get("entity_id")
+    name = params.get("entity_name") or ""
+    surface = (params.get("surface_text") or "").strip()
+    flat = is_flat_prop(str(slots.get("subject") or ""), str(slots.get("details") or ""), name)
+
+    model_key, model = await pick_model("prop", params.get("prefer_tier"),
+                                        params.get("model_key"),
+                                        style_family=style_family(preset),
+                                        allowed_families=_supported_families("prop"))
+    task.model_key = model_key
+    task.vram_gb = model["vram_gb"]
+    family = model.get("family", "sdxl")
+    template_name = FAMILY_TEMPLATE.get(family, {}).get("prop")
+    if not template_name:
+        raise RuntimeError(f"family={family} role=prop 尚无模板")
+
+    comfy = ComfyUIAdapter()
+    save_root = ASSETS_ROOT / str(pid) / "assets"
+    save_root.mkdir(parents=True, exist_ok=True)
+    seed = random.randint(0, 2 ** 31 - 1)
+
+    kw = {"flat": flat, "surface_text": surface, "name": name, "lifelike": lifelike}
+    jobs = [
+        ("hero", prop_part_prompt(slots, preset, "hero", **kw), 1024, 1024, ""),
+        ("ortho", prop_part_prompt(slots, preset, "ortho", **kw), 1216, 832, ""),
+        ("detail", prop_part_prompt(slots, preset, "detail", **kw), 1216, 512, ""),
+    ]
+    jobs = [(k, p, w, h, _board_part_negative("prop", preset, n, k)) for k, p, w, h, n in jobs]
+    got = await _run_board_parts(comfy, model, family, template_name, jobs,
+                                 save_root / "_parts",
+                                 pid, seed, db, task, "prop_board",
+                                 fname_tag=f"prop{eid}_board")
+    if "hero" not in got:
+        raise RuntimeError("道具设计板主视角生成失败")
+
+    update_progress(db, task, 0.86, "程序拼版：主视 + 多视图 + 材质 / 信息栏 / 色卡")
+    board_path, _ = compose_prop_board(got, pid, eid, seed, name, slots, save_root, flat=flat)
+    await comfy.free_memory()
+
+    img = AssetImage(project_id=pid, kind="prop", file_path=str(board_path),
+                     prompt=params.get("base_prompt") or "",
+                     meta_json=json.dumps({"design_sheet": True, "design_kind": "prop",
+                                           "compose": "board", "flat": flat,
+                                           "parts": list(got.keys()), "seed": seed,
+                                           "model_key": model_key,
+                                           "entity_type": "prop", "entity_id": eid},
+                                          ensure_ascii=False))
+    db.add(img)
+    db.commit()
+    db.refresh(img)
+    return {"assets": [{"asset_id": img.id, "file_path": img.file_path, "kind": "prop"}],
+            "model_key": model_key, "compose": "board"}
 
 
 async def refine_asset(db, task, params: dict) -> dict:
