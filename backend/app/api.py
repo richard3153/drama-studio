@@ -1937,12 +1937,15 @@ def _character_task_params(db, pid, entity, preset, lifelike, lifelike_full,
     from .style_presets import style_family
     slots = _json.loads(getattr(entity, "prompt_json", "{}") or "{}")
     gm = getattr(entity, "gen_mode", "auto") or "auto"
-    if gm in ("auto", "sheet"):
-        # 【默认通道 2026-11-21】Qwen-Image 整张版式（实测赵总：左特写+正/侧/背三视图
-        # 一次成型，纯侧/纯背转向正确，服装跨视图一致，信息栏+色卡自带）——
-        # SDXL 单张必崩、compose img2img 转向弱，Qwen 版式/多视图服从度最强。
-        # compose（SDXL 三视角拼版）保留为 gen_mode=compose 显式兜底通道。
-        gm = "layout" if slots else "sheet"
+    if gm == "auto":
+        # 2026-12-06 用户拍板：默认改走**程序拼版**（compose）。
+        # 原默认 auto→layout/sheet 是"Qwen 一次出整张概念设计板"，画面元素确实丰富，
+        # 但板面上的手写标注 100% 是伪字（"东朔肘本忖待"），且提示词里删掉
+        # handwritten labels、负面补 text/letters/chinese characters 都压不住 ——
+        # "design sheet + outfit pieces" 这套语汇在底模里就和"带标注的设定板"绑死了。
+        # compose 走"三次单视角出图 → PIL 拼版"，画面里没有任何字，
+        # 文字全部由程序渲染，永不乱码。代价是 1 次生成变 3 次（约 3 倍耗时）。
+        gm = "compose" if slots else "sheet"
     base = {"project_id": pid, "role": "portrait", "entity_type": "character",
             "entity_id": entity.id, "entity_name": entity.name,
             "style_preset": preset,

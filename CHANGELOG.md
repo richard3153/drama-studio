@@ -38,3 +38,9 @@
   **丢失的第 9 镜**：`shots` 里没有 idx=9，但 `p4_s9_first_00001..00004_`、`p4_s9_first_chain_00001_`、`p4_s9_video_00001_.mp4`（4.2MB）全在。剧情位置由邻居锁定——s8 的 `next_goal` 与 s10 的 `prev_summary` 都写着 "doctor forces wide grin, eyes glow faintly with unnatural light"，与首帧（护士惊骇特写 + 左侧医生半脸）一致。`_restore_s9.py` 整行复制 s8（55 列全量，避免漏填 NOT NULL）再覆盖差异字段，project 4 恢复成 **idx 1–14 完整 14 镜**。
   **顺带修的一处体验缺陷**：状态栏在没有进行中任务时会回显最近两条终态，而服务重启把任务收尸成 `interrupted` 后会一直占位——11-19 的 `rebuild_slots` 到 12-06 还挂在底部，看起来像队列卡死。`TaskBar` 改为终态只回显 **10 分钟内**结束的（`finished_at` 截到毫秒再 `Date.parse`），更早的留在「队列详情」翻，空态显示「空闲」。
   **验证**：`/api/projects` 返回 2 个项目；`/api/episodes/1/shots` **14 镜**（8 镜 video_ready + 6 镜 first_ready），首帧/视频文件存在性 13/13 全中；资产总览 project 4 = 3 角色 + 1 场景 + 3 道具 / 38 图，project 5 = 2 角色 + 2 场景 + 4 道具 / 27 图；`/api/shots/{id}/refs` 14 镜零失败（林越→`p4_portrait1`、护士→`p4_portrait2`、场景→ICU 锚图全部解析到位）；项目/剧本/资产/分镜/画布/成片七页 UI 冒烟 `0 pageerror / 0 个 ≥400`；端到端跑了一镜真实生成（任务 #428，99s `done`，`tmp_ref` 自动裁出 `face3_*.png` 锁脸），因 controlnet depth 在特写镜带出白色描线，已把该镜首帧指针回滚到原图（新图保留为历史版本）。截图 `70_restore_projects.png`…`78_storyboard_14_shots.png`。**遗留**：项目 4 的剧本正文、分镜提示词以外的画布节点、`tmp_ref` 历史缓存、`character_appearances` 的服装妆造字段都没能恢复（页被覆盖），需要时得重新拆解或重新出图；项目 5 的真实名称与描述未找回，暂用「便利店（恢复）」占位。
+
+### #144 角色资产：设计板乱码 → 程序拼版（compose 默认） + 三视图真转身
+**问题**：角色资产图上的文字说明永远是伪字（"展龘戴对""十俊水柏苞伯"）。根因是 `CHAR_SHEET_SPEC` 里写着 `small handwritten annotation labels beside every element`，等于要求扩散模型画它不会写的字；删掉这句、加 `no text` 并扩负面之后伪字反而更多（`design sheet + outfit pieces` 与"带标注设定板"语义强绑）。
+**解法**：`_character_task_params` 的 `auto` 分支改走 `compose`。三次单视角出图 + PIL 拼版：左列脸特写、右侧正/侧/背三视图、128px 底栏。所有文字（`角色名 · 国家形象`、`正面/侧面/背面`、三色块）由 `_cjk_font` 渲染真字，画面内不再要求模型写字，乱码率归零。
+**连带的坑**：三视图最初是假的——侧/背用正面图 img2img 续接，`denoise` 一个旋钮同时管"转身"和"守衣服"：0.5 三张一模一样，0.65 转身了但制服漂成灰 T 恤、裤子发蓝。最终 Qwen-Image 走**独立采样**（不从正面图续接），视角交给 `side profile view` / `back view` 提示词，服装靠九段式槽位文字。实测零漂移、脸型一致。
+**代价**：丢掉原设计板的服装分层、表情头、材质特写、随身道具（用户已知情拍板）。

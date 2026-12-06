@@ -718,7 +718,7 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
 
         wf = comfy.load_template(template_name)
 
-        if view in ("side", "back") and files:
+        if view in ("side", "back") and files and family not in ("qwen_image",):
             # 决策 A1 扩展（2026-11-21）：side/back 都不再独立采样——同 seed 独立采样
             # 实测服装漂移（赵总 front 西装 vs side 夹克）。以正面图为条件 img2img 重绘：
             # 服装/身份/体型随条件图锁定，姿势转向靠视角 prompt + denoise 驱动。
@@ -737,8 +737,11 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
                 "ImageScale.crop": "center",
                 # 实测：denoise 0.55 + cfg 5.0 会把写实背面漂成插画（林小满/赵总两例）
                 # → 0.5 保背面服从度，cfg 2.5 贴 RealVisXL 写实推荐区间压风格漂移。
+                # 2026-12-06 回调：0.5 在 Qwen-Image 上**根本转不了身** —— 拼版出来的
+                # 侧面/背面和正面三张一模一样（用户一眼就能看出"三视图是假的"）。
+                # 提到 0.65：仍以正面图为条件（服装/身份不漂），但留够自由度做转身。
                 "KSampler.seed": seed,
-                "KSampler.denoise": 0.5,
+                "KSampler.denoise": 0.65,
                 "KSampler.steps": 28,
                 "KSampler.cfg": 2.5,
             }
@@ -757,6 +760,12 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
             continue
 
         wf = comfy.apply_overrides(wf, overrides)
+        # 2026-12-06：Qwen-Image 走独立采样出侧/背，不用 img2img 续接。
+        # 三轮实测：denoise 0.5 → 侧背和正面一模一样（根本不转身，用户一眼看出假）；
+        # denoise 0.65 → 转身了但制服漂成 T 恤、裤子变蓝、手里方向盘变形。
+        # "姿势"和"服装"在 img2img 里是同一个旋钮，调不出一致+转身。
+        # Qwen 对视角词的服从度本来就强（侧脸/背面 prompt 直接响应），
+        # 服装一致性交给槽位文字描述，比硬拽 denoise 稳。
         out = await comfy.run(wf,
                               filename_prefix=f"drama_studio/p{params['project_id']}_view_{view}",
                               save_root=save_root, timeout=600)
@@ -770,7 +779,7 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
     PH = 864                                   # 主体区高
     pw = int(PH * 2 / 3)                       # 单视图面板宽（2:3 出图比例）
     panels = [p.resize((pw, PH), Image.LANCZOS) for p in panels]
-    strip_h = 96
+    strip_h = 128                              # 2026-12-06 加高：名字一行 + 三视图标签一行
     W, H = pw * 4, PH + strip_h
     sheet = Image.new("RGB", (W, H), (255, 255, 255))
     # 左半：正面图上部中央裁切 → cover 放大填满左区
@@ -794,7 +803,13 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
         from ..style_presets import ETHNICITY_PRESETS
         eth_label = ETHNICITY_PRESETS.get(eth_v, (eth_v, ""))[0]
     label = " · ".join(x for x in (name, eth_label) if x)
-    draw.text((16, PH + 28), label, fill=(40, 40, 40), font=_cjk_font(40))
+    draw.text((16, PH + 20), label, fill=(40, 40, 40), font=_cjk_font(38))
+    # 三视图各自的标签（真字，程序渲染）——贴在对应面板正下方
+    for _i, _cn in enumerate(("正面", "侧面", "背面")):
+        _f = _cjk_font(30)
+        _tw = draw.textlength(_cn, font=_f)
+        _cx = pw * (_i + 1) + (pw - _tw) / 2
+        draw.text((_cx, PH + 78), _cn, fill=(90, 90, 90), font=_f)
     # 色块：从正面图下半（服装区）取平均色 + 明暗两个变体
     base = front.crop((0, int(fh * 0.55), fw, fh)).resize((1, 1)).getpixel((0, 0))[:3]
     lighter = tuple(min(255, c + 45) for c in base)
