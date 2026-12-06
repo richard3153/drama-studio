@@ -350,9 +350,31 @@ def _cn_hint_fit(hint: str, w: int, h: int, save_root: Path) -> str:
             top = (sh - nh) // 2
             im = im.crop((0, top, sw, top + nh))
         im.save(out)
+        _trim_hint_cache(out.parent, keep=24)
         return str(out)
-    except Exception:
-        return hint
+    except Exception as e:
+        # 2026-12-06 修：原来 fail-open 返回未裁的原始 hint —— 而本函数存在的理由
+        # 就是"比例不对会毁图"（16:9 hint 出 3:5 竖图 → 三个人被压扁叠成一团）。
+        # 裁不出来就返回空串，让上游关掉 ControlNet，宁可不控构图也不出废图。
+        print(f"[cn] hint 比例裁切失败，关闭 ControlNet：{e}")
+        return ""
+
+
+def _trim_hint_cache(folder: Path, *, keep: int = 24) -> None:
+    """hint_*.png 只保留最近 keep 张。
+
+    缓存 key 含源文件 mtime/size，换一张 hint 就多一个文件，长期跑下来
+    tmp_ref 会一直涨（每张 0.4~0.5MB）。超出上限按 mtime 从旧到新删。
+    """
+    try:
+        files = sorted(folder.glob("hint_*.png"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return
+    for p in files[:-keep] if len(files) > keep else []:
+        try:
+            p.unlink()
+        except OSError:
+            pass
 
 
 def _pose_ratio(png_path: str | Path) -> float:
@@ -391,7 +413,14 @@ async def _pose_preflight(comfy, hint_path: str, save_root: Path) -> float:
                           save_root=save_root, timeout=180)
     if not out:
         return 0.0
-    return _pose_ratio(out[0])
+    ratio = _pose_ratio(out[0])
+    # 2026-12-06：预检图是纯中间产物（占位只为了拿到骨架像素比例），
+    # 原来每跑一次就在 output/drama_studio 里留一张 cn_probe_*.png，永不清理。
+    try:
+        Path(out[0]).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return ratio
 
 
 def _fnum(params: dict, key: str, default: float) -> float:
@@ -963,14 +992,6 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # （角色资产是白底定妆照）→ 画面背景全白、构图崩。锁脸强度保持 0.75/0.4 不变。
     # real：photo 走全量写实锁脸负面；3d 走"只锁脸型 + 反写实"版（见 _ipa_gen）
     real = "photo" if fam == "photo" else ("3d" if fam == "3d" else "")
-    # ControlNet 构图通道（2026-12-06）：SDXL IPA 锁脸、ControlNet 锁构图，两件事分开管。
-    # hint 优先级见 _cn_plan；没有 hint 就不开（凭空开等于给模型一张随机地图）。
-    _has_chars = bool([x for x in _shot_chars if str(x).strip()])
-    cn = _cn_plan(db, shot, params, has_chars=_has_chars)
-    if cn.get("hint"):
-        cn["hint"] = _cn_hint_fit(cn["hint"], w, h, save_root)
-        update_progress(db, task, 0.16,
-                        f"构图控制：depth+openpose（hint=「{cn['hint_from']}」）")
     # 【2026-12-05】尾帧一律以首帧为底图续接（img2img），不再"另起一次文生图"。
     # 现场证据：s10 首帧是"走廊门口两黑衣人 + 护士背身"，尾帧是"病房内 4 人平视"
     # （同一句提示词里的外观词，两次独立生成抽到的是两组不同的人 + 两个不同取景）。
@@ -992,6 +1013,22 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             if _is_infra_error(e):
                 raise
             update_progress(db, task, 0.18, f"尾帧续接失败 → 回落独立生成：{e}")
+    # ControlNet 构图通道（2026-12-06）：SDXL IPA 锁脸、ControlNet 锁构图，两件事分开管。
+    # hint 优先级见 _cn_plan；没有 hint 就不开（凭空开等于给模型一张随机地图）。
+    # 【2026-12-06 修】这段原来放在尾帧续接**之前**：尾帧走 img2img 根本不带 CN，却照样
+    # 白裁一张 hint 副本（tmp_ref 里越堆越多）、还在进度条上谎报"构图控制：depth+openpose"。
+    # 挪到续接之后，尾帧直接 return 就不算了。
+    _has_chars = bool([x for x in _shot_chars if str(x).strip()])
+    cn = _cn_plan(db, shot, params, has_chars=_has_chars)
+    if cn.get("hint"):
+        cn["hint"] = _cn_hint_fit(cn["hint"], w, h, save_root)
+        if not cn.get("hint"):
+            cn = {"mode": "off", "hint": None, "reason": "hint 比例裁切失败"}
+            update_progress(db, task, 0.16, "构图控制：hint 处理失败 → 关闭 ControlNet")
+        else:
+            layers = "depth+openpose" if cn["mode"] == "both" else cn["mode"]
+            update_progress(db, task, 0.16,
+                            f"构图控制：{layers}（hint=「{cn['hint_from']}」）")
     # 场景锁定（方案五）只作用于【无角色入镜】的镜头：锚图是无人场景图，
     # 对有人镜做锚图 img2img 等于从提示词凭空重画人物，IPA 锁脸被完全跳过
     # → 后期分镜人物变形/换人（#74 修复：有人镜一律先走 IPA 锁脸通道，

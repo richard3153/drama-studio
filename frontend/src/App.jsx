@@ -776,6 +776,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   const [meshBusy, setMeshBusy] = useState({})   // shotId -> true
   const [busy, setBusy] = useState({})       // shotId -> 'frame'|'end'|'video'|'grid'
   const [ipaW, setIpaW] = useState(0.70)     // IPAdapter 锁脸强度三档：0.55 / 0.70 / 0.85
+  // 构图控制（SDXL ControlNet）：depth 钉机位/站位，openpose 钉肢体。
+  // 实测 openpose 单独用会把中景推成贴脸特写、叠在 depth 后面带几何块伪影，
+  // 所以默认只开 depth；动作镜（开门/持械/打斗）才手动切「深度+骨架」。
+  const [cnMode, setCnMode] = useState('depth')
+  const [cnDepth, setCnDepth] = useState(0.68)   // 0.55 太弱（构图被 IPA 抢走），0.68/0.75 都能钉住
   const [refsFor, setRefsFor] = useState(null)   // 正在看参考溯源的 shotId
   const [refsData, setRefsData] = useState(null)
   const isAnime = !styleLock || /anime|paint|国潮|动漫|水墨|美漫|日系|古风/.test(styleLock)
@@ -786,6 +791,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
     try {
       const payload = { ...(body || {}) }
       if (kind === 'frame' || kind === 'grid') payload.ipa_weight = ipaW
+      // 构图控制只在首帧生效；尾帧走「以首帧为底图 img2img」，构图天然继承
+      if (kind === 'frame' && (!body || body.frame_type !== 'end')) {
+        payload.cn_mode = cnMode
+        if (cnMode !== 'off') payload.cn_depth = cnDepth
+      }
       if (kind === 'video' && getVideoKey()) payload.model_key = getVideoKey()
       const r = await post(`/shots/${id}/${kind}`, payload)
       return r
@@ -1032,6 +1042,17 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                   <select value={ipaW} onChange={e => setIpaW(Number(e.target.value))} style={{ marginLeft: 4, width: 'auto', fontSize: 11, padding: '2px 16px 2px 4px', backgroundPosition: 'right 2px center' }}>
                     <option value={0.55}>0.55</option><option value={0.70}>0.70</option><option value={0.85}>0.85</option>
                   </select>
+                </span>
+                <span className="ops-label" title="ControlNet 构图控制：depth 钉机位/人物站位，openpose 钉肢体骨位。openpose 单独用会把中景推成特写，动作镜才切「深度+骨架」">构图
+                  <select value={cnMode} onChange={e => setCnMode(e.target.value)} style={{ marginLeft: 4, width: 'auto', fontSize: 11, padding: '2px 16px 2px 4px', backgroundPosition: 'right 2px center' }}>
+                    <option value="depth">深度</option>
+                    <option value="both">深度+骨架</option>
+                    <option value="off">关</option>
+                  </select>
+                  {cnMode !== 'off' &&
+                    <select value={cnDepth} onChange={e => setCnDepth(Number(e.target.value))} title="深度控制强度：太低构图被锁脸参考抢走，太高画面板结" style={{ marginLeft: 4, width: 'auto', fontSize: 11, padding: '2px 16px 2px 4px', backgroundPosition: 'right 2px center' }}>
+                      <option value={0.55}>0.55</option><option value={0.68}>0.68</option><option value={0.75}>0.75</option>
+                    </select>}
                 </span>
                 <button className="small" disabled={!!busy[s.id]}
                   onClick={() => gen(s.id, 'frame', { frame_type: 'first' })}>
@@ -2884,7 +2905,18 @@ function TaskBar({ tasks, vram, refreshTasks }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(null)
   const active = tasks.filter(t => t.status === 'running' || t.status === 'pending')
-  const shown = active.length ? active : tasks.slice(0, 2)
+  // 终态只回显最近 10 分钟内结束的：服务重启把任务收尸成 interrupted 后会一直占住
+  // 「最近两条」的位置（实测 11-19 的 rebuild_slots 到 11-29 还挂在状态栏），
+  // 看起来像队列卡死。更早的历史留在「队列详情」里翻。
+  const endedMs = t => {
+    const s = String(t.finished_at || t.started_at || t.created_at || '').replace(' ', 'T').slice(0, 23)
+    const ms = Date.parse(s)
+    return isFinite(ms) ? ms : 0
+  }
+  const recent = tasks
+    .filter(t => !['running', 'pending', 'paused'].includes(t.status))
+    .filter(t => Date.now() - endedMs(t) < 10 * 60 * 1000)
+  const shown = active.length ? active : recent.slice(0, 2)
   const act = async (tid, action) => {
     setBusy(tid)
     try { await post(`/tasks/${tid}/${action}`) }
@@ -2905,7 +2937,7 @@ function TaskBar({ tasks, vram, refreshTasks }) {
   // 服务重启/服务中断留下的失败行会一直堆在列表里看不到当前进度。
   const detail = [
     ...tasks.filter(t => ['running', 'pending', 'paused'].includes(t.status)),
-    ...tasks.filter(t => !['running', 'pending', 'paused'].includes(t.status)).slice(0, 5),
+    ...recent.slice(0, 5),
   ]
   return (
     <div className="taskbar">
@@ -2924,7 +2956,10 @@ function TaskBar({ tasks, vram, refreshTasks }) {
       </button>
       {open && (
         <div className="task-detail-panel">
-          <div className="task-detail-head">任务详情（进行中 {active.length} 条 + 最近 5 条终态 · 排队中可暂停，推理中只能取消）</div>
+          <div className="task-detail-head">任务详情（进行中 {active.length} 条 + 最近 10 分钟内的终态 · 排队中可暂停，推理中只能取消）</div>
+          {detail.length === 0 && (
+            <div style={{ color: 'var(--dim)', fontSize: 12, padding: '8px 2px' }}>暂无近期任务</div>
+          )}
           {detail.map(t => (
             <div key={t.id} className="task-detail-row">
               <span className="task-id">#{t.id}</span>
