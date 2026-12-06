@@ -61,3 +61,16 @@
 **诚实标注**：表情格仍独立采样，标签从「同一张脸」改「表情参考」，不再自相矛盾。
 **验证**：`p6_portrait1_board_20261209.png` + `face_20261209.png` 落库（asset 85/86），`face_lock_path` 指向它；`GET /api/shots/1/refs` 返回 `used_kind: face_lock, source: locked` → 分镜确实吃这张同源脸。重出镜头 1 首帧（任务 #507，`p6_s1_first_00012_.png`）确认五官特征（黑乱发、左眉疤、灰衬衫）承接，但**画风仍偏**——首帧走 `img_animaginexl`（SDXL 动漫），资产板走 `qwen_image`，两个底模家族本身画风不同，这是待拍板的下一项，不是锁脸失效。
 **工具**：`_rebuild_board.py` 支持"只有整图、没有裁好三格"时先调 `_cut_turnaround` 现裁再拼；新增 `_save_board.py`（把拼版成品落库 + 设 face_lock，路径一律 `resolve()` 存绝对，`Path(lock).exists()` 在换 cwd 时才不会静默失效）、`_test_props.py`（单格验证道具伪字与画风）。
+
+### #147 设计板加「8 种常用表情」+ 服装拆解格乱加件数修复
+**需求**：用户要求角色设计板的表情必须是 **8 个不同的常用表情**；同时重申随身道具与表情不得出现在三视图与面部特写里。
+**改法**：表情从右列窄条（3 格）改为**板底横条 8 格**，独立一格一次出 4 列 × 2 行（1216×832），程序按格切开横排，标签 `平静 / 微笑 / 皱眉 / 惊讶 / 愤怒 / 悲伤 / 思考 / 疲惫` 由 PIL 渲染。右列让位给道具 + 配色（配色从左列挪到右列）。整板改为 **1480×1250**。
+**8 表情的三个坑**：
+- 正向写 `hand nowhere near face` 无效（扩散模型读不懂否定），「思考」格照样伸手扶下巴 → `hands / fingers / hand on chin` 只能进负面 `BOARD_HEAD_NEG`，同时把 `pensive thoughtful` 改成 `pensive eyes glancing sideways`。
+- 只写 `clothing collar visible` 时模型自加白内衬 + 深色外套领 → 用 `clip('clothing', 8)` 把槽位原文钉死在句子里。
+- 只写脸/发会出成圆脸少年，与 30 岁设定不符 → 注入 `clip('identity', 5)`（`male, 30s, bus driver`）后脸转成熟。
+**服装拆解格的隐藏 bug（本轮巡检发现）**：原提示词写死 `outer garment, inner shirt, trousers, belt, footwear` 这套清单，模型照着清单**编造件数**——只穿一件短袖制服的角色被补出深色外套 + 白衬衫、两条裤子、三双鞋。改法两步：① 删除固定清单，衣物完全由 `clothing` 槽位决定；② 正向点名 `exactly three items: one shirt, one pair of trousers, one pair of shoes`，并新增 `BOARD_OUTFIT_NEG` 压 `duplicate, two shirts, extra shoes, repeated items, two columns`（注意：`BOARD_OBJ_NEG` 里有 `shoes, boots, feet`，套在服装格上会把鞋压掉，所以必须独立一份负面）。实测 `p6_board_outfit_00011_.png` 一衬衫一裤一鞋、零重复零伪字。
+**负面提级**：`BOARD_CLEAN_NEG / BOARD_OBJ_NEG / BOARD_HEAD_NEG / BOARD_OUTFIT_NEG` 从函数内提到模块级（约 1220 行），`_test_part.py` 复用同一份，生产与测试不再漂移。
+**验证**：完整 `POST /api/regenerate`（task 508，5 次出图，约 4 分钟 `done`，asset 90/91）跑通版式；修完服装格后用 `_rebuild_board.py` 重拼 → `p6_portrait1_board_20261213.png` + `face_20261213.png` 落库（asset 92/93），`face_lock_path` 指向新脸，全部为 `resolve()` 绝对路径。
+**诚实边界**：表情格是独立采样，与三视图不是同一张脸（纯文生图跨图锁不住），标签写作「表情 · 8 种常用」而非「同一张脸」；严格同脸以「面部特写」为准，它同时作为 `face_lock_path` 喂分镜 IPAdapter。
+**工具**：新增 `_test_part.py <part> [seed]`，可单独重出 outfit / detail / props / heads 任意一格（提示词与负面直接 import 生产代码），产物前缀 `p6_board_<part>` 可被 `_rebuild_board.py` 直接取用。

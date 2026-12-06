@@ -929,16 +929,33 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
     cloth, hair, face, acc = clip("clothing", 12), clip("hair", 8), clip("face", 10), clip("accessories", 8)
 
     if part == "outfit":
-        return (f"flat lay of the clothes worn by one person, the outfit disassembled into "
-                f"separate pieces laid flat neatly on warm beige parchment, top-down view: "
-                f"{cloth}, outer garment, inner shirt, trousers, belt, footwear arranged in a "
-                f"neat row, no person, no mannequin, no body parts, empty parchment background, "
+        # 【坑】原来写死 "outer garment, inner shirt, trousers, belt, footwear" 这套清单，
+        # 模型会照着清单编造 —— 实测给只有一件短袖制服的角色补出了深色外套 + 白衬衫、
+        # 两条裤子和三双鞋。衣物必须完全由 clothing 槽位决定，不列固定清单。
+        # 【第二个坑】只写 "each item appearing exactly once" 无效，模型仍会左右各摆一套
+        # （同一件衬衫长袖短袖各一、两双鞋）。必须正向点名件数 + 负面压重复。
+        return (f"flat lay product shot of exactly three items of clothing, nothing else: "
+                f"one shirt, one pair of trousers, one pair of shoes, laid out in a single "
+                f"row on warm beige parchment, top-down view, the garments are: {cloth}, "
+                f"no duplicate, no second shirt, no extra shoes, no person, no mannequin, "
+                f"no body parts, empty parchment background, "
                 f"{style}, studio product lighting, consistent design")
     if part == "heads":
-        return (f"three head close-ups of the SAME person in a row, calm, frowning and "
-                f"surprised expressions, identical hairstyle and identical face, "
-                f"{face}, {hair}, {eth}, plain warm beige background, "
-                f"{style}, clean character expression study, no other people")
+        # 8 个常用表情，4 列 × 2 行一次出图：同一张画布内的脸天然是同一个人
+        # （实测 `p6_head8_test_00001_.png`：8 格同脸、表情区分清楚、零伪字）。
+        # 【坑 1】正向写 "hand nowhere near face" 无效（扩散模型读不懂否定），
+# 思考格照样伸手扶下巴 → `hands` 类词只能进负面（BOARD_HEAD_NEG）。
+# 【坑 2】只写 "clothing collar visible" 时模型会自己加白内衬 + 深色外套领，
+# 与角色服装不符 → 领口必须用 clothing 槽位的原文钉住。
+        return (f"eight head and shoulders portraits of the SAME person arranged in a grid of "
+                f"four columns and two rows, eight different facial expressions in this order, "
+                f"row one: neutral calm, faint smile, frowning worried, eyes wide surprised; "
+                f"row two: angry scowl, sad downcast, pensive eyes glancing sideways, "
+                f"exhausted tired; "
+                f"identical hairstyle and identical face in every cell, "
+                f"{clip('identity', 5)}, {face}, {hair}, {clip('clothing', 8)}, {eth}, "
+                f"evenly spaced, plain light gray background, "
+                f"{style}, clean character expression study")
     if part == "detail":
         # 实测踩坑 1：写 "clothing material" 时 Qwen 会补一个"穿着这身衣服的人"进来，
         # 于是出成皮靴特写 → 镜头钉死在布料本身。
@@ -1035,7 +1052,8 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
         顶部  角色名 + 「角色设计板」+ 国家形象
         左列  服装（分层拆解） / 材质细节 / 配色色卡
         中列  三视图（正 / 侧 / 背 横排） / 面部特写
-        右列  表情（同一张脸，三头竖排） / 随身道具
+        右列  随身道具
+        底部  表情条：8 个常用表情（4×2 出图，程序切成 8 格横排）
 
     用户 2026-12-06 明确清单：三视图、面部特写、服装拆解、配色、材质、道具、表情，
     并且**道具和表情不能混进三视图与面部特写**——那两格出图时就把
@@ -1043,10 +1061,10 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
     道具和表情各自独立成格。
     框线、标签、色卡全部由程序绘制 —— 这是"文字不再交给模型"的落点。
     单独拆出来是为了调版式时能直接用分图重拼（`_rebuild_board.py`），
-    不必再等 8 次出图。
+    不必再等 5 次出图。
     """
     from PIL import Image, ImageDraw
-    CW, CH = 1480, 1120
+    CW, CH = 1480, 1250
     PARCH = (243, 236, 221)
     LINE = (206, 194, 174)
     INK = (58, 50, 42)
@@ -1102,7 +1120,7 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
     from PIL import ImageFilter
     # contain（按短边适配）而不是 cover：源图只有 ~160px 见方，cover 到 620×380 要放大
     # 4 倍，脸会糊成马赛克且被横向切掉半张（实测）。按高度贴满 380 是约 2.3 倍，可接受。
-    fsc = min(620 / face.width, 380 / face.height)
+    fsc = min(620 / face.width, 370 / face.height)
     face = face.resize((max(1, int(face.width * fsc)), max(1, int(face.height * fsc))),
                        Image.LANCZOS).filter(
         ImageFilter.UnsharpMask(radius=4, percent=105, threshold=3))
@@ -1111,16 +1129,12 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
     _tw = draw.textlength("面部特写", font=f_t)
     draw.text((vx + (660 - _tw) / 2, fy + 392), "面部特写", font=f_t, fill=INK)
 
-    # 左列：服装拆解 / 材质 / 配色
-    paste_contain("outfit", (24, 112, 360, 240), "服装（分层拆解）")
-    paste_contain("detail", (24, 404, 360, 340), "材质细节")
+    # 左列：服装拆解 / 材质（材质加高，因为配色挪到右列了）
+    paste_contain("outfit", (24, 112, 360, 270), "服装（分层拆解）")
+    paste_contain("detail", (24, 424, 360, 480), "材质细节")
 
-    # 右列：表情 / 随身道具
-    # 【诚实标注】表情格是独立采样：Qwen 纯文生图跨图无法锁脸（实测三视图与表情格
-    # 是两张脸），所以这里不写"同一张脸"，避免版面上自相矛盾。
-    # 需要严格同脸时以「面部特写」为准（它从正面三视图裁出，同源同脸）。
-    paste_contain("heads", (1096, 112, 360, 540), "表情参考")
-    paste_contain("props", (1096, 704, 360, 340), "随身道具")
+    # 右列：随身道具 / 配色（道具图是方图，框保持接近方形，否则上下大片留白）
+    paste_contain("props", (1096, 112, 360, 380), "随身道具")
 
     # 配色色卡：从正面三视图的服装区取平均色，程序算 + 程序画，不依赖模型
     with Image.open(got["front"]) as im:
@@ -1132,12 +1146,54 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
               tuple(min(255, c + 40) for c in base),
               tuple(max(0, c - 40) for c in base),
               (46, 44, 44)]
-    draw.rectangle([24, 796, 24 + 360, 796 + 200], outline=LINE, width=2)
+    draw.rectangle([1096, 560, 1096 + 360, 560 + 250], outline=LINE, width=2)
     for i, c in enumerate(swatch):
-        sx = 24 + 40 + i * 72
-        draw.rectangle([sx, 850, sx + 56, 912], fill=c, outline=(176, 164, 146))
+        sx = 1096 + 36 + i * 80
+        draw.rectangle([sx, 620, sx + 64, 716], fill=c, outline=(176, 164, 146))
     _tw = draw.textlength("配色", font=f_t)
-    draw.text((24 + (360 - _tw) / 2, 1006), "配色", font=f_t, fill=INK)
+    draw.text((1096 + (360 - _tw) / 2, 822), "配色", font=f_t, fill=INK)
+
+    # ── 底部表情条：8 个常用表情 ────────────────────────────────────────
+    # 出图是一张 4 列 × 2 行的 1216×832 画布（同一张脸画 8 次），这里切成 8 块横排。
+    # 不按"4×2 网格"贴回版面，是因为右列只有 360 宽，2 列 4 行会把脸压到 170 宽；
+    # 铺成一条 1430 宽的 8 格带，每格 170×210，脸能看清表情。
+    heads_src = got.get("heads")
+    faces: list = []
+    if heads_src:
+        try:
+            from PIL import Image as _Im
+            with _Im.open(heads_src) as im:
+                im = im.convert("RGB")
+                hw, hh = im.size
+            # 宽高比 > 1.2 认为是 4×2 网格；老版 640×960 竖图（1×3）仍按竖排切
+            cols, rows = (4, 2) if hw / hh > 1.2 else (1, 3)
+            for r in range(rows):
+                for c in range(cols):
+                    x0, x1 = hw * c / cols, hw * (c + 1) / cols
+                    y0, y1 = hh * r / rows, hh * (r + 1) / rows
+                    dx, dy = (x1 - x0) * 0.02, (y1 - y0) * 0.02
+                    faces.append(im.crop((int(x0 + dx), int(y0 + dy),
+                                          int(x1 - dx), int(y1 - dy))))
+        except Exception as e:
+            print(f"[board] heads split failed: {e}")
+
+    EMO_LABELS = ("平静", "微笑", "皱眉", "惊讶", "愤怒", "悲伤", "思考", "疲惫")
+    if faces:
+        f_s = _cjk_font(22)
+        ew, eh, egap = 170, 210, 10
+        ex0, ey = 25, 1000
+        draw.text((25, 964), "表情 · 8 种常用", font=_cjk_font(26), fill=(122, 108, 90))
+        for i, fc in enumerate(faces[:8]):
+            x = ex0 + i * (ew + egap)
+            draw.rectangle([x, ey, x + ew, ey + eh], outline=LINE, width=2)
+            sc = min(ew / fc.width, eh / fc.height)
+            f2 = fc.resize((max(1, int(fc.width * sc)), max(1, int(fc.height * sc))),
+                           Image.LANCZOS)
+            board.paste(f2, (x + (ew - f2.width) // 2, ey + (eh - f2.height) // 2))
+            lab = EMO_LABELS[i] if i < len(EMO_LABELS) else ""
+            if lab:
+                _lw = draw.textlength(lab, font=f_s)
+                draw.text((x + (ew - _lw) / 2, ey + eh + 8), lab, font=f_s, fill=INK)
 
     f_name = _cjk_font(56)
     draw.text((24, 20), name or "角色", font=f_name, fill=INK)
@@ -1158,6 +1214,29 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
     except Exception as e:
         print(f"[board] face_ref failed: {e}")
     return board_path, face_path
+
+
+# 设计板按格区分的负面词 —— 提到模块级，测试脚本（`_test_heads.py`）要和生产完全同源。
+# 三视图 + 面部特写要"干净"：不带手持道具、不带表情戏（用户明确要求）。
+BOARD_CLEAN_NEG = ("holding object, holding prop, props in hands, hand holding, bag, "
+                   "exaggerated expression, angry face, shouting, open mouth, bag strap, "
+                   "lanyard, accessory dangling")
+# 【关键】负面必须按格分开：给静物格准备的 hands/face/portrait/person 如果套在人像格上，
+# 会直接把人和脸压没（"hands, face, portrait" 对全身立绘是最强的减法）。
+BOARD_OBJ_NEG = ("hands, face, portrait, person, mannequin, body parts, shoes, boots, feet, "
+                 "tablet, phone, screen, eye, eyeball, iris, pupil, "
+                 "text, letters, printed characters, handwriting")
+BOARD_HEAD_NEG = ("two people, duplicate faces, different faces in each cell, extra heads, "
+                  "body, torso, chest, hands, fingers, hand on chin, hand touching face")
+# 服装拆解格专用：衣服本身的鞋子是正向内容，不能进负面（OBJ_NEG 里有 shoes/boots/feet），
+# 改成压"重复摆放"——模型在 flat lay 上会自动左右各摆一套。
+BOARD_OUTFIT_NEG = ("hands, face, portrait, person, mannequin, body parts, "
+                    "duplicate, duplicate garment, two shirts, extra shoes, repeated items, "
+                    "mirrored copy, two columns, "
+                    "text, letters, printed characters, handwriting")
+# 兼容旧名（generate 内部用它拼 negative）
+CLEAN_NEG, OBJ_NEG, HEAD_NEG, OUTFIT_NEG = (BOARD_CLEAN_NEG, BOARD_OBJ_NEG,
+                                            BOARD_HEAD_NEG, BOARD_OUTFIT_NEG)
 
 
 async def generate_portrait_board(db, task, params: dict) -> dict:
@@ -1190,21 +1269,12 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     pid = params["project_id"]
     eid = params.get("entity_id")
 
-    # 三视图 + 面部特写要"干净"：不带手持道具、不带表情戏（用户明确要求）。
-    # 其余格子各自独立成图，所以道具/表情不会串到人身上。
-    CLEAN_NEG = ("holding object, holding prop, props in hands, hand holding, bag, "
-                 "exaggerated expression, angry face, shouting, open mouth, bag strap, "
-                 "lanyard, accessory dangling")
-    # 【关键】负面必须按格分开：给静物格准备的 hands/face/portrait/person 如果套在人像格上，
-    # 会直接把人和脸压没（"hands, face, portrait" 对全身立绘是最强的减法）。
-    OBJ_NEG = ("hands, face, portrait, person, mannequin, body parts, shoes, boots, feet, "
-               "tablet, phone, screen, eye, eyeball, iris, pupil")
-    HEAD_NEG = "two people, duplicate faces, extra heads, body, torso"
+    # 按格负面统一走模块级常量（BOARD_*_NEG），测试脚本复用同一份，避免生产/测试漂移
     jobs = [
         # 三视图：一次出图（画布上三个人），下面按格裁开 —— 保证同脸 + 真转身
         ("turn", _board_turnaround_prompt(slots, preset), 1216, 832, CLEAN_NEG),
-        ("outfit", _board_part_prompt(slots, preset, "outfit"), 960, 640, OBJ_NEG),
-        ("heads", _board_part_prompt(slots, preset, "heads"), 640, 960, HEAD_NEG),
+        ("outfit", _board_part_prompt(slots, preset, "outfit"), 960, 640, OUTFIT_NEG),
+        ("heads", _board_part_prompt(slots, preset, "heads"), 1216, 832, HEAD_NEG),
         ("detail", _board_part_prompt(slots, preset, "detail"), 768, 768, OBJ_NEG),
         ("props", _board_part_prompt(slots, preset, "props"), 768, 768, OBJ_NEG),
     ]
