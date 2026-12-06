@@ -448,8 +448,9 @@ CHAR_SHEET_SPEC = ("character design sheet of ONE single character, vertical con
                    "two material detail close-ups (coarse cloth weave, leather and metal "
                    "accessory sheen); lower right = the character's personal props laid out as "
                    "small objects; thin hand-drawn arrows connecting each detail to the matching "
-                   "part of the main figure, small handwritten annotation labels beside every "
-                   "element; a short row of four color swatches along the bottom; ink-and-wash "
+                   "part of the main figure; blank parchment, absolutely no text, no "
+                   "letters, no labels, no writing anywhere on the board; a short row of four "
+                   "color swatches along the bottom; ink-and-wash "
                    "concept art rendering, consistent face, hairstyle and outfit across every "
                    "element, no other characters")
 
@@ -464,7 +465,8 @@ CHAR_SHEET_SPEC_PHOTO = ("photorealistic character design board of ONE single pe
                          "expressions (calm, frowning, surprised); lower left = two material "
                          "detail close-ups (fabric weave, leather and metal accessory); lower "
                          "right = the person's personal props as small objects; thin hand-drawn "
-                         "arrows and small handwritten annotation labels beside each element; a "
+                         "arrows beside each element; blank backdrop, absolutely no text, no "
+                         "letters, no labels, no writing anywhere on the board; a "
                          "short row of four color swatches along the bottom; consistent identity "
                          "and outfit in every panel, no other people, no clothing catalog grid")
 
@@ -472,14 +474,16 @@ CHAR_SHEET_SPEC_PHOTO = ("photorealistic character design board of ONE single pe
 # 长串末尾会被稀释成"单人立绘"（实测两版对比）。所以把版式写最前、只留 ~15 词。
 CHAR_DESIGN_SPEC_SHORT = ("character design sheet, one large full-body figure in the center, "
                           "side panels of outfit pieces, expression heads and material "
-                          "close-ups, warm parchment background, handwritten labels")
+                          "close-ups, warm parchment background, blank panels, no text, no labels")
 
 CHAR_SHEET_NEG = ("three view lineup, turnaround, orthogonal front side back views, "
                   "four views side by side, duplicate full-body figures of the same pose, "
                   "fashion catalog grid, lookbook spread, runway walk, moodboard, outfit grid, "
                   "cropped feet, cropped head, headless figure, disembodied body parts, floating "
                   "limbs, disconnected torso, different people in each panel, watermark, "
-                  "gibberish text, garbled letters, empty white margin, square canvas")
+                  "gibberish text, garbled letters, text, letters, words, chinese characters, "
+                  "handwritten label, annotation, caption, calligraphy, signature, logo, "
+                  "empty white margin, square canvas")
 
 # 方案 A（程序侧合成）：单视角出图规格 —— 每次只画一个方向，最后程序拼版
 # 【防拼贴】实测底模会在单视角图里自由发挥出"特写+三视图"组合 → 前缀写死 one view，

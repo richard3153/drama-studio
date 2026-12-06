@@ -579,6 +579,15 @@ async def generate_asset(db, task, params: dict) -> dict:
             saved.append({"asset_id": fimg.id, "file_path": str(face_path), "kind": "face_ref"})
         except Exception as e:   # 裁脸失败不阻断主产物
             print(f"[sheet face_ref] crop failed: {e}")
+        # 2026-12-06：裁完脸再给设计图叠「真字」标题条（顺序不能反，
+        # 裁脸用的是原始版面坐标 0.30~0.70 / 0.03~0.30）。
+        try:
+            from ..db import Character as _C
+            _c = db.get(_C, params.get("entity_id"))
+            _nm = (_c.name if _c else "") or "角色"
+            _decorate_sheet(str(files[0]), f"{_nm} · 角色设计稿")
+        except Exception as e:
+            print(f"[sheet decorate] skip: {e}")
 
     # 初图 10% 微调（自动，分级生效：角色板/三视图 OFF，场景/道具/单人立绘 ON）
     if params.get("auto_polish") and not (
@@ -622,6 +631,45 @@ def _cjk_font(size: int = 40):
         except Exception:
             continue
     return ImageFont.load_default()
+
+
+def _decorate_sheet(path: str, title: str, subtitle: str = "") -> str:
+    """给资产设计图加「真字」标题条，替掉模型画出来的乱码。
+
+    2026-12-06 用户现场：角色设计图上的文字说明全是伪字（"东朔肘本忖待 / 袅掀旭索"）。
+    根因不是负面词不够 —— `CHAR_SHEET_SPEC` 里明确写了
+    "small handwritten annotation labels beside every element"，
+    等于逼着底模去画它根本不会画的字。SDXL / Qwen 的画内文字只能碰运气，
+    哪怕碰对了也是英文，中文必崩。
+
+    所以改成分工：**模型只画画面（提示词里已要求 blank panels, no text），
+    文字说明由程序写**。这里不遮挡画面，而是在上下加米色边条，
+    标题/副标题用系统微软雅黑渲染，100% 正确、永不乱码。
+    """
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        src = Path(path)
+        with Image.open(src) as im:
+            im = im.convert("RGB")
+            w, h = im.size
+            top = max(72, int(h * 0.058))
+            bot = max(56, int(h * 0.046)) if subtitle else 0
+            bg = (243, 236, 221)                      # 与羊皮纸底同色系，接缝不跳
+            canvas = Image.new("RGB", (w, h + top + bot), bg)
+            canvas.paste(im, (0, top))
+            d = ImageDraw.Draw(canvas)
+            f_title = _cjk_font(max(26, int(top * 0.46)))
+            f_sub = _cjk_font(max(16, int(bot * 0.40))) if subtitle else None
+            d.text((int(w * 0.035), int(top * 0.20)), title, font=f_title, fill=(58, 50, 42))
+            if subtitle and f_sub is not None:
+                tw = d.textlength(subtitle, font=f_sub)
+                d.text((w - tw - int(w * 0.035), h + top + int(bot * 0.24)),
+                       subtitle, font=f_sub, fill=(120, 108, 92))
+            canvas.save(src, quality=95)
+        return str(src)
+    except Exception as e:
+        print(f"[sheet decorate] 叠字失败（不阻断）：{e}")
+        return path
 
 
 async def generate_portrait_composed(db, task, params: dict) -> dict:
