@@ -499,6 +499,8 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
     2026-12-06 新增 cn：构图通道（depth + openpose 双 ControlNet，挂在 conditioning 上，
     不碰 IPA 的 model 链）。cn 由 `_cn_plan` 产出；mode=off 或没有 hint 时不启用。
     """
+    from .prompt_clean import dedupe_prompt
+
     use_cn = bool(cn and cn.get("hint") and cn.get("mode") not in (None, "off"))
     depth_on = use_cn and cn["mode"] in ("both", "depth")
     pose_on = use_cn and cn["mode"] in ("both", "pose") and not cn.get("pose_skip")
@@ -542,6 +544,11 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
                 "easy ipadapterApply@0.weight": weight,
                 "easy ipadapterApply@1.weight": weight2 if weight2 is not None else weight,
             }
+        # 2026-12-06：负面串是一路拼出来的（基础负面 + 动漫抑制 + 多人抑制 + 方言层），
+        # 现场取回实际提交的 node3 发现 `text, watermark` / `anime` 各出现两次——
+        # 负面同样吃 77 token 预算，重复段不加强权重只摊薄注意力，落库前统一去重。
+        if negative:
+            negative = dedupe_prompt(negative)
         overrides = {
             "positive_text": prompt,
             "negative_text": negative,
@@ -608,6 +615,9 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
             face_neg += (", anime, cartoon, cel shading, illustration, lineart, line art, "
                          "flat color, comic book style, 2d drawing, painted sketch")
         negative += face_neg
+    # 同 multi 分支：负面重复段去重（实测 node3 里 `text, watermark` / `anime` 各两遍）
+    if negative:
+        negative = dedupe_prompt(negative)
     overrides = {
         "positive_text": prompt,
         "negative_text": negative,
