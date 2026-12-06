@@ -451,6 +451,13 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
     - **主因：坏图被当 init 反复继承**。`_qwen_frame` 原来无条件做"上一镜帧 → 本镜上一版"两级回退，首帧基本从不走纯文生图。第一版出成三格之后，后面每一版都拿上一版三格当 init（denoise 0.5）→ 构图被锁死，越修越像（实测 `p6_s5_first_00007/00008/00009` 三版几乎逐像素一致）。**改成首帧默认纯文生图**，只有 `params.keep_composition`（保持构图微调）或 `params.chain_from_prev`（承接上一镜）显式开启才用 init。同一提示词纯文生图一次就正常。
     - **定位手法**（可复用）：先把最终提示词落盘，再用 `_diag_prompt.py A|B|C|D|E` 在**同一尺寸 784×1344** 下逐个剥块做单变量对照——A 完整、B 去外形锚词、C 去风格词、D 只剩核心句、E 同步 `TextEncode.resolution`。结论是 A 也正常，于是嫌疑从提示词转到 init 链，才挖出主因。**教训**：`task.model_key` 一定要核，本轮前三次判断全错，就是因为没先看任务表——512~516 其实全落在 `img_animaginexl`，不是 Qwen。
 20. **`overhead` 被当成 `head`**：分流判定里用 `"head" in blob` 判断"画面主体是人脸"，而 s1 提示词含 `overhead bulb`，把纯手部特写误判成人物镜。改按词边界匹配后仍被服装槽位里的 `shoulders` 命中，最终判定收紧为「单人 + 中景/近景/特写」两个硬条件 —— 因为首帧已改纯文生图，不再有"被脸锁 init 顶成大头照"的风险，而 SDXL 版实测更差（手部畸形、白衬衫跑装）。手部特写的构图偏差改由 `_qwen_frame` 里的紧构图补词处理。
+21. **多人镜"站位不可控"（参考 T8 的 Qwen 多人控制方案整改）**：全景双人镜反复出成"米色底大头立绘 / 两个人偶 / 座椅状物体"。查下来是**四层原因叠在一起**，每层单独修都不够：
+    - **中文名对不上英文 blocking**：`Shot.blocking` 写的是 `chen mo center right`、`passengers scattered`，角色表只有中文名，匹配永远失败，站位按出现顺序硬分配（乘客的动作词被安到陈默头上）。新增 `blocking_layout.learn_aliases()`：从**同项目单角色镜**的英文文本里反推每个角色的英文指代（`chen mo` 在 4 个单镜里出现 4 次，而 `modern tv` 这类风格词在多人镜里均衡出现 → 按"第一名领先第二名 2 倍"才认领，公共词整条丢弃）。
+    - **深度图里根本没有人**：`build_depth_map()` 先做暗角合成（`Image.composite` 返回**新对象**），而 `ImageDraw` 还绑在旧图上，人物全画进了被丢弃的那张 —— hint 里只剩背景渐变，ControlNet 拿到"空场景"，模型只能靠 IPAdapter 画一张脸。修复后 hint 才真的有两个人体块。
+    - **多人空间词被 77 token 截掉**：`2 people in one frame / chen mo frame right ...` 明明拼进了提示词，落到 ComfyUI 的 `node2` 上却没有——因为追加在末尾，长提示词直接截尾。改为**插在第一段画风之后**，并把碎片式逗号堆叠改成**一句连贯英文**（`two people in the scene: chen mo in dark grey uniform shirt stands frame right closer to camera, ...`）。
+    - **两路 IPAdapter 在内耗**：SDXL 双路 IPA（PLUS 0.396 + FACEID 0.9/end 0.65）把"脸占满画面"的版式搬两遍，全景里人只有画面高度 1/4，脸却要抢结构。**改成多人镜默认走 Qwen 文生图**（依据不是猜测：SDXL + 站位 depth 连跑 9 版 `00007`~`00015` 全崩；换 Qwen 后 `00017`/`00001` 一次出对——车厢纵深、司机右前近机位、乘客左后），`frame_engine=sdxl` 仍可手动切回带锁脸的通道。
+    - **验证手法**：`backend/_probe_multi.py` 绕过整条组装链，用一句手写提示词直接跑单次 Qwen T2I，把"提示词污染"和"底模能力"分开——这一步才确认问题在组装而不是模型。
+22. **场景图不能同时当 IPA 参考和结构来源**：试过"槽1 给场景锚图"来补环境，结果场景图的版式跟 depth hint 抢构图，人变成"座椅状物体"。改成**把场景主视图压成灰阶直接合成进 depth hint**（`build_depth_map(bg_image=...)`：场景只保留"哪里远哪里近"，细节全糊掉再叠人物块），结构只剩一个来源。
 
 ### 当前设计板成品（1480×1250，全部文字程序渲染）
 

@@ -452,8 +452,84 @@ def _fnum(params: dict, key: str, default: float) -> float:
         return default
 
 
+_ALIAS_CACHE: dict[int, dict[str, list[str]]] = {}
+
+
+def _project_aliases(db, project_id: int) -> dict[str, list[str]]:
+    """项目级「中文角色名 → 英文指代」别名表（进程内缓存）。
+
+    拆解出的 `blocking` 写英文/拼音（`chen mo center right`），角色表只有中文名，
+    两边对不上，站位解析就一直把人和方位分错。这里从**单角色镜**的英文文本里
+    反推每个角色的英文指代（详见 `blocking_layout.learn_aliases`）。
+    """
+    if not project_id:
+        return {}
+    if project_id in _ALIAS_CACHE:
+        return _ALIAS_CACHE[project_id]
+    try:
+        from .blocking_layout import learn_aliases
+        rows = db.query(Shot).filter(Shot.project_id == project_id).all()
+        recs = []
+        for s in rows:
+            try:
+                cs = json.loads(s.characters_json or "[]")
+            except Exception:
+                cs = []
+            if not isinstance(cs, list) or len(cs) != 1:
+                continue
+            txt = " ".join(str(x) for x in (s.image_prompt, s.blocking,
+                                            s.subject_action, s.key_frame_prompt)
+                           if x)
+            recs.append((cs, txt))
+        al = learn_aliases(recs)
+    except Exception as e:
+        print(f"[alias] 别名学习失败 p{project_id}: {e}", flush=True)
+        al = {}
+    _ALIAS_CACHE[project_id] = al
+    return al
+
+
+def _char_looks(db, project_id: int, names: list[str]) -> dict[str, str]:
+    """多人镜每个角色的"一眼认得出"外观短句（衣服 + 身份），返回 {角色名: 短语}。
+
+    **为什么必须有**：多人镜的提示词长期只写动作（`passengers scramble for balance`），
+    画面里"有两个人"全靠 IPAdapter 去猜。加上站位之后更糟 —— 模型看到两个人形、
+    提示词里又没写人，就把它们画成两团色块或座椅状物件（s3 连续多版）。
+    一句 `chen mo in dark grey uniform shirt` 就能把"这是谁、穿什么"钉住。
+
+    【2026-12-07】不再返回括号串 `chen mo (male, 30s, bus driver, ...)` ——
+    括号堆积实测会让底模当成注释忽略，改成自然短语后直接嵌进句子里。
+    """
+    picked = [str(n).strip() for n in (names or []) if str(n).strip()]
+    if not picked:
+        return {}
+    out: dict[str, str] = {}
+    try:
+        rows = db.query(Character).filter(
+            Character.project_id == project_id,
+            Character.name.in_(picked)).all()
+    except Exception as e:
+        print(f"[brief] 角色外观查询失败: {e}", flush=True)
+        return {}
+    for r in rows:
+        try:
+            pj = json.loads(r.prompt_json or "{}")
+        except Exception:
+            pj = {}
+        cloth = str(pj.get("clothing") or "").strip()
+        ident = str(pj.get("identity") or "").strip()
+        bits = [x for x in (cloth, ident) if x]
+        if not bits:
+            continue
+        txt = ", ".join(bits)
+        # 限长：多人镜每个人只留前 6 个词，两个人加起来才不至于把 CLIP 挤爆
+        words = [w for w in txt.replace(",", " ").split() if w]
+        out[r.name] = " ".join(words[:6])
+    return out
+
+
 def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool,
-             save_root: Path | None = None) -> dict:
+             save_root: Path | None = None, w: int = 0, h: int = 0) -> dict:
     """决定本镜要不要开 ControlNet、用哪张图当构图 hint。
 
     优先级：显式指定 cn_hint > 本镜已定妆的首帧（重刷时保构图换脸）
@@ -473,6 +549,37 @@ def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool,
     explicit = params.get("cn_hint")
     if explicit and Path(str(explicit)).exists():
         hint, src = str(explicit), "指定 hint 图"
+    if not hint and has_chars:
+        # 【2026-12-07】多人镜的「站位 → 深度引导」（对齐 T8 的 Qwen 多人控制流程）。
+        # 双人镜原来没有结构通道：两张脸参考各 0.72 往画面里抢，模型干脆画成一张
+        # 米色底大头立绘（`p6_s3_first_00006`）。现在把 `Shot.blocking` 解析成人物框，
+        # 程序画一张深度图（近亮远暗）当 depth hint：**结构归 ControlNet、身份归 IPAdapter**。
+        #
+        # 必须排在「本镜上一版首帧」**之前**：上一版多半就是崩掉的那张，拿它当 hint
+        # 等于把崩坏构图原地锁死（s3 实测：00006 的大头像一直继承到 00007）。
+        # 站位图是程序画的、永远符合 blocking，才是多人镜该有的稳定构图源。
+        try:
+            from .blocking_layout import build_depth_map, parse_blocking
+            _chars = json.loads(shot.characters_json or "[]") \
+                if isinstance(shot.characters_json, str) else (shot.characters_json or [])
+            _chars = [str(c).strip() for c in _chars if str(c).strip()]
+            if len(_chars) >= 2 and save_root is not None:
+                lay = parse_blocking(getattr(shot, "blocking", "") or "", _chars,
+                                     getattr(shot, "shot_size", "") or "",
+                                     aliases=_project_aliases(db, shot.project_id))
+                dw, dh = (w, h) if (w and h) else (768, 1280)
+                p = Path(save_root) / "layout" / f"p{shot.project_id}_s{shot.idx}_blocking.png"
+                # 场景主视图当**结构底图**：环境纵深（座椅/窗户/过道）和人物站位
+                # 合并进同一张 hint，结构就只有一个来源了 —— 不用再拿场景图去挤 IPA 槽位。
+                _bg = None
+                try:
+                    _bg = _scene_anchor(db, shot, save_root)
+                except Exception:
+                    _bg = None
+                build_depth_map(lay, dw, dh, p, bg_image=_bg)
+                hint, src, mode = str(p), "站位布局深度", "depth"
+        except Exception as e:  # 布局图是增强项，失败就退回原逻辑，不能挡住出图
+            print(f"[cn-plan] 站位布局图失败 s{shot.idx}: {e}", flush=True)
     if not hint and params.get("cn_from_first") is not False:
         ff = shot.first_frame_path
         if ff and Path(ff).exists():
@@ -511,9 +618,13 @@ def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool,
         "mode": mode,
         "hint": hint,
         "hint_from": src,
-        "depth_strength": _fnum(params, "cn_depth", CN_DEPTH_W),
+        # 站位深度图是"多人镜唯一的结构来源"，强度必须给足：
+        # 0.68（单人镜调出来的值）压不住两路 IPAdapter 的脸部先验，实测照样出大头。
+        "depth_strength": (0.72 if src == "站位布局深度"
+                           else _fnum(params, "cn_depth", CN_DEPTH_W)),
+        "depth_end": (0.55 if src == "站位布局深度"
+                      else _fnum(params, "cn_depth_end", CN_DEPTH_END)),
         "pose_strength": _fnum(params, "cn_pose", CN_POSE_W),
-        "depth_end": _fnum(params, "cn_depth_end", CN_DEPTH_END),
         "pose_end": _fnum(params, "cn_pose_end", CN_POSE_END),
     }
 
@@ -546,7 +657,7 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
                    weight: float, save_root: Path, prefix: str, timeout: float = 900,
                    multi: bool = False, real: bool = False, ref_path2: str | None = None,
                    weight2: float | None = None, people: bool = False,
-                   cn: dict | None = None):
+                   cn: dict | None = None, wide_multi: bool = False):
     """SDXL IPAdapter 文生图：参考图只锁身份（脸/发型/服装基调），构图由提示词决定。
 
     实测坑（都踩过）：
@@ -592,15 +703,35 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
             # 完全压不住（+ depth 空景也会把人压没）。权重再降一档、40% 步数就交棒给提示词，
             # 并在负面里显式压掉"纯色背景板"。
             negative = (negative or "") + (", plain background, blank background, beige background, "
-                                           "studio backdrop, flat color background")
-            ipa_ov = {
-                "easy ipadapterApply@0.preset": IPA_PRESET_LAYOUT,
-                "easy ipadapterApply@0.weight": round(weight * 0.55, 3),
-                "easy ipadapterApply@0.end_at": 0.4,
-                "easy ipadapterApply@1.preset": IPA_PRESET_MULTI,
-                "easy ipadapterApply@1.weight": 0.9,
-                "easy ipadapterApply@1.end_at": 0.65,
-            }
+                                           "studio backdrop, flat color background, "
+                                           # 多人镜的构图偏执：模型遇到两张脸参考就往"大头"解
+                                           "close-up, portrait, headshot, face fills the frame, "
+                                           "cropped head, bust shot")
+            if wide_multi:
+                # 【2026-12-07 全景多人专用】远景里人物只有画面高度 1/4，两张脸加起来
+                # 不到 40px —— 第二路 FACEID 在这里没有任何收益，只会把"脸"放大成大特写。
+                # 槽1 改吃**场景锚图**（环境有来源），槽0 只留一个主角的脸，
+                # 结构由站位 depth 图给，人物细节交给提示词里的人数/外观短语。
+                ipa_ov = {
+                    "easy ipadapterApply@0.preset": IPA_PRESET_LAYOUT,
+                    "easy ipadapterApply@0.weight": round(weight * 0.55, 3),
+                    "easy ipadapterApply@0.end_at": 0.35,
+                    "easy ipadapterApply@1.preset": IPA_PRESET_LAYOUT,
+                    "easy ipadapterApply@1.weight": 0.32,
+                    "easy ipadapterApply@1.end_at": 0.45,
+                }
+            else:
+                ipa_ov = {
+                    "easy ipadapterApply@0.preset": IPA_PRESET_LAYOUT,
+                    "easy ipadapterApply@0.weight": round(weight * 0.7, 3),
+                    "easy ipadapterApply@0.end_at": 0.45,
+                    # 【2026-12-07】槽1 原来 0.9 / end 0.65 —— 等于把第二张脸一路糊到 65% 步数，
+                    # 实测多人全景镜稳定被拉成"贴脸特写 + 几个发光物件"（`p6_s3_first_00009/00010`）。
+                    # 多人镜的脸只该"够认出是谁"，不该决定图画多大：降到 0.6、50% 交棒。
+                    "easy ipadapterApply@1.preset": IPA_PRESET_MULTI,
+                    "easy ipadapterApply@1.weight": 0.6,
+                    "easy ipadapterApply@1.end_at": 0.5,
+                }
         else:
             # 角色 + 场景锚的组合：槽1 吃的是场景图，不能走 FACEID（没有脸）
             # 2026-12-06：场景路补 end_at。两路都一路作用到采样结束，等于拿"室内大光比
@@ -659,7 +790,7 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
     ref_name = await comfy.upload_image(ref_path)
     # IPA 权重偏高时底模容易在同一张里复制出第二个同样的人，负面里显式压掉；
     # 双人镜（multi）需要两个人，不能压 multiple people。
-    if not multi:
+    if not multi and not wide_multi:
         negative = (negative or "") + ", multiple people, duplicate character, cloned face, twin"
     negative = (negative or "") + ", character sheet, multiple views, sketch, rough lines"
     # 【2026-11-29】参考图里本来就带版式（角色定妆图是从羊皮纸设计板上裁下来的，
@@ -1347,9 +1478,18 @@ def _qwen_frame_ok(shot: Shot, chars, prompt: str) -> bool:
     手部特写的构图偏差改由 `_qwen_frame` 里的紧构图补词处理。
     """
     names = [str(x).strip() for x in (chars or []) if str(x).strip()]
-    if not names or len(names) > 1:
+    if not names:
         return False
     size = str(getattr(shot, "shot_size", "") or "")
+    if len(names) > 1:
+        # 【2026-12-07 多人镜改走 Qwen】依据是实测，不是猜测：
+        # SDXL 双路 IPAdapter + depth 站位图连跑 9 版（`p6_s3_first_00007` ～ `00015`），
+        # 全部崩成"大头 / 两个人偶 / 座椅状物体"，每次都是两张脸在抢结构；
+        # 而同一句提示词在 Qwen 上**一次就出对**（`probe_multi_00001`：车厢纵深、
+        # 司机在右前近机位、乘客在左后，画风与角色板同族）。
+        # 代价是多人镜不锁脸 —— 但全景/中景里人脸只有几十像素，锁脸本来就没有收益，
+        # 而"画面根本不是那个镜头"是硬伤。需要锁脸时仍可用 frame_engine=sdxl 手动切回。
+        return any(k in size for k in ("全景", "远景", "中景", "wide", "full shot", "medium"))
     return any(k in size for k in QWEN_FRAME_SIZES)
 
 
@@ -1431,6 +1571,38 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         prompt = prompt + ", " + etok
     # 中文道具名 → 英文主体词（道具改名后镜头卡里会残留中文名，SDXL 不认）
     prompt = _localize_props(db, shot, prompt)
+    # 【2026-12-07】多人镜的空间关系写成词。SDXL 那边已经有站位深度图当结构 hint，
+    # 但 Qwen 通道没有任何 ControlNet，「谁在左谁在右、谁离机位近」只能靠提示词承；
+    # 而且双方同时有词也不会打架——depth 管几何，词管语义，方向一致时互相加强。
+    try:
+        from .blocking_layout import blocking_tokens, parse_blocking
+        _bl_chars = json.loads(shot.characters_json or "[]") \
+            if isinstance(shot.characters_json, str) else (shot.characters_json or [])
+        _bl_chars = [str(c).strip() for c in _bl_chars if str(c).strip()]
+        if len(_bl_chars) >= 2:
+            _bl_al = _project_aliases(db, shot.project_id)
+            _bl = parse_blocking(getattr(shot, "blocking", "") or "", _bl_chars,
+                                 getattr(shot, "shot_size", "") or "",
+                                 aliases=_bl_al)
+            _btok = blocking_tokens(_bl, getattr(shot, "shot_size", "") or "",
+                                    looks=_char_looks(db, shot.project_id, _bl_chars))
+            _seg = ", ".join(x for x in (_btok, etok) if x)
+            # **必须插进前段**，不能追加到末尾：CLIP 只有 77 token，长提示词末尾
+            # 会被整段截掉 —— 实测 s3 的 "2 people in one frame, chen mo frame right..."
+            # 明明拼进去了，落到 ComfyUI 的 node2 上却根本没生效（被截尾）。
+            # 位置放在画风两段之后、外形锚词之前：先定"几个人、谁在哪"，再定长相。
+            if _seg:
+                _parts = [p.strip() for p in prompt.split(",") if p.strip()]
+                # 只把**第一段画风**留在前面，人物信息紧接其后：SDXL 的 CLIP 只有 77 token，
+                # 风格词占两段之后位置就不够了 —— 实测 "2 people in one frame" 排在第 20 段
+                # 外面，等于没写，模型把两个深度块画成了两个企鹅状的色块。
+                if _parts:
+                    prompt = ", ".join([_parts[0], _seg] + _parts[1:])
+                else:
+                    prompt = _seg
+            print(f"[blocking] s{shot.idx} 多人空间词 ok: {_btok}", flush=True)
+    except Exception as e:
+        print(f"[blocking] 空间词注入失败 s{shot.idx}: {e}", flush=True)
 
     update_progress(db, task, 0.15, f"生成{ '尾帧' if frame_type=='end' else '首帧' }（{model_key}）")
     comfy = ComfyUIAdapter()
@@ -1523,7 +1695,7 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 白裁一张 hint 副本（tmp_ref 里越堆越多）、还在进度条上谎报"构图控制：depth+openpose"。
     # 挪到续接之后，尾帧直接 return 就不算了。
     _has_chars = bool([x for x in _shot_chars if str(x).strip()])
-    cn = _cn_plan(db, shot, params, has_chars=_has_chars, save_root=save_root)
+    cn = _cn_plan(db, shot, params, has_chars=_has_chars, save_root=save_root, w=w, h=h)
     if cn.get("hint"):
         cn["hint"] = _cn_hint_fit(cn["hint"], w, h, save_root)
         if not cn.get("hint"):
@@ -1572,16 +1744,27 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             except Exception as e:
                 cn["pose_skip"] = True
                 update_progress(db, task, 0.21, f"骨架预检失败 → 只开 depth：{e}")
-        # 槽1 的优先级：双人镜的第二张脸 > 特写镜的道具主体 > 场景锚图
-        slot2 = refs[1] if multi else (prop_ref or scene_ref)
-        slot2_w = ipa_weight if multi else (0.45 if prop_ref else scene_ipa_w)
+        # 槽1 的优先级：全景双人镜的环境锚 > 第二名角色脸 > 特写镜的道具主体 > 场景锚图
+        # 【2026-12-07】全景/远景里第二张脸没有任何信息量（人只有画面高度的 1/4），
+        # 却把"脸"的语义强度拉满 —— 这是 s3 反复崩成大头/人偶的一条主轴。
+        _wide_shot = any(k in _size_s for k in ("全景", "远景", "wide", "full shot"))
+        _wide_env = bool(multi and _wide_shot)
+        if _wide_env:
+            # 全景多人：结构（环境 + 站位）已经全在 depth hint 里，IPA 只留**一个主角的脸**、
+            # 低位短程。第二张脸在这个尺寸下没有信息量，却会把"脸"的语义强度拉满 ——
+            # s3 从 00009 到 00014 反复崩成大头/人偶/座椅状，主因就是两路脸在内耗。
+            slot2 = None
+            slot2_w = None
+        else:
+            slot2 = refs[1] if multi else (prop_ref or scene_ref)
+            slot2_w = ipa_weight if multi else (0.45 if prop_ref else scene_ipa_w)
         try:
-            use_dual = multi or bool(slot2)
+            use_dual = bool(slot2)
             out = await _ipa_gen(comfy, model, prompt, neg, ref, w, h, seed, 26, 6.0,
                                  ipa_weight, save_root, prefix, multi=use_dual, real=real,
                                  ref_path2=slot2,
                                  weight2=slot2_w,
-                                 people=multi, cn=cn)
+                                 people=multi, cn=cn, wide_multi=_wide_env)
             if out:
                 return out[0]
         except Exception as e:  # 锁脸失败不阻断出图，回落文生图
