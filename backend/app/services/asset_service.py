@@ -856,6 +856,59 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
     return {"assets": saved, "model_key": model_key, "compose": "A"}
 
 
+def _board_view_prompt(slots: dict, preset: str, view: str, lifelike: bool = True) -> str:
+    """三视图 / 面部特写用的「纯净」提示词。
+
+    用户 2026-12-06 明确要求：三视图和面部特写里**不能出现随身道具和表情戏**——
+    之前 Qwen 会在立绘手里塞一个方向盘/平板，脸也永远皱着眉，那是资产图，
+    不是定妆照。所以这里只取「人本身」的槽位（身份/体型/五官/发型/服装/妆容），
+    显式丢掉 accessories / pose / expression 三段，并要求双手空着。
+    """
+    from ..style_presets import (VIEW_SPEC, ethnicity_token, get_style, lifelike_tokens,
+                                 quality_suffix)
+    s = get_style(preset)
+    eth = ethnicity_token(slots)
+    # 【顺序决定像不像】2026-12-06 实测：把 VIEW_SPEC（40+ 词的构图规格）放最前时，
+    # 三视图出来的是"标准帅脸"——没有疤、脸型偏圆、服装漂成短袖，完全不是角色本人。
+    # 视角词占了最前面的注意力，人的特征被稀释到第 50 词之后。
+    # 改成「先人后视角」：identity / 国家 / 五官 / 发型 / 服装 打头，再给视角规格。
+    parts = []
+    for key in ("identity", "face", "hair", "clothing"):
+        v = " ".join(str(slots.get(key) or "").split()[:14])
+        if v:
+            parts.append(v)
+        if key == "identity" and eth:
+            parts.append(eth)
+    parts.extend([VIEW_SPEC[view], s["style_lock"]])
+    for key in ("appearance", "makeup"):
+        v = " ".join(str(slots.get(key) or "").split()[:14])
+        if v:
+            parts.append(v)
+    parts.append("arms relaxed and hanging at both sides, empty hands, clean silhouette, "
+                 "neutral calm face, nothing held in the hands")
+    if lifelike:
+        parts.append(lifelike_tokens(preset, human=True, pose=False, consistent=True))
+    parts.append(quality_suffix(preset, human=True))
+    return ", ".join(p for p in parts if p)
+
+
+def _board_face_prompt(slots: dict, preset: str) -> str:
+    """面部特写：正脸、平静表情、无手持物。"""
+    from ..style_presets import ethnicity_token, get_style, quality_suffix
+    s = get_style(preset)
+    eth = ethnicity_token(slots)
+
+    def clip(key: str, n: int) -> str:
+        return " ".join(str(slots.get(key) or "").split()[:14])
+
+    return (f"{clip('face', 14)}, {clip('hair', 10)}, {eth}, "
+            f"front-facing head and shoulders portrait of one person, looking straight into "
+            f"the camera, neutral calm expression, relaxed mouth, no smiling, "
+            f"{clip('clothing', 8)}, "
+            f"plain warm beige background, {s['style_lock']}, clean studio headshot, "
+            f"{quality_suffix(preset, human=True)}")
+
+
 def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
     """设计板分格提示词（board 通道）。
 
@@ -895,27 +948,105 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
                 f"the grey cotton uniform cloth, visible weave threads, a stitched seam "
                 f"and one button, raking side light, plain warm beige background, {style}, "
                 f"texture swatch")
+    # 【实测】道具格写 "corporate ID badge" 时模型一定会往卡面上排小字，出来就是乱码。
+    # 事后加负面压不住（BASE_NEG 里本来就有 text/letters），因为"工牌"这个语义自带文字。
+    # 改法是在**正向**里把卡面描述成空白塑料面 —— 给模型一个"没有字也很好"的落点。
     return (f"four small everyday objects belonging to a bus driver, laid out separately "
-            f"with space between them on empty parchment, top-down flat lay: "
-            f"a red corporate ID badge on a lanyard, a ring of metal keys, "
-            f"a black ballpoint pen, a folded paper bus ticket, "
-            f"{style}, empty parchment background, object study")
+            f"with space between them on warm beige parchment, top-down flat lay, "
+            f"soft cast shadow under every object, subtle material sheen: "
+            f"a red plastic staff badge on a lanyard with a blank unprinted card surface, "
+            f"a ring of plain metal keys, a black ballpoint pen, a folded paper ticket, "
+            f"{style}, painted illustration, object study")
+
+
+def _board_turnaround_prompt(slots: dict, preset: str) -> str:
+    """三视图：**一次出图，画布上排三个人（正/侧/背）**，再由程序等分裁成三格。
+
+    为什么不是三次独立采样：Qwen 每次重新采样就是重新掷骰子，三张脸会是三个人
+    （实测 task 503/505）。为什么也不是 img2img：Qwen 的 img2img 在 denoise 0.55
+    时根本不转身，0.45 也照样把脸改成熟（实测 `i2i_t1_*`）。
+    同一张画布内的三个角度才是天然同脸、真转身。
+    """
+    from ..style_presets import ethnicity_token, get_style
+    s = get_style(preset)
+    eth = ethnicity_token(slots)
+
+    def clip(key: str, n: int) -> str:
+        return " ".join(str(slots.get(key) or "").split()[:14])
+
+    return (f"character turnaround sheet, three full body views of the SAME person standing "
+            f"side by side in a row, evenly spaced: leftmost front view facing the camera, "
+            f"middle side profile view facing left, rightmost back view seen from behind; "
+            f"{clip('face', 14)}, {clip('hair', 10)}, {eth}, {clip('clothing', 14)}, "
+            f"arms relaxed at sides, empty hands, standing straight, "
+            f"plain light gray background, no text, {s['style_lock']}")
+
+
+def _cut_turnaround(turn_path, save_root: Path, pid, seed: int) -> dict:
+    """把「三视图整图」等分成 front / side / back 三格并落盘。
+
+    整图里三个角度是同一张画布采样出来的，所以三格天然同脸、真转身、同服装——
+    这是纯文生图跨图锁不住脸的唯一可靠绕法。两侧各留 3% 余量，
+    避免把邻格的人裁进来（实测人物会略微越过三等分线）。
+    """
+    from PIL import Image
+    out: dict = {}
+    with Image.open(turn_path) as im:
+        im = im.convert("RGB")
+        tw, th = im.size
+    for idx, key in enumerate(("front", "side", "back")):
+        x0 = int(tw * idx / 3)
+        x1 = int(tw * (idx + 1) / 3)
+        pad = int((x1 - x0) * 0.03)
+        part = im.crop((x0 + pad, 0, x1 - pad, th))
+        pp = Path(save_root) / f"p{pid}_board_{key}_{seed}.png"
+        pp.parent.mkdir(parents=True, exist_ok=True)
+        part.save(pp)
+        out[key] = pp
+    return out
+
+
+def _subject_bbox(im, thr: int = 26):
+    """用灰度色差找出「人物」在纯色底上的外接框。
+
+    为什么要这一步：三视图整图里人物并不会精确落在三等分格的正中（实测正面格偏右
+    约 4%），照固定比例裁头会一半白底一半截掉耳朵。这里按实际像素找主体再居中。
+    """
+    try:
+        import numpy as np
+    except Exception:
+        return (0, 0, im.width, im.height)
+    a = np.asarray(im.convert("RGB")).astype("int16")
+    k = max(2, min(8, im.width // 20, im.height // 20))
+    corners = np.concatenate([a[:k, :k].reshape(-1, 3), a[:k, -k:].reshape(-1, 3),
+                              a[-k:, :k].reshape(-1, 3), a[-k:, -k:].reshape(-1, 3)])
+    bg = corners.mean(axis=0)
+    d = np.abs(a - bg).sum(axis=2)
+    ys, xs = np.where(d > thr)
+    if not len(xs):
+        return (0, 0, im.width, im.height)
+    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
 
 
 def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: str):
-    """把 5 张分图拼成一张竖版角色设计板。
+    """把分图拼成一张角色设计板。
 
-    版式（1400×1360）：
+    版式（1480×1120）：
         顶部  角色名 + 「角色设计板」+ 国家形象
         左列  服装（分层拆解） / 材质细节 / 配色色卡
-        中列  全身立绘（大） / 面部特写
+        中列  三视图（正 / 侧 / 背 横排） / 面部特写
         右列  表情（同一张脸，三头竖排） / 随身道具
+
+    用户 2026-12-06 明确清单：三视图、面部特写、服装拆解、配色、材质、道具、表情，
+    并且**道具和表情不能混进三视图与面部特写**——那两格出图时就把
+    accessories / pose / expression 槽位摘掉了（见 `_board_view_prompt`），
+    道具和表情各自独立成格。
     框线、标签、色卡全部由程序绘制 —— 这是"文字不再交给模型"的落点。
     单独拆出来是为了调版式时能直接用分图重拼（`_rebuild_board.py`），
-    不必再等 5 次出图。
+    不必再等 8 次出图。
     """
     from PIL import Image, ImageDraw
-    CW, CH = 1400, 1360
+    CW, CH = 1480, 1120
     PARCH = (243, 236, 221)
     LINE = (206, 194, 174)
     INK = (58, 50, 42)
@@ -923,8 +1054,8 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
     draw = ImageDraw.Draw(board)
     f_t = _cjk_font(30)
 
-    def paste_contain(key: str, box, label: str):
-        """一张图 contain 进 box（不裁内容，留羊皮纸底），下方写中文标签。"""
+    def paste_contain(key: str, box, label: str = ""):
+        """一张图 contain 进 box（不裁内容，留羊皮纸底），下方可选写中文标签。"""
         x, y, bw, bh = box
         draw.rectangle([x, y, x + bw, y + bh], outline=LINE, width=2)
         src = got.get(key)
@@ -938,31 +1069,61 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
                     board.paste(im, (x + (bw - im.width) // 2, y + (bh - im.height) // 2))
             except Exception as e:
                 print(f"[board] paste {key} failed: {e}")
-        tw = draw.textlength(label, font=f_t)
-        draw.text((x + (bw - tw) / 2, y + bh + 10), label, font=f_t, fill=INK)
+        if label:
+            tw = draw.textlength(label, font=f_t)
+            draw.text((x + (bw - tw) / 2, y + bh + 12), label, font=f_t, fill=INK)
 
-    main = got["main"]
-    with Image.open(main) as im:
+    # 中列：三视图横排（每格 212×318，含 12px 间隙）+ 面部特写
+    vw, vh, gap = 212, 318, 12
+    vx = 24 + 360 + 24
+    for i, (key, cn) in enumerate((("front", "正面"), ("side", "侧面"), ("back", "背面"))):
+        x = vx + i * (vw + gap)
+        paste_contain(key, (x, 112, vw, vh), cn)
+    # 面部特写：**直接从正面三视图裁**，不再单独出图。
+    fy = 112 + vh + 50
+    # 理由：Qwen 纯文生图跨图锁不住脸 —— 单独出的"面部特写"和三视图里的脸会是两个人
+    # （实测 task 503：特写是圆脸少年，三视图是另一个人）。从同一张图上裁，
+    # 至少保证「特写 = 三视图正面」是同一个人。
+    with Image.open(got["front"]) as im:
         im = im.convert("RGB")
         fw, fh = im.size
-        face = im.crop((int(fw * 0.28), 0, int(fw * 0.72), int(fh * 0.36)))
-    face = face.copy()
-    sc = min(564 / face.width, 300 / face.height)
-    face = face.resize((int(face.width * sc), int(face.height * sc)), Image.LANCZOS)
-
-    paste_contain("main", (418, 96, 564, 846), "全身立绘")
-    draw.rectangle([418, 986, 418 + 564, 986 + 300], outline=LINE, width=2)
-    board.paste(face, (418 + (564 - face.width) // 2, 986 + (300 - face.height) // 2))
+        # 三视图裁出的每格约 405×832：先取上部 22% 的头肩带，再按实际像素找主体居中，
+        # 最后按主体外接框裁成正方形（不再依赖"人物一定在正中"的假设）。
+        head_band = im.crop((0, 0, fw, int(fh * 0.22))).copy()
+    bx0, by0, bx1, by1 = _subject_bbox(head_band)
+    bw_, bh_ = bx1 - bx0, by1 - by0
+    side = max(bw_, bh_)
+    mx, my = int(side * 0.06), int(side * 0.06)      # 6% 呼吸余量，别把下巴切掉
+    cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
+    fx0 = max(0, cx - side // 2 - mx)
+    fy0 = max(0, cy - side // 2 - my)
+    face = head_band.crop((fx0, fy0, min(head_band.width, fx0 + side + 2 * mx),
+                           min(head_band.height, fy0 + side + 2 * my)))
+    from PIL import ImageFilter
+    # contain（按短边适配）而不是 cover：源图只有 ~160px 见方，cover 到 620×380 要放大
+    # 4 倍，脸会糊成马赛克且被横向切掉半张（实测）。按高度贴满 380 是约 2.3 倍，可接受。
+    fsc = min(620 / face.width, 380 / face.height)
+    face = face.resize((max(1, int(face.width * fsc)), max(1, int(face.height * fsc))),
+                       Image.LANCZOS).filter(
+        ImageFilter.UnsharpMask(radius=4, percent=105, threshold=3))
+    draw.rectangle([vx, fy, vx + 660, fy + 380], outline=LINE, width=2)
+    board.paste(face, (vx + (660 - face.width) // 2, fy + (380 - face.height) // 2))
     _tw = draw.textlength("面部特写", font=f_t)
-    draw.text((418 + (564 - _tw) / 2, 1292), "面部特写", font=f_t, fill=INK)
+    draw.text((vx + (660 - _tw) / 2, fy + 392), "面部特写", font=f_t, fill=INK)
 
-    paste_contain("outfit", (24, 96, 372, 248), "服装（分层拆解）")
-    paste_contain("detail", (24, 416, 372, 372), "材质细节")
-    paste_contain("heads", (1004, 96, 372, 558), "表情（同一张脸）")
-    paste_contain("props", (1004, 716, 372, 372), "随身道具")
+    # 左列：服装拆解 / 材质 / 配色
+    paste_contain("outfit", (24, 112, 360, 240), "服装（分层拆解）")
+    paste_contain("detail", (24, 404, 360, 340), "材质细节")
 
-    # 配色色卡：取主立绘服装区平均色，程序算 + 程序画，不依赖模型
-    with Image.open(main) as im:
+    # 右列：表情 / 随身道具
+    # 【诚实标注】表情格是独立采样：Qwen 纯文生图跨图无法锁脸（实测三视图与表情格
+    # 是两张脸），所以这里不写"同一张脸"，避免版面上自相矛盾。
+    # 需要严格同脸时以「面部特写」为准（它从正面三视图裁出，同源同脸）。
+    paste_contain("heads", (1096, 112, 360, 540), "表情参考")
+    paste_contain("props", (1096, 704, 360, 340), "随身道具")
+
+    # 配色色卡：从正面三视图的服装区取平均色，程序算 + 程序画，不依赖模型
+    with Image.open(got["front"]) as im:
         im = im.convert("RGB")
         fw, fh = im.size
         base = im.crop((int(fw * 0.3), int(fh * 0.45),
@@ -971,12 +1132,12 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
               tuple(min(255, c + 40) for c in base),
               tuple(max(0, c - 40) for c in base),
               (46, 44, 44)]
-    draw.rectangle([24, 828, 24 + 372, 828 + 190], outline=LINE, width=2)
+    draw.rectangle([24, 796, 24 + 360, 796 + 200], outline=LINE, width=2)
     for i, c in enumerate(swatch):
-        sx = 24 + 42 + i * 78
-        draw.rectangle([sx, 876, sx + 62, 938], fill=c, outline=(176, 164, 146))
+        sx = 24 + 40 + i * 72
+        draw.rectangle([sx, 850, sx + 56, 912], fill=c, outline=(176, 164, 146))
     _tw = draw.textlength("配色", font=f_t)
-    draw.text((24 + (372 - _tw) / 2, 1028), "配色", font=f_t, fill=INK)
+    draw.text((24 + (360 - _tw) / 2, 1006), "配色", font=f_t, fill=INK)
 
     f_name = _cjk_font(56)
     draw.text((24, 20), name or "角色", font=f_name, fill=INK)
@@ -985,13 +1146,17 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
     if eth_label:
         _f_e = _cjk_font(28)
         _etw = draw.textlength(f"国家形象 · {eth_label}", font=_f_e)
-        draw.text((1376 - _etw, 42), f"国家形象 · {eth_label}", font=_f_e, fill=(122, 108, 90))
+        draw.text((1480 - 24 - _etw, 42), f"国家形象 · {eth_label}", font=_f_e, fill=(122, 108, 90))
 
     board_path = ASSETS_ROOT / str(pid) / "assets" / f"p{pid}_portrait{eid}_board_{seed}.png"
     board_path.parent.mkdir(parents=True, exist_ok=True)
     board.save(board_path)
     face_path = board_path.with_name(f"p{pid}_portrait{eid}_face_{seed}.png")
-    face.save(face_path)
+    # 锁脸参考 = 拼版里那张面部特写（与三视图同源，避免"资产和分镜两张脸"）
+    try:
+        face.save(face_path)
+    except Exception as e:
+        print(f"[board] face_ref failed: {e}")
     return board_path, face_path
 
 
@@ -1025,24 +1190,33 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     pid = params["project_id"]
     eid = params.get("entity_id")
 
+    # 三视图 + 面部特写要"干净"：不带手持道具、不带表情戏（用户明确要求）。
+    # 其余格子各自独立成图，所以道具/表情不会串到人身上。
+    CLEAN_NEG = ("holding object, holding prop, props in hands, hand holding, bag, "
+                 "exaggerated expression, angry face, shouting, open mouth, bag strap, "
+                 "lanyard, accessory dangling")
+    # 【关键】负面必须按格分开：给静物格准备的 hands/face/portrait/person 如果套在人像格上，
+    # 会直接把人和脸压没（"hands, face, portrait" 对全身立绘是最强的减法）。
+    OBJ_NEG = ("hands, face, portrait, person, mannequin, body parts, shoes, boots, feet, "
+               "tablet, phone, screen, eye, eyeball, iris, pupil")
+    HEAD_NEG = "two people, duplicate faces, extra heads, body, torso"
     jobs = [
-        ("main", character_view_prompt(slots, preset, "front", lifelike, full), 640, 960),
-        ("outfit", _board_part_prompt(slots, preset, "outfit"), 960, 640),
-        ("heads", _board_part_prompt(slots, preset, "heads"), 640, 960),
-        ("detail", _board_part_prompt(slots, preset, "detail"), 768, 768),
-        ("props", _board_part_prompt(slots, preset, "props"), 768, 768),
+        # 三视图：一次出图（画布上三个人），下面按格裁开 —— 保证同脸 + 真转身
+        ("turn", _board_turnaround_prompt(slots, preset), 1216, 832, CLEAN_NEG),
+        ("outfit", _board_part_prompt(slots, preset, "outfit"), 960, 640, OBJ_NEG),
+        ("heads", _board_part_prompt(slots, preset, "heads"), 640, 960, HEAD_NEG),
+        ("detail", _board_part_prompt(slots, preset, "detail"), 768, 768, OBJ_NEG),
+        ("props", _board_part_prompt(slots, preset, "props"), 768, 768, OBJ_NEG),
     ]
+    BASE_NEG = (f"{NEGATIVE}, {CHAR_VIEW_NEG}, two people, multiple figures, collage, "
+                f"panel grid, text, letters, chinese characters, watermark, headless body, "
+                f"disembodied eyes, floating facial features")
     got: dict[str, Path] = {}
-    for i, (key, prompt, pw, ph) in enumerate(jobs):
-        update_progress(db, task, 0.04 + i * 0.18, f"设计板 {i + 1}/5：{key}")
+    for i, (key, prompt, pw, ph, neg_extra) in enumerate(jobs):
+        update_progress(db, task, 0.04 + i * 0.11, f"设计板 {i + 1}/{len(jobs)}：{key}")
         overrides = {
             "positive_text": prompt,
-            "negative_text": f"{NEGATIVE}, {CHAR_VIEW_NEG}, two people, multiple figures, "
-                             f"collage, panel grid, text, letters, chinese characters, "
-                             f"watermark, mannequin, headless body, "
-                             f"close-up of an eye, disembodied eyes, floating facial "
-                             f"features, hands, face, portrait, tablet, phone, screen, "
-                             f"shoes, boots, feet",
+            "negative_text": ", ".join(x for x in (BASE_NEG, neg_extra) if x),
             "EmptyLatentImage.width": pw,
             "EmptyLatentImage.height": ph,
             "KSampler.seed": seed,
@@ -1060,10 +1234,18 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
         except Exception as e:                      # 单格失败不毁整张板
             print(f"[board] {key} failed: {e}")
 
-    if "main" not in got:
-        raise RuntimeError("设计板主立绘生成失败")
+    # 三视图整图 → 等分裁成 front / side / back 三格（同一张脸、真转身）
+    turn = got.pop("turn", None)
+    if turn:
+        try:
+            got.update(_cut_turnaround(turn, save_root, pid, seed))
+        except Exception as e:
+            print(f"[board] turnaround cut failed: {e}")
 
-    update_progress(db, task, 0.92, "PIL 拼版：主立绘 + 服装 / 表情 / 材质 / 道具")
+    if "front" not in got:
+        raise RuntimeError("设计板三视图生成失败（正面缺失）")
+
+    update_progress(db, task, 0.92, "PIL 拼版：三视图 + 面部特写 + 服装 / 表情 / 材质 / 道具")
     name = params.get("entity_name") or ""
     eth_label = ""
     eth_v = (slots.get("ethnicity") or "").strip().lower()

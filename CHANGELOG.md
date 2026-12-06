@@ -51,3 +51,13 @@
 **伪字根治**：提示词里不再出现 `design sheet` / `annotation` / `blank panels`，每格只描述一件具体的事，模型不会被诱导去做"带标注的设定板"。
 **踩坑**：① `clothing material` 会让 Qwen 补一个穿衣的人，出成皮靴特写 → 镜头钉死布料；② 正向里写 `no eyes` / `no person` 反而把眼睛画出来，否定词只能放负面。
 **工具**：`_rebuild_board.py` 可直接用最新一组分图重打版，调版式不必重新出图。
+### #146 设计板收敛：三视图一次出图等分裁切 + 面部特写同源 + 道具格去伪字
+**问题**：`board` 通道的七格版式齐了，但"三视图 / 面部特写"与"表情格"是两张脸——纯文生图每次采样重新掷骰子（实测 task 503：特写圆脸少年 vs 表情格浓眉长脸）。
+**试过的死路**（勿重试）：
+- Qwen img2img 锁脸转身：`denoise 0.55` 根本不转身、`0.45` 脸被磨成熟，与 SDXL 同病——转身幅度与守脸共用一个旋钮，没有中间档。
+- 单独出"面部特写"再和三视图拼：两张脸必然不同。
+**正解**：三视图**一次出图**（1216×832，画布上左正面 / 中侧脸朝左 / 右背面），同一画布内三个角度天然同脸、真转身、同服装；`_cut_turnaround()` 按三等分裁三格（两侧留 3% 余量防邻格串入）。面部特写改为从正面格裁，`_subject_bbox()` 按像素找主体再居中（人物不落在格正中，固定比例裁会一半白底一半截耳朵），LANCZOS + UnsharpMask 补回放大损失。整板作业数 5（原 8→7→5）。
+**道具格伪字**：写 `corporate ID badge` 时模型一定往卡面排小字，事后加负面压不住（`text/letters` 本就在负面里），因为语义自带文字 → 正向改成 `blank unprinted card surface`，并补 `soft cast shadow / material sheen` 保住画风（第一版只写 blank 会退化成扁平图标）。实测零伪字。
+**诚实标注**：表情格仍独立采样，标签从「同一张脸」改「表情参考」，不再自相矛盾。
+**验证**：`p6_portrait1_board_20261209.png` + `face_20261209.png` 落库（asset 85/86），`face_lock_path` 指向它；`GET /api/shots/1/refs` 返回 `used_kind: face_lock, source: locked` → 分镜确实吃这张同源脸。重出镜头 1 首帧（任务 #507，`p6_s1_first_00012_.png`）确认五官特征（黑乱发、左眉疤、灰衬衫）承接，但**画风仍偏**——首帧走 `img_animaginexl`（SDXL 动漫），资产板走 `qwen_image`，两个底模家族本身画风不同，这是待拍板的下一项，不是锁脸失效。
+**工具**：`_rebuild_board.py` 支持"只有整图、没有裁好三格"时先调 `_cut_turnaround` 现裁再拼；新增 `_save_board.py`（把拼版成品落库 + 设 face_lock，路径一律 `resolve()` 存绝对，`Path(lock).exists()` 在换 cwd 时才不会静默失效）、`_test_props.py`（单格验证道具伪字与画风）。
