@@ -246,6 +246,13 @@ STYLE_PRESETS = {
                        "pastel-to-neon gradient lighting"),
         "motion_hint": "静态构图为主，光斑与粒子缓动",
     },
+    "shonen": {
+        "category": "动漫卡通", "label": "少年热血漫",
+        "style_lock": ("shonen action anime style, bold dynamic composition, thick confident "
+                       "linework, saturated flat colors, dramatic speed lines and impact "
+                       "frames, high contrast cel shading"),
+        "motion_hint": "冲刺/出拳提速，冲击帧与速度线爆发",
+    },
     "colored_pencil": {
         "category": "插画数字", "label": "彩铅手绘",
         "style_lock": ("colored pencil drawing, visible waxy pencil strokes, layered hatching, "
@@ -595,6 +602,7 @@ STYLE_FAMILY = {
     # 风格库扩充（2026-11-28）：不登记会落到 anime 兜底，质感尾词/负向会串味
     "anime_thick": "paint", "guoman": "anime", "anime_90s": "anime",
     "illustrious": "anime",
+    "shonen": "anime",
     "colored_pencil": "paint", "charcoal": "paint", "marker_sketch": "paint",
     "riso_print": "paint", "linocut": "paint", "paper_cut": "paint", "gouache": "paint",
     "blind_box": "3d", "clay_stopmotion": "3d", "plush_toy": "3d", "voxel": "3d",
@@ -711,10 +719,129 @@ _SHOT_QUALITY_BY_FAM = {
     "paint": "layered brushwork, painterly detail",
 }
 
+# 预设级画质尾覆盖（2026-12-06 风格矩阵自测暴露）
+# ----------
+# paint 族 20 个风格统一吃 "layered brushwork, canvas texture, painterly detail"，
+# 这是油画/厚涂的载体描述。套到别的画种上会和它自己的专属词库直接对打：
+#   flat_vector 正向 "solid unmodulated color fills" ← 撞 → 尾巴 "layered brushwork"
+#   charcoal    正向 "grainy paper tooth"           ← 撞 → 尾巴 "canvas texture"
+# 所以按"这一画种真实落在什么载体上"给独立尾巴（human / env / shot 三态）。
+# 只覆盖载体确实不对的画种；油画、厚涂、奇幻概念、暗黑、修仙保持族兜底。
+_QUALITY_OVERRIDE: dict[str, dict[str, str]] = {
+    "flat_vector": {
+        "human": "crisp vector edges, flat unmodulated color, clean shapes",
+        "env": "crisp vector edges, flat color blocks",
+        "shot": "crisp vector edges, flat colors",
+    },
+    "charcoal": {
+        "human": "paper tooth grain, smudged charcoal tone, high contrast darks",
+        "env": "paper tooth grain, smudged charcoal tone, high contrast darks",
+        "shot": "paper tooth grain, charcoal tone",
+    },
+    "colored_pencil": {
+        "human": "waxy pencil grain, layered hatching, paper tooth",
+        "env": "waxy pencil grain, layered hatching, paper tooth",
+        "shot": "waxy pencil grain, paper tooth",
+    },
+    "marker_sketch": {
+        "human": "smooth marker bleed, sketchbook paper, clean line weight",
+        "env": "smooth marker bleed, sketchbook paper",
+        "shot": "marker bleed, sketchbook paper",
+    },
+    "watercolor": {
+        "human": "wet-on-wet paper bloom, soft pigment bleed, cold-press paper",
+        "env": "wet-on-wet paper bloom, soft pigment bleed, cold-press paper",
+        "shot": "wet paper bloom, pigment bleed",
+    },
+    "gouache": {
+        "human": "matte pigment granulation, paper tooth, opaque even coverage",
+        "env": "matte pigment granulation, paper tooth",
+        "shot": "matte pigment, paper tooth",
+    },
+    "riso_print": {
+        "human": "coarse halftone dot grain, slight ink misregistration",
+        "env": "coarse halftone dot grain, slight ink misregistration",
+        "shot": "halftone dot grain",
+    },
+    "linocut": {
+        "human": "carved ink grain, printmaking paper, bold ink coverage",
+        "env": "carved ink grain, printmaking paper",
+        "shot": "carved ink grain",
+    },
+    "paper_cut": {
+        "human": "paper fiber texture, crisp cut edges, layered drop shadow",
+        "env": "paper fiber texture, crisp cut edges, layered drop shadow",
+        "shot": "paper fiber texture",
+    },
+    "ukiyoe": {
+        "human": "woodblock ink grain, washi paper fiber, flat color planes",
+        "env": "woodblock ink grain, washi paper fiber, flat color planes",
+        "shot": "woodblock ink grain, washi fiber",
+    },
+    "gongbi": {
+        "human": "fine even brushwork, mineral pigment sheen, silk-like surface",
+        "env": "fine even brushwork, mineral pigment sheen",
+        "shot": "fine brushwork, mineral pigment",
+    },
+    "guochao": {
+        "human": "saturated flat poster color, clean graphic edges",
+        "env": "saturated flat poster color, clean graphic edges",
+        "shot": "flat poster color, clean edges",
+    },
+    "blueprint": {
+        "human": "precise thin linework, cyanotype paper, no shading",
+        "env": "precise thin linework, cyanotype paper, no shading",
+        "shot": "precise linework, cyanotype",
+    },
+    "guofeng_ink": {
+        "human": "xuan paper fiber, ink diffusion edge, dry brush texture",
+        "env": "xuan paper fiber, ink diffusion edge, dry brush texture",
+        "shot": "xuan paper, ink diffusion",
+    },
+    "fashion_edito": {
+        # photo 族的"unretouched / natural color grade"与时尚大片的精修诉求相反；
+        # 但也不能写死"棚拍光"，否则夜景/外景镜头被改成摄影棚
+        "human": "editorial magazine finish, controlled highlights, fine skin retouch",
+        "env": "editorial magazine finish, controlled highlights",
+        "shot": "editorial finish, controlled highlights",
+    },
+}
+
+
+# 场景资产图允许吃"特效词"的白名单（2026-12-06）
+# ----------
+# assemble_scene_prompt 早先给场景吃 style+atmosphere+fx 全量。问题：动作类风格的
+# fx 是"给镜头用的动态词"（shonen 的 radial speed lines / impact sparks /
+# energy burst shockwaves），灌进一张空镜概念图，模型直接凭空造一个角色在画面里
+# 爆发——实测夜间公交站被画成冲出画面的机甲人。
+# 只放行"材质/介质型"特效（雾、光斑、网点、辉光、网点偏移、纸纹），凡是
+# 速度线/冲击/爆裂/剑气一类"必须有动作者"的特效，留给分镜镜头。
+_SCENE_FX_OK = {
+    "vaporwave", "synthwave", "tech_wire", "glass_neon", "y2k_gloss", "pixel_art",
+    "voxel", "low_poly", "riso_print", "linocut", "paper_cut", "blueprint",
+    "guofeng_ink", "guochao", "mecha_hard", "plush_toy", "gongbi", "charcoal",
+    "colored_pencil", "marker_sketch", "watercolor", "gouache", "oil_painting",
+    "flat_vector", "fantasy_art", "photoreal", "dark_gothic", "wasteland",
+}
+
+
+def _scene_vocab(preset_key: str) -> str:
+    """场景资产图的词库取法：白名单外只取 style+atmosphere，不吃 fx。"""
+    from .style_vocab import style_vocab_positive
+    kinds = ("style", "atmosphere", "fx") if preset_key in _SCENE_FX_OK \
+        else ("style", "atmosphere")
+    return style_vocab_positive(preset_key, kinds=kinds)
+
 
 def quality_suffix(preset_key: str, human: bool = True, compact: bool = False) -> str:
     """按风格族取质感尾巴。human=False 用无人版（场景/道具/空镜）。
-    compact=True 返回分镜镜头用精简版（分镜提示词已很长，画质词只留锚点）。"""
+    compact=True 返回分镜镜头用精简版（分镜提示词已很长，画质词只留锚点）。
+
+    预设级覆盖优先（2026-12-06）：paint 族的"油画三件套"套到非油画画种上会
+    与专属词库对打，见 _QUALITY_OVERRIDE。"""
+    ov = _QUALITY_OVERRIDE.get(preset_key)
+    if ov:
+        return ov["shot" if compact else ("human" if human else "env")]
     if compact:
         return _SHOT_QUALITY_BY_FAM[style_family(preset_key)]
     return (_QUALITY_BY_FAM if human else _QUALITY_ENV_BY_FAM)[style_family(preset_key)]
@@ -760,13 +887,15 @@ _PORTRAIT_ONLY_RE = re.compile(
 # 这些词在角色上是对的，落到场景/道具上就把人形拽进画面。这里逐词块剔除，只留画风与光效。
 _CHAR_WORD_RE = re.compile(
     r"(expressive|detailed)\s+(eyes?|faces?)|"
-    r"(stylized\s+)?characters?|character design|"
+    r"(stylized\s+)?\bcharacters?\b|character design|"
     r"(smooth\s+)?glossy skin|porcelain skin|skin texture|skin pores?|"
     r"subsurface skin scattering|"
-    r"hanfu|cloth simulation|costume|outfit|clothing|dress|"
+    # 服饰词必须带词边界：裸 dress 会连 set dressing / address 一起吃掉，
+    # 场景锁里的 "set dressing"（置景）是正当词，被剔掉后场景就没有陈设细节了
+    r"hanfu|cloth simulation|\bcostumes?\b|\boutfits?\b|\bclothing\b|\bdress(?:es)?\b|"
     r"(tall\s+)?elegant figures?|big head small body|"
     r"facial features|beautiful face|handsome|"
-    r"person|people|human|portrait|silhouette|hair strands?", re.I)
+    r"\bperson\b|\bpeople\b|\bhuman\b|portrait|silhouette|hair strands?", re.I)
 
 # 剔除人像词后，按"资产类型 + 风格族"补回画风锚词（防止锁变得没有画风倾向）
 ENV_LOCK_TAIL = {
@@ -791,6 +920,72 @@ PROP_PHOTO_LOCK = ("photorealistic product photography, 60mm macro lens, studio 
                    "raw photo, film grain")
 SCENE_PHOTO_LOCK = ("photorealistic environmental photography, wide angle lens, natural location "
                     "lighting, raw photo, film grain")
+
+# 预设级场景/道具画风锚覆盖（2026-12-06 风格矩阵自测暴露）
+# ----------
+# paint 族 20 个风格统一补 "painterly environment painting, atmospheric perspective,
+# visible brush texture"。这对油画/厚涂对，对扁平矢量是灾难：实测 flat_vector 的
+# 场景串里同时出现 "flat vector illustration, solid color fills" 与 "visible brush
+# texture"，出图直接糊成建筑效果图，既不扁平也不矢量。
+# 载体不同的画种在这里给各自的话术；未列的风格继续吃族兜底。
+_CARRIER_TAIL = {
+    "flat_vector": {
+        "scene": "flat color poster layout, hard graphic edges, no texture grain",
+        "prop": "flat vector product illustration, solid fills, no texture grain",
+    },
+    "charcoal": {
+        "scene": "charcoal tonal rendering on grainy paper, smudged masses",
+        "prop": "charcoal object study on grainy paper",
+    },
+    "colored_pencil": {
+        "scene": "colored pencil rendering, visible paper tooth",
+        "prop": "colored pencil object study, waxy grain",
+    },
+    "marker_sketch": {
+        "scene": "marker rendering, translucent overlaps on sketchbook paper",
+        "prop": "marker object sketch, sketchbook paper",
+    },
+    "watercolor": {
+        "scene": "watercolor wash landscape, wet bleeding pigment",
+        "prop": "watercolor object study, wet wash",
+    },
+    "gouache": {
+        "scene": "opaque gouache painting, matte pigment layers",
+        "prop": "gouache object study, matte pigment",
+    },
+    "riso_print": {
+        "scene": "risograph poster print, halftone dots, spot ink",
+        "prop": "risograph print object, halftone dots",
+    },
+    "linocut": {
+        "scene": "relief print landscape, carved ink blocks",
+        "prop": "relief print object, carved ink",
+    },
+    "paper_cut": {
+        "scene": "paper collage landscape, layered cut shapes",
+        "prop": "paper craft object, layered cut paper",
+    },
+    "ukiyoe": {
+        "scene": "ukiyo-e woodblock landscape, flat color planes",
+        "prop": "ukiyo-e woodblock object, flat ink",
+    },
+    "gongbi": {
+        "scene": "gongbi fine-brush landscape, mineral pigment",
+        "prop": "gongbi fine-brush object study",
+    },
+    "guochao": {
+        "scene": "guochao poster illustration, auspicious graphics",
+        "prop": "guochao illustrated object, bold outline",
+    },
+    "blueprint": {
+        "scene": "technical blueprint layout, line drawing only",
+        "prop": "technical blueprint of the object",
+    },
+    "guofeng_ink": {
+        "scene": "chinese ink wash landscape, xuan paper",
+        "prop": "ink wash object study, xuan paper",
+    },
+}
 
 
 def _env_lock(lock_text: str) -> str:
@@ -824,6 +1019,7 @@ SHOT_STYLE_SHORT = {
     "guoman": "chinese donghua animation",
     "anime_90s": "1990s retro anime cel",
     "illustrious": "detailed anime illustration",
+    "shonen": "shonen action anime",
     "blind_box": "designer toy 3D render",
     "clay_stopmotion": "clay stop-motion look",
     "plush_toy": "plush toy 3D",
@@ -832,6 +1028,7 @@ SHOT_STYLE_SHORT = {
     "mecha_hard": "hard-surface mecha CG",
     "y2k_gloss": "Y2K chrome gloss",
     "vaporwave": "vaporwave pastel",
+    "synthwave": "synthwave 80s neon",
     "dark_gothic": "dark gothic art",
     "wasteland": "post-apocalyptic wasteland",
     "blueprint": "technical blueprint",
@@ -844,6 +1041,26 @@ SHOT_STYLE_SHORT = {
     "charcoal": "charcoal sketch",
     "marker_sketch": "marker sketch",
     "paper_cut": "paper cut collage",
+    # 补齐（2026-12-06）：这 18 个原本无短锁，回落 style_lock 前三块后
+    # 实测 53~105 字符（显式短锁平均仅 21），会把 77-token 分镜块挤爆
+    "american_comic": "american comic ink style",
+    "chibi_q": "chibi super-deformed cute",
+    "cyberpunk": "cyberpunk neon night",
+    "disney_2d": "Disney 2D animation cel",
+    "fantasy_art": "epic fantasy concept art",
+    "fashion_edito": "fashion editorial photo",
+    "flat_vector": "flat vector illustration",
+    "gongbi": "chinese gongbi fine brush",
+    "guochao": "chinese guochao illustration",
+    "hk_retro": "1990s hong kong film",
+    "jp_fresh": "japanese fresh airy photo",
+    "manga_bw": "black and white manga ink",
+    "oil_painting": "classical oil painting impasto",
+    "pixel_art": "16-bit pixel art",
+    "steampunk": "steampunk brass victorian",
+    "thick_paint": "digital thick paint strokes",
+    "ukiyoe": "ukiyo-e woodblock print",
+    "watercolor": "children book watercolor",
 }
 
 
@@ -867,7 +1084,8 @@ def style_lock_for(kind: str, preset_key: str) -> str:
     if _PORTRAIT_ONLY_RE.search(lock):
         lock = PROP_PHOTO_LOCK if kind == "prop" else SCENE_PHOTO_LOCK
     fam = style_family(preset_key)
-    return ", ".join(x for x in (_env_lock(lock), ENV_LOCK_TAIL[kind][fam]) if x)
+    tail = _CARRIER_TAIL.get(preset_key, {}).get(kind) or ENV_LOCK_TAIL[kind][fam]
+    return ", ".join(x for x in (_env_lock(lock), tail) if x)
 
 
 # ---------- 国家/地区形象（ethnicity）预设：value=槽位值（英文 token），label=前端显示 ----------
@@ -895,6 +1113,22 @@ def ethnicity_token(slots: dict) -> str:
     return ETHNICITY_PRESETS.get(v.lower(), (v, v))[1]
 
 
+def _carrier_safe(text: str, preset_key: str) -> str:
+    """非油画画种：把族兜底里的 painterly / 笔刷话术换成载体中性表述。
+
+    扁平矢量、炭笔、孔版、剪纸这些画种没有"油彩堆叠/画笔走向"，但 paint 族的
+    活人感词与去过度渲染词都带着 painterly 口径，会与它们的专属词库打架。
+    """
+    if preset_key not in _CARRIER_TAIL:
+        return text
+    for a, b in (("painterly light direction", "even graphic light"),
+                 ("painterly value structure", "clean value blocks"),
+                 ("soft value shifts", "flat value blocks"),
+                 ("brush texture", "carrier texture")):
+        text = text.replace(a, b)
+    return text
+
+
 def lifelike_tokens(preset_key: str, *, human: bool = True, pose: bool = False,
                     consistent: bool = False) -> str:
     """组装活人感词块。
@@ -904,10 +1138,10 @@ def lifelike_tokens(preset_key: str, *, human: bool = True, pose: bool = False,
     parts = []
     if human:
         parts.append((IMPERFECTION_SAFE if consistent else IMPERFECTION)[fam])
-    parts.append(PHYSICAL_LIGHT[fam])
+    parts.append(_carrier_safe(PHYSICAL_LIGHT[fam], preset_key))
     if human and pose and not consistent:
         parts.append(NATURAL_POSE)
-    parts.append(_ANTI_POS_BY_FAM[fam])
+    parts.append(_carrier_safe(_ANTI_POS_BY_FAM[fam], preset_key))
     return ", ".join(parts)
 
 
@@ -1132,8 +1366,7 @@ def assemble_scene_prompt(slots: dict, preset_key: str, lifelike: bool = True,
     parts.append(SCENE_EMPTY_SPEC)
     if lifelike:
         parts.append(lifelike_tokens(preset_key, human=False))
-    from .style_vocab import style_vocab_positive
-    parts.append(style_vocab_positive(preset_key))   # 场景吃全量词库（含特效/氛围）
+    parts.append(_scene_vocab(preset_key))   # 场景只吃 style+atmosphere（见 _SCENE_FX_OK）
     parts.append(quality_suffix(preset_key, human=False))
     return ", ".join(p for p in parts if p)
 

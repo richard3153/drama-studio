@@ -247,7 +247,8 @@ PRESET_VOCAB: dict[str, dict[str, list[str]]] = {
     "shonen": {
         "style": ["shonen action anime style", "dynamic composition", "saturated colors",
                   "high contrast"],
-        "atmosphere": ["intense battle energy"],
+        # 氛围词保持中性：原 "intense battle energy" 灌进空镜概念图会让模型凭空造打斗
+        "atmosphere": ["heroic high-energy mood"],
         "fx": ["radial speed lines", "impact sparks", "energy burst shockwaves"],
         "negative": ["photorealistic photograph"],
     },
@@ -318,6 +319,147 @@ PRESET_VOCAB: dict[str, dict[str, list[str]]] = {
         "atmosphere": ["high contrast print composition"],
         "fx": ["ink texture grain", "carved hatch marks"],
         "negative": ["smooth digital gradient, photorealistic photograph"],
+    },
+    # ---------- 补齐（2026-12-06）：19 个风格原本吃族兜底会串味 ----------
+    # 判据：族兜底的 style/atmosphere/fx 与本风格画种冲突（例：扁平矢量吃
+    # paint 族的 brushwork/花瓣特效；炭笔吃 ink-wash 渐变），给整包替换
+    "photoreal": {
+        # photo 族的 style 段是空的（质感交给 QUALITY_SUFFIX），这里补场景中性的
+        # 写实锚词，避免"内景特写"镜头一个风格词都不注入。
+        # 注意：不许写死光源/时段（早先写成 "natural window daylight"，夜景镜头
+        # 被强行改成白天，实测出图直接丢了 night 氛围）
+        "style": ["documentary photography", "shallow depth of field",
+                  "true-to-life color science", "35mm prime lens look"],
+        "atmosphere": ["unposed real-world ambience", "practical light sources in frame"],
+        "fx": ["fine airborne dust in light shafts", "subtle sensor noise"],
+        "negative": ["anime, cartoon, cel shading, illustration, 3d render"],
+    },
+    "oil_painting": {
+        "style": ["classical oil painting", "thick impasto brushwork",
+                  "deep glazed color layers", "canvas weave texture"],
+        "atmosphere": ["chiaroscuro stage light", "rich varnished tonality"],
+        "fx": ["visible palette-knife ridges", "glowing varnish sheen"],
+        "negative": ["flat vector graphic, digital airbrush, anime lineart"],
+    },
+    "flat_vector": {
+        # "clean crisp edges" 原本和画质尾撞词，双重强化几何后实测把公交站画成大楼幕墙
+        "style": ["flat vector illustration", "geometric simplified shapes",
+                  "solid unmodulated color fills"],
+        "atmosphere": ["poster-like flat background", "restrained duotone palette"],
+        "fx": ["subtle geometric shape accents", "soft flat drop shadows"],
+        "negative": ["painterly brush texture, oil paint, photorealistic photograph, 3d render"],
+    },
+    "fantasy_art": {
+        "style": ["epic fantasy digital painting", "dramatic volumetric light shafts",
+                  "ornate armor and rune motifs", "sweeping scale"],
+        "atmosphere": ["mythic storm-lit sky", "ancient ruin grandeur"],
+        "fx": ["glowing ember motes", "arcane glyph glow"],
+        "negative": ["flat vector, corporate minimalism, photorealistic photograph"],
+    },
+    "low_poly": {
+        "style": ["low poly 3D art", "faceted flat-shaded polygons",
+                  "clean triangulated silhouettes", "limited vibrant palette"],
+        "atmosphere": ["minimal geometric environment", "soft gradient backdrop"],
+        "fx": ["polygonal shard drift", "flat ambient occlusion patches"],
+        "negative": ["photorealistic texture, high-poly detail, painterly brushwork"],
+    },
+    "anime_90s": {
+        "style": ["1990s retro anime cel", "hand-painted cel shading",
+                  "simple two-tone shadows", "soft VHS color bleed"],
+        "atmosphere": ["nostalgic muted sunset", "grainy TV broadcast look"],
+        "fx": ["VHS scanline jitter", "film grain dust"],
+        "negative": ["modern 3d render, glossy digital airbrush, photorealistic photograph"],
+    },
+    "colored_pencil": {
+        "style": ["colored pencil drawing", "waxy layered hatching",
+                  "visible pencil tooth grain", "soft blended shading"],
+        "atmosphere": ["sketchbook warm paper tone", "gentle diffused lighting"],
+        "fx": ["pencil stroke texture noise", "eraser smudge haze"],
+        "negative": ["oil paint impasto, photorealistic photograph, 3d render, digital airbrush"],
+    },
+    "charcoal": {
+        "style": ["charcoal sketch", "rough expressive smudges",
+                  "grainy paper tooth", "high contrast black darks"],
+        "atmosphere": ["monochrome chiaroscuro", "raw unfinished edge"],
+        "fx": ["charcoal dust smudge", "erasure streaks"],
+        "negative": ["colorful palette, ink wash gradient, photorealistic photograph"],
+    },
+    "marker_sketch": {
+        "style": ["alcohol marker sketch", "translucent overlapping strokes",
+                  "bold graphic color blocks", "loose confident linework"],
+        "atmosphere": ["sketchbook design sheet feel"],
+        "fx": ["marker bleed edges", "highlighter glow patch"],
+        "negative": ["oil paint, photorealistic photograph, 3d render, fine airbrush"],
+    },
+    "riso_print": {
+        "style": ["risograph print", "limited two-tone spot ink",
+                  "visible misregistration offset", "coarse halftone dots"],
+        "atmosphere": ["bold flat poster composition"],
+        "fx": ["misprint ghosting", "halftone dot shimmer"],
+        "negative": ["smooth gradient, photorealistic photograph, painterly brushwork"],
+    },
+    "paper_cut": {
+        "style": ["layered paper cut collage", "hand-cut torn edges",
+                  "flat colored paper shapes", "soft physical drop shadows"],
+        "atmosphere": ["depth-stacked paper layers"],
+        "fx": ["paper fiber texture", "layer parallax shift"],
+        "negative": ["painterly brush texture, photorealistic photograph, 3d render"],
+    },
+    "gouache": {
+        "style": ["opaque gouache illustration", "matte flat paint layers",
+                  "visible brush edges", "muted storybook palette"],
+        "atmosphere": ["soft storybook daylight"],
+        "fx": ["matte pigment granulation", "dry-brush edge"],
+        "negative": ["glossy oil impasto, photorealistic photograph, 3d render"],
+    },
+    "plush_toy": {
+        "style": ["plush toy look", "soft fuzzy fabric fibers",
+                  "embroidered stitch details", "rounded huggable shapes"],
+        "atmosphere": ["soft studio softbox light", "pastel seamless backdrop"],
+        "fx": ["fabric fiber fuzz", "gentle squash bounce"],
+        "negative": ["hard plastic surface, glossy vinyl, photorealistic photograph"],
+    },
+    "voxel": {
+        "style": ["voxel art", "everything built from visible cubes",
+                  "blocky stepped edges", "limited palette"],
+        "atmosphere": ["isometric game camera", "crisp cube-shadow grid"],
+        "fx": ["cube assembly burst", "blocky particle debris"],
+        "negative": ["smooth curved surface, photorealistic texture, painterly brushwork"],
+    },
+    "mecha_hard": {
+        "style": ["hard-surface mecha CG", "panel-lined mechanical detail",
+                  "matte gunmetal and caution decals", "industrial greebles"],
+        "atmosphere": ["hangar floodlight", "steam and hydraulic haze"],
+        "fx": ["thruster heat bloom", "spark and coolant spray"],
+        "negative": ["organic soft shapes, plush fabric, painterly brushwork"],
+    },
+    "y2k_gloss": {
+        "style": ["Y2K chrome gloss aesthetic", "liquid metal reflections",
+                  "bubble translucent plastic", "electric blue and silver"],
+        "atmosphere": ["fisheye wide-angle pop energy", "studio ring-light sheen"],
+        "fx": ["chrome flare bloom", "bubble refraction glint"],
+        "negative": ["matte paper texture, vintage film grain, painterly brushwork"],
+    },
+    "vaporwave": {
+        "style": ["vaporwave pastel aesthetic", "marble statue and palm motif",
+                  "soft pink and cyan gradient", "low-fi VHS texture"],
+        "atmosphere": ["endless mall emptiness", "dreamy slow-motion haze"],
+        "fx": ["VHS tracking glitch", "floating geometric primitives"],
+        "negative": ["gritty realism, harsh contrast, photorealistic photograph"],
+    },
+    "tech_wire": {
+        "style": ["holographic wireframe render", "glowing mesh topology lines",
+                  "dark void background", "cyan and magenta data glow"],
+        "atmosphere": ["floating schematic void", "scanning grid horizon"],
+        "fx": ["data stream particles", "wireframe build-up sweep"],
+        "negative": ["solid painted texture, painterly brushwork, photorealistic photograph"],
+    },
+    "glass_neon": {
+        "style": ["glassmorphism UI render", "frosted translucent panels",
+                  "neon rim light refraction", "clean gradient backdrop"],
+        "atmosphere": ["soft bokeh neon glow", "layered depth of glass panes"],
+        "fx": ["glass refraction caustics", "neon bloom halo"],
+        "negative": ["rough handmade texture, oil paint, photorealistic photograph"],
     },
 }
 
