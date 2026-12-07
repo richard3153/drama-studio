@@ -160,10 +160,21 @@ def _h3_length(duration: int) -> int:
 
 
 def _h3_dims(project: Project | None) -> tuple[int, int]:
-    """H3 画幅：训练分辨率约 1MP（1344x768）——按项目画幅把长边放大到 1344，双向对齐 32。
-    H3ImageToVideo 的首帧会被拉伸到画布尺寸，画幅比例与首帧保持一致（32 步进内误差可忽略）。"""
+    """H3 画幅：按项目画幅把长边放到 `models.h3_long_side`（默认 960），双向对齐 32。
+
+    H3 训练分辨率约 1MP（1344x768），但 8G 显存跑 1344 时 32B 文本编码器 + int8 主模型
+    持续换页：项目 7 冒烟测试一条 3 秒 768x1344 视频跑了 70 分钟仍停在采样 2/4（并且
+    ws 中途掉线导致看门狗失效）。默认降到 960（约 0.5MP，`h3_long_side` 可配），
+    16G 以上显存建议调回 1344 换取画质。首帧会被拉伸到画布尺寸，比例保持一致。
+    """
     w, h = _res(project)
-    scale = max(1344.0 / max(w, h), 1.0)
+    try:
+        from .. import settings as _S
+        long_side = float(_S.get("models", "h3_long_side", 960) or 960)
+    except Exception:
+        long_side = 960.0
+    long_side = max(320.0, long_side)
+    scale = long_side / max(1, max(w, h))
     return (max(320, round(w * scale / 32) * 32), max(320, round(h * scale / 32) * 32))
 
 
@@ -2900,7 +2911,8 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     # 耗时提示按模型档动态：turbo LoRA 4 步热态 2-4min/条；但 ComfyUI 刚重启时 20GB 底模
     # 要从磁盘 staged + 8G 卡换页，首条实测能到 15-30min（2026-11-26 #365 现场），别写"2-4 分钟"骗人
     if is_h3:
-        est = ("约 2-4 分钟/条（turbo 4 步；冷启动首条约 10-30 分钟）" if "turbo" in model_key
+        est = ("单条 15-40 分钟起（turbo 4 步；换页久，可调 models.h3_long_side 降分辨率）"
+               if "turbo" in model_key
                else "约 15-30 分钟/条（int8 全量 25 步，建议 turbo 档）")
     else:
         # wan21 480p 4 步在 8G 卡上实测单步近千秒（#118 现场：40 分钟才走完 3/4 步），

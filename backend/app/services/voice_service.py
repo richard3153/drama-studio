@@ -421,24 +421,41 @@ def _make_fade_seg(a_video: Path, b_img: str, out_dir: Path, style: str,
     幂等：同边界产物已存在直接复用。失败抛异常由调用方吞掉退化硬切。
     """
     out = out_dir / f"transition_fade_{style}_s{a_idx}_s{b_idx}.mp4"
-    if out.exists():
+    # [2026-12-07] 幂等判断不能只看 exists：项目 7 现场留了两个 **0 字节** 的
+    # transition_fade_*.mp4（抽帧成功、编码那步没产出帧但 rc=0），拼接时 ffmpeg 报
+    # "moov atom not found" 把整集成片炸掉，而报错指向的是转场文件、不是生成环节。
+    # 现在"存在且够大"才算可复用，坏文件直接删掉重做。
+    if out.exists() and out.stat().st_size > 1024:
         return out
+    out.unlink(missing_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     a_png = out_dir / f".tfade_{style}_s{a_idx}_s{b_idx}_a.png"
     _run_ff([str(FFMPEG), "-y", "-sseof", "-0.2", "-i", str(a_video),
              "-frames:v", "1", str(a_png)], "抽A末帧")
     color = "white" if style == "fadewhite" else "black"
+    # [2026-12-07] 两路必须先归到同一画布：A 视频可能是旧档出的 480x832，
+    # B 首帧是项目画幅 544x960，concat 直接报
+    # "Input link in0:v0 parameters (size 480x832) do not match ... (544x960)" 然后写 0 字节。
+    # 现在统一按 A 的尺寸 scale+pad（偶数对齐），两段永远同尺寸。
+    aw, ah = _video_size(a_video)
+    aw = max(2, int(aw) - int(aw) % 2)
+    ah = max(2, int(ah) - int(ah) % 2)
+    _fit = f"scale={aw}:{ah}:force_original_aspect_ratio=decrease," \
+           f"pad={aw}:{ah}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
     _run_ff([str(FFMPEG), "-y",
              "-loop", "1", "-t", "0.4", "-i", str(a_png),
              "-loop", "1", "-t", "0.4", "-i", str(b_img),
              "-filter_complex",
-             f"[0:v]format=yuv420p,fade=t=out:st=0.2:d=0.2:color={color}[a];"
-             f"[1:v]format=yuv420p,fade=t=in:st=0:d=0.3:color={color}[b];"
+             f"[0:v]{_fit},fade=t=out:st=0.2:d=0.2:color={color}[a];"
+             f"[1:v]{_fit},fade=t=in:st=0:d=0.3:color={color}[b];"
              f"[a][b]concat=n=2:v=1:a=0,setsar=1",
              "-r", "16", "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "8M",
              str(out)], "生成兜底转场段")
     a_png.unlink(missing_ok=True)
-    return out if out.exists() else None
+    if out.exists() and out.stat().st_size > 1024:
+        return out
+    out.unlink(missing_ok=True)
+    return None
 
 
 SEG_STILL_DEFAULT = 3.0
@@ -478,7 +495,9 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
     skipped = []
     stills = 0
     for sh in shots:
-        if sh.video_path and Path(sh.video_path).exists():
+        # [2026-12-07] 只认「存在且非空」的视频：0 字节的坏产物以前照样进拼接列表，
+        # ffmpeg 读到 "moov atom not found" 直接把整条成片导出打挂。
+        if sh.video_path and Path(sh.video_path).is_file() and Path(sh.video_path).stat().st_size > 1024:
             segs.append({"idx": sh.idx, "video": Path(sh.video_path),
                          "dur": _ffprobe_duration(Path(sh.video_path)),
                          "scene": sh.scene_name or "",
@@ -518,6 +537,8 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
         # 转场镜优先：同场景边界也可能有（#136 scope=all 补的软衔接），
         # 只要产物存在就插进去——存在即表示是显式要的过渡件。
         bridge = transition_clip_path(pid, a["idx"], b["idx"])
+        if bridge.exists() and bridge.stat().st_size <= 1024:
+            bridge.unlink(missing_ok=True)   # 坏的转场件直接清掉，别让它拖垮整条成片
         if bridge.exists():
             segs.insert(i + 1, {"idx": a["idx"], "video": bridge,
                                 "dur": _ffprobe_duration(bridge) or 1.0,
@@ -544,6 +565,17 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
         i += 1
     if inserts:
         update_progress(db, t, 0.06, f"插入转场段 {inserts} 处")
+
+    # [2026-12-07] 拼接前统一体检：空文件/不存在的段一律剔除。
+    # 现场教训——两个 0 字节 transition_fade_*.mp4 混进 29 段里，ffmpeg 直接
+    # "moov atom not found" 退出，报错里只提转场文件名，很难定位到"生成环节没产出"。
+    dead = [s for s in segs
+            if not s["video"].is_file() or s["video"].stat().st_size <= 1024]
+    if dead:
+        segs = [s for s in segs if s not in dead]
+        skipped.extend(f"坏段s{s['idx']}" for s in dead)
+        if not segs:
+            raise RuntimeError("拼接素材全是空文件，重新生成视频后再导出")
 
     export_dir = _proj_dir(pid) / "export"
     novoice = export_dir / f"final_ep{eid}_mute.mp4"

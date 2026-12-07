@@ -30,14 +30,23 @@ IMAGE_SAVERS = {"SaveImage", "SaveImageWebsocket", "SaveAnimatedWEBP", "VHS_Vide
 AUDIO_SAVERS = {"SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioFlac"}
 
 
-def _stall_exceeded(alive: bool, idle_s: float, stall_min: float) -> bool:
-    """无进度看门狗判定（2026-12-05）。
+def _stall_exceeded(alive: bool, idle_s: float, stall_min: float, ever: bool = False) -> bool:
+    """无进度看门狗判定（2026-12-05，2026-12-07 修 ws 掉线盲区）。
 
-    alive 表示 ComfyUI 的 /ws 还连着——只有"连接正常却长时间一条事件都没有"
-    才算推理 hang；ws 断开时代码本来就走不到这里（那种情况靠轮询失败计数兜底），
-    绝不能用"没有进度"直接判死，否则健康但安静的任务会被误杀。
+    alive 表示 ComfyUI 的 /ws 还连着。原实现只在 alive=True 时判死，理由是
+    "ws 断开靠轮询失败兜底"。现场证明这条兜底不成立：H3 长采样中途 ws 掉线后
+    poll 一直 200（ComfyUI 活着），任务于是无限等下去——项目 7 冒烟测试里
+    一条 3 秒视频跑到 70 分钟仍停在"采样 2/4"，`/interrupt` 也没反应，只能人工杀进程。
+
+    现在按"有没有过事件"分层：
+      · 曾经收到过 ws 事件（ever=True）→ 不管 ws 现在是否还连着，只要停满 stall_min
+        就判 hang（进度确实停了，继续等只是白占 GPU）；
+      · 从未收到过任何事件（ever=False）→ 不按 stall 判死，交给调用方的墙钟上限兜底，
+        避免"老版本 ComfyUI 没有 ws、任务其实在健康跑"被误杀。
     """
-    return bool(alive) and stall_min > 0 and idle_s > stall_min * 60
+    if stall_min <= 0 or idle_s <= stall_min * 60:
+        return False
+    return bool(alive) or bool(ever)
 VIDEO_SAVERS = {"SaveVideo", "SaveWEBM", "SaveAnimatedWEBP"}
 LOADERS = {"CheckpointLoaderSimple", "CheckpointLoader", "UnetLoaderGGUF",
            "CLIPLoader", "CLIPLoaderGGUF", "VAELoader", "LoraLoader"}
@@ -383,10 +392,11 @@ class ComfyUIAdapter:
             if on_stage:
                 on_stage(f"已提交 ComfyUI 任务 {prompt_id[:8]}，等待执行")
             _prog_task = None
-            _beat = {"t": asyncio.get_event_loop().time()}
+            _beat = {"t": asyncio.get_event_loop().time(), "ever": False}
             if on_progress:
                 def _beat_touch():
                     _beat["t"] = asyncio.get_event_loop().time()
+                    _beat["ever"] = True
                 _prog_task = asyncio.create_task(
                     self._watch_progress(prompt_id, on_progress, beat=_beat_touch))
 
@@ -404,21 +414,29 @@ class ComfyUIAdapter:
                     # [2026-12-05] 无进度看门狗：timeout=0 模式下原来是"只要 prompt 还在
                     # 队列里就永远等"。H3 turbo 有两次现场（#518 视频 s10 / #521 s10）采样
                     # 彻底不动、ws 一条事件都不发、进程也不报错，任务只能靠人工取消。
-                    # 现在：ws 连接正常 + 连续 N 分钟没有任何执行事件 → 判定 hang，
-                    # 主动 interrupt 释放显存并报错（可重试），不再让整条重链卡死。
-                    # ws 断线时不判定（那样会把健康任务误杀）。
+                    # [2026-12-07] 补 ws 掉线盲区：必须先看"有没有过事件"再决定是否判死，
+                    # 见 _stall_exceeded 的注释（项目 7 一条 3s 视频卡到 70 分钟）。
                     try:
-                        _stall_min = float(_S.get("video", "stall_minutes", 45) or 0)
+                        _stall_min = float(_S.get("models", "video_stall_minutes", 45) or 0)
                     except Exception:
                         _stall_min = 45.0
-                    if (_stall_min > 0 and on_progress
-                            and getattr(self, "_ws_alive", {}).get(prompt_id)):
+                    _never_min = max(120.0, _stall_min * 3)
+                    if _stall_min > 0 and on_progress:
                         idle = asyncio.get_event_loop().time() - _beat["t"]
-                        if _stall_exceeded(True, idle, _stall_min):
+                        alive = bool(getattr(self, "_ws_alive", {}).get(prompt_id))
+                        if _stall_exceeded(alive, idle, _stall_min, ever=_beat["ever"]):
                             await self._abort_prompt(prompt_id)
                             raise ComfyUIError(
-                                f"ComfyUI 连续 {int(_stall_min)} 分钟没有任何执行事件"
-                                f"（ws 连接正常，疑似推理卡死）；已中断并释放显存，可直接重试")
+                                f"推理连续 {int(_stall_min)} 分钟没有任何进度事件"
+                                f"（{'ws 正常' if alive else 'ws 已掉线，按最后一次进度计'}，疑似卡死）；"
+                                "已中断并释放显存，可直接重试")
+                        # 一条事件都没收到过：可能是 ws 不可用的老 ComfyUI，也可能是任务
+                        # 从没真正开始。给一个更宽的墙钟上限，到点同样中断，不让它无限占卡。
+                        if (not _beat["ever"]) and _never_min > 0 and idle > _never_min * 60:
+                            await self._abort_prompt(prompt_id)
+                            raise ComfyUIError(
+                                f"等待 {int(idle / 60)} 分钟仍没有任何执行事件（未收到 ws 进度），"
+                                "已中断；请检查 ComfyUI 是否卡在模型加载或换页")
                     try:
                         async with httpx.AsyncClient(timeout=poll_to) as pc:
                             r = await pc.get(f"{self.base}/history/{prompt_id}")

@@ -128,15 +128,22 @@ async def batch_end_frames(db, t: TaskRecord, params: dict) -> dict:
 
 
 async def batch_videos(db, t: TaskRecord, params: dict) -> dict:
-    """批量视频：有首帧、缺视频的镜头逐个 i2v（needs_end_frame 缺尾帧的先补尾帧）。"""
+    """批量视频：有首帧、缺视频的镜头逐个 i2v（needs_end_frame 缺尾帧的先补尾帧）。
+
+    params.with_end_frame（默认 True）：关掉就不补尾帧、直接走单帧 i2v。
+    8G 卡实测 H3 双帧约 5 分钟/条、单帧约 2 分钟/条；3 秒短镜单帧已经够稳，
+    27 镜整集跑下来这一项能差一个小时。
+    """
     eid = params["episode_id"]
+    with_end = params.get("with_end_frame")
+    with_end = True if with_end is None else bool(with_end)
     shots = _collect(db, eid)
     todo = []
     end_todo = []
     for s in shots:
         if _ok(s.video_path) or not _ok(s.first_frame_path):
             continue
-        if s.needs_end_frame and not _ok(s.end_frame_path):
+        if with_end and s.needs_end_frame and not _ok(s.end_frame_path):
             end_todo.append(s)
         todo.append(s)
     total_steps = len(end_todo) + len(todo)

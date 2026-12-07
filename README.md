@@ -493,6 +493,12 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 41. **首帧"完全不是一个脸"的真根因：每个槽位只取了第一个逗号前的那一小段**。`_char_bits()` 里 `str(slots.get(key)).split(",")[0]`，于是 face 只剩 `round youthful face`、hair 只剩 `black hair`——模型不是不肯听话，是**从来没收到长相信息**，只能按底模先验画"通用帅哥"。改为取前 3 段、最多 12 词；脸参考提示语补 "take ONLY the identity from the reference, ignore its background, its framing and its crop"；负面补 `gibberish letters, printed words, typography, logo, badge text, signage`。改完清空整集首帧重跑，27/27 一次通过。
     - **教训**：遇到"参考图没生效"先查**提示词里到底有没有外貌词**，再怀疑权重和参考图。这次权重从 0.5 调到 0.72、换了三份参考图裁法都没用，改一行字符串拼接就好了。
 
+42. **8G 显存上 H3 视频"跑不完"，以及卡住之后根本停不下来**（两个独立问题叠在一起）：
+    - **像素预算过高**：H3 按训练分辨率把长边放到 1344（约 1MP），8G 卡上 32B 文本编码器 + int8 主模型持续换页，一条 3 秒镜头跑了 **70 分钟仍停在"采样 2/4"**。新增 `models.h3_long_side`（默认 **960**，约 0.5MP）后同一条镜头 **2 分 02 秒**出片（544×960 / 24fps / 73 帧 / 带音轨）。**8G 上 H3 的瓶颈是像素预算，不是步数**（turbo 本来只有 4 步），要提速先降分辨率。
+    - **看门狗有盲区**：`_stall_exceeded()` 只在 `ws_alive=True` 时判卡死，理由是"ws 断了靠轮询失败兜底"——可 ComfyUI 进程活着，轮询一直是 200、永不失败，于是 ws 一掉线任务就无限等，`/interrupt` 也不生效。现在按"有没有过事件"分层：收到过进度后停满 `models.video_stall_minutes`（默认 45）就判卡死并主动中断；一条事件都没收到过则改用 `max(120, stall×3)` 分钟的墙钟上限，避免老版本 ComfyUI 无 ws 时误杀健康任务。
+
+43. **成片导出被 0 字节的转场文件整条炸掉**：报错是 `ffmpeg 拼接失败 … transition_fade_*.mp4: moov atom not found`，看着像拼接环节的锅，实际发生在生成环节——`_make_fade_seg()` 把 A 的末帧和 B 的首帧直接 `concat`，**没统一尺寸**（A 是 480×832 旧档、B 是 544×960 项目画幅），ffmpeg 报 "Input link parameters do not match" 却已经把输出文件建出来了，于是留下一个 0 字节 mp4；而幂等判断只写了 `if out.exists(): return out`，把这个坏文件当"已生成"反复复用。三处修法：转场两路 `scale+pad` 到同一画布、转场幂等改成"存在且 >1KB 否则删了重做"、拼接前对每一段做空文件体检（坏段剔除并记录）。修完同一集成片 **83.9 秒**导出完成（544×960 / 24fps / 17.8MB / 4 条字幕 / 2 处淡出转场）。
+
 ### 当前设计板成品（1480×1250，全部文字程序渲染）
 
 ![角色设计板](docs/screenshots/79_character_board_8expressions.png)
@@ -518,6 +524,20 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 ![首帧锁脸-单人](docs/screenshots/90_shot_first_face_locked.png)
 
 ![首帧锁脸-双人镜](docs/screenshots/91_shot_two_shot_locked.png)
+
+### 端到端一遍：项目 7 的成片（27 镜 / 1 分 24 秒）
+
+从空项目跑到成片，环节顺序就是 UI 里的按钮顺序。成片是 544×960 / 24fps，27 个 H3 音视频镜头 + 2 处黑场淡出转场，字幕由 SRT 烧入、配音走 edge-tts（零显存）：
+
+![成片-雨夜车厢](docs/screenshots/92_final_ep4_shot_rain.png)
+
+![成片-字幕烧入](docs/screenshots/93_final_ep4_subtitle.png)
+
+字幕是程序渲染的真中文（白字黑边、按画幅自适应字号与底距），不是让模型在画面里写字：
+
+![成片-驾驶室](docs/screenshots/94_final_ep4_shot_mid.png)
+
+![成片-尾段](docs/screenshots/95_final_ep4_shot_end.png)
 
 ### 场景 / 道具设计板（同一套分工：模型画格，程序写版面）
 

@@ -39,6 +39,14 @@ DEFAULTS: dict[str, Any] = {
         # 放大引擎（upscale 任务用）：auto=按风格族选 ESRGAN（<1GB、秒级）；
         # up_seedvr2_3b=SeedVR2 3B 扩散修复式放大（4.2GB、分钟级、细节保真更好）
         "upscale_model": "auto",
+        # H3 视频的长边像素。H3 训练分辨率约 1MP（长边 1344），但 8G 显存跑 1344 时
+        # 32B 文本编码器 + int8 主模型疯狂换页：项目 7 冒烟测试一条 3 秒 768x1344 的
+        # 视频跑到 70 分钟还停在采样 2/4。降到 960（约 0.5MP）把换页压力砍一半，
+        # 16G 以上的卡可以调回 1344。
+        "h3_long_side": 960,
+        # 视频任务"多久没进度就判卡死"。只对"收到过 ws 进度事件"的任务生效，
+        # 到点会主动中断 ComfyUI 并报错（可重试），不会无限占着显卡。
+        "video_stall_minutes": 45,
     },
     "lora": {
         "dir": r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\models\loras",
@@ -57,7 +65,8 @@ DEFAULTS: dict[str, Any] = {
 _ALLOWED = {
     "server": {"comfyui_url", "comfyui_dir", "extra_model_paths", "ollama_url", "ollama_model"},
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
-               "default_video", "ref_video", "talk_video", "upscale_model"},
+               "default_video", "ref_video", "talk_video", "upscale_model",
+               "h3_long_side", "video_stall_minutes"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
     "accel": {"attention", "video_steps"},
 }

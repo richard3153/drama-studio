@@ -3501,6 +3501,9 @@ class BatchIn(BaseModel):
     chain: bool = True              # 批量首帧链式接力（上镜末帧→下镜首帧）
     from_idx: int | None = None     # 向后重链起始镜号
     model_key: str | None = None    # 视频模型显式指定（如 vid_h3_turbo 提速档；缺省走全局默认）
+    # [2026-12-07] 批量视频是否先补尾帧再走双帧 i2v。实测 8G 卡上 H3 双帧约 5 分钟/条、
+    # 单帧 i2v 约 2 分钟/条；3 秒短镜用单帧已经够稳，默认关掉可以省一半时间。
+    with_end_frame: bool = True
 
 
 @router.post("/episodes/{eid}/batch-frames")
@@ -3528,7 +3531,8 @@ async def episode_batch_videos(eid: int, body: BatchIn = None):
         params = {"episode_id": eid, "project_id": ep.project_id,
                   "ipa_weight": body.ipa_weight if body else None,
                   "duration": body.duration if body else None,
-                  "model_key": body.model_key if body else None}
+                  "model_key": body.model_key if body else None,
+                  "with_end_frame": body.with_end_frame if body else True}
         t = task_queue.create_task(db, "batch_videos", params)
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id, "task_type": "batch_videos"}
