@@ -65,6 +65,32 @@ def _same_scene(a: Shot, b: Shot) -> bool:
     return (a.scene_name or "") == (b.scene_name or "")
 
 
+_SIZE_FAMILY = (
+    ("close", ("特写", "近景", "close", "detail", "macro")),
+    ("wide", ("全景", "远景", "wide", "long", "establish", "aerial")),
+    ("medium", ("中景", "medium", "full")),
+)
+
+
+def _size_family(size: str | None) -> str:
+    s = (size or "").lower()
+    for fam, keys in _SIZE_FAMILY:
+        if any(k in s for k in keys):
+            return fam
+    return "unknown"
+
+
+def _compat_chain(a: Shot, b: Shot) -> bool:
+    """接力源与本镜的景别必须同族。
+
+    【2026-12-08 现场（项目 7 s2）】s1 是"双手捧纸"特写、s2 是"车门弹开"全景，
+    但 batch chain 不看景别，一律拿上一镜末帧做 img2img denoise 0.35，
+    结果 s2 被画成了**同一张手部特写**——景别、机位、内容全被上一镜锁死。
+    景别一换，接力就是毒药：同族才接力（保空间连续），换族必须独立生成。
+    """
+    return _size_family(a.shot_size) == _size_family(b.shot_size)
+
+
 async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
     """批量首帧（链式）：跳过已有首帧；缺首帧的镜若上一镜已有视频/尾帧，
     自动接力上一镜末帧 img2img 重绘（衔接+人物外观继承），否则独立生成。
@@ -80,7 +106,8 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
         prev = prev_by_idx.get(sh.idx - 1)
         coro = None
         if (use_chain and prev is not None and _has_chainable_src(prev)
-                and prev.idx == sh.idx - 1 and _same_scene(prev, sh)):
+                and prev.idx == sh.idx - 1 and _same_scene(prev, sh)
+                and _compat_chain(prev, sh)):
             coro = shot_service.chain_shot_frame(db, t, {"shot_id": prev.id})
             label = f"接力首帧 s{sh.idx}"
         if coro is not None:

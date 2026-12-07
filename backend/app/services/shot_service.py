@@ -1246,16 +1246,51 @@ def _closeup_no_face(shot: Shot, text: str) -> bool:
         k in low for k in _FACEFUL)
 
 
-def _face_ref_paths(db, shot: Shot, limit: int = 3) -> list[str]:
-    """本镜出场角色的**脸锁图**（= 角色设计板里的面部特写裁图）。
+def _outfit_ref_for(face_path: str) -> str | None:
+    """从脸锁图反查**同版本的正面全身立绘**（设计板里的三视图「正面」那一格）。
+
+    命名约定：`p7_portrait5_face_303791144.png` ↔ `p7_board_front_303791144.png`
+    —— 版本号是同一版设计板生成时打进去的 hash，所以按版本号反查一定同源同版。
+    只收竖版单人立绘（宽<600 且 高>600），整张设计板（1480 宽）与其它格一律排除：
+    整板喂进参考会让模型连版式、箭头、色卡一起学走。
+    """
+    p = Path(face_path)
+    m = re.search(r"_(\d{5,})(?=\.png$)", p.name, re.I)
+    if not m:
+        return None
+    ver = m.group(1)
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+    for cand in sorted(p.parent.glob(f"*front*{ver}*.png")):
+        if cand == p:
+            continue
+        try:
+            with Image.open(cand) as im:
+                w, h = im.size
+        except Exception:
+            continue
+        if w < 600 and h > 600:
+            return str(cand)
+    return None
+
+
+def _face_ref_paths(db, shot: Shot, limit: int = 6) -> list[str]:
+    """本镜出场角色的参考图：**每人两张** —— 面部特写 + 同版正面全身立绘。
 
     用户反复问的那句"资产里已经生成了角色的所有细节，为什么没直接作为参考图"
     在这里落地：首帧不再只靠 hair/face 的文字锚词让模型自由发挥——Qwen 2.1 的
-    文本编码器支持参考图（`TextEncodeQwenImage21.images`，参考图会被编码进序列），
-    把脸锁图喂进去，五官才真的跟资产一致。
+    文本编码器支持参考图（`TextEncodeQwenImage21.images`，参考图会被编码进序列）。
+
+    【2026-12-08 补第二张：立绘】原来只传一张 `face_lock`（面部特写裁图），
+    结果脸对了、**衣服全靠文字猜**：项目 7 s2 里角色穿的成了另一套，用户当场说
+    "并没有锚定在资产设计图上，而是锚定在单图上"。设计板里本来就有一张
+    381×832 的正面全身（`p7_board_front_<ver>.png`），与脸锁图同版本，
+    一起喂进去才能同时定"长什么样"和"穿什么"。
+    顺序固定为 [脸, 立绘]：`_qwen_frame` 里的提示词按这个顺序解释两张图。
     """
     try:
-        from ..db import Character
         names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")]
     except Exception:
         return []
@@ -1265,11 +1300,17 @@ def _face_ref_paths(db, shot: Shot, limit: int = 3) -> list[str]:
             continue
         c = db.scalars(select(Character).where(
             Character.project_id == shot.project_id, Character.name == nm)).first()
-        if c is not None and c.face_lock_path and Path(c.face_lock_path).exists():
-            out.append(c.face_lock_path)
+        if c is None:
+            continue
+        face = c.face_lock_path or ""
+        if face and Path(face).exists():
+            out.append(face)
+            body = _outfit_ref_for(face)
+            if body:
+                out.append(body)
         if len(out) >= limit:
             break
-    return out
+    return out[:limit]
 
 
 _CLOSE_APPAREL = ("shirt", "jacket", "coat", "suit", "tie", "uniform", "sleeve",
@@ -1321,6 +1362,17 @@ def _tighten_closeup(prompt: str) -> str:
     return ", ".join(style + body)
 
 
+def _insert_comp(prompt: str, comp: str) -> str:
+    """把构图句插到画风词之后（Qwen 里越靠前越管构图，但不能顶掉画风词）。
+
+    原来这段 "3-tone cel shading," 定点插入的写法在 `_qwen_frame` 里复制了三份，
+    2026-12-08 抽出来，特写/脸特写/全景三条分支共用。
+    """
+    if "3-tone cel shading," in (prompt or ""):
+        return prompt.replace("3-tone cel shading,", "3-tone cel shading, " + comp + ",", 1)
+    return comp + ", " + (prompt or "")
+
+
 def _look_tokens(db, shot: Shot, max_chars: int = 150, subject_text: str = "") -> str:
     """从角色资产的九段式槽位里取「外形锚词」注入镜头提示词。
 
@@ -1358,6 +1410,16 @@ def _look_tokens(db, shot: Shot, max_chars: int = 150, subject_text: str = "") -
             # 少给一组五官词，模型就没理由把人画进来；clothing 保留，
             # 手和袖口的颜色仍与资产一致。
             face_hidden = _closeup_no_face(shot, subject_text)
+            # 【2026-12-08】全景/远景也只取 clothing，不再塞 hair / face。
+            # 现场：项目 7 s2 是「全景·空车厢·车门猛地弹开」，提示词里写的是
+            # "wide shot, full spatial layout readable"，可生成结果是一张**占满画面的大头**
+            # ——因为外形锚词里塞了整套五官描述，模型必须先满足"这张脸长什么样"，
+            # 于是把脸放大到能看清五官的尺寸，"全景"就被扔掉了。
+            # 全景里人脸只有几十像素，五官锚词既看不出收益，又会顶掉构图，
+            # 只留 clothing 让衣服/配色仍与资产一致即可。
+            _size_s = str(getattr(shot, "shot_size", "") or "")
+            if any(k in _size_s for k in ("全景", "远景", "wide", "establish")):
+                face_hidden = True
             for key in (("clothing",) if face_hidden else ("hair", "face", "clothing")):
                 raw = str(slots.get(key) or "")
                 # 【2026-12-07 冒烟实测】这里原先只取 `split(",")[0]`，即**每个槽位
@@ -1527,7 +1589,26 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     _size_s = str(getattr(shot, "shot_size", "") or "")
     _facey = any(k in _low for k in ("face", "eyes", "eye ", "pupils", "expression",
                                     "mouth", "gaze", "stare", "glare", "tear", "smile"))
-    if not _facey and ("hand" in _low or any(k in _size_s for k in ("特写", "近景", "close"))):
+    _wide = any(k in _size_s for k in ("全景", "远景", "wide", "establish"))
+    # 【2026-12-08】全景/远景的构图必须显式写成"人小、环境大"。
+    # 现场：项目 7 s2（全景·车门弹开）出成了一张占满画面的 Q 版大头 + 上方另一个人头，
+    # 提示词明明写着 "wide shot, full spatial layout readable"。两个原因叠加：
+    #   ① 外形锚词里的整套五官描述逼着模型把脸画大（已在 `_look_tokens` 按景别摘掉）；
+    #   ② 没有任何一句正面的话要求"人小" —— 参考图是正面大头特写，
+    #      模型很自然地继承了它的景别。这里补一句明确的空间构图，并在负面压掉
+    #      "一张图两个构图"的拼贴（duplicate / inset / 两格），它是 i2v 的驱动图，
+    #      一旦一图两画面，视频就会照着两个画面去运动。
+    _PANEL_NEG = ("multiple panels, split screen, two panels, collage, contact sheet, "
+                  "storyboard grid, frame border, inset image, picture in picture, "
+                  "duplicate character, two heads, duplicated face, mirrored image")
+    if _wide:
+        _comp = ("wide establishing composition, the character stands small within a large space, "
+                 "full body visible from a distance, the environment occupies most of the frame, "
+                 "strong perspective depth")
+        prompt = _insert_comp(prompt, _comp)
+        neg = (neg + ", " + _PANEL_NEG + ", close-up, extreme close-up, face fills the frame, "
+                      "bust shot, portrait") if neg else _PANEL_NEG
+    elif not _facey and ("hand" in _low or any(k in _size_s for k in ("特写", "近景", "close"))):
         # 物件/手特写：先瘦身，再把紧构图句插到风格词之后（同一条提示词里越靠前越管构图）。
         prompt = _tighten_closeup(prompt)
         # 【2026-12-07 定稿】紧构图只做"前置 + 瘦身 + 压全身"，**不要**去负面压 head/face：
@@ -1538,13 +1619,9 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # 硬压只会换来更差的构图。要真正的"只有手和纸"，得走参考图/局部重绘，另立项。
         _comp = ("extreme close-up framing, the object and the hand fill the whole frame, "
                  "shallow depth of field, no full body, no wide view")
-        if "3-tone cel shading," in prompt:
-            prompt = prompt.replace("3-tone cel shading,",
-                                    "3-tone cel shading, " + _comp + ",", 1)
-        else:
-            prompt = _comp + ", " + prompt
-        neg = (neg + ", full body, wide shot, wide angle, establishing shot, "
-                      "room interior") if neg else neg
+        prompt = _insert_comp(prompt, _comp)
+        neg = (neg + ", " + _PANEL_NEG + ", full body, wide shot, wide angle, "
+                      "establishing shot, room interior") if neg else _PANEL_NEG
     elif _facey and any(k in _size_s for k in ("特写", "close")):
         # 【2026-12-07】"脸的特写"同样要管构图，只是不能瘦身（脸就是主体）。
         # 原来这里什么都不做，于是 `p6_s2_first_00007`（瞳孔放大·特写）被画成
@@ -1557,12 +1634,9 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                  "shallow depth of field, no full body" if _n <= 1 else
                  "tight close-up, both characters large in frame, upper bodies only, "
                  "no full body")
-        if "3-tone cel shading," in prompt:
-            prompt = prompt.replace("3-tone cel shading,",
-                                    "3-tone cel shading, " + _comp + ",", 1)
-        else:
-            prompt = _comp + ", " + prompt
-        neg = (neg + ", full body, wide shot, wide angle, tiny distant figure") if neg else neg
+        prompt = _insert_comp(prompt, _comp)
+        neg = (neg + ", " + _PANEL_NEG + ", full body, wide shot, wide angle, "
+                      "tiny distant figure") if neg else _PANEL_NEG
 
     try:
         _p = json.loads(task.params_json or "{}")
@@ -1619,12 +1693,34 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             _nchar = 1
         refs = ([] if _nchar > 1 or _closeup_no_face(shot, prompt)
                 else _face_ref_paths(db, shot))
+        # 【2026-12-08】全景/远景只喂立绘，不喂面部特写。
+        # 脸锁图是 390×370 的正面大头，进了文本编码器就是把"景别"一起带进来 ——
+        # 这正是 s2 出成"占满画面的大头"的另一半原因。全景里人脸只有几十像素，
+        # 换脸风险远小于构图风险，所以这一档只保留立绘（定服装、配色、体型）。
+        _outfit_only = False
+        if _wide and len(refs) >= 2:
+            refs = refs[1:2]
+            _outfit_only = True
         if refs:
-            prompt = ("the reference image defines this character's face exactly: keep the same "
-                      "facial features, same eye shape, same eyebrows, same jawline and same "
-                      "hairstyle; take ONLY the identity from the reference, ignore its "
-                      "background, its framing and its crop, " + prompt)
-            neg = (neg + ", different face, different hairstyle, different person") if neg else neg
+            # 【2026-12-08】参考图从"一张脸"扩到"脸 + 立绘"，提示词必须按顺序解释清楚。
+            # 只说 "the reference image"（单数）时，两张图会被当成"两张不同的脸"，
+            # 模型开始平均它们；点名"第一张定脸、第二张定衣服"才不会串。
+            if _outfit_only:
+                _ref_txt = ("the reference image defines this character's outfit and body build: "
+                            "same clothing, same colors, same fabric, same build; ")
+            elif len(refs) >= 2:
+                _ref_txt = ("the first reference image defines this character's face exactly: same "
+                            "facial features, same eye shape, same eyebrows, same jawline, same "
+                            "hairstyle; the second reference image defines the outfit: same clothing, "
+                            "same colors, same fabric, same body build; ")
+            else:
+                _ref_txt = ("the reference image defines this character's face exactly: same facial "
+                            "features, same eye shape, same eyebrows, same jawline, same hairstyle; ")
+            prompt = (_ref_txt + "take ONLY the identity and the outfit from the references, "
+                      "ignore their backgrounds, their framing, their poses and their crops, " + prompt)
+            neg = (neg + ", different face, different hairstyle, different person, different clothes, "
+                          "different outfit, white background, plain white backdrop, studio backdrop"
+                   ) if neg else neg
         wf = comfy.apply_overrides(comfy.load_template("char_portrait_qwen.json"), {
             "positive_text": prompt, "negative_text": neg,
             "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
@@ -1650,7 +1746,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 wf[enc]["inputs"]["images"] = imgs
                 wf[enc]["inputs"]["resolution"] = 0
                 update_progress(db, task, 0.22,
-                                f"Qwen 首帧参考图 {len(imgs)} 张（资产脸锁）")
+                                f"Qwen 首帧参考图 {len(imgs)} 张（资产脸锁 + 正面立绘）")
     out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
     if not out:
         raise ComfyUIError("Qwen 首帧生成没有返回文件")
@@ -1674,24 +1770,32 @@ def _qwen_frame_ok(shot: Shot, chars, prompt: str) -> bool:
     同时 SDXL 版实测更差（`p6_s1_first_00017`：手部畸形、白衬衫跑装、画面脏）。
     所以现在只剩两个硬条件：**单人** + **中景/近景/特写**。
     手部特写的构图偏差改由 `_qwen_frame` 里的紧构图补词处理。
+
+    【2026-12-08 再改：凡有角色的镜头一律 Qwen】
+    用户现场（项目 7 分镜 1 / 2）直接指出「两镜完全接不起来、画面风格完全不一致」。
+    查证：s1 特写 → Qwen（2.5D 厚涂暗调），s2 全景 → 落回 SDXL AnimagineXL（明亮
+    Q 版粗描边卡通）。同一个项目、同一个风格锁，只因为景别不同就换了两套底模家族，
+    画风必然断裂 —— 这不是提示词能救的，是引擎分流本身错了。
+    资产板（角色/场景/道具）100% 是 Qwen 出的，首帧也必须同族，整集才可能一致。
+    实测 Qwen 出「多人 + 车厢纵深大全景」是成立的（`probe_multi_00001`：司机右前近机位、
+    乘客左后，画风与角色板同族），所以"全景只能 SDXL"这条前提并不成立。
+    空镜（characters 为空）仍走 SDXL 的场景锚图 img2img：场景设计图本身就是 Qwen 出的，
+    以它为 init 重绘，画风跟着设计图走，不受底模影响。
+    需要 ControlNet 精确站位时用 `frame_engine=sdxl` 手动切回。
     """
     names = [str(x).strip() for x in (chars or []) if str(x).strip()]
     if not names:
         return False
-    size = str(getattr(shot, "shot_size", "") or "")
-    if len(names) > 1:
-        # 【2026-12-07 多人镜一律走 Qwen】依据是实测，不是猜测：
-        # SDXL 双路 IPAdapter + depth 站位图连跑 9 版（`p6_s3_first_00007` ～ `00015`），
-        # 全部崩成"大头 / 两个人偶 / 座椅状物体"，每次都是两张脸在抢结构；
-        # 而同一句提示词在 Qwen 上**一次就出对**（`probe_multi_00001`：车厢纵深、
-        # 司机在右前近机位、乘客在左后，画风与角色板同族）。
-        # 代价是多人镜不锁脸 —— 但全景/中景里人脸只有几十像素，锁脸本来就没有收益，
-        # 而"画面根本不是那个镜头"是硬伤。需要锁脸时仍可用 frame_engine=sdxl 手动切回。
-        # 【2026-12-07 二次修】这里原来还留了一道尺寸白名单（只有全景/远景/中景放行），
-        # 于是"双人近景/特写"被挡回 SDXL 双 IPA，直接崩成`p6_s3_first_00018`那种
-        # 卡通胶囊人 + 过曝废图。多人镜没有"留在 SDXL 会更好"的档位，一律放行。
-        return True
-    return any(k in size for k in QWEN_FRAME_SIZES)
+    return True
+
+
+# 【历史分支，已停用，2026-12-08】原来的两种判断：
+#   1) 多人镜一律 Qwen —— 依据是实测：SDXL 双路 IPAdapter + depth 站位图连跑 9 版
+#      （`p6_s3_first_00007` ～ `00015`）全部崩成"大头 / 两个人偶 / 座椅状物体"；
+#      同一句提示词在 Qwen 上一次就出对（`probe_multi_00001`）。
+#   2) 单人镜只有 特写/近景/中景 放行，全景/远景留在 SDXL。
+# 第 2 条正是项目 7「s1 厚涂 vs s2 Q 版卡通」断裂的来源，已整条删除：
+# 景别不该决定底模家族，底模只该由风格锁决定。
 
 
 async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
@@ -1721,6 +1825,17 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     task.vram_gb = model["vram_gb"]
 
     prompt = shot.end_frame_prompt if frame_type == "end" else shot.image_prompt
+    if frame_type == "end" and not (prompt or "").strip():
+        # 【2026-12-08】尾帧提示词为空时回落，而不是整镜失败。
+        # 项目 7 的 s1 尾帧一直空着（`needs_end_frame=1`、`end_frame_path=""`），
+        # 成片里 s1→s2 只能硬切 —— 而用户看到的正是"分镜 1 和 2 完全接不起来"。
+        # 拆解偶尔不给 end prompt，这时用首帧提示词 + 本镜动作推进当尾帧，
+        # 尾帧本来也是以首帧为底图 img2img（denoise 0.42），构图一致、动作小幅推进即可。
+        base = (shot.image_prompt or "").strip()
+        act = (shot.subject_action or "").strip()
+        if base:
+            prompt = base + (", " + act if act else "") + \
+                ", slight motion progression, same framing and lighting"
     if not prompt:
         raise RuntimeError(f"镜头 #{shot.idx} 的{'尾帧' if frame_type == 'end' else '首帧'}提示词为空，先点「重组装提示词」")
     # 生成时兜底承接：独立生成（无接力源）的同场景镜头也带上镜连续性提示，
@@ -1805,7 +1920,12 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     except Exception as e:
         print(f"[blocking] 空间词注入失败 s{shot.idx}: {e}", flush=True)
 
-    update_progress(db, task, 0.15, f"生成{ '尾帧' if frame_type=='end' else '首帧' }（{model_key}）")
+    # 【2026-12-08】这里不再写底模名。上面 `pick_model` 选的是 SDXL 池里的模型，
+    # 但真正走哪条通道要到下面 `_qwen_frame_ok` 才定；原来把 {model_key} 写进进度，
+    # 于是 Qwen 任务在任务列表里显示"生成首帧（img_animaginexl）"，
+    # 用户看到只会以为又用错底模了（项目 7 任务 590 实测）。
+    # 具体模型由两条通道各自在 0.18 进度里报自己的名字。
+    update_progress(db, task, 0.15, f"生成{ '尾帧' if frame_type=='end' else '首帧' }")
     comfy = ComfyUIAdapter()
     w, h = _res(project)
     save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
@@ -3122,10 +3242,17 @@ def _chain_source_frame(db, shot: Shot, save_root: Path) -> tuple[str, str]:
 
 
 async def chain_shot_frame(db, task, params: dict) -> dict:
-    """镜头接力：上镜末帧 → 下镜首帧 img2img（denoise 低，构图光影连贯）。
+    """镜头接力：上镜末帧 → 下镜首帧（承接构图/光影/人物外观）。
 
-    params: {shot_id(上镜), strength?(0.2-0.5 默认 0.35)}
+    params: {shot_id(上镜), strength?}
     下一镜 = 同集 idx+1。
+
+    【2026-12-08 重构】原实现是链路之外的"野路子"：自己 pick_model 选 **SDXL scene 模型**
+    再 _img2img denoise 0.35，既不是 img_qwen_image，也不喂角色脸/立绘参考图。
+    结果就是项目 7 这一整批首帧：资产板是 2.5D 厚涂，接力出来的是 SDXL 的另一套画风，
+    且 denoise 0.35 把上一镜的构图整个搬过来（s1 双手捧纸特写 → s2 全景被画成同一张手部特写）。
+    现在统一委托给 generate_shot_frame(chain_from_prev=True)：走 Qwen 通道，
+    参考图仍按资产板取，denoise 由 QWEN_CHAIN_DENOISE 控制，景别/画风都在同一条链上。
     """
     src = db.get(Shot, params["shot_id"])
     if not src:
@@ -3136,48 +3263,11 @@ async def chain_shot_frame(db, task, params: dict) -> dict:
         raise RuntimeError("没有下一镜（本镜已是最后一镜）")
     if not dst.image_prompt:
         raise RuntimeError(f"镜头 #{dst.idx} 的首帧提示词为空，先「重组装提示词」")
-
-    project = db.get(Project, src.project_id)
-    preset = (project.style_preset if project else "") or "anime_2d"
-    genre = (getattr(project, "genre", "") if project else "") or ""
-    model_key, model = await pick_model("scene", "low", style_family=style_family(
-        (project.style_preset if project else "") or "anime_2d"),
-        allowed_families=frozenset(("sdxl",)))
-    task.model_key = model_key
-    task.vram_gb = model["vram_gb"]
-
-    save_root = ASSETS_ROOT / str(src.project_id) / "shots"
-    update_progress(db, task, 0.2, "提取上镜末帧（尾帧 > 视频末帧）")
-    src_frame, src_kind = _chain_source_frame(db, src, save_root)
-
-    denoise = max(0.2, min(0.5, float(params.get("strength") or 0.35)))
-    comfy = ComfyUIAdapter()
-    w, h = _res(project)
-    seed = random.randint(0, 2**31 - 1)
-    # img2img 本身锁住构图/光影/人物位置，提示词只引导本镜的动作与景别变化
-    prompt = (f"{dst.image_prompt}, continuous scene from previous shot, "
-              f"seamless match cut, consistent lighting, location and character appearance")
-    neg = _shot_neg("shot_first_frame", preset, negative_for(preset), genre=genre)
-    update_progress(db, task, 0.4, f"末帧接力重绘（denoise {denoise}，承接 #{src.idx} → #{dst.idx}）")
-    out = await _img2img(comfy, model, prompt, neg, src_frame, w, h, denoise,
-                         26, 5.0, seed, save_root,
-                         f"drama_studio/p{src.project_id}_s{dst.idx}_first_chain")
-    await comfy.free_memory()
-    if not out:
-        raise ComfyUIError("接力首帧没有返回文件")
-
-    update_progress(db, task, 0.9, "写入下一镜首帧")
-    dst.first_frame_path = str(out[0])
-    if not dst.video_path:
-        dst.status = "first_ready"
-    db.add(AssetImage(project_id=src.project_id, kind="shot_first",
-                      file_path=str(out[0]), prompt=dst.image_prompt,
-                      meta_json=json.dumps({"shot_id": dst.id, "shot_idx": dst.idx,
-                                            "chain_from": src.id, "chain_source": src_kind,
-                                            "denoise": denoise}, ensure_ascii=False)))
-    db.commit()
-    return {"src_shot": src.id, "dst_shot": dst.id, "dst_idx": dst.idx,
-            "source": src_kind, "denoise": denoise, "path": str(out[0])}
+    return await generate_shot_frame(db, task, {
+        "shot_id": dst.id, "frame_type": "first",
+        "ipa_weight": params.get("ipa_weight"),
+        "chain_from_prev": True,
+    })
 
 
 # ---------- 转场镜（方案二，可选开关）：场景切换边界双帧 i2v 过渡 ----------

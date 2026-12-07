@@ -2,6 +2,17 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **分镜风格断裂三修 + 拆解层主体绑定/景别去重 + 27 镜首帧整体重跑（#156，2026-12-08）**：用户传分镜页截图，指出"分镜 1/2 完全接不起来、风格完全不一致、资产没锚定，只锚在单图上"。逐条查证后修三类根因，并按新链路重跑项目 7 第四集 27 镜首帧（27/27 成功）。
+  - **风格断裂的真凶是"底模按景别分流"**：特写/近景/中景走 Qwen（与资产板同族 2.5D 厚涂），全景/远景落回 SDXL AnimagineXL（明亮 Q 版粗描边）——同一集换了底模家族，s1 暗调厚涂、s2 Q 版大头就是这么来的。`_qwen_frame_ok()` 改为"凡有角色的镜头一律 Qwen"，空镜仍走场景锚图 img2img；旧的多人镜/尺寸白名单分支删除，只留注释记录历史依据（SDXL 双 IPA 连跑 9 版全崩 vs Qwen 一次出对 `probe_multi_00001`）。
+  - **"一图两构图 / 生成成大头"三个叠加因**：① 外形锚词把整套五官塞进提示词，模型必须把脸放大到能看清五官，`wide shot` 被丢掉；② 全景镜仍把 390×370 的面部特写当参考图喂进 Qwen 文本编码器，景别被一起带进来；③ SDXL 双 IPA 串味。修：`_look_tokens()` 全景/远景只取 `clothing`；`_qwen_frame()` 新增 `_wide` 分支（构图句 + 负压 close-up/full body/face fills the frame/portrait）；统一 `_PANEL_NEG`（multiple panels / split screen / two panels / collage / contact sheet / inset image / picture in picture / duplicate character / two heads / mirrored image）压到 wide、物件特写、脸特写三条分支。
+  - **"没锚定资产、只锚定单张图"**：原来每人只传一张 `face_lock` 裁脸图，衣服全靠文字猜。`_face_ref_paths()` 改为每人两张 `[脸, 同版正面立绘]`（新增 `_outfit_ref_for()` 按版本号反查 `*front*<ver>*.png`，只收竖版单人立绘，宽<600 且高>600，排除整板），提示词按顺序说明"第一张定脸、第二张定衣服"；全景镜 `_outfit_only=True` 只喂立绘不喂脸，免得参考图把景别拽成特写。
+  - **拆解层：动作句没有主语**（s2 姿势瞎编的根因）：s2 的 `image_prompt` 是 "wide shot, subway door swings open violently, wide view, full spatial layout readable…"，通篇没有"人"，模型只从锚词知道"有个黑发男"，姿势全靠自己编（出成双手握拳、双腿大开的迎战站姿）。新增 `_bind_subject(action, char_names, size)`：特写/近景不绑、动作已含 he/she/they/man/people 等指代不绑、**多人镜不绑**（layout 槽已给 "two people in frame, male 30s left…" 站位，再加 "they reacting" 只是重复），其余中景/全景补 `, he reacting in frame`。踩坑：第一版用 `_clip_words(..., 15)` 收尾，而 `_clip_words` 是按逗号段累加、超预算整段丢弃，动作句已占 11 词 → 刚补的主语被整段丢掉（实测 s2 拼完仍是原句）；改为直接拼接、不过 `_clip_words`。
+  - **拆解层：景别词重复**。s2 同时有 `wide shot`（framing_short）与 `wide view, full spatial layout readable`（task 槽）。新增 `_strip_dup_size(tokens, framing)`：景别词出现在 framing 里即从 token 串删掉。踩坑两次：① 第一版写成"同时出现在 framing 字符串里才删"，`wide view` 与 `wide shot` 字符串不同 → 一个也删不掉；② 第二版挂在 `composition` 槽上，而**短版模板根本没有 composition 变量**（变量只有 style_short / framing_short / action / char_short / layout / scene_short / props_short / task / light_short），重复真正来自 `task` 槽（`establish` 任务词自带 "wide view"）。最终落在 `task` 槽，拆解组装与重组装两条链路各一处。
+  - **接力通道是链路外的"野路子"（新发现）**：`chain_shot_frame()` 自己 `pick_model("scene", allowed_families=sdxl)` 再 `_img2img denoise 0.35`，既不是 `img_qwen_image`、也不喂角色参考图，且不看景别——用 s1 的双手捧纸特写接力出 s2 全景，s2 被画成了同一张手部特写（这一版 27 镜里 24 镜走接力、13 镜跨族，几乎全废）。现在整函数委托 `generate_shot_frame(chain_from_prev=True)`（Qwen 通道 + 资产参考图 + `QWEN_CHAIN_DENOISE`）；`pipeline_service` 新增 `_size_family()` / `_compat_chain()`，**跨景别族一律不接力**。
+  - **尾帧回落**：`_gen_frame()` 原来"尾帧提示词为空就抛错、整镜失败"，改为回落首帧提示词 + `subject_action` + `slight motion progression, same framing and lighting`（s1 尾帧一直缺失、成片硬切的问题解决）。
+  - **27 镜重跑结果**：清空首帧后 `batch-frames {"chain": false}` 全独立生成（新链路＝统一 Qwen + 资产参考图 + 构图句，不靠上一镜继承构图），27/27 成功、约 14 分钟（32 秒/镜）。抽查 s1/s2/s9/s15/s24：画风同族（2.5D 厚涂暗调）、单一画面、景别正确、服装与资产板一致。
+  - **仍未解**：① 多人镜第二角色外观不锚（两张脸同进编码器互相污染，实测出两个一模一样的黑发少年，所以多人镜不传脸参考）——s3 的"40 岁神秘乘客"被画成年轻中性脸；② 各镜曝光/明暗仍不统一（s3/s24 明显比 s9 亮），根治要靠生成后的统一调色（按场景锚图做 color transfer），未做。
+
 
 - **项目 7「冒烟测试-末班地铁」全流程冒烟 + 六类 bug 群修复（#155，2026-12-07）**：用户要求"重新起一个项目跑冒烟测试"，从建项目一路跑到首帧。结论是**流水线主干通**（大纲→剧本 1420 字→27 镜→候选项→8 个资产板→27 张首帧全部 `first_ready`），但暴露的坑集中在"LLM 返回值形态"和"提示词取字段太抠"两类，全部已修。
   - **拆解 0.95 处崩 `TypeError: sequence item 3: expected str instance, list found`**：LLM 把 `sfx` 返成 list。修 `action_vocab.detect_action` 加 `_as_text()` 递归归一（list 取 join、dict 取 values），`script_service._s()` 对全字段归一，`duration` 支持 "3s"/"3秒"/数字。

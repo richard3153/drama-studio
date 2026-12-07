@@ -514,6 +514,74 @@ def _action_short(text: str, char_names: list[str] | None = None) -> str:
     return _clip_words(t, 10)
 
 
+_PRONOUN_RE = re.compile(
+    r"\b(he|she|they|his|her|their|man|men|woman|women|character|characters|"
+    r"figure|figures|person|persons|people|crowd|group|kid|child|children)s?\b", re.I)
+
+
+def _bind_subject(action: str, char_names: list[str] | None, size_raw: str = "") -> str:
+    """把动作句挂到画面里的人身上——动作的主语不能只有环境物件。
+
+    【2026-12-08 现场（项目 7 s2）】拆解给这一镜的 trigger 是
+    "subway door swings open violently, cold air rushes into the car"，
+    通篇没有一个"人"。于是模型只从外形锚词知道"画面里有个黑发男"，
+    动作全靠自己编——出成双手握拳、双腿大开的迎战站姿，和"车门弹开"毫无关系。
+    用户看到的"画面跟提示词对不上"就是这么来的：不是提示词太短，是**主语缺失**。
+
+    处理规则：
+    - 特写/近景不绑：这类镜的主体本来就是脸或手，硬塞"他在场"会把构图拽远；
+    - 动作句里已经有 he/she/they/man/character 这类指代时不重复绑；
+    - 其余（中景/全景/远景）补一句"{动作}，他在画面里对此作出反应"，
+      让人物与环境事件发生关系，而不是各画各的。
+    """
+    t = (action or "").strip()
+    names = [n for n in (char_names or []) if str(n).strip()]
+    if not t or not names:
+        return t
+    size = str(size_raw or "")
+    if any(k in size for k in ("特写", "近景", "close", "detail")):
+        return t
+    if _PRONOUN_RE.search(t):
+        return t
+    # 多人镜不绑：layout 槽已经给出"two people in frame, male 30s left..."的站位，
+    # 再补一句 "they reacting in frame" 只是重复占预算（实测 s3 出成
+    # "lin mo turns head sharply to left, they reacting in frame"）。
+    if len(names) > 1:
+        return t
+    subj = "he"
+    # 这里**不能**过 _clip_words：动作句本身已占 10 词左右，再按 15 词预算收尾
+    # 会把刚补上的主语整段丢掉（实测 s2 拼完还是原句，"he" 根本没进去）。
+    # 绑定句压到 4 个词，长度代价可以接受；SDXL 通道的 77 token 由景别/构图那边省出来。
+    return f"{t}, {subj} reacting in frame"
+
+
+_SIZE_WORDS = ("wide view", "wide shot", "wide angle", "extreme long shot", "long shot",
+               "full shot", "full body", "medium shot", "medium close-up", "close-up",
+               "extreme close-up", "establishing shot", "aerial view")
+
+
+def _strip_dup_size(composition: str, framing: str) -> str:
+    """删掉构图槽里与景别槽重复的词（"wide shot, ..., wide view, ..."）。
+
+    【2026-12-08】s2 的首帧提示词里 "wide shot"（景别槽）和 "wide view"
+    （构图槽）同时出现，还叠了一句 "full spatial layout readable"。
+    这类重复不增加信息，只挤掉后面的动作/光位预算；SDXL 通道更是直接吃 77 token。
+    """
+    f = (framing or "").lower()
+    out = []
+    for p in (composition or "").split(","):
+        pl = p.strip().lower()
+        if not pl:
+            continue
+        # 景别槽已经有景别了，构图槽里的景别词一律让位。
+        # 第一版写成 "同时出现在 framing 里才删"，实测 "wide view" 与 "wide shot"
+        # 字符串不同→一个也删不掉，等于没生效。
+        if pl in _SIZE_WORDS and f:
+            continue
+        out.append(p.strip())
+    return ", ".join(out)
+
+
 def _framing_short(size_raw: str) -> str:
     """景别短语（只留第一个形态词，如 "close-up"）。
     _en_size 会带解释从句（"close-up, face fills the frame, subtle micro-expression visible"），
@@ -1972,7 +2040,13 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
                 action_tokens(_act_level(shot), "image"),
                 _vfx_tokens(shot, "image")) if x),
             # 叙事任务的短词（首帧/尾帧模板末尾用；action/reaction 返回空，不注水）
-            "task": golden.task_tokens(shot.get("task")),
+            # 【2026-12-08】任务词里自带景别（establish → "wide view, full spatial
+            # layout readable"），和 framing_short 的 "wide shot" 撞车。短版模板里
+            # 根本没有 composition 槽，重复只能在这里删——s2 的提示词
+            # "wide shot, ..., wide view, full spatial layout readable" 就是这么来的。
+            "task": _strip_dup_size(
+                golden.task_tokens(shot.get("task")),
+                _framing_angle_short(slots_en.get("shot_size", ""), shot.get("camera_angle", ""))),
             # 首帧/尾帧/关键帧恒走 SDXL（scene_sdxl/IPA 链路）→ 组装期就喂 SDXL 方言
             # 分镜用精简画质尾（画质词瘦身，2026-11-27）
             "quality": _q,
@@ -1985,20 +2059,26 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
         lens_tok = _en_lens(shot.get("focal_length", ""))
 
         # 1) 首帧：动作起拍（trigger），构图/景别/光影
+        _fr = _en_size(slots_en.get("shot_size", ""))
+        _comp = _clean(", ".join(x for x in [
+            slots_en.get("composition", ""), shot.get("composition_anchor", "")] if x))
         vars_ff = dict(common)
         vars_ff.update({
-            "action": _action_short(pick_beat(beats, "trigger") or slots_en.get("subject_action", ""),
-                                    shot.get("characters")),
+            # 动作必须挂住人（见 _bind_subject 的现场记录：s2 动作只有"门弹开"，
+            # 模型只好自己编姿势，出成迎战站姿）
+            "action": _bind_subject(
+                _action_short(pick_beat(beats, "trigger") or slots_en.get("subject_action", ""),
+                              shot.get("characters")),
+                shot.get("characters"), slots_en.get("shot_size", "")),
             "motion": motion_img,
             "lens": lens_tok,
             "atmosphere": _clean(shot.get("atmosphere", "")),
             "prev": _clean(shot.get("prev_summary", "")),
-            "framing": _en_size(slots_en.get("shot_size", "")),
+            "framing": _fr,
             "angle": _en_angle(shot.get("camera_angle", "")),
             "light": _clean(apply_grade(slots_en.get("light", ""),
                                         (shot.get("light_grade") or "") or _proj_grade)),
-            "composition": _clean(", ".join(x for x in [
-                slots_en.get("composition", ""), shot.get("composition_anchor", "")] if x)),
+            "composition": _strip_dup_size(_comp, _fr),
         })
         rendered = render(tpl_ff, vars_ff)
         shot["image_prompt"] = rendered if len(rendered) > 20 else assemble_shot_prompt(
@@ -2009,13 +2089,17 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
 
         # 2) 尾帧：动作收束（aftermath）
         if shot.get("needs_end_frame"):
+            _fr_end = _en_size(slots_en.get("framing_end", "")) or _fr
             vars_ef = dict(common)
             vars_ef.update({
-                "end_action": _clean(pick_beat(beats, "aftermath") or slots_en.get("end_action", "")),
+                # 尾帧同样要挂人：只写"冷气涌入"的话，模型会把人物再编一遍
+                "end_action": _bind_subject(
+                    _clean(pick_beat(beats, "aftermath") or slots_en.get("end_action", "")),
+                    shot.get("characters"), slots_en.get("framing_end", "") or slots_en.get("shot_size", "")),
                 "motion": motion_img,
                 "prev": _clean(shot.get("prev_summary", "")),
-                "framing_end": _en_size(slots_en.get("framing_end", "")),
-                "composition": _clean(slots_en.get("composition", "")),
+                "framing_end": _fr_end,
+                "composition": _strip_dup_size(_clean(slots_en.get("composition", "")), _fr_end),
             })
             rendered = render(tpl_ef, vars_ef)
             shot["end_frame_prompt"] = rendered if len(rendered) > 20 else assemble_end_frame_prompt(
@@ -2276,42 +2360,54 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 golden.task_tokens(d.get("task"), "video"),
                 action_tokens(_act_level(d), "image"),
                 _vfx_tokens(d, "image")) if x),
-            "task": golden.task_tokens(d.get("task")),
+            # 同上：任务词的景别与 framing_short 撞车时让位（短版模板没有 composition 槽）
+            "task": _strip_dup_size(
+                golden.task_tokens(d.get("task")),
+                _framing_angle_short(r.shot_size or "", r.camera_angle or "")),
             # 同上：重组装也喂 SDXL 方言（与拆解组装保持一致）+ 精简画质尾
             "quality": _q,
         }
         v = dict(common)
+        _fr2 = _en_size(r.shot_size)
         v.update({
-            "action": _action_short(pick_beat(d["action_beats"], "trigger") or d["action"],
-                                    d.get("characters")),
+            # 与拆解组装同一套规则（_bind_subject / _strip_dup_size）：
+            # 重组装是"就地重算全部镜头提示词"的入口，两处不一致的话，
+            # 点了「重组装提示词」也改不动主语缺失和景别重复（2026-12-08 实测踩到）
+            "action": _bind_subject(
+                _action_short(pick_beat(d["action_beats"], "trigger") or d["action"],
+                              d.get("characters")),
+                d.get("characters"), r.shot_size or ""),
             "motion": _motion_image_tokens(d.get("motion") or {}),
             "lens": _en_lens(d.get("focal_length", "")),
-            "atmosphere": _clean(r.atmosphere), "framing": _en_size(r.shot_size),
+            "atmosphere": _clean(r.atmosphere), "framing": _fr2,
             "prev": _clean(d.get("prev_summary", "")),
             "angle": _en_angle(r.camera_angle), "light": _clean(apply_grade(
                 r.light, (r.light_grade or "") or _proj_grade)),
-            "composition": _clean(", ".join(x for x in [
-                r.composition, d.get("composition_anchor", "")] if x)),
+            "composition": _strip_dup_size(_clean(", ".join(x for x in [
+                r.composition, d.get("composition_anchor", "")] if x)), _fr2),
         })
         r.image_prompt = render(tpl_ff_shot, v)
         r.prompt_template_id = tid_x
         v2 = dict(common)
-        v2.update({"end_action": _action_short(
-                     pick_beat(d["action_beats"], "aftermath") or d["action"],
-                     d.get("characters")),
+        _fr_end2 = _en_size(r.framing_end or r.shot_size)
+        v2.update({"end_action": _bind_subject(
+                       _action_short(pick_beat(d["action_beats"], "aftermath") or d["action"],
+                                     d.get("characters")),
+                       d.get("characters"), r.framing_end or r.shot_size or ""),
                    "motion": _motion_image_tokens(d.get("motion") or {}),
                    "prev": _clean(d.get("prev_summary", "")),
-                   "framing_end": _en_size(r.framing_end or r.shot_size),
-                   "composition": _clean(r.composition)})
+                   "framing_end": _fr_end2,
+                   "composition": _strip_dup_size(_clean(r.composition), _fr_end2)})
         r.end_frame_prompt = render(tpl_ef, v2) if r.needs_end_frame else ""
         v3 = dict(common)
         v3.update({
-            "action": _clean(pick_beat(d["action_beats"], "peak") or d["action"]),
+            "action": _bind_subject(_clean(pick_beat(d["action_beats"], "peak") or d["action"]),
+                                    d.get("characters"), r.shot_size or ""),
             "atmosphere": _clean(r.atmosphere),
             "prev": _clean(d.get("prev_summary", "")),
             "framing": _en_size(r.shot_size), "angle": _en_angle(r.camera_angle),
             "light": _clean(apply_grade(r.light, (r.light_grade or "") or _proj_grade)),
-            "composition": _clean(r.composition),
+            "composition": _strip_dup_size(_clean(r.composition), _en_size(r.shot_size)),
         })
         r.key_frame_prompt = render(tpl_ff, v3)
 
