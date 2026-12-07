@@ -475,6 +475,8 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
     - **加高不能 `crop`**：`board.crop((0, 0, W, H + 130))` 超出原图范围会填黑，样张条直接变一块黑底。必须新建画布再 paste。
     - **纸纹格连"handwriting"这个词都不能留**：写 `loose unreadable handwriting strokes` 时模型排了一屏**中文伪字**（"拿手哥是…"），比英文伪字更刺眼。改成"纤维纹理 + 墨渗 + 不要任何字形"才干净。
 27. **`_scene_main_crop()` 已删（按固定坐标裁新版设计板必错）**：它按 x 6%~80%、y 1%~48% 从旧版场景设计图上裁主视图，而新版场景板的主图是 `24,112,900,506` 通栏，固定比例裁出来是拼缝和标签条。现在拼版时**另外落一张主视角纯净单图**（meta `plain_view/scene_main/from_board`，不带 `design_sheet`），`_scene_anchor` 的第 3 级回退直接命中它；只有旧版设计图、没有 plain 单图时**放弃回退**（打一行日志），让首帧走纯文生图，比喂一张裁歪的拼版图安全。
+28. **手部特写不要注入五官锚词**：`_look_tokens()` 一律把 `hair / face / clothing` 三段塞进提示词，本意是治"分镜里的陈默和资产不是一个人"。但 s1 是「手握圆珠笔特写」，画面里根本不该有脸——塞进 `messy black short cut, pale skin` 之后 Qwen 直接画成「半身举笔的少年」，脸还和资产对不上，等于把"不同脸"这个毛病又制造了一遍。现在先看镜头提示词：含 `hand` / `key object` 且不含 `face / eyes / expression / portrait` 时**只注入 clothing**（手和袖口颜色仍与资产一致）。实测同一镜重跑：画面回到纯手部特写 + 笔 + 灰衬衫，右边只露一点发梢，不再冒出陌生正脸。
+29. **数据库被旧版本覆盖 / 项目目录被移进回收站（2026-12-07 现场）**：某次外部清理把 `data/projects/6` 整个（333 个文件）移进回收站，同时 `drama_studio.sqlite3` 变成一份 11-29 的旧库（`projects` 表 0 行、tasks 最大 id 427）。后端照常启动、所有接口 200，只有 `/api/projects` 返回 `[]`、资产页全空——磁盘上角色/场景/道具图其实都还在。**恢复路径**：① 回收站的 `$R*` 文件按 `System.Recycle.DeletedFrom` 属性还原到原路径（本次 439 个文件零失败）；② 库用同一时期最完整的一份备份覆盖（`pre_prop_rename`，含 4 角色 / 1 场景 / 5 道具 / 3 集 / 16 镜 / 34 资产图）；③ 补回只存在内存态或后期才写的字段：`characters.face_lock_path`（不补回，分镜锁脸会退化成随机脸）、`scenes.anchor_path`、以及后来才生成的成品图登记（`asset_images`）。**防复发**：`db.snapshot_and_selfcheck()` 在每次启动时落一份 `data/backups/db_*.sqlite3`（保留 6 份，半小时内同尺寸不重复落盘），并在「projects 表为空但 `data/projects/` 还有项目目录」时打 `[startup][ERROR]` 日志——这类事故以前是完全静默的。
 
 ### 当前设计板成品（1480×1250，全部文字程序渲染）
 

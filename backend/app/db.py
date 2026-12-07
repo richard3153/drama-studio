@@ -437,3 +437,55 @@ def task_to_dict(t: TaskRecord) -> dict:
         # 没有 elapsed 用户只能以为"卡死了"（2026-11-26 #365 现场）
         "started_at": str(t.started_at) if t.started_at else None,
     }
+
+
+def snapshot_and_selfcheck(keep: int = 6) -> None:
+    """启动时给数据库留快照，并检查"库空但磁盘有项目目录"这种静默事故。
+
+    2026-12-07 现场：某次外部清理把 data/projects/6 整个移进回收站，同时
+    drama_studio.sqlite3 被换成一份 11-29 的旧库（projects 表 0 行）。
+    后端一切正常启动，所有接口 200，但 /api/projects 返回 []、资产页全空，
+    磁盘上的角色/场景/道具图其实都还在——纯靠人眼对比才发现。
+    两个动作：① 每次启动落一份 db 快照，库被覆盖时有最近一份可回滚；
+    ② 项目表为空而 assets 目录仍有项目文件夹时打 ERROR 日志，不再静默。
+    """
+    import sqlite3
+    import time
+    from .config import ASSETS_ROOT, DB_PATH
+    try:
+        cur = sqlite3.connect(str(DB_PATH))
+        n_rows = 0
+        for _t in ("projects", "shots", "asset_images"):
+            n_rows += cur.execute(f"select count(*) from {_t}").fetchone()[0]
+
+        bdir = DB_PATH.parent / "backups"
+        bdir.mkdir(exist_ok=True)
+        olds = sorted(bdir.glob("db_*.sqlite3"))
+        need = True
+        if olds:
+            last = olds[-1]
+            # 半小时内且文件大小一致，认为库没动过，不重复落盘
+            if last.stat().st_size == DB_PATH.stat().st_size and \
+                    time.time() - last.stat().st_mtime < 1800:
+                need = False
+        if need and n_rows > 0:
+            dst = bdir / f"db_{time.strftime('%Y%m%d_%H%M%S')}.sqlite3"
+            with sqlite3.connect(str(dst)) as out:
+                cur.backup(out)
+            olds = sorted(bdir.glob("db_*.sqlite3"))
+            for old in olds[:-keep]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+            print(f"[startup] 数据库快照 -> {dst.name}")
+
+        n_proj = cur.execute("select count(*) from projects").fetchone()[0]
+        cur.close()
+        if n_proj == 0 and ASSETS_ROOT.exists():
+            dirs = sorted(d.name for d in ASSETS_ROOT.iterdir() if d.is_dir())
+            if dirs:
+                print(f"[startup][ERROR] projects 表为空，但 {ASSETS_ROOT} 下仍有项目目录 {dirs}"
+                      f"——极可能是数据库被旧版本覆盖了，先看 data/backups/ 回滚，别急着重建项目")
+    except Exception as e:  # 自检失败绝不能挡住服务启动
+        print(f"[startup] 快照/自检跳过：{e}")

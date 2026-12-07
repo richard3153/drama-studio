@@ -1192,7 +1192,7 @@ def _prop_main_crop(ref: str, save_root: Path, flat: bool = False, size: int = 6
         return ref
 
 
-def _look_tokens(db, shot: Shot, max_chars: int = 150) -> str:
+def _look_tokens(db, shot: Shot, max_chars: int = 150, subject_text: str = "") -> str:
     """从角色资产的九段式槽位里取「外形锚词」注入镜头提示词。
 
     2026-12-06 用户现场：资产库里的陈默（浓眉、短脸、灰色工装衬衫）和分镜首帧里的陈默
@@ -1222,7 +1222,16 @@ def _look_tokens(db, shot: Shot, max_chars: int = 150) -> str:
                 slots = json.loads(c.prompt_json or "{}")
             except Exception:
                 slots = {}
-            for key in ("hair", "face", "clothing"):
+            # 【2026-12-07】手部/物件特写不注入 hair / face。
+            # s1 是「手握笔特写」，锚词里却塞了 messy black short cut + pale skin，
+            # Qwen 读成「半身举笔的少年」，脸还跟资产对不上——用户当场指着图说
+            # "分镜里的陈默和资产不是一个脸"。画面里本来就不该有脸，
+            # 少给一组五官词，模型就没理由把人画进来；clothing 保留，
+            # 手和袖口的颜色仍与资产一致。
+            _low = (subject_text or "").lower()
+            face_hidden = ("hand" in _low or "key object" in _low) and not any(
+                k in _low for k in ("face", "eyes", "expression", "portrait"))
+            for key in (("clothing",) if face_hidden else ("hair", "face", "clothing")):
                 seg = str(slots.get(key) or "").split(",")[0].strip()
                 words = [w for w in seg.split() if w.lower() not in ("a", "an", "the")]
                 seg = " ".join(words)
@@ -1527,7 +1536,7 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         prompt = prompt + ", " + xtok
     # 运行时兜底：角色外形锚词。**必须插进前段**，不能追加到末尾——
     # 镜头提示词吃 77 token，CLIP 超长直接截尾，末尾追加等于没写。
-    ltok = _look_tokens(db, shot)
+    ltok = _look_tokens(db, shot, subject_text=prompt)
     if ltok and ltok.split(",")[0].strip().lower() not in prompt.lower():
         parts = [p.strip() for p in prompt.split(",") if p.strip()]
         if len(parts) >= 2:

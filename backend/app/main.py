@@ -18,6 +18,11 @@ from .db import init_db  # noqa: E402
 
 init_db()
 
+# 启动快照 + 「库空但磁盘有项目」自检（2026-12-07 库被旧版本覆盖事故的兜底）
+from .db import snapshot_and_selfcheck  # noqa: E402
+
+snapshot_and_selfcheck()
+
 # 系统预置提示词模板（幂等写入）：全局 scope + 逐项目 scope 都要同步——
 # 项目创建时会复制一份 project 级系统模板，只同步全局的话旧项目永远用旧措辞。
 from .db import SessionLocal, Project  # noqa: E402
