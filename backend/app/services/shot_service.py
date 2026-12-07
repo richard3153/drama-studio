@@ -1324,7 +1324,8 @@ _CLOSE_DROP = ("male", "female", "man,", "woman", "boy", "girl", "person", "peop
                "trousers", "pants", "skirt", "dress", "shoe", "boot")
 _CLOSE_SCENE = ("interior with", "rearview", "mirror", "seats", "seat ", "seat,", "handrail",
                 "aisle", "ceiling", "floor", "cabin", "window", "two people in frame",
-                "clear gaps between them", "left", "right")
+                "only two people in frame", "only three people in frame",
+                "no other characters", "clear gaps between them", "left", "right")
 
 
 def _tighten_closeup(prompt: str) -> str:
@@ -1604,10 +1605,11 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     if _wide:
         _comp = ("wide establishing composition, the character stands small within a large space, "
                  "full body visible from a distance, the environment occupies most of the frame, "
-                 "strong perspective depth")
+                 "strong perspective depth, natural casual posture, feet close together")
         prompt = _insert_comp(prompt, _comp)
         neg = (neg + ", " + _PANEL_NEG + ", close-up, extreme close-up, face fills the frame, "
-                      "bust shot, portrait") if neg else _PANEL_NEG
+                      "bust shot, portrait, fighting stance, legs apart, wide-legged stance, "
+                      "battle pose, hero pose, dramatic pose, action figure pose") if neg else _PANEL_NEG
     elif not _facey and ("hand" in _low or any(k in _size_s for k in ("特写", "近景", "close"))):
         # 物件/手特写：先瘦身，再把紧构图句插到风格词之后（同一条提示词里越靠前越管构图）。
         prompt = _tighten_closeup(prompt)
@@ -1642,6 +1644,10 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         _p = json.loads(task.params_json or "{}")
     except Exception:
         _p = {}
+    try:
+        _nchar_all = len(json.loads(shot.characters_json or "[]"))
+    except Exception:
+        _nchar_all = 1
     init, denoise, init_from = None, 0.0, ""
     if frame_type == "end" and shot.first_frame_path and Path(shot.first_frame_path).exists():
         init, denoise, init_from = shot.first_frame_path, END_FRAME_DENOISE, "本镜首帧"
@@ -1661,6 +1667,12 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 这里统一在负面里压掉"文字类"内容——屏幕只允许有柔光/色块。
     neg = (neg + ", text, letters, words, numbers, subtitles, ui labels, watermark, "
                   "gibberish writing, logo") if neg else neg
+    # 【2026-12-08】多人镜人数硬约束（项目 7 s3）：提示词写的是"林默 + 乘客"两人，
+    # 出图却站着三个同款黑发青年——底模对 "two people in frame" 不买账，会自己加
+    # 一个背景路人。负向压掉"第三人/人群"，正向由 _multi_layout_hint 写 only N people。
+    if _nchar_all > 1:
+        neg = (neg + ", three people, four people, extra person, background person, "
+                      "crowd, bystander, group photo, crowd of people") if neg else neg
     # 【2026-12-07】首帧默认**纯文生图**，不拿任何已有帧当 init。
     # 原来无条件"上一镜帧 → 本镜上一版"两级回退，导致一次坏图（分格/畸形）被
     # 逐版继承、越修越像，永远回不来：s5 的 00007/00008/00009 三版构图几乎逐像素一致，
@@ -1691,14 +1703,21 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             _nchar = len(json.loads(shot.characters_json or "[]"))
         except Exception:
             _nchar = 1
-        refs = ([] if _nchar > 1 or _closeup_no_face(shot, prompt)
-                else _face_ref_paths(db, shot))
+        # 【2026-12-08 实测结论】多人镜传"每人一张立绘"会直接崩：s3（林默 + 乘客）
+# 喂两张立绘后，Qwen 把两张参考当成"多图对照任务"，输出一张 2×3 的宫格拼贴
+# （同一对人重复六次），连 _PANEL_NEG 都压不住。所以多人镜仍然不传参考图，
+# 改为「layout 只写 only N people + 负向压第三人/人群」来控人数。
+        if _closeup_no_face(shot, prompt) or _nchar > 1:
+            refs = []
+        else:
+            refs = _face_ref_paths(db, shot)
+        _multi_ref = False
         # 【2026-12-08】全景/远景只喂立绘，不喂面部特写。
         # 脸锁图是 390×370 的正面大头，进了文本编码器就是把"景别"一起带进来 ——
         # 这正是 s2 出成"占满画面的大头"的另一半原因。全景里人脸只有几十像素，
         # 换脸风险远小于构图风险，所以这一档只保留立绘（定服装、配色、体型）。
         _outfit_only = False
-        if _wide and len(refs) >= 2:
+        if _wide and len(refs) >= 2 and not _multi_ref:
             refs = refs[1:2]
             _outfit_only = True
         if refs:
@@ -2133,6 +2152,64 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     return out[0]
 
 
+def grade_to_scene_anchor(db, shot: Shot, img_path: str, alpha: float = 0.7) -> bool:
+    """把首帧的颜色/明暗对齐到本场景的锚图（LAB 均值方差迁移）。
+
+    【2026-12-08 现场（项目 7 全片）】用户说"分镜 1 和分镜 2 接不起来、画面风格
+    完全不一致"。逐镜看提示词都没错，但整片首帧亮度在 19~76 之间乱跳（s9 雨夜 19、
+    s16 特写 76、s3 突然 67）——同一个雨夜车厢，有的镜头像白天开灯，有的黑成一片。
+    根因是 Qwen 对 light 槽的服从度只有"半句"，同一句 "dim yellow flickering"
+    在不同景别下画出的曝光完全不同。
+
+    generation 层调 prompt 是概率修复，这里做确定性的收尾：把每帧的 LAB 统计
+    （均值/方差）向场景锚图靠 alpha 比例。L 通道限幅 ±22，避免把雨夜高光压成
+    灰片、也避免把暗调特写提成日戏。
+
+    原图另存为 `*_raw.png` 便于回退。
+    """
+    try:
+        import numpy as np
+        import cv2
+    except Exception:
+        return False
+    from pathlib import Path as _P
+    p = _P(img_path)
+    if not p.exists():
+        return False
+    anchor = ""
+    try:
+        from ..models import Scene
+        from sqlalchemy import select as _sel
+        sc = db.scalars(_sel(Scene).where(
+            Scene.project_id == shot.project_id,
+            Scene.name == (shot.scene_name or ""))).first()
+        if sc is not None:
+            anchor = sc.anchor_path or ""
+    except Exception:
+        anchor = ""
+    if not anchor or not _P(anchor).exists():
+        return False
+    src = cv2.imread(str(p))
+    tgt = cv2.imread(anchor)
+    if src is None or tgt is None:
+        return False
+    lab = cv2.cvtColor(src, cv2.COLOR_BGR2LAB).astype(np.float32)
+    tlab = cv2.cvtColor(tgt, cv2.COLOR_BGR2LAB).astype(np.float32)
+    for i in range(3):
+        m_s, s_s = lab[..., i].mean(), lab[..., i].std() + 1e-6
+        m_t, s_t = tlab[..., i].mean(), tlab[..., i].std() + 1e-6
+        ch = (lab[..., i] - m_s) * (s_t / s_s) + m_t
+        if i == 0:
+            ch = np.clip(ch, lab[..., i] - 22, lab[..., i] + 22)
+        lab[..., i] = ch * alpha + lab[..., i] * (1 - alpha)
+    out = cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+    raw = p.with_name(p.stem + "_raw" + p.suffix)
+    if not raw.exists():
+        cv2.imwrite(str(raw), src)
+    cv2.imwrite(str(p), out)
+    return True
+
+
 async def generate_shot_frame(db, task, params: dict) -> dict:
     """params: shot_id, frame_type=first|end"""
     shot = db.get(Shot, params["shot_id"])
@@ -2141,6 +2218,13 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
     project = db.get(Project, shot.project_id)
     frame_type = params.get("frame_type", "first")
     path = await _gen_frame(db, task, shot, project, frame_type=frame_type, params=params)
+    # 场景调色：把本帧明暗/色温对齐到场景锚图（解决全片 19~76 的亮度乱跳）
+    if params.get("grade", True):
+        try:
+            if grade_to_scene_anchor(db, shot, str(path)):
+                update_progress(db, task, 0.88, "场景调色（对齐场景锚图）")
+        except Exception:
+            pass
     update_progress(db, task, 0.9, "写入镜头卡")
     if frame_type == "end":
         shot.end_frame_path = str(path)

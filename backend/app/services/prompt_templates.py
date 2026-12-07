@@ -55,6 +55,11 @@ SYSTEM_TEMPLATES: dict[str, tuple[str, str]] = {
         # 2026-12-05：景别前移到第 2 位。CLIP 只吃 77 token，三人镜的角色外观串一长，
         # 排在末尾的 "medium shot" 直接被截掉，实测出成一张贴脸大特写（s10）。
         "{{ style_short }}{% if framing_short %}, {{ framing_short }}{% endif %}"
+        # 【2026-12-08】承接槽：上一镜结束时的可视状态（"still wet clothes, holding
+        # evidence"／"still sitting at frame center"）。没有它，相邻两镜之间没有任何
+        # "刚才他在哪、在干什么"的信息——项目 7 s1 坐着捧纸、s2 直接站到过道摆姿态，
+        # 用户看到的就是"两个人、两个时刻"。位置放在景别之后（先定怎么拍，再定承接）。
+        "{% if state_short %}, {{ state_short }}{% endif %}"
         "{% if action %}, {{ action }}{% endif %}"
         "{% if char_short %}, {{ char_short }}{% endif %}"
         "{% if layout %}{{ layout }}{% endif %}"
@@ -66,6 +71,7 @@ SYSTEM_TEMPLATES: dict[str, tuple[str, str]] = {
     "shot_end_frame": (
         "镜头尾帧（短版：动作收束，压进 77 token）",
         "{{ style_short }}{% if framing_end_short %}, {{ framing_end_short }}{% endif %}"
+        "{% if state_short %}, {{ state_short }}{% endif %}"
         "{% if end_action %}, {{ end_action }}{% endif %}"
         "{% if char_short %}, {{ char_short }}{% endif %}"
         "{% if layout %}{{ layout }}{% endif %}"

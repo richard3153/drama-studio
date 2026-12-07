@@ -519,6 +519,34 @@ _PRONOUN_RE = re.compile(
     r"figure|figures|person|persons|people|crowd|group|kid|child|children)s?\b", re.I)
 
 
+_ENV_REACTIONS = (
+    (("door", "doors", "hatch", "gate"), "he turns toward the door, startled, shoulders tense"),
+    (("light", "lights", "flicker", "glow"), "he glances up at the flickering light, uneasy"),
+    (("sound", "noise", "whisper", "voice", "scream", "static"), "he freezes, head turning toward the sound"),
+    (("rain", "downpour", "drizzle"), "he hunches slightly against the rain"),
+    (("wind", "gust", "cold air", "draft"), "he braces against the gust, eyes narrowing"),
+    (("shadow", "silhouette", "figure"), "he backs away, eyes fixed on the shadow"),
+    (("glass", "window", "crack", "shatter"), "he flinches back from the cracking glass"),
+    (("brake", "jolt", "shake", "lurch", "tremble"), "he grabs the nearest rail to steady himself"),
+    (("smoke", "fog", "mist"), "he squints through the haze, one hand raised"),
+)
+
+
+def _reaction_phrase(action: str) -> str:
+    """环境事件（门/灯/声/雨/影）→ 人物的具体反应动作。
+
+    【2026-12-08 现场（项目 7 s2）】这一镜的动作主语是"车门弹开"，
+    补了 `he reacting in frame` 之后模型仍然画出"双腿大开、手握拳"的迎战站姿——
+    因为"reacting"没有告诉他手往哪放、脸朝哪看。换成 "he turns toward the door,
+    startled, shoulders tense"，模型才有可执行的画面：人朝向门、耸肩、警觉。
+    """
+    low = (action or "").lower()
+    for keys, phrase in _ENV_REACTIONS:
+        if any(k in low for k in keys):
+            return phrase
+    return "he reacts with a visible startle, weight shifting back"
+
+
 def _bind_subject(action: str, char_names: list[str] | None, size_raw: str = "") -> str:
     """把动作句挂到画面里的人身上——动作的主语不能只有环境物件。
 
@@ -548,16 +576,190 @@ def _bind_subject(action: str, char_names: list[str] | None, size_raw: str = "")
     # "lin mo turns head sharply to left, they reacting in frame"）。
     if len(names) > 1:
         return t
-    subj = "he"
     # 这里**不能**过 _clip_words：动作句本身已占 10 词左右，再按 15 词预算收尾
     # 会把刚补上的主语整段丢掉（实测 s2 拼完还是原句，"he" 根本没进去）。
-    # 绑定句压到 4 个词，长度代价可以接受；SDXL 通道的 77 token 由景别/构图那边省出来。
-    return f"{t}, {subj} reacting in frame"
+    # 【2026-12-08 二修】"he reacting in frame" 太抽象——模型拿它没得可画，
+    # 只能摆一个"迎战"姿势来凑"反应"。改成按环境事件给**具体反应**：
+    # 门开 → 转身看向门；灯闪 → 抬头；有声音 → 僵住转头。
+    return f"{t}, {_reaction_phrase(t)}"
+
+
+_STATE_VISUAL = ("hold", "holding", "grip", "gripping", "clutch", "sit", "sitting", "seated",
+                 "stand", "standing", "kneel", "crouch", "lean", "leaning", "lie", "lying",
+                 "wet", "soaked", "blood", "bruise", "wound", "bandage",
+                 "in hand", "hands", "hand", "clothes", "coat", "shirt", "tie", "bag",
+                 "paper", "phone", "blanket", "on the floor", "in the aisle", "by the door",
+                 "seat", "against the wall", "backpack", "umbrella")
+_STATE_ABSTRACT = ("atmosphere", "tension", "uncertainty", "silence", "suspense", "dread",
+                   "calm", "alert", "mood", "presence", "mystery", "fear", "panic", "shock",
+                   "unease", "ominous", "stillness")
+
+
+def _state_is_visual(t: str) -> bool:
+    """state 只有写成"看得见的东西"才有承接价值。
+
+    【2026-12-08】拆解产出的 state 分两类：`wet clothes, holding evidence`（可视，有用）
+    和 `disrupted atmosphere` / `uncertainty remains` / `fearful alertness`（抽象，无用）。
+    后一类塞进首帧提示词只是白吃 token，还会让模型去画"氛围"而不是"人"：
+    s3 拼出 `medium shot, still disrupted atmosphere, lin mo turns head…`，
+    "still disrupted atmosphere" 对构图毫无约束力。
+    """
+    low = (t or "").lower()
+    if any(k in low for k in _STATE_VISUAL):
+        return True
+    if any(k in low for k in _STATE_ABSTRACT):
+        return False
+    return False
+
+
+_CJK_RUN = re.compile(r"[\u4e00-\u9fff]{2,4}")
+_FRAME_POS = re.compile(r"\b(at|in) (the )?frame (center|left|right)\b", re.I)
+_IN_CENTER = re.compile(r"\bin (the )?center\b", re.I)
+
+
+def _blocking_brief(bk: str | None, nchar: int = 1) -> str:
+    """从上一镜的 blocking 里抠出"人在哪、在干什么"。
+
+    【2026-12-08 为什么要有这个】`shots.state` 27 镜里只有 2 镜写成可视状态
+    （s1 "wet clothes, holding evidence"、s5 "paper destroyed"），其余都是
+    "disrupted atmosphere"/"fearful alertness"/"uncertainty remains" 这类抽象情绪。
+    真正带姿势和位置的是 `blocking`："林默 at frame center, hands gripping paper tightly"、
+    "lin mo running towards driver's seat"、"Lin Mo shouting into walkie-talkie"。
+    所以 state 不可视时回落到 blocking：删构图定位词、中文名换代词、剔掉纯中文句。
+    """
+    t = (bk or "").strip().strip(" ,.;")
+    if not t:
+        return ""
+    # 空镜 blocking（"empty subway car, rain hitting windows"）里没有人可承接，
+    # 直接塞进下一镜会拼出 `still empty subway car` 与"画面里有主角"自相矛盾
+    if re.search(r"\b(empty|no one|nobody|vacant|unoccupied|deserted)\b", t, re.I):
+        return ""
+    t = _FRAME_POS.sub("", t)
+    t = _IN_CENTER.sub("", t)
+    t = re.sub(r"\s{2,}", " ", t).strip(" ,.;")
+    t = _CJK_RUN.sub("they" if nchar > 1 else "he", t)
+    t = t.strip(" ,.;")
+    # 剩下的中文（"指甲在玻璃上留下红印"）英文编码器吃不消，整句放弃
+    if re.search(r"[\u4e00-\u9fff]", t):
+        return ""
+    # 句首代词删掉：主语已由 action 槽（he reacting in frame）承担
+    t = re.sub(r"^(he|she|they)\s+", "", t, flags=re.I).strip(" ,.;")
+    # 中文名被替换后常留下 " , " 这种空格逗号，统一收干净
+    t = re.sub(r"\s+,", ",", t)
+    t = re.sub(r",\s*,", ",", t)
+    t = re.sub(r"\s{2,}", " ", t).strip(" ,.;")
+    # 只有名字的碎段（"passenger" / "Lin Mo"）单独留着没信息，
+    # 拼出 `still passenger, Lin Mo, report between them` 这种半截英文
+    segs = [x.strip() for x in t.split(",") if x.strip()]
+    segs = [x for x in segs if len(x.split()) >= 3 or re.search(r"\w+ing\b", x)]
+    t = ", ".join(segs)
+    return t
+
+
+_STOP_TAIL = {"the", "a", "an", "as", "at", "of", "to", "and", "with", "in", "on",
+              "his", "her", "their", "its", "into", "from"}
+
+
+def _trim_state(t: str, max_words: int = 9) -> str:
+    """按逗号段贪心截断承接句，避免出现 "looking up as the" 这种残句。
+
+    【2026-12-08】s3 的承接拼出来是
+    `still sitting, still holding the paper, looking up as the` —— 按词数硬截断把
+    一个段切成半句，既没信息又会被底模当成乱码描述。改成整段取舍，并且
+    段内重复的 "still " 去掉（整句前缀已经有一个 still）。
+    """
+    segs = [x.strip() for x in (t or "").split(",") if x.strip()]
+    segs = [s[6:].strip() if s.lower().startswith("still ") and len(s) > 6 else s
+            for s in segs]
+    out, n = [], 0
+    for s in segs:
+        ws = s.split()
+        if out and n + len(ws) > max_words:
+            break
+        out.append(s)
+        n += len(ws)
+        if n >= max_words:
+            break
+    if not out:
+        return ""
+    # 单段超长：截词后去掉介词/冠词收尾
+    ws = out[0].split()
+    if len(ws) > max_words:
+        ws = ws[:max_words]
+        while ws and ws[-1].lower() in _STOP_TAIL:
+            ws.pop()
+        out = [" ".join(ws)]
+    return ", ".join(out)
+
+
+def _carry_state(prev_state: str | None, cur_state: str | None = None,
+                 prev_blocking: str | None = None, nchar: int = 1,
+                 cur_size: str = "") -> str:
+    """把上一镜"结束状态"搬进本镜首帧，作为承接锚。
+
+    【2026-12-08 现场（项目 7 s1→s2）】短版模板只有 9 个槽，**没有 prev/state**，
+    于是相邻两镜之间没有任何"上一镜结束时他在哪、在干什么"的信息：
+    s1 林默坐在座位上双手捧纸，s2 直接变成站在过道中央、双腿大开地摆迎战姿势。
+    画面单看都还行，接起来就是两个人、两个时刻——用户说的"接不起来"就是这个。
+
+    取值优先级：可视 state > 上一镜 blocking > 空。
+    输出插在景别之后、动作之前：`wide shot, still hands gripping paper tightly, …`
+    用 still 明示"延续"，避免模型把它当成这一镜新发生的事。
+    """
+    # 特写/近景不加承接：主体就是脸或手，char_short/props 已经锁死内容，
+    # 再塞"上一镜的站位"只会把构图拽远（s10、s27 实测会把背景里的人和手一起画进来）
+    if any(k in (cur_size or "") for k in ("特写", "近景", "close", "detail")):
+        return ""
+    t = (prev_state or "").strip().strip(" ,.;")
+    if not _state_is_visual(t):
+        t = _blocking_brief(prev_blocking, nchar)
+    if not t:
+        return ""
+    # 与当前镜同状态时不重复写（连续同状态镜会白吃 6 个词的预算）
+    if cur_state and t.lower() == (cur_state or "").strip().strip(" ,.;").lower():
+        return ""
+    words = t.split()
+    if len(words) > 9:
+        t = _trim_state(t, 9) or " ".join(words[:9])
+    if not t:
+        return ""
+    # 状态本身已带 still（"still holding paper tightly"）时不要叠成 "still still"
+    if t.lower().startswith("still "):
+        return t
+    return f"still {t}"
 
 
 _SIZE_WORDS = ("wide view", "wide shot", "wide angle", "extreme long shot", "long shot",
                "full shot", "full body", "medium shot", "medium close-up", "close-up",
                "extreme close-up", "establishing shot", "aerial view")
+
+
+_EMPTY_SCENE_WORDS = ("empty", "no one", "nobody", "vacant", "deserted", "abandoned",
+                      "unmanned")
+
+
+def _fix_empty_blocking(shots: list[dict]) -> None:
+    """拆解层的自相矛盾：characters 里有人，blocking 却写"空车厢"。
+
+    项目 7 全片 27 镜里有 2 例（s2/s9，而且都是全景）：
+      characters = ["林默"]，blocking = "empty subway car, rain hitting windows"
+    后果是这一镜**根本没有任何"人在哪、什么姿态"的信息**，wide 镜里模型只能
+    自己摆一个姿势——s2 就是这么出成"过道中央双腿大开迎战"的。
+
+    这类矛盾数据一旦进到 video_prompt 的 blocking 槽也会继续污染，所以在
+    拆解阶段就修正：用 action 派生一句"谁在画面里、在做什么"。
+    """
+    for sh in shots:
+        bk = (sh.get("blocking") or "").strip()
+        names = [str(n).strip() for n in (sh.get("characters") or []) if str(n).strip()]
+        if not bk or not names:
+            continue
+        low = bk.lower()
+        if not any(k in low for k in _EMPTY_SCENE_WORDS):
+            continue
+        act = (sh.get("action") or "").strip()
+        subj = " and ".join(names[:2])
+        sh["blocking"] = f"{subj} in frame, {act}" if act else f"{subj} in frame"
 
 
 def _strip_dup_size(composition: str, framing: str) -> str:
@@ -608,25 +810,45 @@ def _light_short(light: str) -> str:
     return _clip_words(_clean(light).split(",")[0], 7)
 
 
-def _light_short_grade(light: str, grade_key: str) -> str:
-    """短版光位 + 光影预设短词（分镜首帧/尾帧模板只引用 light_short）。
+_TOD_EN = {"夜": "night", "夜晚": "night", "深夜": "late night", "凌晨": "late night",
+           "黎明": "dawn", "清晨": "early morning", "早": "morning", "白天": "day",
+           "日": "day", "午后": "afternoon", "黄昏": "dusk", "傍晚": "dusk"}
+_TIME_WORDS = ("night", "midnight", "dawn", "dusk", "evening", "afternoon", "morning",
+               "daylight", "sunset", "sunrise", "noon")
+
+
+def _light_short_grade(light: str, grade_key: str, tod: str = "") -> str:
+    """短版光位 + 光影预设短词 + 时间锚（分镜首帧/尾帧模板只引用 light_short）。
+
+    为什么还要单独加时间锚：`shots.tod` 全片都是"夜"，但 tod 从来不进提示词，
+    而 light 槽写的多是"shadows elongate across the floor"「冷蓝灯光打在玻璃上」
+    这类**不带时间**的描述。底模看到"中景 + 两个人 + 车厢 + 灯"就会画白天车厢
+    （项目 7 s3 实测：整片唯一"开灯日戏"的镜头，前后两镜全是雨夜）。
+    这里在 light 首段前补一个 night/dusk，成本 2~3 个 token，换来曝光语义一致。
 
     为什么不直接复用 _light_short(apply_grade(...))：那个函数只取第一个逗号前的
     片段（刻意压预算），滤镜词块拼在逗号后面会被整段丢掉（实测 golden_hour 完全
-    不进 image_prompt）。所以这里显式拼"原光位首段 + 预设短词"，预算放宽到 12 词。
+    不进 image_prompt）。所以这里显式拼"时间锚 + 原光位首段 + 预设短词"，预算放宽到 12 词。
     """
     from ..light_grades import grade_short
     gs = grade_short(grade_key)
     base = _clean(light).split(",")[0].strip()
+    t = ""
+    low = (base or "").lower()
+    if tod and not any(w in low for w in _TIME_WORDS):
+        for k, v in _TOD_EN.items():
+            if k in str(tod):
+                t = v
+                break
     if not gs:
-        return _light_short(light)
-    # 预算分配：光位 6 词 + 预设 5 词。原光位那句常很长（"harsh overhead sunlight
-    # casting deep shadows under nose and chin"），不先裁就会把预设整段挤出窗口
-    # （实测 golden_hour 只活下来一个 "golden hour"）。
-    return ", ".join(x for x in (_clip_words(base, 6), _clip_words(gs, 5)) if x)
+        return ", ".join(x for x in (t, _light_short(light)) if x)
+    # 预算分配：时间 1 词 + 光位 5 词 + 预设 5 词。原光位那句常很长（"harsh overhead
+    # sunlight casting deep shadows under nose and chin"），不先裁就会把预设整段
+    # 挤出窗口（实测 golden_hour 只活下来一个 "golden hour"）。
+    return ", ".join(x for x in (t, _clip_words(base, 5), _clip_words(gs, 5)) if x)
 
 
-def _multi_layout_hint(names: list[str], looks: list[str]) -> str:
+def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "") -> str:
     """双人/多人同框的空间锚点（自带前导逗号，模板里直接 {{ layout }}）。
 
     实测：链式双 IPA 已把两张脸都锁住，但提示词没有布局词时底模只画一个人
@@ -659,12 +881,27 @@ def _multi_layout_hint(names: list[str], looks: list[str]) -> str:
     slots = ["left", "right"] if n == 2 else (
         ["left", "center", "right"] if n == 3 else
         ["left", "left of center", "right of center", "right"])
+    # 【2026-12-08 定稿】人数必须写成 "only N people"：项目 7 s3 是"林默 + 乘客"两人，
+    # 旧写法 "two people in frame, male 30s left, male 40s right" 出来后画面里站着三个
+    # 同款黑发年轻男人——底模把 age tag 当成了"路人描述"，自己又补了一个。加 only/
+    # no other characters 之后计数才有硬约束，同时保留 age tag 做区分（同质化主要
+    # 来自"两个人都是青年男性"这个组合，age 反而是唯一可用的区分维度）。
     if n > 4:
-        return (f", {num} people in frame, spread across the room, "
-                "clear gaps between them")
-    groups = [f"{_tag(look)} {slot}" for look, slot in zip(looks, slots)]
-    return (f", {num} people in frame, " + ", ".join(groups)
-            + ", clear gaps between them")
+        return (f", only {num} people in frame, no other characters, "
+                "spread across the room, clear gaps between them")
+    # 【2026-12-08】"影子/身影入场"类配角不能和阿主角并列成左右两个主体。
+    # 项目 7 s3 的 blocking 写的是 "shadowy figure enters from left"（一个还没看清的
+    # 人影），但 layout 输出 "male 30s at left, male 40s at right" 把配角升成并列
+    # 主体，Qwen 直接画出三个清晰帅哥并排站。这类镜头改为"前景清晰主体 + 后方虚影"。
+    _ghost = re.search(r"\b(shadowy|shadow|silhouette|figure|stranger|unknown|unclear)\b",
+                       (blocking or ""), re.I)
+    if n == 2 and _ghost:
+        return (f", only {num} people in frame, no other characters, "
+                f"{_tag(looks[0])} in sharp focus in the foreground, "
+                f"{_tag(looks[1])} blurred and shadowed further back in the aisle")
+    groups = [f"{_tag(look)} at {slot}" for look, slot in zip(looks, slots)]
+    return (f", only {num} people in frame, no other characters, "
+            + ", ".join(groups) + ", clear gaps between them")
 
 
 async def _chat_json(prompt: str, system: str, *, model: str = "",
@@ -1969,6 +2206,12 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
         shot.setdefault("atmosphere", "")
     golden.inherit_states(shots)   # 跨镜持久状态账本（伤/湿/手持物）→ carried_state
     apply_continuity(shots)
+    _fix_empty_blocking(shots)     # "characters 有人、blocking 写空镜" 的自相矛盾数据
+    # 跨镜承接锚：上一镜 (结束状态, 站位, 人数)。必须在 inherit_states 之后建，
+    # 否则账本刚补上的伤/湿/手持物进不了表。
+    _state_by_idx = {(x.get("idx") or 0): ((x.get("state") or ""), (x.get("blocking") or ""),
+                                           len(x.get("characters") or []))
+                     for x in shots}
 
     tpl_ff, tid_ff = resolve(db, project_id, "shot_first_frame")
     tpl_ef, tid_ef = resolve(db, project_id, "shot_end_frame")
@@ -2001,6 +2244,10 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
                for n in shot["characters"]]
         _cs = [x for x in _cs if x]
         _char_short_join = ", ".join(_cs)
+        # 承接锚：上一镜结束时的人在哪、在做什么（state 可视就用 state，否则用 blocking）
+        _pv_state, _pv_blk, _pv_n = _state_by_idx.get((shot.get("idx") or 0) - 1, ("", "", 1))
+        _state_short = _carry_state(_pv_state, shot.get("state"), _pv_blk, _pv_n,
+                                    slots_en.get("shot_size", ""))
 
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
@@ -2016,16 +2263,20 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
             "char_short": _char_short_join,
             # 多人同框的空间锚点（2026-12-05）：短版模板原来只有外观串没有站位，
             # 三人镜被底模压成并排大头；此槽自带前导逗号，模板里直接 {{ layout }}
-            "layout": _multi_layout_hint(shot.get("characters"), char_looks),
+            "layout": _multi_layout_hint(shot.get("characters"), char_looks,
+                                                shot.get("blocking", "")),
             "scene_short": _scene_short(scene_concept),
             "props_short": _props_short(_props),
             "light_short": _light_short_grade(slots_en.get("light", ""),
-                                               (shot.get("light_grade") or "") or _proj_grade),
+                                               (shot.get("light_grade") or "") or _proj_grade,
+                                               shot.get("tod", "")),
             "framing_short": _framing_angle_short(slots_en.get("shot_size", ""),
                                                  shot.get("camera_angle", "")),
             "framing_end_short": _framing_angle_short(
                 slots_en.get("framing_end", "") or slots_en.get("shot_size", ""),
                 shot.get("camera_angle", "")),
+            # 承接上一镜的结束状态（s1 坐着捧纸 → s2 不能突然站到过道摆姿态）
+            "state_short": _state_short,
             "lifelike": _lf,
             # 动作镜识别（打斗词库）：命中打击/追逐词 → 注入动态姿态词
             # 特效镜识别（特效词库 #81）：金光/慢镜/雨夜等 → 注入特效编排词
@@ -2300,6 +2551,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         d["action_beats"] = split_beats(d["action"])
     golden.inherit_states(dicts)   # 跨镜持久状态账本
     apply_continuity(dicts)
+    # 承接锚查表：idx → (该镜结束状态, 站位描述, 人数)，供下一镜 state_short 使用
+    _state_by_idx = {d0["idx"]: ((d0.get("state") or ""), (d0.get("blocking") or ""),
+                                 len(d0.get("characters") or []))
+                     for d0 in dicts}
 
     tpl_ff, tid_ff = resolve(db, project_id, "shot_first_frame")
     tpl_ef, _ = resolve(db, project_id, "shot_end_frame")
@@ -2328,6 +2583,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _cs = [x for x in _cs if x]
         _char_short_join = ", ".join(_cs)
 
+        _pv_state, _pv_blk, _pv_n = _state_by_idx.get((d.get("idx") or 0) - 1, ("", "", 1))
+        _state_short = _carry_state(_pv_state, d.get("state"), _pv_blk, _pv_n,
+                                    r.shot_size or "")
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
             "style_lock": s["style_lock"] if char_looks else style_lock_for("scene", preset),
@@ -2338,10 +2596,12 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 短版槽位（与拆解组装同一套规则）：分镜模板只引用这几项
             "style_short": shot_style_short(preset),
             "char_short": _char_short_join,
-            "layout": _multi_layout_hint(d.get("characters"), char_looks),
+            "layout": _multi_layout_hint(d.get("characters"), char_looks,
+                                           d.get("blocking", "")),
             "scene_short": _scene_short(scene_concept),
             "props_short": _props_short(_props),
-            "light_short": _light_short_grade(r.light, (r.light_grade or "") or _proj_grade),
+            "light_short": _light_short_grade(r.light, (r.light_grade or "") or _proj_grade,
+                                              getattr(r, "tod", "") or ""),
             "framing_short": _framing_angle_short(r.shot_size or "", r.camera_angle or ""),
             "framing_end_short": _framing_angle_short(
                 r.framing_end or r.shot_size or "", r.camera_angle or ""),
@@ -2366,6 +2626,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 _framing_angle_short(r.shot_size or "", r.camera_angle or "")),
             # 同上：重组装也喂 SDXL 方言（与拆解组装保持一致）+ 精简画质尾
             "quality": _q,
+            # 承接上一镜的结束状态（模板插在景别之后、动作之前）
+            "state_short": _state_short,
         }
         v = dict(common)
         _fr2 = _en_size(r.shot_size)
