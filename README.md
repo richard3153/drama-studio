@@ -54,6 +54,7 @@
 |---|---|---|
 | 角色资产 | **设计板**版式（保留 RunningHub 概念设定稿的整体形态，文字全部程序渲染）：三视图（正/侧/背）+ 面部特写 + 服装拆解 + 材质细节 + 配色色卡 + 随身道具 + **8 个常用表情**（平静 / 微笑 / 皱眉 / 惊讶 / 愤怒 / 悲伤 / 思考 / 疲惫，板底横排），1480×1250 米黄纸底。出图拆成 **5 次单主题出图**（三视图整图 / 服装平铺 / 8 表情 4×2 / 布料微距 / 随身物件）+ `_compose_board_image()` 拼版；**三视图一次出图后按三等分裁切**，同画布三个角度天然同脸、真转身（独立采样会变成三个不同的人）。面部特写从正面格裁 + 自动找主体居中，同时作为 `face_lock_path` 喂分镜 IPAdapter。**表情格以面部特写为 init 走 img2img（denoise 0.68）**，8 格与三视图严格同脸、同服装（纯文生图跨图做不到）。道具/表情不混入三视图与特写（提示词摘掉 accessories/pose/expression + 按格区分负面） | Qwen-Image 2.1 int8 / SDXL |
 | 一致性锁 | IPAdapter 锁脸（单人/双人链式双 IPA）+ **锁脸治理**（meta 感知判定不再误拒裁脸图、特写/像素面积择优喂参考、角色级默认脸锁钉死参考版本） | ComfyUI |
+| 资产进分镜（**首帧参考链路**） | 首帧不再是"靠文字描述重新猜一个人"：走 Qwen 通道时把角色的 `face_lock_path`（= 设计板上的面部特写裁图）作为**参考图**喂进 `TextEncodeQwenImage21.images`（resolution=0，按原分辨率编码进序列）。参考图只定身份、不定构图——与"当 init 做 img2img"是两件事，后者会把构图一起锁死。多人镜**不传**（两张脸同时进编码器会互相污染，实测把白发的神秘人画成第二个黑发少年）；物件特写镜也不传（画面里本来没脸） | Qwen-Image 2.1 |
 | 场景锚定 | 场景锚定图**三级回退**（手动锚→iso 布局图→最新场景图，一键批量补齐）+ 末帧接力，跨镜背景漂移压制 | ComfyUI |
 | 场景资产（**场景设计图**） | 从"一张效果图"升级为**环境设计板**（对齐 RunningHub 无限画布 RHTV）：上半大幅主 establishing view 居中 + 左下第二角度 + 中部三块材质/符文/陈设特写 + 右侧手绘俯视平面草图（线稿）+ 箭头连接 + 手写标注 + 底部色卡 + 米黄纸纹底、无人物留白。版式常量 `SCENE_DESIGN_SPEC` 由 `assemble_scene_prompt(design_sheet=True)` 插在**主体词之后、风格锁之前**；`text_content` 写进牌匾/招牌。**防污染**：`POSITIVE_SUFFIX` 去掉 `clean plain background`（会顶掉纸纹底）、`auto_scene_anchors` 的 iso 布局图强制 `design_sheet=False`、`regenerate` 的 iso 分支先 `strip_design_spec()`、`shot_service._scene_anchor` 自动回退跳过设计图（防箭头/标注被当环境参考画进首帧） | Qwen-Image 2.1 |
 | 道具资产（**道具设计图**） | 中心 3/4 主图 + 正/侧/俯/背多视图 + 材质纹样特写 + 尺寸标注线（300 / 507.68 …）+ 中文手写标注 + 底部色卡 + 米黄纸底，一张板子交代体积与做法。白底单品版式（`PROP_SPEC`）与"背景虚化融进环境"只在 `design_sheet=False` 时保留；**带文字道具仍优先走 MOSS / Ideogram 文字档**（牌面文字准 > 设定板），`text_content` 同时写"牌面 + 面板旁标注"两处。道具三分类不变（核心叙事/角色连接/环境氛围——氛围道具并入场景不独立生成） | Qwen-Image 2.1 |
@@ -477,12 +478,23 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 27. **`_scene_main_crop()` 已删（按固定坐标裁新版设计板必错）**：它按 x 6%~80%、y 1%~48% 从旧版场景设计图上裁主视图，而新版场景板的主图是 `24,112,900,506` 通栏，固定比例裁出来是拼缝和标签条。现在拼版时**另外落一张主视角纯净单图**（meta `plain_view/scene_main/from_board`，不带 `design_sheet`），`_scene_anchor` 的第 3 级回退直接命中它；只有旧版设计图、没有 plain 单图时**放弃回退**（打一行日志），让首帧走纯文生图，比喂一张裁歪的拼版图安全。
 28. **手部特写不要注入五官锚词**：`_look_tokens()` 一律把 `hair / face / clothing` 三段塞进提示词，本意是治"分镜里的陈默和资产不是一个人"。但 s1 是「手握圆珠笔特写」，画面里根本不该有脸——塞进 `messy black short cut, pale skin` 之后 Qwen 直接画成「半身举笔的少年」，脸还和资产对不上，等于把"不同脸"这个毛病又制造了一遍。现在先看镜头提示词：含 `hand` / `key object` 且不含 `face / eyes / expression / portrait` 时**只注入 clothing**（手和袖口颜色仍与资产一致）。实测同一镜重跑：画面回到纯手部特写 + 笔 + 灰衬衫，右边只露一点发梢，不再冒出陌生正脸。
 29. **数据库被旧版本覆盖 / 项目目录被移进回收站（2026-12-07 现场）**：某次外部清理把 `data/projects/6` 整个（333 个文件）移进回收站，同时 `drama_studio.sqlite3` 变成一份 11-29 的旧库（`projects` 表 0 行、tasks 最大 id 427）。后端照常启动、所有接口 200，只有 `/api/projects` 返回 `[]`、资产页全空——磁盘上角色/场景/道具图其实都还在。**恢复路径**：① 回收站的 `$R*` 文件按 `System.Recycle.DeletedFrom` 属性还原到原路径（本次 439 个文件零失败）；② 库用同一时期最完整的一份备份覆盖（`pre_prop_rename`，含 4 角色 / 1 场景 / 5 道具 / 3 集 / 16 镜 / 34 资产图）；③ 补回只存在内存态或后期才写的字段：`characters.face_lock_path`（不补回，分镜锁脸会退化成随机脸）、`scenes.anchor_path`、以及后来才生成的成品图登记（`asset_images`）。**防复发**：`db.snapshot_and_selfcheck()` 在每次启动时落一份 `data/backups/db_*.sqlite3`（保留 6 份，半小时内同尺寸不重复落盘），并在「projects 表为空但 `data/projects/` 还有项目目录」时打 `[startup][ERROR]` 日志——这类事故以前是完全静默的。
+30. **"特写"靠加形容词压不出来，只能删掉画全身的理由**：s1 是「笔尖压纸·特写」，实测三版——① 句尾追加 `extreme close-up …` → 完全无效，还是坐姿全身；② 把紧构图句插到风格词之后（更靠前）→ 仍是全身，还多画了一支巨型钢笔；③ 把 `male, messy black short cut, … black trousers, non-slip driving shoes, bus interior with seats, rearview mirror` 这些**人物/环境大词整串删掉**，只留"手 + 笔 + 纸 + 布光" → 一次就对。**顺带**：下装也必须一起删（留了 `black trousers, driving shoes`，模型为了把裤子和鞋画出来，老老实实又画了个蹲着的全身）。负面里再压 `head/face/portrait` 也没用——那一版更崩（人坐在地上、平板悬胸前、屏幕糊满伪字），物件特写的天花板就是"上半身 + 手占画面下半部"。
+31. **两张参考脸同时进 Qwen 会串脸**：s11（刀抵喉·双人特写）传了两张脸锁图，出来是"两个一模一样的黑发少年"，白发的神秘人整个消失。多人镜不要传参考；同时镜头卡也要跟画面一致——把 `characters_json` 里出场但画面中不该有正脸的人去掉（s11 改成"只有陈默 + 持刀的手"），锚词才不会替模型把第二个人补回来。
+32. **画面里的屏幕/纸面必然被塞满伪字，只能在负面里压**：陈默手里永远有平板，`blank system list` 明明写着 blank，模型照样排一屏绿色伪英文。首帧负面统一追加 `text, letters, words, numbers, subtitles, ui labels, watermark, gibberish writing, logo` 之后，屏幕只剩红圈和色块——可读字符基本消失（纸面道具仍可能残留细密小字，属当前底模的上限）。
 
 ### 当前设计板成品（1480×1250，全部文字程序渲染）
 
 ![角色设计板](docs/screenshots/79_character_board_8expressions.png)
 
 左列服装拆解 + 材质微距，中列三视图（正/侧/背，同画布一次出图）+ 面部特写（从正面格裁，同源锁脸），右列随身道具 + 配色色卡，底部 **8 格表情条**（平静 / 微笑 / 皱眉 / 惊讶 / 愤怒 / 悲伤 / 思考 / 疲惫）——表情格以这张面部特写为 init 走 img2img，所以版面上的三视图、特写、8 个表情是**同一张脸，服装也一致**。画面内零伪字——所有中文标签、框线、色块由 PIL 画，模型只负责画画。
+
+全项目资产（4 个角色 / 1 个场景 / 5 个道具）都走这一套版式，配角同样是完整设计板，不是"一张立绘凑数"——下面这张是配角「乘客」：
+
+![配角角色设计板](docs/screenshots/83_character_board_passenger.png)
+
+分镜首帧会用角色板裁出的**面部特写**当参考图（不是抓整张板），所以镜头里的人和资产板上是同一张脸：
+
+![分镜首帧与资产同脸](docs/screenshots/84_s3_two_shot_with_asset_face.png)
 
 ### 场景 / 道具设计板（同一套分工：模型画格，程序写版面）
 

@@ -1417,7 +1417,43 @@ def _validate_scene_result(data: dict, assets: dict) -> list[str]:
     return problems
 
 
-def _promote_unknown(data: dict, assets: dict, scene_name: str = "") -> list[str]:
+def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
+                    ref_counts: dict, prop_notes: dict) -> list[str]:
+    """全片口径的道具收尾（必须放在所有场景拆完之后，统一判定一次）。
+
+    两个历史 bug 都出在这里：
+    1. 原实现按**单个场景**统计引用次数，于是"每场出现 1 次、全片出现 3 次"的
+       关键道具全部被当成环境陈设丢掉；现在改成全片累计。
+    2. 被丢弃的库外道具名**没有从 props_json 里删掉**，分镜卡上就挂着一批
+       资产库里根本不存在的幽灵道具（bus_seats / handrails / blood …），
+       它们拿不到任何参考图，用户看到的就是"资产库的图在分镜里完全没用上"。
+       现在一律从镜头里剔除，只保留库内道具与本片晋升的新道具。
+    """
+    known = {p.get("name", "") for p in assets.get("props", [])} | \
+            {p.get("name", "") for p in new_props}
+    known.discard("")
+    promoted = []
+    for name, cnt in sorted(ref_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        if name in known:
+            continue
+        if cnt >= 2:
+            new_props.append({"name": name,
+                              "description": f"剧本关键道具（全片出现{cnt}次，自动晋升）",
+                              "category": "core"})
+            known.add(name)
+            promoted.append(name)
+    drop = {n for n in ref_counts if n not in known}
+    if drop:
+        for sh in all_shots:
+            props = [p for p in (sh.get("props") or []) if p not in drop]
+            if len(props) != len(sh.get("props") or []):
+                sh["props"] = props
+        prop_notes.setdefault("skipped", []).extend(sorted(drop))
+    return promoted
+
+
+def _promote_unknown(data: dict, assets: dict, scene_name: str = "",
+                     shared_counts: dict | None = None) -> list[str]:
     """实体晋升（第二章道具三分类 + 核心叙事阈值）：
     - 未知角色/场景 → 自动晋升候选占位
     - LLM 已声明的道具：core/bond 保留；ambient（环境氛围）不独立生成，记入 prop_notes
@@ -1465,22 +1501,17 @@ def _promote_unknown(data: dict, assets: dict, scene_name: str = "") -> list[str
         else:
             kept_props.append(p)
     data["new_props"] = kept_props
-    # 镜头引用但未声明的道具：出现次数阈值
-    ref_count: dict[str, int] = {}
+    # 镜头引用但未声明的道具：只在这里**累计全片计数**，不逐场拍板。
+    # 逐场判定会把跨场景复现的关键道具误杀成环境陈设（见 _finalize_props 注释）；
+    # 最终晋升/剔除在 break-down 末尾由 _finalize_props 统一处理。
+    counts = shared_counts if shared_counts is not None else {}
     for shot in data.get("shots", []):
         for pname in shot.get("props", []):
-            ref_count[pname] = ref_count.get(pname, 0) + 1
-    for pname, cnt in ref_count.items():
-        if pname in known_props:
-            continue
-        if cnt >= 2:
-            data.setdefault("new_props", []).append(
-                {"name": pname, "description": f"剧本关键道具（出现{cnt}次，自动晋升）",
-                 "category": "core"})
-            known_props.add(pname)
-            warns.append(f"新道具“{pname}”出现{cnt}次，自动晋升核心候选")
-        else:
-            notes["skipped"].append(pname)
+            if isinstance(pname, str) and pname.strip():
+                counts[pname] = counts.get(pname, 0) + 1
+    if shared_counts is None:      # 兼容单独调用：没有 episode 级容器时按本场景口径收尾
+        for shot in data.get("shots", []):
+            shot["props"] = [p for p in (shot.get("props") or []) if p in known_props]
     return warns
 
 
@@ -1504,15 +1535,16 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     all_shots: list[dict] = []
     new_chars, new_scenes, new_props = [], [], []
     prop_notes = {"merged_ambient": [], "skipped": []}
+    prop_refs: dict[str, int] = {}      # 全片道具引用计数（跨场景累计）
     for si, scene in enumerate(scenes):
         update_progress(db, task, 0.1 + 0.8 * si / max(len(scenes), 1),
                         f"拆解场景 {si + 1}/{len(scenes)}：{scene['name']}")
         data = await _breakdown_scene(scene, assets, project.name if project else "", model)
-        _promote_unknown(data, assets, scene["name"])
+        _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
         problems = _validate_scene_result(data, assets)
         if problems:
             data = await _breakdown_scene(scene, assets, project.name if project else "", model)
-            _promote_unknown(data, assets, scene["name"])
+            _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
             problems2 = _validate_scene_result(data, assets)
             if problems2:  # 兜底：仍缺槽位则填占位值，不中断整个拆解
                 for i, shot in enumerate(data["shots"]):
@@ -1587,6 +1619,9 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         notes = data.get("_prop_notes", {})
         prop_notes["merged_ambient"] += notes.get("merged_ambient", [])
         prop_notes["skipped"] += notes.get("skipped", [])
+
+    update_progress(db, task, 0.93, "道具口径收尾：全片引用计数 → 晋升核心道具 / 剔除幽灵道具")
+    _finalize_props(all_shots, assets, new_props, prop_refs, prop_notes)
 
     update_progress(db, task, 0.94, "镜头语法体检：尺度阶梯 / 转场配额 / 补镜清单")
     from . import shot_grammar

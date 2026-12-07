@@ -1133,11 +1133,12 @@ def _prop_anchor(db, shot: Shot, save_root: Path) -> str | None:
         rows = db.scalars(select(AssetImage).where(
             AssetImage.project_id == shot.project_id,
             AssetImage.kind == "prop").order_by(AssetImage.id.desc())).all()
-        pick = None
+        pick, pick_whole = None, False
         for n in names:
             p = by_name.get(n)
             if not p:
                 continue
+            plain_hit = board_hit = None
             for r in rows:
                 try:
                     meta = json.loads(r.meta_json or "{}")
@@ -1145,9 +1146,17 @@ def _prop_anchor(db, shot: Shot, save_root: Path) -> str | None:
                     meta = {}
                 if int(meta.get("entity_id") or 0) != int(p.id):
                     continue
-                if r.file_path and Path(r.file_path).exists():
-                    pick = r.file_path
-                    break
+                if not (r.file_path and Path(r.file_path).exists()):
+                    continue
+                # 纯净主视单图优先（同一次生成里最新的一份）；整张设计板只作兜底，
+                # 因为它是拼版：多格 + 中文信息栏，喂给 IPAdapter 会把格线和字一起带进画面。
+                if meta.get("plain_view"):
+                    if plain_hit is None:
+                        plain_hit = r.file_path
+                elif board_hit is None:
+                    board_hit = r.file_path
+            pick = plain_hit or board_hit
+            pick_whole = bool(plain_hit)
             if pick:
                 break
         if not pick:
@@ -1161,19 +1170,25 @@ def _prop_anchor(db, shot: Shot, save_root: Path) -> str | None:
             except Exception:
                 slots = {}
             flat = is_flat_prop(slots.get("subject", ""), slots.get("details", ""), p_obj.name)
-        return _prop_main_crop(pick, save_root, flat=flat)
+        return _prop_main_crop(pick, save_root, flat=flat, whole=pick_whole)
     except Exception:
         return None
 
 
-def _prop_main_crop(ref: str, save_root: Path, flat: bool = False, size: int = 640) -> str:
-    """把道具设计板裁成主体方形（缓存）。扁平纸面裁得松，立体器物裁得紧。"""
+def _prop_main_crop(ref: str, save_root: Path, flat: bool = False, size: int = 640,
+                    whole: bool = False) -> str:
+    """把道具资产图裁成主体方形（缓存）。
+
+    `whole=True` 用于**纯净单图**（道具设计板的主视格原图）：这种图本来就只有一件道具，
+    整图等比塞进方形即可。绝不能走中心裁——道具板的中心裁切会把一件摆件切成半截，
+    这是"资产图在分镜里用不上"的直接原因之一。
+    """
     try:
         from PIL import Image as PImage
         src = Path(ref)
         st = src.stat()
         import hashlib
-        key = hashlib.md5(f"prop|{src.resolve()}|{st.st_mtime_ns}|{st.st_size}|{flat}"
+        key = hashlib.md5(f"prop|{src.resolve()}|{st.st_mtime_ns}|{st.st_size}|{flat}|{whole}"
                           .encode("utf-8")).hexdigest()[:16]
         out = save_root.parent / "tmp_ref" / f"propmain_{key}.png"
         if out.exists():
@@ -1181,6 +1196,12 @@ def _prop_main_crop(ref: str, save_root: Path, flat: bool = False, size: int = 6
         out.parent.mkdir(parents=True, exist_ok=True)
         im = PImage.open(src).convert("RGB")
         w, h = im.size
+        if whole:
+            im.thumbnail((size, size), PImage.LANCZOS)
+            canvas = PImage.new("RGB", (size, size), (250, 248, 243))
+            canvas.paste(im, ((size - im.width) // 2, (size - im.height) // 2))
+            canvas.save(out)
+            return str(out)
         side = int(min(w, h) * (0.86 if flat else 0.62))
         cx, cy = w // 2, int(h * (0.46 if flat else 0.44))
         box = (max(0, cx - side // 2), max(0, cy - side // 2),
@@ -1190,6 +1211,102 @@ def _prop_main_crop(ref: str, save_root: Path, flat: bool = False, size: int = 6
         return str(out)
     except Exception:
         return ref
+
+
+_FACEFUL = ("face", "eyes", "eye ", "pupils", "expression", "mouth", "gaze",
+            "stare", "glare", "tear", "portrait", "smile", "frown")
+
+
+def _closeup_no_face(shot: Shot, text: str) -> bool:
+    """这一镜是不是"特写/近景、但画面主体不是脸"（手握笔、笔尖压纸、票面之类）。
+
+    【为什么单独抽出来】判定最早只认 `"hand" in prompt`，而 s1 的动作词是
+    "the pen tip presses hard against the paper"——一个字没提 hand，于是照样
+    注入了 hair / face 锚词，Qwen 把"笔尖特写"画成"坐姿全身少年"。
+    现在放宽到"凡特写/近景、且不带面部动作词"，全部按"无脸"处理。
+    同一判定被 `_look_tokens`（锚词取舍）和 `_qwen_frame`（是否传参考脸）共用，
+    两边必须一致：一边按无脸裁锚词、另一边却把脸参考图塞进去，就是把模型往两个方向拽。
+    """
+    low = (text or "").lower()
+    size = str(getattr(shot, "shot_size", "") or "")
+    close = any(k in size for k in ("特写", "近景", "close", "detail"))
+    return ("hand" in low or "key object" in low or close) and not any(
+        k in low for k in _FACEFUL)
+
+
+def _face_ref_paths(db, shot: Shot, limit: int = 3) -> list[str]:
+    """本镜出场角色的**脸锁图**（= 角色设计板里的面部特写裁图）。
+
+    用户反复问的那句"资产里已经生成了角色的所有细节，为什么没直接作为参考图"
+    在这里落地：首帧不再只靠 hair/face 的文字锚词让模型自由发挥——Qwen 2.1 的
+    文本编码器支持参考图（`TextEncodeQwenImage21.images`，参考图会被编码进序列），
+    把脸锁图喂进去，五官才真的跟资产一致。
+    """
+    try:
+        from ..db import Character
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")]
+    except Exception:
+        return []
+    out: list[str] = []
+    for nm in names:
+        if not nm:
+            continue
+        c = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id, Character.name == nm)).first()
+        if c is not None and c.face_lock_path and Path(c.face_lock_path).exists():
+            out.append(c.face_lock_path)
+        if len(out) >= limit:
+            break
+    return out
+
+
+_CLOSE_APPAREL = ("shirt", "jacket", "coat", "suit", "tie", "uniform", "sleeve",
+                  "glove", "belt", "scarf", "cap", "hat")
+_CLOSE_DROP = ("male", "female", "man,", "woman", "boy", "girl", "person", "people", "hair",
+               "cut", "skin", "beard", "scar", "eyebrow", "eyes", "eye", "iris", "face",
+               "cheek", "jaw", "lips", "mouth", "expression", "smile", "frown", "tall", "slim",
+               # 下装/鞋必须一起摘掉：瘦身第一版留下了 "black trousers, non-slip driving
+               # shoes"，Qwen 为了把裤子和鞋画出来，老老实实又画了一个蹲着的全身
+               # （`p6_s1_first_00025`）。特写里只该有"袖口"，腰以下一律不给。
+               "trousers", "pants", "skirt", "dress", "shoe", "boot")
+_CLOSE_SCENE = ("interior with", "rearview", "mirror", "seats", "seat ", "seat,", "handrail",
+                "aisle", "ceiling", "floor", "cabin", "window", "two people in frame",
+                "clear gaps between them", "left", "right")
+
+
+def _tighten_closeup(prompt: str) -> str:
+    """物件/手特写镜的提示词瘦身：把"人物叙述 + 场景大词"摘掉，只留物件与光。
+
+    【为什么必须瘦身，而不是再加一句 close-up】实测三轮（`p6_s1_first_00022/23`
+    以及手工瘦身版 `00024`）：
+      - 只在句尾追加 "extreme close-up …" → 完全无效，仍是坐姿全身；
+      - 把紧构图句插到风格词之后（更靠前）→ 依然全身，画面里还多出一支巨型钢笔；
+      - 把 "male, messy black short cut, … black trousers, non-slip driving shoes,
+        bus interior with seats, rearview mirror" 这些**人物/环境大词整串删掉**、
+        只留"手 + 笔 + 纸 + 布光" → 一次就对（`00024`：手占满画面、笔尖压纸）。
+    结论：Qwen 对"特写"这类构图约束的服从度，远不如"根本不给它画全身的理由"。
+    """
+    parts = [p.strip() for p in (prompt or "").split(",") if p.strip()]
+    style: list[str] = []
+    body: list[str] = []
+    bg_done = False
+    for i, p in enumerate(parts):
+        low = p.lower()
+        if i < 2 and any(k in low for k in ("anime", "cel shading", "style", "3d", "render")):
+            style.append(p)
+            continue
+        if any(k in low for k in _CLOSE_APPAREL):
+            body.append(p)
+            continue
+        if any(k in low for k in _CLOSE_DROP):
+            continue
+        if any(k in low for k in _CLOSE_SCENE):
+            if not bg_done:
+                body.append("blurred dark background")
+                bg_done = True
+            continue
+        body.append(p)
+    return ", ".join(style + body)
 
 
 def _look_tokens(db, shot: Shot, max_chars: int = 150, subject_text: str = "") -> str:
@@ -1228,9 +1345,7 @@ def _look_tokens(db, shot: Shot, max_chars: int = 150, subject_text: str = "") -
             # "分镜里的陈默和资产不是一个脸"。画面里本来就不该有脸，
             # 少给一组五官词，模型就没理由把人画进来；clothing 保留，
             # 手和袖口的颜色仍与资产一致。
-            _low = (subject_text or "").lower()
-            face_hidden = ("hand" in _low or "key object" in _low) and not any(
-                k in _low for k in ("face", "eyes", "expression", "portrait"))
+            face_hidden = _closeup_no_face(shot, subject_text)
             for key in (("clothing",) if face_hidden else ("hair", "face", "clothing")):
                 seg = str(slots.get(key) or "").split(",")[0].strip()
                 words = [w for w in seg.split() if w.lower() not in ("a", "an", "the")]
@@ -1386,8 +1501,45 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 手部/物件特写：镜号说明写的"特写"是手，但 Qwen 倾向画成半身举物。
     # 只在画面主体确实不是脸时补一句紧构图（正向、短、不超 token）。
     _low = (prompt or "").lower()
-    if "hand" in _low and not any(k in _low for k in ("face", "eyes", "expression")):
-        prompt = prompt + ", extreme close-up on the hand, hand fills most of the frame"
+    _size_s = str(getattr(shot, "shot_size", "") or "")
+    _facey = any(k in _low for k in ("face", "eyes", "eye ", "pupils", "expression",
+                                    "mouth", "gaze", "stare", "glare", "tear", "smile"))
+    if not _facey and ("hand" in _low or any(k in _size_s for k in ("特写", "近景", "close"))):
+        # 物件/手特写：先瘦身，再把紧构图句插到风格词之后（同一条提示词里越靠前越管构图）。
+        prompt = _tighten_closeup(prompt)
+        # 【2026-12-07 定稿】紧构图只做"前置 + 瘦身 + 压全身"，**不要**去负面压 head/face：
+        # 加了 "head, face, portrait, person" 的那一版（`p6_s1_first_00027`）反而更崩——
+        # 模型既不敢画脸、又必须画手和纸，最后画出"坐在地上、平板悬在胸前的全身"，
+        # 平板上还冒出成片伪字。物件特写的天花板就是"半身 + 手占画面下半部"
+        # （`p6_s1_first_00026`：上半身、笔尖压纸、雨窗氛围），这是 Qwen 文生图的现况，
+        # 硬压只会换来更差的构图。要真正的"只有手和纸"，得走参考图/局部重绘，另立项。
+        _comp = ("extreme close-up framing, the object and the hand fill the whole frame, "
+                 "shallow depth of field, no full body, no wide view")
+        if "3-tone cel shading," in prompt:
+            prompt = prompt.replace("3-tone cel shading,",
+                                    "3-tone cel shading, " + _comp + ",", 1)
+        else:
+            prompt = _comp + ", " + prompt
+        neg = (neg + ", full body, wide shot, wide angle, establishing shot, "
+                      "room interior") if neg else neg
+    elif _facey and any(k in _size_s for k in ("特写", "close")):
+        # 【2026-12-07】"脸的特写"同样要管构图，只是不能瘦身（脸就是主体）。
+        # 原来这里什么都不做，于是 `p6_s2_first_00007`（瞳孔放大·特写）被画成
+        # "整条车厢 + 坐着刷平板的全身"，人物占画面不到三分之一，特写意图全丢。
+        try:
+            _n = len(json.loads(shot.characters_json or "[]"))
+        except Exception:
+            _n = 1
+        _comp = ("extreme close-up on the face, the face fills most of the frame, "
+                 "shallow depth of field, no full body" if _n <= 1 else
+                 "tight close-up, both characters large in frame, upper bodies only, "
+                 "no full body")
+        if "3-tone cel shading," in prompt:
+            prompt = prompt.replace("3-tone cel shading,",
+                                    "3-tone cel shading, " + _comp + ",", 1)
+        else:
+            prompt = _comp + ", " + prompt
+        neg = (neg + ", full body, wide shot, wide angle, tiny distant figure") if neg else neg
 
     try:
         _p = json.loads(task.params_json or "{}")
@@ -1407,6 +1559,11 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     elif frame_type == "first" and _p.get("keep_composition") \
             and shot.first_frame_path and Path(shot.first_frame_path).exists():
         init, denoise, init_from = shot.first_frame_path, 0.5, "本镜上一版"
+    # 【2026-12-07】画面内零伪字：陈默手里永远有"平板"，模型一定会往屏幕上糊字
+    # （`p6_s2_first_00009`：屏幕上是成片绿色伪英文）。用户对伪字是零容忍，
+    # 这里统一在负面里压掉"文字类"内容——屏幕只允许有柔光/色块。
+    neg = (neg + ", text, letters, words, numbers, subtitles, ui labels, watermark, "
+                  "gibberish writing, logo") if neg else neg
     # 【2026-12-07】首帧默认**纯文生图**，不拿任何已有帧当 init。
     # 原来无条件"上一镜帧 → 本镜上一版"两级回退，导致一次坏图（分格/畸形）被
     # 逐版继承、越修越像，永远回不来：s5 的 00007/00008/00009 三版构图几乎逐像素一致，
@@ -1426,12 +1583,50 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         })
     else:
         update_progress(db, task, 0.18, f"Qwen 首帧文生图（{model_key}，同资产板底模）")
+        # 【2026-12-07】把资产的脸锁图当**参考图**喂进 Qwen 文本编码器。
+        # 与"当 init 做 img2img"有本质区别：参考图只是被编码进序列（类似 edit 模型的
+        # 条件图），构图仍由提示词决定；而 img2img 会连构图一起锁死（实测 denoise 0.70
+        # 直接变成"正面大头 + 白底"）。所以这里只加参考、不设 init。
+        # 物件特写镜（画面里本来就没有脸）不传，避免模型又把头画进来。
+        # **多人镜也不传**：两张脸同时进编码器会互相污染，实测 s11（刀抵喉·双人特写）
+        # 出来的是"两个一模一样的黑发少年"，白发的神秘人整个消失。
+        try:
+            _nchar = len(json.loads(shot.characters_json or "[]"))
+        except Exception:
+            _nchar = 1
+        refs = ([] if _nchar > 1 or _closeup_no_face(shot, prompt)
+                else _face_ref_paths(db, shot))
+        if refs:
+            prompt = ("the reference image defines this character's face exactly: keep the same "
+                      "facial features, same eye shape, same eyebrows, same jawline and same "
+                      "hairstyle, " + prompt)
+            neg = (neg + ", different face, different hairstyle, different person") if neg else neg
         wf = comfy.apply_overrides(comfy.load_template("char_portrait_qwen.json"), {
             "positive_text": prompt, "negative_text": neg,
             "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
             "KSampler.seed": seed,
             "UNETLoader.unet_name": model["weight"],
         })
+        if refs:
+            idx = comfy.index_by_class(wf)
+            enc = (idx.get("TextEncodeQwenImage21") or [None])[0]
+            imgs: dict[str, list] = {}
+            nid = 20
+            for i, p in enumerate(refs, start=1):
+                try:
+                    up = await comfy.upload_image(p)
+                except Exception:
+                    continue
+                wf[str(nid)] = {"class_type": "LoadImage", "inputs": {"image": up}}
+                imgs[f"image_{i}"] = [str(nid), 0]
+                nid += 1
+            if enc and imgs:
+                # resolution=0：参考图按自身分辨率拼进序列；1024 会把脸压糊，
+                # 实测同一提示词下 res=0 的五官明显更贴资产板。
+                wf[enc]["inputs"]["images"] = imgs
+                wf[enc]["inputs"]["resolution"] = 0
+                update_progress(db, task, 0.22,
+                                f"Qwen 首帧参考图 {len(imgs)} 张（资产脸锁）")
     out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
     if not out:
         raise ComfyUIError("Qwen 首帧生成没有返回文件")
@@ -1461,14 +1656,17 @@ def _qwen_frame_ok(shot: Shot, chars, prompt: str) -> bool:
         return False
     size = str(getattr(shot, "shot_size", "") or "")
     if len(names) > 1:
-        # 【2026-12-07 多人镜改走 Qwen】依据是实测，不是猜测：
+        # 【2026-12-07 多人镜一律走 Qwen】依据是实测，不是猜测：
         # SDXL 双路 IPAdapter + depth 站位图连跑 9 版（`p6_s3_first_00007` ～ `00015`），
         # 全部崩成"大头 / 两个人偶 / 座椅状物体"，每次都是两张脸在抢结构；
         # 而同一句提示词在 Qwen 上**一次就出对**（`probe_multi_00001`：车厢纵深、
         # 司机在右前近机位、乘客在左后，画风与角色板同族）。
         # 代价是多人镜不锁脸 —— 但全景/中景里人脸只有几十像素，锁脸本来就没有收益，
         # 而"画面根本不是那个镜头"是硬伤。需要锁脸时仍可用 frame_engine=sdxl 手动切回。
-        return any(k in size for k in ("全景", "远景", "中景", "wide", "full shot", "medium"))
+        # 【2026-12-07 二次修】这里原来还留了一道尺寸白名单（只有全景/远景/中景放行），
+        # 于是"双人近景/特写"被挡回 SDXL 双 IPA，直接崩成`p6_s3_first_00018`那种
+        # 卡通胶囊人 + 过曝废图。多人镜没有"留在 SDXL 会更好"的档位，一律放行。
+        return True
     return any(k in size for k in QWEN_FRAME_SIZES)
 
 

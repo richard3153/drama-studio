@@ -1470,6 +1470,21 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
         db.commit()
         db.refresh(img)
         saved.append({"asset_id": img.id, "file_path": img.file_path, "kind": kind})
+
+    # 【2026-12-07】首版设计板自动写角色默认脸锁。
+    # 分镜端解析脸锁只认 characters.face_lock_path（空 = 自动择优），
+    # 不在这里写的话，新角色从头到尾都没有脸锁，同一角色在不同镜头里就会换脸
+    # ——这正是"资产的陈默"和"分镜里的陈默"完全不是一张脸的直接原因。
+    try:
+        from ..db import Character as _Char
+        ch = db.get(_Char, int(eid))
+        if (ch is not None and not (getattr(ch, "face_lock_path", "") or "").strip()
+                and face_path.exists()):
+            ch.face_lock_path = str(face_path)
+            db.commit()
+            print(f"[board] 角色#{eid} 自动脸锁 -> {face_path.name}")
+    except Exception as e:      # 锁脸失败不能拖垮出图
+        print(f"[board] auto face_lock failed: {e}")
     return {"assets": saved, "model_key": model_key, "compose": "board"}
 
 
@@ -1524,14 +1539,17 @@ async def _run_board_parts(comfy, model, family, template_name, jobs, save_root:
     return got
 
 
-def _board_part_negative(role: str, preset: str, extra: str = "", part: str = "") -> str:
+def _board_part_negative(role: str, preset: str, extra: str = "", part: str = "",
+                         flat: bool = False) -> str:
     """设计板分格的负面：人形排除（场景/道具老规矩）+ 该格专属的版式压制。
 
     `design_board.part_negative` 按格给词：三视格/场景格连字母都压掉；道具主视/细节格
     只压"版面标注"（箭头、尺寸线、色卡、design sheet 语汇），因为那里的手写与字是画面内容。
+    `flat=True` 时纸纹格还会压掉岩石/山体（实测纸边被画成岩层断面）。
     """
     from .design_board import part_negative
-    return ", ".join(x for x in (_negative_for(role, preset), part_negative(role, part), extra) if x)
+    return ", ".join(x for x in (_negative_for(role, preset),
+                                 part_negative(role, part, flat=flat), extra) if x)
 
 
 async def generate_scene_board(db, task, params: dict) -> dict:
@@ -1542,7 +1560,7 @@ async def generate_scene_board(db, task, params: dict) -> dict:
     手写标注 + 色卡）逼着底模写中文标注，出来的全是伪字。
     """
     from ..scheduler.queue import update_progress
-    from .design_board import cn_gloss, compose_scene_board, scene_part_prompt
+    from .design_board import cn_gloss, cn_name, compose_scene_board, scene_part_prompt
 
     slots = params.get("slots") or {}
     preset = params.get("style_preset") or "anime_2d"
@@ -1584,10 +1602,11 @@ async def generate_scene_board(db, task, params: dict) -> dict:
         raise RuntimeError("场景设计板主视角生成失败")
 
     update_progress(db, task, 0.86, "程序拼版：主视角 + 第二角度 + 平面布局 + 材质 / 信息栏（中文）/ 色卡")
-    # 版面文字必须是中文：槽位那份英文是喂底模的，另翻一份中文只给拼版用
+    # 标题也要一起中文化：实体名在库里可能是英文 slug，直接印上去就是英文大标题
     disp = await cn_gloss(slots)
+    _nm = await cn_name(params.get("entity_name") or "", str(slots.get("space") or ""))
     board_path, main_path = compose_scene_board(
-        got, pid, eid, seed, params.get("entity_name") or "", disp, save_root)
+        got, pid, eid, seed, _nm, disp, save_root)
     await comfy.free_memory()
 
     saved = []
@@ -1607,6 +1626,26 @@ async def generate_scene_board(db, task, params: dict) -> dict:
         db.commit()
         db.refresh(img)
         saved.append({"asset_id": img.id, "file_path": img.file_path, "kind": "scene"})
+
+    # 【2026-12-07】场景板重做后同步场景锚图。
+    # 分镜的场景参考读的是 `scenes.anchor_path`，板子重做了却不同步的话，
+    # 资产库里明明是新的场景板，分镜里永远拿第一版旧的纯净图
+    # ——"资产库的图在分镜里没用上"的一半根因就在这里。
+    # 只覆盖三种情况：锚图为空 / 文件已丢失 / 原锚图本来就是 board 产物；
+    # 用户手动设的自定义锚图不动。
+    if main_path is not None and eid:
+        try:
+            from ..db import Scene as _Scene
+            sc = db.get(_Scene, int(eid))
+            cur = (getattr(sc, "anchor_path", "") or "").strip() if sc is not None else ""
+            board_name_prefix = f"p{pid}_scene{int(eid)}_main_"
+            if sc is not None and (not cur or not Path(cur).exists()
+                                   or Path(cur).name.startswith(board_name_prefix)):
+                sc.anchor_path = str(main_path)
+                db.commit()
+                print(f"[scene board] 场景#{eid} 锚图同步 -> {Path(main_path).name}")
+        except Exception as e:
+            print(f"[scene board] anchor sync failed: {e}")
     return {"assets": saved, "model_key": model_key, "compose": "board"}
 
 
@@ -1618,7 +1657,7 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     沿用 `is_flat_prop` 判定，因为"立体器物"的语汇会把一张纸画成雕花器皿（历史事故）。
     """
     from ..scheduler.queue import update_progress
-    from .design_board import cn_gloss, compose_prop_board, prop_part_prompt
+    from .design_board import cn_gloss, cn_name, compose_prop_board, prop_part_prompt
     from ..style_presets import is_flat_prop
 
     slots = params.get("slots") or {}
@@ -1652,7 +1691,8 @@ async def generate_prop_board(db, task, params: dict) -> dict:
         ("ortho", prop_part_prompt(slots, preset, "ortho", **kw), 1216, 832, ""),
         ("detail", prop_part_prompt(slots, preset, "detail", **kw), 1216, 512, ""),
     ]
-    jobs = [(k, p, w, h, _board_part_negative("prop", preset, n, k)) for k, p, w, h, n in jobs]
+    jobs = [(k, p, w, h, _board_part_negative("prop", preset, n, k, flat=flat))
+            for k, p, w, h, n in jobs]
     got = await _run_board_parts(comfy, model, family, template_name, jobs,
                                  save_root / "_parts",
                                  pid, seed, db, task, "prop_board",
@@ -1661,10 +1701,16 @@ async def generate_prop_board(db, task, params: dict) -> dict:
         raise RuntimeError("道具设计板主视角生成失败")
 
     update_progress(db, task, 0.86, "程序拼版：主视 + 多视图 + 材质 / 信息栏（中文）/ 色卡")
+    # 标题单独走「实体名中文化」：英文 slug（bus_ticket / system_list）直接印上去
+    # 就是英文大标题；而通用翻译又会把 system_list 译成「系统列表」，所以带上
+    # subject 槽位当上下文，由 cn_name 判它实际是什么东西。
     disp = await cn_gloss(slots)
-    board_path, _ = compose_prop_board(got, pid, eid, seed, name, disp, save_root, flat=flat)
+    disp_name = await cn_name(name, f"{slots.get('subject') or ''}；{slots.get('purpose') or ''}")
+    board_path, main_plain = compose_prop_board(got, pid, eid, seed, disp_name, disp, save_root,
+                                                flat=flat)
     await comfy.free_memory()
 
+    saved = []
     img = AssetImage(project_id=pid, kind="prop", file_path=str(board_path),
                      prompt=params.get("base_prompt") or "",
                      meta_json=json.dumps({"design_sheet": True, "design_kind": "prop",
@@ -1676,8 +1722,21 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     db.add(img)
     db.commit()
     db.refresh(img)
-    return {"assets": [{"asset_id": img.id, "file_path": img.file_path, "kind": "prop"}],
-            "model_key": model_key, "compose": "board"}
+    saved.append({"asset_id": img.id, "file_path": img.file_path, "kind": "prop"})
+    # 主视角纯净单图单独立一条：分镜的道具 IPA 参考拿它，不拿整张板
+    if main_plain is not None and Path(main_plain).exists():
+        pimg = AssetImage(project_id=pid, kind="prop", file_path=str(main_plain),
+                          prompt=params.get("base_prompt") or "",
+                          meta_json=json.dumps({"plain_view": True, "prop_main": True,
+                                                "flat": flat, "seed": seed,
+                                                "model_key": model_key,
+                                                "entity_type": "prop", "entity_id": eid,
+                                                "from_board": True}, ensure_ascii=False))
+        db.add(pimg)
+        db.commit()
+        db.refresh(pimg)
+        saved.append({"asset_id": pimg.id, "file_path": pimg.file_path, "kind": "prop"})
+    return {"assets": saved, "model_key": model_key, "compose": "board"}
 
 
 async def refine_asset(db, task, params: dict) -> dict:

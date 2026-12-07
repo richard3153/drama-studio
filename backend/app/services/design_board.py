@@ -53,6 +53,50 @@ def _save_gloss(d: dict) -> None:
         print(f"[design_board] gloss cache write failed: {e}")
 
 
+async def cn_name(name: str, hint: str = "") -> str:
+    """英文实体代号 → 中文名（设计板标题用）。
+
+    为什么不复用 `cn_gloss`：通用翻译是"译成中文美术描述"，`system_list` 会被译成
+    「系统列表」，而它在这个项目里是**乘客名单**——只靠代号猜不出语义。
+    所以这里把道具/场景的 `subject` / `space` 槽位当上下文一起给模型，
+    并要求只回一个 2~8 字的名词，不要描述、不要书名号。
+    """
+    s = (name or "").strip()
+    if not s or _is_cjk(s):
+        return s
+    key = f"__name2__|{s}|{hint[:40]}"
+    cache = _load_gloss()
+    hit = _GLOSS_MEM.get(key) or cache.get(key)
+    if hit:
+        return hit
+    try:
+        from ..adapters.ollama_adapter import OllamaAdapter
+        prompt = (
+            "这是一部短剧里的道具/场景资产，代号是英文，请给出它对应的**中文名称**。\n"
+            f"- 代号：{s}\n"
+            f"- 设定描述：{hint or '（无）'}\n"
+            "要求：\n"
+            "- 只给**物品本身的名字**，2~6 个汉字（如 system_list → 乘客名单，bus_ticket → 公交票）\n"
+            "- 不要形容词、不要状态描写（不能写「皱巴巴的」「红笔圈出的」）、不要书名号引号\n"
+            "- 不要解释、不要英文、不要标点\n"
+            "只输出这个名称本身。"
+        )
+        raw = await OllamaAdapter().chat(prompt, system="你只输出一个中文名词，不要任何说明。",
+                                         temperature=0.1, timeout=90, num_predict=30)
+        got = (raw or "").strip().strip("「」\"'《》 \n")
+        got = got.splitlines()[0].strip() if got else ""
+        # 长于 8 字基本是把修饰语也写进来了，宁可用代号也不让版式标题挤成一团
+        if got and _is_cjk(got) and 2 <= len(got) <= 8:
+            _GLOSS_MEM[key] = got
+            cache[key] = got
+            _save_gloss(cache)
+            return got
+        print(f"[design_board] cn_name 结果不合规({got!r})，退回代号 {s}")
+    except Exception as e:
+        print(f"[design_board] cn_name failed, fallback to raw: {e}")
+    return s
+
+
 async def cn_gloss(values: dict[str, str]) -> dict[str, str]:
     """把槽位值批量翻成中文，供设计板的信息栏 / 标题 / 牌面样张渲染。
 
@@ -137,15 +181,25 @@ NO_ANNOTATION_NEG = (NO_LAYOUT_NEG + ", text, letters, words, handwriting, "
                      "legible lettering, chinese characters, gibberish lettering")
 
 
-def part_negative(kind: str, part: str) -> str:
+def part_negative(kind: str, part: str, flat: bool = False) -> str:
     """该格"不该出现什么"。
 
     【不能一刀切】道具的 hero/detail 格允许**画面内容**里的字与手写（名单上的手写行、
     券面上的字），把这些也压掉会得到一张白纸；只压"版面标注"那一套（箭头/尺寸线/色卡/
     design sheet 语汇）。场景与三视格则连字母都不要。
+
+    `flat=True` 的纸面道具纸纹格要额外压掉"岩石/山体"：实测把 "paper fibre texture,
+    worn creased edges" 单独喂给模型，它会把一张纸的边画成**石头的断面**
+    （边缘厚、有体积、像岩层），纸纹格于是变成一张岩石特写，整块板失去"这是纸"的信息。
     """
     if kind == "scene" or part == "ortho":
-        return NO_ANNOTATION_NEG
+        return ", ".join(x for x in (NO_ANNOTATION_NEG,
+                                     "rock, stone, boulder, cliff, rock formation, terrain"
+                                     if (flat and part == "detail") else "") if x)
+    if flat and part == "detail":
+        return ", ".join(x for x in (NO_LAYOUT_NEG,
+                                     "rock, stone, boulder, cliff, rock formation, terrain, "
+                                     "landscape, layered sediment, thick slab, volume, 3d object") if x)
     return NO_LAYOUT_NEG
 
 
@@ -261,11 +315,13 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
         # 不要任何字形 —— 把 handwriting 整个词撤掉，改成纤维 + 墨渗。
         return ", ".join(x for x in (
             f"extreme close-up of the paper surface of the {subject}",
-            "the paper fills the entire frame",
-            "paper fibre texture, ink bleeding into the fibres, worn and creased edges",
+            "a single flat sheet of paper seen straight from above, the sheet fills the entire frame",
+            "paper fibre texture, ink bleeding into the fibres, worn and creased thin edges, "
+            "no thickness, no bulk",
             "no characters, no letters, no writing of any kind",
             material,
-            "raking light, shallow depth of field, warm beige tone", lock, tail) if x)
+            "flat even soft light, no raking shadows, no side shadow, warm beige paper tone",
+            lock, tail) if x)
 
     if part == "hero":
         return ", ".join(x for x in (
@@ -637,7 +693,13 @@ def _text_strip(board, draw, box, text: str, note: str = ""):
 
 def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
                        out_dir: Path, flat: bool = False):
-    """拼道具设计板。返回 `(board_path, None)`。"""
+    """拼道具设计板。返回 `(board_path, main_plain_path)`。
+
+    `main_plain_path` 是主视角那格的**纯净单图**（无框线无标注、原尺寸不裁），
+    专门给分镜当道具 IPA 参考：整张板是拼版（多格 + 中文信息栏 + 色卡），
+    拿去当参考图只会把格线和文字一起喂进去，还会被 `_prop_main_crop` 的
+    中心裁切切成半截道具 —— 这就是"资产库的道具图在分镜里用不上"的根因。
+    """
     from PIL import Image, ImageDraw
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -669,6 +731,17 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     _swatch_block(board, draw, P_BOX_SWATCH, "配色", got.get("hero"))
     _title(draw, PROP_BOARD_W, name, "道具设计图", cat_cn)
 
+    # 主视角纯净单图：另存一份不裁不标的原图，只给分镜当参考
+    main_plain = None
+    hero_src = got.get("hero")
+    if hero_src and Path(hero_src).exists():
+        try:
+            main_plain = out_dir / f"p{pid}_prop{eid}_main_{seed}.png"
+            Image.open(hero_src).convert("RGB").save(main_plain)
+        except Exception as e:
+            print(f"[prop board] main plain failed: {e}")
+            main_plain = None
+
     # 有牌面文字就加一条样张（板子动态加高），文字全由程序写。
     # 【坑】不能用 `board.crop((0, 0, W, H + 130))` 加高 —— crop 超出原图范围会填黑，
     # 样张条直接变一块黑底（实测 2026-12-07）。必须新建画布再 paste。
@@ -682,8 +755,8 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
                     "生成时按此样张贴到票面 / 牌面；画面内文字一律不交给模型")
         board_path = out_dir / f"p{pid}_prop{eid}_board_{seed}.png"
         board2.save(board_path)
-        return board_path, None
+        return board_path, main_plain
 
     board_path = out_dir / f"p{pid}_prop{eid}_board_{seed}.png"
     board.save(board_path)
-    return board_path, None
+    return board_path, main_plain
