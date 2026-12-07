@@ -122,6 +122,7 @@ NO_PANEL_NEG = ("comic panel, manga page, multiple panels, split screen, two pan
                 "collage, contact sheet, storyboard grid, film strip")
 
 NEGATIVE = ("nsfw, lowres, bad anatomy, bad hands, text, watermark, "
+            "gibberish letters, printed words, typography, logo, badge text, signage, "
             "signature, jpeg artifacts, worst quality, blurry, deformed, "
             + NO_PANEL_NEG + ", " + ANTI_OVER_RENDER_NEG)
 
@@ -1347,9 +1348,20 @@ def _look_tokens(db, shot: Shot, max_chars: int = 150, subject_text: str = "") -
             # 手和袖口的颜色仍与资产一致。
             face_hidden = _closeup_no_face(shot, subject_text)
             for key in (("clothing",) if face_hidden else ("hair", "face", "clothing")):
-                seg = str(slots.get(key) or "").split(",")[0].strip()
-                words = [w for w in seg.split() if w.lower() not in ("a", "an", "the")]
-                seg = " ".join(words)
+                raw = str(slots.get(key) or "")
+                # 【2026-12-07 冒烟实测】这里原先只取 `split(",")[0]`，即**每个槽位
+                # 只留第一个逗号前的片段**：face = "round youthful face, wide dark eyes,
+                # thick straight eyebrows, soft jawline" 进提示词只剩 "round youthful
+                # face"，等于一个形容词；hair 只剩 "black hair"。模型无从知道这张脸
+                # 长什么样，只能按 anime 风格画成通用帅哥 —— 这就是"分镜里的林默和
+                # 资产里的林默不是一个脸"在提示词层的直接原因（参考图只是辅助）。
+                # 现在取前 3 段、最多 12 词：够描述眼型/眉型/脸型，又不至于把
+                # 景别/风格词挤掉。
+                segs = [s.strip() for s in raw.split(",") if s.strip()][:3]
+                if not segs:
+                    continue
+                words = " ".join(segs).split()[:12]
+                seg = " ".join(w for w in words if w.lower() not in ("a", "an", "the"))
                 if seg and seg.lower() not in ", ".join(bits).lower():
                     bits.append(seg)
         return ", ".join(bits)[:max_chars]
@@ -1599,7 +1611,8 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         if refs:
             prompt = ("the reference image defines this character's face exactly: keep the same "
                       "facial features, same eye shape, same eyebrows, same jawline and same "
-                      "hairstyle, " + prompt)
+                      "hairstyle; take ONLY the identity from the reference, ignore its "
+                      "background, its framing and its crop, " + prompt)
             neg = (neg + ", different face, different hairstyle, different person") if neg else neg
         wf = comfy.apply_overrides(comfy.load_template("char_portrait_qwen.json"), {
             "positive_text": prompt, "negative_text": neg,

@@ -236,6 +236,25 @@ def _en_angle(v: str) -> str:
     return ANGLE_EN.get((v or "").strip(), (v or "").strip())
 
 
+def _s(v) -> str:
+    """拆解字段归一成字符串。
+
+    本地模型对小字段的类型并不稳定：`sfx` 实测返回过 ["雨声","电流声"]、
+    `mood_tags` 有时是逗号串有时是 list。任何下游的 `" ".join(...)` 或
+    `in` 判断都会因为一个 list 直接抛 TypeError（实测崩在 0.95 进度，
+    前面整轮拆解算力全废）。
+    """
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (list, tuple, set)):
+        return "，".join(_s(x) for x in v if x is not None)
+    if isinstance(v, dict):
+        return "，".join(_s(x) for x in v.values() if x is not None)
+    return str(v)
+
+
 def _balance_json(raw: str) -> str | None:
     """把被截断的 JSON 补全成合法串：闭合未结束的字符串、丢掉悬空键值、补齐括号。
 
@@ -1452,6 +1471,114 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
     return promoted
 
 
+def _finalize_scenes(all_shots: list[dict], assets: dict,
+                     new_scenes: list[dict], notes: dict) -> list[str]:
+    """场景候选收尾：没有被任何镜头引用的场景候选直接丢掉（2026-12-07 冒烟实测）。
+
+    现场：剧本只有「末班车车厢 / 末班车驾驶室」两场，拆镜模型却额外声明了一个
+    「末班 47 路公交」（从题材联想出来的公交场景）。它没有任何镜头引用，留下来
+    等于让用户为一张永远不用的场景板等 6 分钟，资产库里还多一张对不上的图。
+    库内已有场景一律保留（可能被别集使用），只清理本次新声明的。
+    """
+    used = {_s(sh.get("scene_name")).strip() for sh in all_shots}
+    known = {_s(s.get("name")).strip() for s in (assets.get("scenes") or [])}
+    drop = []
+    keep = []
+    for s in new_scenes:
+        nm = _s(s.get("name")).strip()
+        if not nm:
+            continue
+        if nm in used or nm in known:
+            keep.append(s)
+        else:
+            drop.append(nm)
+    if drop:
+        new_scenes[:] = keep
+        notes.setdefault("skipped_scenes", []).extend(sorted(set(drop)))
+    return drop
+
+
+def _merge_character_aliases(all_shots: list[dict], assets: dict,
+                            new_chars: list[dict]) -> list[str]:
+    """同一角色被拆成两个名字时归并（2026-12-07 冒烟测试实测）。
+
+    现场：剧本里反派先叫「隐形乘客」后叫「乘客」，拆镜模型就按两种写法分别标注
+    （乘客 ×8、隐形乘客 ×3）。两套名字会被 confirm-candidates 建成**两个独立角色
+    资产**，各自出一张脸，分镜里同一个反派就有两张完全不同的脸——比"完全不锁脸"
+    更难解释。这里在落库前按「后缀包含 + 频次优先」归并：短名是长名的后缀
+    （隐形乘客 / 乘客）、长度差 ≤ 4 字、短名出现次数不低，才认为是同一个人的
+    不同称呼；"司机 / 司机母亲"这类前缀差异不合并（可能是两个角色）。
+    """
+    counts: dict[str, int] = {}
+    for sh in all_shots:
+        for n in (sh.get("characters") or []):
+            k = _s(n).strip()
+            if k:
+                counts[k] = counts.get(k, 0) + 1
+    if len(counts) < 2:
+        return []
+    for c in assets.get("characters", []) or []:
+        nm = _s(c.get("name")).strip()
+        if nm:
+            counts[nm] = counts.get(nm, 0) + 100   # 库内已有角色名权重最高，永远是规范名
+    alias: dict[str, str] = {}
+    names = list(counts)
+    for a in names:
+        best, best_cnt = None, -1
+        for b in names:
+            if a == b or len(b) >= len(a) or not a.endswith(b):
+                continue
+            if len(a) - len(b) > 4:
+                continue
+            if counts[b] < 2:      # 只说了一次的短名不足以当规范名
+                continue
+            if counts[b] > best_cnt:
+                best, best_cnt = b, counts[b]
+        if best:
+            alias[a] = best
+    if not alias:
+        return []
+    # 解析链式映射（A→B→C）
+    def _canon(n: str) -> str:
+        seen = set()
+        while n in alias and n not in seen:
+            seen.add(n)
+            n = alias[n]
+        return n
+    merged: list[str] = []
+    for sh in all_shots:
+        if not sh.get("characters"):
+            continue
+        newlist, changed = [], False
+        for n in sh["characters"]:
+            c = _canon(_s(n).strip())
+            if c != _s(n).strip():
+                changed = True
+            if c and c not in newlist:
+                newlist.append(c)
+        if changed:
+            sh["characters"] = newlist
+    # 候选合并：别名条目并入规范名条目，描述拼接，避免建两份资产
+    canon_names = {_canon(n) for n in alias}
+    keep: dict[str, dict] = {}
+    for c in new_chars:
+        nm = _canon(_s(c.get("name")).strip())
+        if not nm:
+            continue
+        if nm in keep:
+            d1 = _s(keep[nm].get("description"))
+            d2 = _s(c.get("description"))
+            if d2 and d2 not in d1:
+                keep[nm]["description"] = (d1 + "；" + d2)[:200]
+        else:
+            c = dict(c)
+            c["name"] = nm
+            keep[nm] = c
+            merged.append(nm)
+    new_chars[:] = list(keep.values())
+    return sorted({f"{a}→{_canon(a)}" for a in alias if _canon(a) in canon_names})
+
+
 def _promote_unknown(data: dict, assets: dict, scene_name: str = "",
                      shared_counts: dict | None = None) -> list[str]:
     """实体晋升（第二章道具三分类 + 核心叙事阈值）：
@@ -1553,65 +1680,71 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         _normalize_camera_values(data["shots"])
         _diversify_cameras(data["shots"])
         for shot in data["shots"]:
-            move = (shot.get("camera_move") or "固定").strip()
-            path = (shot.get("character_path") or "").strip()
-            beat = (shot.get("beat") or "").strip().lower()
+            # 这几个字段一律先归一成 str：LLM 会给出 list（如 camera_dir 给
+            # ["左","前"]），直接 .strip()/in 判断就 TypeError。
+            move = (_s(shot.get("camera_move")) or "固定").strip()
+            path = _s(shot.get("character_path")).strip()
+            beat = _s(shot.get("beat")).strip().lower()
             if beat not in BEAT_SET:
                 beat = ""   # LLM 偶发编造拍点值 → 丢弃，宁缺勿错
-            trans = (shot.get("transition_in") or "").strip().lower()
+            trans = _s(shot.get("transition_in")).strip().lower()
             if trans not in TRANSITION_SET:
                 trans = ""
             # 决策：位移/运镜镜自动出尾帧，纯对话镜不出
             needs_end = 1 if (move in MOVING_CAMERA or path) else 0
             # 注意：变量名不能叫 task——会覆盖函数入参 TaskRecord，
             # 后面 update_progress(db, task, ...) 直接 AttributeError（'str' 没有 .progress）
-            shot_task = golden.normalize_task(shot.get("task") or "")
+            shot_task = golden.normalize_task(_s(shot.get("task")))
             if not shot_task:   # LLM 漏填 → 按内容兜底，保证每镜都有叙事任务
-                if (shot.get("shot_size") or "") in ("远景", "全景") and not shot.get("subject_action"):
+                if _s(shot.get("shot_size")) in ("远景", "全景") and not shot.get("subject_action"):
                     shot_task = "establish"
-                elif shot.get("dialogue"):
+                elif _s(shot.get("dialogue")):
                     shot_task = "reaction"
                 else:
                     shot_task = "action"
+            try:
+                dur = max(1, int(float(_s(shot.get("duration")) or 4)))
+            except (TypeError, ValueError):
+                dur = 4
             all_shots.append({
                 "idx": len(all_shots) + 1,
                 "scene_no": scene["no"], "scene_name": scene["name"],
                 "int_ext": scene["int_ext"], "tod": scene["tod"],
-                "duration": int(shot.get("duration") or 4),
+                "duration": dur,
                 "beat": beat,
                 "task": shot_task,
-                "state": (shot.get("state") or "")[:80],
+                "state": _s(shot.get("state"))[:80],
                 "transition_in": trans,
-                "shot_size": shot.get("shot_size", "中景"),
-                "camera": shot.get("camera", "固定"),
+                "shot_size": _s(shot.get("shot_size")) or "中景",
+                "camera": _s(shot.get("camera")) or "固定",
                 "camera_move": move,
-                "camera_speed": shot.get("camera_speed", "normal"),
-                "camera_dir": shot.get("camera_dir", ""),
-                "framing_start": shot.get("framing_start", shot.get("shot_size", "")),
-                "framing_end": shot.get("framing_end", shot.get("shot_size", "")),
-                "camera_angle": shot.get("camera_angle", ""),
-                "focal_length": shot.get("focal_length", ""),
-                "focus_transition": shot.get("focus_transition", "none"),
-                "blocking": shot.get("blocking", ""),
+                "camera_speed": _s(shot.get("camera_speed")) or "normal",
+                "camera_dir": _s(shot.get("camera_dir")),
+                "framing_start": _s(shot.get("framing_start")) or _s(shot.get("shot_size")),
+                "framing_end": _s(shot.get("framing_end")) or _s(shot.get("shot_size")),
+                "camera_angle": _s(shot.get("camera_angle")),
+                "focal_length": _s(shot.get("focal_length")),
+                "focus_transition": _s(shot.get("focus_transition")) or "none",
+                "blocking": _s(shot.get("blocking")),
                 "character_path": path,
-                "end_action": shot.get("end_action", ""),
-                "action": shot.get("subject_action", ""),
+                "end_action": _s(shot.get("end_action")),
+                "action": _s(shot.get("subject_action")),
                 "characters": shot.get("characters", []),
                 "props": shot.get("props", []),
-                "dialogue": shot.get("dialogue", ""),
-                "sfx": shot.get("sfx", ""),
-                "atmosphere": shot.get("atmosphere", ""),
+                "dialogue": _s(shot.get("dialogue")),
+                "sfx": _s(shot.get("sfx")),
+                "atmosphere": _s(shot.get("atmosphere")),
                 "mood_tags": shot.get("mood_tags", []),
-                "vfx_type": shot.get("vfx_type", "none"),
-                "vfx_note": shot.get("vfx_note", ""),
+                "vfx_type": _s(shot.get("vfx_type")) or "none",
+                "vfx_note": _s(shot.get("vfx_note")),
                 "needs_end_frame": needs_end,
-                "image_slots": {"subject_action": shot.get("subject_action", ""),
-                                "end_action": shot.get("end_action", ""),
-                                "light": shot.get("light", ""),
-                                "shot_size": shot.get("shot_size", ""),
-                                "framing_end": shot.get("framing_end", ""),
-                                "camera": shot.get("camera", ""),
-                                "composition": shot.get("composition", "")},
+                "image_slots": {"subject_action": _s(shot.get("subject_action")),
+                                "end_action": _s(shot.get("end_action")),
+                                "light": _s(shot.get("light")),
+                                "shot_size": _s(shot.get("shot_size")),
+                                "framing_end": _s(shot.get("framing_end")),
+                                "camera": _s(shot.get("camera")),
+                                "composition": _s(shot.get("composition"))},
             })
         new_chars += [c for c in data.get("new_characters", []) if c.get("name")]
         new_scenes += [s for s in data.get("new_scenes", []) if s.get("name")]
@@ -1622,6 +1755,14 @@ async def breakdown_episode(db, task, params: dict) -> dict:
 
     update_progress(db, task, 0.93, "道具口径收尾：全片引用计数 → 晋升核心道具 / 剔除幽灵道具")
     _finalize_props(all_shots, assets, new_props, prop_refs, prop_notes)
+
+    # 同一角色的两种称呼合并（否则会建两个角色资产、两张脸）
+    merged_chars = _merge_character_aliases(all_shots, assets, new_chars)
+    if merged_chars:
+        prop_notes.setdefault("merged_characters", []).extend(merged_chars)
+
+    # 没有任何镜头引用的场景候选 → 丢弃，不为它白跑一次场景板
+    _finalize_scenes(all_shots, assets, new_scenes, prop_notes)
 
     update_progress(db, task, 0.94, "镜头语法体检：尺度阶梯 / 转场配额 / 补镜清单")
     from . import shot_grammar
@@ -2266,6 +2407,137 @@ SLOT_GUIDE = {
 }
 
 
+def sanitize_asset_slots(etype: str, slots: dict) -> dict:
+    """槽位的**代码侧兜底清洗**（提示词写了规则，模型照样会违反）。
+
+    2026-12-07 冒烟实测：新项目的「林默」槽位被补成
+    `expression: eyes wide with terror, mouth open in shock`、
+    `pose: standing rigid, fingers white from gripping object`、
+    `accessories: crumpled printed paper in hand`。
+    角色设计图是**静态设定稿**，这三段一路带进三视图 → 三视图里全是"举着一张纸、
+    满脸惊恐"的立绘，再把 expression 注入分镜，每个镜头的人都在演同一个表情。
+    道具同理：`dense black printed legal text / clearly legible` 会直接画出一屏伪字。
+    这里按关键词判定并替换成中性/空白描述，不追求改写质量，只求不再污染下游。
+    """
+    if not isinstance(slots, dict):
+        return slots or {}
+    out = dict(slots)
+    if etype == "character":
+        emo = ("terror", "terrified", "panic", "shock", "screaming", "scream", "cry",
+               "tear", "rage", "furious", "angry", "fear", "shaking", "trembl",
+               "wide-eyed", "eyes wide", "horror", "grief", "despair")
+        act = ("gripping", "grip", "holding", "hold ", "clutch", "white knuckle",
+               "hunch", "running", "crouch", "lying", "sitting", "kneel", "reach",
+               "clench", "stride", "drive", "hand ", "in hand")
+        for k, fb in (("expression", "calm neutral expression, relaxed brows, steady gaze"),
+                      ("pose", "natural standing pose, arms relaxed at side"),
+                      ("chibi", "simplified cute proportions, calm neutral face")):
+            v = (out.get(k) or "").lower()
+            if v and any(w in v for w in emo + act):
+                out[k] = fb
+        # face 里的"非人化"描述：实测「乘客」被补成
+        # `pale skin, deadly calm eyes, no visible mouth features`，出图是**全白眼、
+        # 几乎没有嘴**的脸，三视图/特写/8 表情全是这一张怪脸，后续分镜也没法用。
+        # 这类词只保留"正常五官"，去掉否定式描述。
+        fv = out.get("face") or ""
+        if fv:
+            segs = []
+            for s in fv.split(","):
+                t = s.strip()
+                low = t.lower()
+                if not t:
+                    continue
+                if any(w in low for w in ("no visible", "featureless", "faceless",
+                                          "no mouth", "no eyes", "no eyebrows",
+                                          "no facial", "eyeless", "mouthless")):
+                    continue
+                t = t.replace("deadly calm", "calm steady").replace("lifeless", "calm")
+                segs.append(t)
+            if segs:
+                out["face"] = ", ".join(segs)
+        acc = out.get("accessories") or ""
+        if acc:
+            segs = [s.strip() for s in acc.split(",") if s.strip()
+                    and not any(w in s.lower() for w in (" in hand", "holding", "gripping",
+                                                         "clutch", "grip", "hand-held"))]
+            if segs:
+                out["accessories"] = ", ".join(segs)
+            else:
+                out.pop("accessories", None)
+    elif etype == "prop":
+        # 用正则而不是固定短语：实测模型写成 "dense black printed legal text"、
+        # "clearly legible rows"、"small handwritten annotations" 等各种变体，
+        # 固定短语表永远漏。凡是「可读字符」的语义都清掉。
+        import re as _re
+        bad_re = _re.compile(r"(legibl|readabl|handwrit|typograph|lettering|"
+                             r"printed|dense\s+type|readable\s+letters)", _re.I)
+        # (b) 2026-12-07 冒烟实测：对讲机 subject 里带 "held in a trembling grip by a
+        # pale hand"，道具板上主视角/多视角/材质三格**每格都有一只假手**（五指僵硬、
+        # 皮肤惨白）。道具设计图画的是"物件本身"，手属于分镜里的持物状态，放进设定板
+        # 既难看也没法当参考图用。凡是「被谁握着」的从句一律清掉。
+        hand_re = _re.compile(r"\b(held|holding|holds|gripped|gripping|grasped|"
+                              r"clutched|clutching|in\s+(a\s+|the\s+)?(pale\s+)?(hand|hands|"
+                              r"grip|palm)|by\s+a\s+(pale\s+)?hand)\b", _re.I)
+        # (c) 屏幕读数：对讲机 details 写了「绿滚动数字」，模型在 LCD 上写出 `[-3306`
+        # 这种伪字——屏幕上只要出现数字就一定糊，且这是零伪字硬约束。屏幕一律压成
+        # 熄灭/无读数。
+        scr_re = _re.compile(r"(digit|number|numbers|readout|countdown|rolling\s+\d|"
+                             r"数显|数字|读数|倒计时|秒数|计时)", _re.I)
+        for k in ("subject", "details", "material"):
+            orig = out.get(k) or ""
+            if not orig:
+                continue
+            # 幂等性：本函数会往槽位里追加固定短语（no readable letters / display panel
+            # is dark 等），这些短语本身含 digit / readable，二次清洗会命中自己的输出，
+            # 越洗越长（实测跑两遍就出现两段 "the display panel is dark..."）。做法：
+            # 判断前先把**自己注入的每个短语**逐条剥掉，剥之前记下原本有没有，末尾再补回。
+            had_letters = "no readable letters" in orig.lower()
+            had_fibre = "faint fibre texture" in orig.lower()
+            had_screen = "the display panel is dark" in orig.lower()
+            v = orig
+            for _p in ("unmarked surface", "faint fibre texture", "no readable letters",
+                       "the display panel is dark and unlit", "no digits", "no numbers",
+                       "no readout"):
+                v = _re.sub(r"(^|\,)\s*" + _re.escape(_p) + r"\s*(?=,|$)", r"\1", v,
+                            flags=_re.I)
+            v = _re.sub(r"\s{2,}", " ", v)
+            v = _re.sub(r"(,\s*){2,}", ", ", v).strip(" ,")
+            if not v:
+                continue
+            if k == "subject":
+                if bad_re.search(v) or hand_re.search(v):
+                    # 主体词不能整句丢掉（那是"这件东西是什么"），只砍掉"写着字/被握着"
+                    # 的从句："a folded A4 paper with dense printed text" → "a folded A4 paper"
+                    head = _re.split(r"\bwith\b|\bcontaining\b|\bcovered in\b|,",
+                                     v)[0].strip()
+                    if bad_re.search(v):
+                        head += ", unmarked surface, no readable letters"
+                    out[k] = head
+                continue
+            keep = [s.strip() for s in v.split(",") if s.strip()
+                    and not bad_re.search(s) and not hand_re.search(s) and not scr_re.search(s)]
+            seen, dedup = set(), []
+            for s in keep:
+                if s.lower() not in seen:
+                    seen.add(s.lower())
+                    dedup.append(s)
+            keep = dedup
+            if (bad_re.search(v) or had_letters) and not any("letter" in s.lower() for s in keep):
+                paperlike = _re.search(r"paper|sheet|card|document|page|ticket|photo|"
+                                       r"note|label|book|纸|券|票|页", (v + " " +
+                                       str(out.get("subject") or "")), _re.I)
+                keep.append("faint fibre texture, no readable letters" if paperlike
+                            else "no readable letters")
+            elif had_fibre and not any("faint fibre texture" in s.lower() for s in keep):
+                keep.append("faint fibre texture")
+            if scr_re.search(v) or had_screen:
+                keep.append("the display panel is dark and unlit, no digits, no numbers, "
+                            "no readout")
+            if keep:
+                out[k] = ", ".join(keep)
+    return out
+
+
 def _strip_unspecified(slots: dict) -> dict:
     """清掉 LLM 的占位词段（"unspecified bottom" / "none" / "n/a"）。
 
@@ -2394,21 +2666,35 @@ _PREFILL_RULES = {
     "character": ("剧本没写外观时按身份与题材做**合理设计**（HR 经理=深色衬衣打领、企业高管=西装、"
                   "保安=深蓝制服配大盖帽），不要留空、不要套古代装束；"
                   "clothing 必须写三段（上身-下装-鞋）；保留 1-2 个记忆点（痣/疤/眼镜/腕表）。"
-                  "**剧本已明确写出的服装/配饰/身体状态必须照写**：例如「领带歪斜」→ 衬衫+歪斜的领带、"
-                  "「瘫坐椅子」→ 疲惫松垮的坐姿气质，不得改成 T 恤工装裤这类与剧本冲突的造型。"
+                  "**剧本已明确写出的服装/配饰/身体状态必须照写**：例如「领带歪斜」→ 衬衫+歪斜的领带，"
+                  "但不得改成 T 恤工装裤这类与剧本冲突的造型。"
                   "**身份要按剧本里的行为定**：例如「黑衣人 A」在剧本里是拿黑色文件夹上门逼债/送法院传票的人 → "
                   "identity 写 process server / debt enforcer（冷酷上门催收的打手），"
-                  "clothing 写全身黑衣（黑西装或黑夹克+黑衬衫），accessories 必须带上剧本里的黑色文件夹，"
-                  "不得写成斯文体面的律师、也不得凭空加公文包。"),
+                  "clothing 写全身黑衣（黑西装或黑夹克+黑衬衫），不得写成斯文体面的律师、也不得凭空加公文包。"
+                  "**最关键：这是「角色设计图」的静态设定，不是某一镜的剧情截图**——"
+                  "expression 只能写**中性常态**（calm neutral expression / faint smug smile / cold steady gaze），"
+                  "禁止写 terrified/shocked/screaming/crying/angry 这类情绪峰值；"
+                  "pose 只能写**标准站姿**（standing straight, arms relaxed at sides / hands in pockets），"
+                  "禁止写 gripping/holding/white knuckles/hunched/running/crouching；"
+                  "accessories 只能是**佩戴类**小物（眼镜/腕表/项链/耳钉/戒指/胸牌），"
+                  "禁止写「手里拿着某物」「in hand」「holding X」——手持物属于分镜道具，"
+                  "写进设定会让三视图里每个人都举着一张纸、表情全都惊惶。"),
     "scene": ("剧本只给了名字时，按名字与题材补全空间类型、关键陈设、光源与氛围"
               "（如「公司年会大厅」=现代企业宴会厅：落地窗夜景、全息投影幕、圆桌酒水台、冷白顶光）。"),
     "prop": ("按名字与剧情功能补出物品本体、材质、细节与交互方式；"
              "**subject 必须写成 8~20 个英文词的可画描述**，说清它到底是什么物件"
-             "（例：法院传票 → 'a folded A4 court summons document, white paper with dense printed legal text and a red official seal, slightly creased edges'），"
+             "（例：法院传票 → 'a folded A4 court summons document, blank white paper with a red official seal, slightly creased edges'），"
              "绝不能只写一个中文名词、也不能只回 category；details/material 必填；"
              "**先按剧本判断时代**（本项目是现代都市+手机系统，传票/文件夹/手机都是现代物件，"
              "不要画成木匣、铜钟、法器、古代诏书）；"
-             "core/bond 要能看出它在故事里干什么（谁在什么时刻怎么用它）。"),
+             "**物件是独立摆件**：subject/details 不得写「被谁握着 / held in a hand / by a pale hand」，"
+             "手属于分镜里的持物状态，写进设定板每格都会多一只假手；"
+             "core/bond 要能看出它在故事里干什么（谁在什么时刻怎么用它）。"
+             "**纸上/屏幕上不许写可读文字或数字**：subject/details 里禁止出现 "
+             "'dense printed text' / 'legible' / 'readable' / 'handwriting' / 'handwritten rows' / "
+             "'rolling digits' / 'countdown numbers' —— "
+             "底模只会画出一屏伪字。要么写 'blank surface with faint printed texture, no readable letters'，"
+             "要么只描述纸纹、折痕、一处红色印章、一行看不清楚的墨迹；屏幕写成 'display dark and unlit'。"),
 }
 
 
@@ -2442,7 +2728,7 @@ async def _fill_prop_visual(db, project_id: int, name: str, slots: dict | None,
     prompt = (f"道具名称：{name}\n现有描述：{(description or '（无）')[:100]}\n"
               f"剧本片段：\n{excerpt or '（剧本里没有更多描写）'}\n\n"
               "要求：subject 写成 8~20 个英文词的可画描述（例：'a folded A4 court summons "
-              "document, white paper with dense printed legal text and a red official seal, "
+              "document, white paper with a completely blank surface, a red official seal, "
               "slightly creased edges'）；details 写形状/纹理/铭刻；material 写材质与颜色；"
               "purpose 写剧情功能；era 写时代标签。\n"
               '输出 {"subject": "", "details": "", "material": "", "purpose": "", "era": ""}')
@@ -2525,7 +2811,7 @@ async def prefill_candidates_batch(db, project_id: int, items: list[dict],
         fields = SLOT_FIELDS[etype]
         slots = {k: _clean(v) for k, v in raw.items()
                  if k in fields and isinstance(v, str) and v.strip()}
-        slots = _strip_unspecified(slots)
+        slots = sanitize_asset_slots(etype, _strip_unspecified(slots))
         if slots:
             out[(etype, name)] = slots
     # 名字可能被模型改写（大小写/标点），按位置兜底对齐
@@ -2536,7 +2822,7 @@ async def prefill_candidates_batch(db, project_id: int, items: list[dict],
             raw = (it.get("slots") or {})
             slots = {kk: _clean(v) for kk, v in raw.items()
                      if kk in SLOT_FIELDS[k[0]] and isinstance(v, str) and v.strip()}
-            slots = _strip_unspecified(slots)
+            slots = sanitize_asset_slots(k[0], _strip_unspecified(slots))
             if slots:
                 out[k] = slots
     # 道具主体词兜底：本地小模型对中文名词经常只回一个 category（实测「传票」→ 青铜钟），

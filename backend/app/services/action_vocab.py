@@ -45,10 +45,25 @@ _CHASE_WORDS = (
 )
 
 
-def detect_action(*texts: str) -> str:
+def _as_text(v) -> str:
+    """LLM 拆解出来的字段并不总是字符串：`sfx` 实测给过 ["雨声", "电流声"] 这样的
+    list，直接 join 会抛 `TypeError: sequence item 3: expected str instance, list
+    found`，整个拆解任务在 0.95 进度崩掉（前面 90% 的算力全废）。这里统一收口。"""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (list, tuple, set)):
+        return " ".join(_as_text(x) for x in v if x is not None)
+    if isinstance(v, dict):
+        return " ".join(_as_text(x) for x in v.values() if x is not None)
+    return str(v)
+
+
+def detect_action(*texts) -> str:
     """动作镜识别：命中打击词返回 'strike'，命中追逐词返回 'chase'，否则 ''。
     打击优先（一个镜里既有打又有追，按打击编排更安全）。"""
-    blob = " ".join(t or "" for t in texts).lower()
+    blob = " ".join(_as_text(t) for t in texts).lower()
     if not blob.strip():
         return ""
     if any(w in blob for w in _STRIKE_WORDS):

@@ -482,6 +482,17 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 31. **两张参考脸同时进 Qwen 会串脸**：s11（刀抵喉·双人特写）传了两张脸锁图，出来是"两个一模一样的黑发少年"，白发的神秘人整个消失。多人镜不要传参考；同时镜头卡也要跟画面一致——把 `characters_json` 里出场但画面中不该有正脸的人去掉（s11 改成"只有陈默 + 持刀的手"），锚词才不会替模型把第二个人补回来。
 32. **画面里的屏幕/纸面必然被塞满伪字，只能在负面里压**：陈默手里永远有平板，`blank system list` 明明写着 blank，模型照样排一屏绿色伪英文。首帧负面统一追加 `text, letters, words, numbers, subtitles, ui labels, watermark, gibberish writing, logo` 之后，屏幕只剩红圈和色块——可读字符基本消失（纸面道具仍可能残留细密小字，属当前底模的上限）。
 
+33. **拆解在 0.95 处崩 `TypeError: sequence item 3: expected str instance, list found`**：本地 LLM 把镜头的 `sfx` 返回成数组。这类"字段形态不听话"不能只补一个字段——现在 `_as_text()` 递归归一（list 取 join、dict 取 values），`_s()` 覆盖全部字段，`duration` 同时吃 `3` / `"3s"` / `"3秒"`。
+34. **同一角色被拆成两个名字 / LLM 臆造没人用的场景**：一次拆解里「乘客」和「隐形乘客」并行出现，另一个场景「末班 47 路公交」在 27 镜中零引用。前者走 `_merge_character_aliases()`（短名是长名后缀 + 长度差 ≤4 + 出现 ≥2 次 + 库内已有名加权），后者走 `_finalize_scenes()` 直接丢弃并记 `skipped_scenes` —— 资产库不该为幽灵实体付一次出图时间。
+35. **候选槽位带剧情态，设计图就画成"演戏中"**：`expression` 写成 "eyes wide with terror"、`pose` 写成 "fingers white from gripping"、`accessories` 写成 "paper in hand"、患者 `face` 写成 "no visible mouth features"。这些是分镜层的信息，进了设计板就把三视图和特写污染成定格剧照。重写 `_PREFILL_RULES`（角色三槽只许中性常态、道具禁止可读文字），并加 `sanitize_asset_slots()` 在代码侧兜底——**不指望提示词比 LLM 更听话**。
+36. **三视图画成 12 岁少年 / 头部格硬编码"窄长眼中年男" / 口袋格硬编码工牌**：三视图格原来没注入 identity，只剩"黑短发深色衬衫"；heads 格写死了 `mature adult man, narrow sharp eyes`，与圆脸大眼的角色 init 打架；props 格写死"公交司机工牌+钥匙+笔+纸票"，换个角色也照画。现在三视图补 `identity` + "SAME adult person / adult body proportions"、负面追加 child/teenager/chibi/bobblehead/huge eyes/doll eyes，heads 只保留性别与年龄带，props 按 `accessories` 派生 + 通用小物兜底。
+37. **道具板每格配一只手 + 屏幕写 `[-3306`**：subject 原文里带 `held in a trembling grip by a pale hand`，模型就老实画三只手。`sanitize_asset_slots` 的 prop 分支新增 `hand_re`（held / holding / gripped / in hand）与 `scr_re`（digit / readout / countdown / 数显 / 读数 / 倒计时）两类整句丢弃，并补 `the display panel is dark and unlit, no digits, no numbers, no readout`；注入短语做**幂等剥离后重加**，连跑两遍输出逐字一致。
+38. **角色板色卡四块几乎同色、没有 HEX**：旧实现取"服装区平均色 ±40 明度"。改为复用场景/道具板的 `design_board._palette()` 直方图取 5 色写 HEX。改完第一版 5 个色号挤成一行（`#C49464#1C2C4G…`），把块宽与字号一起收紧（`_cw=62`、HEX 字号 12）才排开。
+39. **脸锁只在字段为空时写一次（隐蔽且致命）**：角色重画成成年版之后，`face_lock_path` 仍指向第一版"少年脸"，首帧参考白改，肉眼只看得出"分镜又不像了"。改为按文件名前缀 `_portrait{id}_face_` 判定"这是本角色自动生成的脸"则随板刷新，用户手动钉死的其它文件保留，日志分别打印"自动脸锁/保留手动脸锁"。
+40. **8 个表情是 8 张一样的平静脸**：`EXPR_DENOISE=0.68` 在 Qwen（cfg=1 蒸馏）上几乎不生效——提示词被忽略、只剩 init 结构。提到 **0.82** 后皱眉、惊讶张口、愤怒咬紧、悲伤垂眼、思考侧目、疲惫才真的分开，代价是发型轮廓会小幅漂移。
+41. **首帧"完全不是一个脸"的真根因：每个槽位只取了第一个逗号前的那一小段**。`_char_bits()` 里 `str(slots.get(key)).split(",")[0]`，于是 face 只剩 `round youthful face`、hair 只剩 `black hair`——模型不是不肯听话，是**从来没收到长相信息**，只能按底模先验画"通用帅哥"。改为取前 3 段、最多 12 词；脸参考提示语补 "take ONLY the identity from the reference, ignore its background, its framing and its crop"；负面补 `gibberish letters, printed words, typography, logo, badge text, signage`。改完清空整集首帧重跑，27/27 一次通过。
+    - **教训**：遇到"参考图没生效"先查**提示词里到底有没有外貌词**，再怀疑权重和参考图。这次权重从 0.5 调到 0.72、换了三份参考图裁法都没用，改一行字符串拼接就好了。
+
 ### 当前设计板成品（1480×1250，全部文字程序渲染）
 
 ![角色设计板](docs/screenshots/79_character_board_8expressions.png)
@@ -495,6 +506,18 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 分镜首帧会用角色板裁出的**面部特写**当参考图（不是抓整张板），所以镜头里的人和资产板上是同一张脸：
 
 ![分镜首帧与资产同脸](docs/screenshots/84_s3_two_shot_with_asset_face.png)
+
+项目 7「冒烟测试-末班地铁」是从零跑通的对照组：新建项目 → 大纲 → 剧本 → 拆 27 镜 → 8 个资产 → 27 张首帧，一套标准走到底，两个角色板的 8 表情、五色 HEX 色卡、中文信息栏都是同一版程序拼版出来的。
+
+![冒烟测试主角角色板](docs/screenshots/85_character_board_linmo.png)
+
+![冒烟测试配角角色板](docs/screenshots/86_character_board_passenger.png)
+
+首帧的锁脸效果——单人中近景按「面部特写」的骨相出，双人镜仍是同一个人的脸（背景角色只保服装与环境，脸不喂参考，避免两张脸互相污染）：
+
+![首帧锁脸-单人](docs/screenshots/90_shot_first_face_locked.png)
+
+![首帧锁脸-双人镜](docs/screenshots/91_shot_two_shot_locked.png)
 
 ### 场景 / 道具设计板（同一套分工：模型画格，程序写版面）
 

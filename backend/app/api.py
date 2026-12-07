@@ -1209,13 +1209,16 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
 
         def _slots_for(etype: str, c: CandidateList) -> dict:
             if not _slots_weak(c.slots):
-                return c.slots
+                # 前端可能把上一次（未清洗）的槽位直接传回来：入库前统一过一遍
+                # 清洗（角色只留中性表情/站姿、道具纸面不留可读文字）
+                return script_service.sanitize_asset_slots(etype, c.slots)
             got = filled.get((etype, c.name), {}) or {}
             # 批量补全漏项时，退回原槽位里的非空字段（category 之类）不至于丢，
             # 主体词由调用方 fallback_subject 兜底
             if got:
                 return got
-            return c.slots if isinstance(c.slots, dict) else {}
+            return script_service.sanitize_asset_slots(
+                etype, c.slots if isinstance(c.slots, dict) else {})
 
         for c in body.characters:
             slots = _slots_for("character", c)

@@ -556,20 +556,25 @@ PROP_DESIGN_SPEC_SHORT = ("prop design sheet, main three-quarter view centered, 
 # 对"一张纸/一份名单/一张车票"这种 0.1mm 厚的扁平物件，它会把底模带到"雕花陶瓷器皿"
 # 的语义空间：实测「乘客名单」出成一只带尺寸标注和色卡的古董花瓶，换 seed、加负面都无效
 # —— 因为模板本身在描述一件"有体积、有雕花、要量尺寸"的东西。
-# 扁平道具要的是"正面俯视摊平、纸面内容可读、只量边长"。
+# 扁平道具要的是"正面俯视摊平、纸面留白、只量边长"。
+# 【2026-12-07 冒烟实测回修】上一版这里写着 "the printed layout, the handwritten rows
+# and the stamp marks all clearly legible" + "small handwritten annotation labels"，
+# 等于直接命令底模在纸上写满字：新项目「无赔偿免责协议」出图整张纸糊着小字。
+# 现在纸面只留"浅印痕/折痕/一枚红章"，文字层交给 PIL 拼版，模型一个字都不写。
 PROP_FLAT_DESIGN_SPEC = ("prop design sheet for a flat paper item, one large top-down front view "
-                         "of the single sheet lying flat and centered, the printed layout, the "
-                         "handwritten rows and the stamp marks all clearly legible, a smaller inset "
-                         "showing the paper edge thickness and fibre texture at a shallow angle, "
-                         "thin dimension lines marking only the sheet width and height, small "
-                         "handwritten annotation labels beside the panel, a short row of paper "
-                         "colour swatches at the bottom, warm beige parchment concept-board "
-                         "background, identical paper stock, same printing and same wear in every "
-                         "panel, flat printed artwork, no three-dimensional body, no sculptural "
-                         "volume")
+                         "of the single sheet lying flat and centered, the sheet is left mostly "
+                         "blank with only faint unreadable ink smudges, crease lines and a single "
+                         "red stamp mark, no letters or numbers anywhere, a smaller inset showing "
+                         "the paper edge thickness and fibre texture at a shallow angle, thin "
+                         "dimension lines marking only the sheet width and height, blank label "
+                         "panels beside the view, a short row of paper colour swatches at the "
+                         "bottom, warm beige parchment concept-board background, identical paper "
+                         "stock, same wear in every panel, flat printed artwork, no "
+                         "three-dimensional body, no sculptural volume")
 PROP_FLAT_DESIGN_SPEC_SHORT = ("flat paper item design sheet, one top-down front view centered, "
-                               "paper edge and fibre inset panel, width and height dimension lines, "
-                               "handwritten labels, parchment board, no sculptural volume")
+                               "blank sheet with faint unreadable marks and one red stamp, "
+                               "no letters, paper edge and fibre inset panel, width and height "
+                               "dimension lines, blank labels, parchment board, no sculptural volume")
 
 # 扁平道具判定词：命中即认为"这张图上该看到的是一张平面的纸/卡/票/照片"，
 # 而不是一只有体积的器物。刻意不收 bottle/bag/box 这类本身有立体的形状词之外的东西。
@@ -1267,10 +1272,34 @@ def _take(slots: dict, key: str) -> str:
 
 
 def _clip_n(v: str, n: int = 6) -> str:
-    """截取前 n 个词：人物调节槽位要挤进短版设计图提示词，只留可执行的描述。"""
-    words = _clean(v).replace(",", " , ").split()
-    out = " ".join(words[:n]).replace(" , ", ", ").strip(" ,")
-    return out
+    """截取前 n 个**语义段**（逗号分句），而不是前 n 个单词。
+
+    2026-12-07 冒烟实测：按单词截会把 "oval face, wide eyes with a scar above left
+    brow" 切成 "oval face, wide eyes with" —— 半句残词原样进提示词，既没描述清楚
+    又占额度。改成分句截断后，最后一段若被截掉就整段不要，剩下的都是完整描述。
+    """
+    segs = [s.strip() for s in _clean(v).split(",") if s.strip()]
+    if not segs:
+        return ""
+    # 分句本身超过 n 个单词时，退化为"按词截断但去掉末尾连接词"
+    out = []
+    budget = n
+    for s in segs:
+        w = s.split()
+        if len(w) <= budget:
+            out.append(s)
+            budget -= len(w)
+        else:
+            if budget >= 3 and not out:
+                tail = w[:budget]
+                while tail and tail[-1].lower() in ("with", "and", "of", "a", "an", "the", "in"):
+                    tail.pop()
+                if tail:
+                    out.append(" ".join(tail))
+            break
+        if budget <= 0:
+            break
+    return ", ".join(out)
 
 
 def get_style(preset_key: str) -> dict:

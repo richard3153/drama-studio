@@ -915,7 +915,8 @@ def _board_face_prompt(slots: dict, preset: str) -> str:
         return " ".join(str(slots.get(key) or "").split()[:14])
 
     return (f"{clip('face', 14)}, {clip('hair', 10)}, {eth}, "
-            f"front-facing head and shoulders portrait of one person, looking straight into "
+            f"front-facing head and shoulders portrait of one adult person, adult facial "
+            f"proportions, normal realistic eye size, looking straight into "
             f"the camera, neutral calm expression, relaxed mouth, no smiling, "
             f"{clip('clothing', 8)}, "
             f"plain warm beige background, {s['style_lock']}, clean studio headshot, "
@@ -954,19 +955,24 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
                 f"no body parts, empty parchment background, "
                 f"{style}, studio product lighting, consistent design")
     if part == "heads":
-        # 8 个常用表情，4 列 × 2 行一次出图：同一张画布内的脸天然是同一个人
-        # （实测 `p6_head8_test_00001_.png`：8 格同脸、表情区分清楚、零伪字）。
+        # 8 个常用表情，4 列 × 2 行一次出图：同一张画布内的脸天然是同一个人。
         # 【坑 1】正向写 "hand nowhere near face" 无效（扩散模型读不懂否定），
-# 思考格照样伸手扶下巴 → `hands` 类词只能进负面（BOARD_HEAD_NEG）。
-# 【坑 2】只写 "clothing collar visible" 时模型会自己加白内衬 + 深色外套领，
-# 与角色服装不符 → 领口必须用 clothing 槽位的原文钉住。
-        return (f"eight head and shoulders portraits of the SAME person arranged in a grid of "
-                f"four columns and two rows, eight different facial expressions in this order, "
+        # 思考格照样伸手扶下巴 → `hands` 类词只能进负面（BOARD_HEAD_NEG）。
+        # 【坑 2】只写 "clothing collar visible" 时模型会自己加白内衬 + 深色外套领，
+        # 与角色服装不符 → 领口必须用 clothing 槽位的原文钉住。
+        # 【坑 3 / 2026-12-07 冒烟实测】这里原先硬编码了
+        # `mature adult man, narrow sharp eyes, angular jawline`：① 女性/老年角色会被
+        # 强行画成青年男性；② 它和 img2img 的 init（本角色的面部特写）互相打架，
+        # 模型干脆"两个都不听"，8 格表情退化成同一张脸。现在只留本角色的槽位描述，
+        # 并把"每格表情必须不同"写成可执行的具体差异。
+        return (f"eight head and shoulder portraits of the SAME adult person arranged in a grid of "
+                f"four columns and two rows, adult facial proportions, normal realistic eye size, "
+                f"each cell showing a clearly different expression "
+                f"with different eyebrow angle, eyelid position and mouth shape, "
                 f"row one: neutral calm, faint smile, frowning worried, eyes wide surprised; "
                 f"row two: angry scowl, sad downcast, pensive eyes glancing sideways, "
                 f"exhausted tired; "
                 f"identical hairstyle and identical face in every cell, "
-                f"mature adult man, narrow sharp eyes, angular jawline, "
                 f"{clip('identity', 5)}, {face}, {hair}, {clip('clothing', 8)}, {eth}, "
                 f"evenly spaced, plain light gray background, "
                 f"{style}, clean character expression study")
@@ -982,11 +988,16 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
     # 【实测】道具格写 "corporate ID badge" 时模型一定会往卡面上排小字，出来就是乱码。
     # 事后加负面压不住（BASE_NEG 里本来就有 text/letters），因为"工牌"这个语义自带文字。
     # 改法是在**正向**里把卡面描述成空白塑料面 —— 给模型一个"没有字也很好"的落点。
-    return (f"four small everyday objects belonging to a bus driver, laid out separately "
+    # 【2026-12-07 冒烟实测】这里原先硬编码的是「公交司机的四件东西：红色工牌+钥匙+笔+纸票」，
+    # 于是任何角色（包括穿风衣的乘客）都出一模一样的工牌钥匙笔 —— 那不是"他的随身物"，
+    # 是上一部戏的道具。现在改为按本角色 accessories 派生，缺省只给通用小物，且不出现卡面。
+    acc = [s.strip() for s in (clip("accessories", 12) or "").split(",") if s.strip()][:2]
+    personal = "".join(f"{a}, " for a in acc)
+    return (f"four small everyday personal items belonging to one person, laid out separately "
             f"with space between them on warm beige parchment, top-down flat lay, "
             f"soft cast shadow under every object, subtle material sheen: "
-            f"a red plastic staff badge on a lanyard with a blank unprinted card surface, "
-            f"a ring of plain metal keys, a black ballpoint pen, a folded paper ticket, "
+            f"{personal}a slim leather wallet, a ring of plain metal keys, "
+            f"a black ballpoint pen, a folded plain card with a completely blank surface, "
             f"{style}, painted illustration, object study")
 
 
@@ -1005,10 +1016,12 @@ def _board_turnaround_prompt(slots: dict, preset: str) -> str:
     def clip(key: str, n: int) -> str:
         return " ".join(str(slots.get(key) or "").split()[:14])
 
-    return (f"character turnaround sheet, three full body views of the SAME person standing "
+    return (f"character turnaround sheet, three full body views of the SAME adult person standing "
             f"side by side in a row, evenly spaced: leftmost front view facing the camera, "
             f"middle side profile view facing left, rightmost back view seen from behind; "
-            f"{clip('face', 14)}, {clip('hair', 10)}, {eth}, {clip('clothing', 14)}, "
+            f"{clip('identity', 8)}, {clip('face', 14)}, {clip('hair', 10)}, {eth}, "
+            f"{clip('clothing', 14)}, "
+            f"adult body proportions, normal head-to-body ratio, "
             f"arms relaxed at sides, empty hands, standing straight, "
             f"plain light gray background, no text, {s['style_lock']}")
 
@@ -1194,20 +1207,25 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
     # 右列：随身道具 / 配色（道具图是方图，框保持接近方形，否则上下大片留白）
     paste_contain("props", (1096, 112, 360, 380), "随身道具")
 
-    # 配色色卡：从正面三视图的服装区取平均色，程序算 + 程序画，不依赖模型
-    with Image.open(got["front"]) as im:
-        im = im.convert("RGB")
-        fw, fh = im.size
-        base = im.crop((int(fw * 0.3), int(fh * 0.45),
-                        int(fw * 0.7), int(fh * 0.75))).resize((1, 1)).getpixel((0, 0))[:3]
-    swatch = [base,
-              tuple(min(255, c + 40) for c in base),
-              tuple(max(0, c - 40) for c in base),
-              (46, 44, 44)]
+    # 配色色卡：2026-12-07 冒烟发现旧实现是「正面图服装区平均色 ±40 明度」的四块，
+    # 四块几乎同一颜色、没有色号、也没抓到主体色（深蓝衬衫+卡其裤只出四种灰），
+    # 与场景板/道具板（直方图取主体色 5 块 + HEX 色号）明显不一致。
+    # 改为复用 design_board 的主体色直方图，块下写 HEX。
+    from app.services.design_board import _palette as _design_palette
+    cols = _design_palette(got["front"], 5) or [(46, 44, 44)] * 5
     draw.rectangle([1096, 560, 1096 + 360, 560 + 250], outline=LINE, width=2)
-    for i, c in enumerate(swatch):
-        sx = 1096 + 36 + i * 80
-        draw.rectangle([sx, 620, sx + 64, 716], fill=c, outline=(176, 164, 146))
+    _cw, _gap = 62, 6
+    _total = _cw * len(cols) + _gap * (len(cols) - 1)
+    _sx0 = 1096 + (360 - _total) // 2
+    # 字号 12：右列只有 360 宽，5 块各 62。"#C49464" 在 16 号下约 70px，会跨块重叠
+    # （实测首版 5 个色号糊成 "#C49464#1C2C4G..." 一行）。
+    _f_hex = _cjk_font(12)
+    for i, c in enumerate(cols):
+        sx = _sx0 + i * (_cw + _gap)
+        draw.rectangle([sx, 610, sx + _cw, 700], fill=c, outline=(176, 164, 146))
+        _hexs = "#%02X%02X%02X" % tuple(c)
+        _tw2 = draw.textlength(_hexs, font=_f_hex)
+        draw.text((sx + (_cw - _tw2) / 2, 708), _hexs, font=_f_hex, fill=(122, 108, 90))
     _tw = draw.textlength("配色", font=f_t)
     draw.text((1096 + (360 - _tw) / 2, 822), "配色", font=f_t, fill=INK)
 
@@ -1278,7 +1296,16 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
 # 三视图 + 面部特写要"干净"：不带手持道具、不带表情戏（用户明确要求）。
 BOARD_CLEAN_NEG = ("holding object, holding prop, props in hands, hand holding, bag, "
                    "exaggerated expression, angry face, shouting, open mouth, bag strap, "
-                   "lanyard, accessory dangling")
+                   "lanyard, accessory dangling, "
+                   # 2026-12-07：三视图缺 identity 时 Qwen 一律画成少年（实测 30 岁 HR 经理
+                   # 出成 12 岁小孩、头身比 1:4）。正向补了 adult + 正常头身比，负面再压死儿童化。
+                   "child, kid, little boy, schoolboy, teenager, chibi, super deformed, "
+                   "oversized head, bobblehead, "
+                   # 2026-12-07 第二轮实测：三视图年龄对了，但「面部特写」这一格被 Qwen
+                   # 画成娃娃脸（眼球占半张脸、瞪眼），它同时是 8 表情的 img2img init
+                   # 和全片脸锁 → 8 个表情全是同一个瞪眼，首帧也会继承这张脸。
+                   "huge eyes, oversized eyes, doll eyes, staring wide eyes, "
+                   "oversized irises, cartoon baby face")
 # 【关键】负面必须按格分开：给静物格准备的 hands/face/portrait/person 如果套在人像格上，
 # 会直接把人和脸压没（"hands, face, portrait" 对全身立绘是最强的减法）。
 BOARD_OBJ_NEG = ("hands, face, portrait, person, mannequin, body parts, shoes, boots, feet, "
@@ -1297,7 +1324,7 @@ CLEAN_NEG, OBJ_NEG, HEAD_NEG, OUTFIT_NEG = (BOARD_CLEAN_NEG, BOARD_OBJ_NEG,
                                             BOARD_HEAD_NEG, BOARD_OUTFIT_NEG)
 
 
-EXPR_DENOISE = 0.68   # 表情格 img2img 去噪；见 _heads_from_face 的注释
+EXPR_DENOISE = 0.82   # 表情格 img2img 去噪；见 _heads_from_face 的注释
 
 
 async def _heads_from_face(comfy, face_sq, slots: dict, preset: str, save_root: Path,
@@ -1313,6 +1340,11 @@ async def _heads_from_face(comfy, face_sq, slots: dict, preset: str, save_root: 
     denoise 取值：0.40 以下眼睛嘴几乎不动（表情格会变成 8 张一样的脸）；
     0.62 以上开始脱离 init、发型和领口漂移。0.52 实测能改出皱眉/惊讶/愤怒的差异，
     同时保住 init 的脸型。这是本项目"转身/改表情 × 守脸"共用旋钮下的可用区间。
+
+    【2026-12-07 复测修正】0.68 在这里**依然出 8 张一样的平静脸**：Qwen 走 cfg=1
+    （蒸馏模型），提示词对"皱眉/愤怒"的引导极弱，图像基本跟着 init 走。把 denoise
+    提到 0.82 才真正改出眉眼与嘴型差异，代价是发型轮廓小幅漂移 —— 用户对"8 个常用
+    表情要真的不一样"的要求优先于发丝的像素级一致，脸型仍由 init 结构守住。
     """
     from PIL import Image
     tw, th = 1216, 832
@@ -1478,11 +1510,20 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     try:
         from ..db import Character as _Char
         ch = db.get(_Char, int(eid))
-        if (ch is not None and not (getattr(ch, "face_lock_path", "") or "").strip()
-                and face_path.exists()):
-            ch.face_lock_path = str(face_path)
-            db.commit()
-            print(f"[board] 角色#{eid} 自动脸锁 -> {face_path.name}")
+        if ch is not None and face_path.exists():
+            cur = (getattr(ch, "face_lock_path", "") or "").strip()
+            # 2026-12-07 冒烟实测：旧实现只在"锁为空"时写一次，于是**重跑角色板后
+            # 脸锁仍钉在旧 face 上**——项目 7 的林默重画成成年版了，首帧却还在用
+            # 第一版"少年脸"当参考，等于白改。规则改为：锁指向本角色**自动生成的
+            # face**（文件名含 _portrait{id}_face_）时，随新板刷新；指向其它文件
+            # （用户手动上传/钉死的参考）时才不动。
+            auto_locked = (not cur) or (f"_portrait{int(eid)}_face_" in Path(cur).name)
+            if auto_locked:
+                ch.face_lock_path = str(face_path)
+                db.commit()
+                print(f"[board] 角色#{eid} 自动脸锁 -> {face_path.name}")
+            else:
+                print(f"[board] 角色#{eid} 保留手动脸锁 -> {Path(cur).name}")
     except Exception as e:      # 锁脸失败不能拖垮出图
         print(f"[board] auto face_lock failed: {e}")
     return {"assets": saved, "model_key": model_key, "compose": "board"}
