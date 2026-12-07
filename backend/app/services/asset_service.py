@@ -1542,7 +1542,7 @@ async def generate_scene_board(db, task, params: dict) -> dict:
     手写标注 + 色卡）逼着底模写中文标注，出来的全是伪字。
     """
     from ..scheduler.queue import update_progress
-    from .design_board import compose_scene_board, scene_part_prompt
+    from .design_board import cn_gloss, compose_scene_board, scene_part_prompt
 
     slots = params.get("slots") or {}
     preset = params.get("style_preset") or "anime_2d"
@@ -1583,9 +1583,11 @@ async def generate_scene_board(db, task, params: dict) -> dict:
     if "main" not in got:
         raise RuntimeError("场景设计板主视角生成失败")
 
-    update_progress(db, task, 0.86, "程序拼版：主视角 + 第二角度 + 平面布局 + 材质 / 信息栏 / 色卡")
+    update_progress(db, task, 0.86, "程序拼版：主视角 + 第二角度 + 平面布局 + 材质 / 信息栏（中文）/ 色卡")
+    # 版面文字必须是中文：槽位那份英文是喂底模的，另翻一份中文只给拼版用
+    disp = await cn_gloss(slots)
     board_path, main_path = compose_scene_board(
-        got, pid, eid, seed, params.get("entity_name") or "", slots, save_root)
+        got, pid, eid, seed, params.get("entity_name") or "", disp, save_root)
     await comfy.free_memory()
 
     saved = []
@@ -1616,7 +1618,7 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     沿用 `is_flat_prop` 判定，因为"立体器物"的语汇会把一张纸画成雕花器皿（历史事故）。
     """
     from ..scheduler.queue import update_progress
-    from .design_board import compose_prop_board, prop_part_prompt
+    from .design_board import cn_gloss, compose_prop_board, prop_part_prompt
     from ..style_presets import is_flat_prop
 
     slots = params.get("slots") or {}
@@ -1658,8 +1660,9 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     if "hero" not in got:
         raise RuntimeError("道具设计板主视角生成失败")
 
-    update_progress(db, task, 0.86, "程序拼版：主视 + 多视图 + 材质 / 信息栏 / 色卡")
-    board_path, _ = compose_prop_board(got, pid, eid, seed, name, slots, save_root, flat=flat)
+    update_progress(db, task, 0.86, "程序拼版：主视 + 多视图 + 材质 / 信息栏（中文）/ 色卡")
+    disp = await cn_gloss(slots)
+    board_path, _ = compose_prop_board(got, pid, eid, seed, name, disp, save_root, flat=flat)
     await comfy.free_memory()
 
     img = AssetImage(project_id=pid, kind="prop", file_path=str(board_path),

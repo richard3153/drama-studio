@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 # 与角色板同一套纸面配色，资产库里两张板放一起不跳
@@ -26,6 +27,96 @@ PARCH = (243, 236, 221)
 LINE = (206, 194, 174)
 INK = (58, 50, 42)
 SUB = (122, 108, 90)
+
+# 中文渲染层：槽位值是英文（那是喂底模的），但版面文字必须是中文。
+# 缓存落盘，同一份槽位不重复翻（一次 asset 生成多次重跑都能命中）。
+_GLOSS_CACHE = Path(__file__).resolve().parents[2] / "data" / "cache" / "cn_gloss.json"
+_GLOSS_MEM: dict[str, str] = {}
+
+
+def _is_cjk(s: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in s)
+
+
+def _load_gloss() -> dict:
+    try:
+        return json.loads(_GLOSS_CACHE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_gloss(d: dict) -> None:
+    try:
+        _GLOSS_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        _GLOSS_CACHE.write_text(json.dumps(d, ensure_ascii=False, indent=0), encoding="utf-8")
+    except Exception as e:
+        print(f"[design_board] gloss cache write failed: {e}")
+
+
+async def cn_gloss(values: dict[str, str]) -> dict[str, str]:
+    """把槽位值批量翻成中文，供设计板的信息栏 / 标题 / 牌面样张渲染。
+
+    为什么要这一步：槽位里存的是英文（`bus interior with seats, rearview mirror, and
+    windows`），它必须保持英文喂底模；但**版面是给人看的设计图**，信息栏写英文等于
+    排版失败。所以只把"渲染用的那份"换成中文，提示词那份原样不动。
+
+    规则：已经是中文的值直接通过；查缓存；缺的批量问一次本地 LLM；
+    任何一步失败都**退回原文**（宁可中英混排，也不能因为翻译挂掉整张板）。
+    """
+    out: dict[str, str] = {}
+    todo: dict[str, str] = {}
+    cache = _load_gloss()
+    # 枚举型槽位不翻：`category` 的 core/bond/ambient 有专门的中文表（CATEGORY_CN），
+    # 交给 LLM 翻只会得到"核心 / 纽带 / 氛围"，信息栏读起来像残句。
+    skip = {"category"}
+    for k, v in (values or {}).items():
+        s = str(v or "").strip()
+        if not s:
+            out[k] = ""
+            continue
+        if k in skip or _is_cjk(s):
+            out[k] = s
+            continue
+        hit = _GLOSS_MEM.get(s) or cache.get(s)
+        if hit:
+            out[k] = hit
+            _GLOSS_MEM[s] = hit
+        else:
+            todo[k] = s
+    if not todo:
+        return out
+
+    try:
+        from ..adapters.ollama_adapter import OllamaAdapter
+        prompt = (
+            "把下面 JSON 里每个英文值译成**简短的中文美术/置景描述**。要求：\n"
+            "- 保留专有名词（品牌、地名、人名音译惯用写法）\n"
+            "- 每条不超过 40 个汉字，不加句号、不加解释、不加引号\n"
+            "- **一条里有多个要点时用中文逗号或顿号分开，不要合并成粘连的一串**\n"
+            "- 是名词短语就译成名词短语，是动作就译成动作短语\n"
+            "- 已经是中文的值原样返回\n"
+            "- 只输出一个 JSON 对象，键与输入完全一致\n\n"
+            + json.dumps(todo, ensure_ascii=False, indent=1)
+        )
+        raw = await OllamaAdapter().chat(
+            prompt, system="你只输出 JSON，不要任何说明文字。",
+            json_mode=True, temperature=0.2, timeout=90, num_predict=900)
+        got = json.loads(raw)
+    except Exception as e:
+        print(f"[design_board] cn_gloss failed, fallback to raw: {e}")
+        out.update(todo)
+        return out
+
+    for k, en in todo.items():
+        zh = str(got.get(k) or "").strip()
+        if zh and _is_cjk(zh):
+            out[k] = zh
+            _GLOSS_MEM[en] = zh
+            cache[en] = zh
+        else:
+            out[k] = en
+    _save_gloss(cache)
+    return out
 
 
 def _font(size: int):
@@ -121,8 +212,9 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
                      surface_text: str = "", name: str = "", lifelike: bool = True) -> str:
     """道具板单格提示词。
 
-    `surface_text` 只进 hero 格，而且它是**画面内容**（券面/牌面上的字），不是版面标注：
-    这类字本来就必须出现在道具本体上，仍由模型写；写不对再用资产卡「📝 改字」局部重绘。
+    `surface_text`（牌面/券面上的字）**不再进提示词**（2026-12-07 改）：用户明确
+    「文字都由代码渲染」。牌面文字改在拼版末尾用 `_text_strip()` 出一张可读的中文
+    样张，模型那边一个字都不写 —— 否则一定是一屏伪字。
     """
     from ..style_presets import lifelike_tokens, quality_suffix, style_lock_for
     subject = _clip(slots, "subject", 30) or (name or "").strip()
@@ -133,10 +225,10 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
     tail = ", ".join(x for x in (
         lifelike_tokens(preset, human=False) if lifelike else "",
         quality_suffix(preset, human=False)) if x)
-    text_bit = ""
-    if surface_text and part == "hero":
-        text_bit = (f'the Chinese characters "{surface_text}" printed on the front face, '
-                    'accurate strokes, correctly spelled, the only lettering')
+    # 道具表面默认是**无字的**：字由程序贴。这条同时给 hero 与 detail 兜底，
+    # 因为模型很爱在"车票/名单/牌匾"上自己补字。
+    blank_surface = ("the surface is blank and unprinted: no brand name, no logo, "
+                     "no printed words, no engraved lettering")
 
     if flat:
         if part == "hero":
@@ -151,7 +243,7 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
                 "the sheet is mostly empty white paper with wide blank margins, "
                 "only a red circle mark and two short red underline strokes on the sheet, "
                 "no lines of text, no paragraphs, no readable words, no printed letters",
-                era, text_bit,
+                era,
                 "warm beige parchment background", lock, tail) if x)
         if part == "ortho":
             # 【实测 2026-12-07】写了 "no lettering" 还是给了满纸大红字（模型把 details
@@ -164,16 +256,21 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
                 "both faces are completely blank paper, not a single mark or letter on them, "
                 "empty paper, no handwriting, no ink marks, no printed text",
                 "plain warm beige background, no perspective", lock) if x)
+        # 【实测 2026-12-07】这一格写 `loose unreadable handwriting strokes` 时，模型真的
+        # 排了一屏**中文伪字**（"拿手哥是…"），比英文伪字更刺眼。纸纹格只要材质，
+        # 不要任何字形 —— 把 handwriting 整个词撤掉，改成纤维 + 墨渗。
         return ", ".join(x for x in (
             f"extreme close-up of the paper surface of the {subject}",
-            "the paper fills the entire frame", "paper fibre, ink bleed, worn and creased edges",
-            "loose unreadable handwriting strokes", details, material,
+            "the paper fills the entire frame",
+            "paper fibre texture, ink bleeding into the fibres, worn and creased edges",
+            "no characters, no letters, no writing of any kind",
+            material,
             "raking light, shallow depth of field, warm beige tone", lock, tail) if x)
 
     if part == "hero":
         return ", ".join(x for x in (
             f"three-quarter view of the single {subject}, centered and dominant",
-            material, details, era, text_bit,
+            material, details, era, blank_surface,
             "warm beige parchment background, studio product lighting, soft contact shadow",
             lock, tail) if x)
     if part == "ortho":
@@ -189,7 +286,7 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
             material, "thin grey outline, plain warm beige background", lock) if x)
     return ", ".join(x for x in (
         f"extreme close-up of the surface of the {subject}",
-        "the surface fills the entire frame", details, material,
+        "the surface fills the entire frame", details, material, blank_surface,
         "raking light, macro texture, fine scratches and wear, warm beige background",
         lock, tail) if x)
 
@@ -504,6 +601,40 @@ CATEGORY_CN = {"core": "核心叙事道具", "bond": "角色连接道具", "ambi
 
 
 
+def _text_strip(board, draw, box, text: str, note: str = ""):
+    """牌面文字样张：**文字由程序写，模型一个字都不写**。
+
+    车票/牌匾/名单这类道具，字是画面内容，以前只能塞进提示词让底模写，结果必然伪字。
+    现在把它挪到版面外：这边给出可读的中文样张 + 用途说明，生成时按这个"照着贴"。
+    """
+    x, y, bw, bh = box
+    draw.rectangle([x, y, x + bw, y + bh], outline=LINE, width=2)
+    # 标题与脚注同一行（左 / 右），把中间整块留给大字 —— 否则 46px 的大字会压到脚注上，
+    # 甚至长出框外（实测 2026-12-07 第一版就是这样）。
+    draw.text((x + 20, y + 12), "牌面文字 · 程序渲染", font=_font(22), fill=SUB)
+    if note:
+        f_n = _font(19)
+        nw = draw.textlength(note, font=f_n)
+        draw.text((x + bw - 20 - nw, y + 15), note, font=f_n, fill=SUB)
+
+    avail_h = bh - 62
+    f_big = _font(min(42, avail_h))
+    tw = draw.textlength(text, font=f_big)
+    while tw > bw - 60 and f_big.size > 24:
+        f_big = _font(f_big.size - 2)
+        tw = draw.textlength(text, font=f_big)
+    lines = [text]
+    if tw > bw - 60:
+        lines = _wrap(draw, text, f_big, bw - 60)[:2]
+    line_h = int(f_big.size * 1.3)
+    block_h = line_h * len(lines)
+    ty = y + 46 + max(0, (avail_h - block_h) // 2)
+    for ln in lines:
+        draw.text((x + (bw - draw.textlength(ln, font=f_big)) / 2, ty),
+                  ln, font=f_big, fill=INK)
+        ty += line_h
+
+
 def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
                        out_dir: Path, flat: bool = False):
     """拼道具设计板。返回 `(board_path, None)`。"""
@@ -527,15 +658,31 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     _paste_contain(board, draw, got.get("detail"), P_BOX_DETAIL,
                    "纸纹与墨迹" if flat else "材质与纹样", f_lab)
 
-    cat_cn = CATEGORY_CN.get(str(slots.get("category") or "").strip(), "")
+    # 类别：优先查表（slots 里是 core/bond/ambient）；传进来的若是已翻好的中文就直接用
+    raw_cat = str(slots.get("category") or "").strip()
+    cat_cn = CATEGORY_CN.get(raw_cat) or raw_cat
     rows = [("类别", cat_cn), ("材质", slots.get("material", "")),
             ("年代", slots.get("era", "")), ("细节", slots.get("details", "")),
             ("用途", slots.get("purpose", "")), ("互动", slots.get("interaction", ""))]
-    if str(slots.get("text_content") or "").strip():
-        rows.append(("牌面文字", slots.get("text_content", "")))
+    surface = str(slots.get("text_content") or "").strip()
     _info_block(draw, P_BOX_INFO, "道具信息", rows)
     _swatch_block(board, draw, P_BOX_SWATCH, "配色", got.get("hero"))
     _title(draw, PROP_BOARD_W, name, "道具设计图", cat_cn)
+
+    # 有牌面文字就加一条样张（板子动态加高），文字全由程序写。
+    # 【坑】不能用 `board.crop((0, 0, W, H + 130))` 加高 —— crop 超出原图范围会填黑，
+    # 样张条直接变一块黑底（实测 2026-12-07）。必须新建画布再 paste。
+    if surface:
+        taller_h = PROP_BOARD_H + 130
+        board2 = Image.new("RGB", (PROP_BOARD_W, taller_h), PARCH)
+        board2.paste(board, (0, 0))
+        draw2 = ImageDraw.Draw(board2)
+        strip = (24, PROP_BOARD_H - 10, PROP_BOARD_W - 48, 110)
+        _text_strip(board2, draw2, strip, surface,
+                    "生成时按此样张贴到票面 / 牌面；画面内文字一律不交给模型")
+        board_path = out_dir / f"p{pid}_prop{eid}_board_{seed}.png"
+        board2.save(board_path)
+        return board_path, None
 
     board_path = out_dir / f"p{pid}_prop{eid}_board_{seed}.png"
     board.save(board_path)

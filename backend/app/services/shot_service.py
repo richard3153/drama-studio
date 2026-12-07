@@ -593,8 +593,9 @@ def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool,
             pass
     if not hint and save_root is not None and not has_chars:
         # 2026-12-06：**无人镜 / 全景空镜**补一条「场景主视图」结构通道。
-        # 上面的兜底是整张设计图（多格拼版，已废）；这里喂的是 `_scene_main_crop`
-        # 裁出来的**单幅主视图**，只有一块画面，不会把版面结构带进来。
+        # 2026-12-07：`_scene_main_crop()` 已删（新版场景板版式变了，固定坐标裁歪）；
+        # 现在 `_scene_anchor` 直接拿拼版时另存的 `plain_view` 主视角单图 ——
+        # 它本身就是单幅纯净画面，不带版面结构。
         # 只给无人镜：实测双人全景镜（s3）挂上这条 depth 之后，结构完全被空车厢占满，
         # 两张脸被压没、出成纯空景（00004 版），人物镜要的是"人在景里"，
         # 空景结构只能给无人镜用。人物镜的景靠双路 IPA 场景槽 + 提示词环境词。
@@ -1276,51 +1277,19 @@ def _localize_props(db, shot: Shot, text: str) -> str:
     return " ".join(text.split())
 
 
-def _scene_main_crop(ref: str, save_root: Path) -> str | None:
-    """从「场景设计图」裁出主 establishing view，当作场景参考图喂 IPA。
-
-    2026-12-06：`_scene_anchor` 以前对设计图一律跳过，而这个项目所有场景资产**都**是
-    设计图（`design_sheet=True`）→ 场景参考恒为 None → 首帧背景彻底不受资产约束，
-    出成一片浅色空白（用户看到的"资产库的图在分镜里完全没用上"）。
-
-    但整张设计图也不能直接喂：它是 `主视图 + 第二角度 + 材质特写 + 平面草图 + 色卡`
-    的多格拼版，IPA 会把版式一起学走（历史实测：首帧出成设定板、四角全是手写标注）。
-    所以先裁主视图：设计图的主 establishing view 固定在**上部整宽区**
-    （x 6%~80%、y 1%~48%，右侧留给材质小格、下方留给其他角度与色卡）。
-    """
-    from PIL import Image as PImage
-    try:
-        src = Path(ref)
-        st = src.stat()
-        key = "scenemain_" + str(abs(hash((str(src).lower(), st.st_mtime_ns, st.st_size))) % (10 ** 12))
-        out = save_root.parent / "tmp_ref" / f"{key}.png"
-        if out.exists():
-            return str(out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        im = PImage.open(src).convert("RGB")
-        w, h = im.size
-        box = (int(w * 0.06), int(h * 0.01), int(w * 0.80), int(h * 0.48))
-        crop = im.crop(box)
-        # 兜底：裁完太细长（说明版式和预期不符）就退回中心裁 70%×45%
-        cw, ch = crop.size
-        if ch == 0 or not (0.8 <= (cw / ch) <= 2.4):
-            crop = im.crop((int(w * 0.15), int(h * 0.05), int(w * 0.85), int(h * 0.50)))
-        crop.save(out)
-        return str(out)
-    except Exception:
-        return None
-
-
 def _scene_anchor(db, shot: Shot, save_root: Path | None = None) -> str | None:
     """场景参考图三级回退（2026-11-22 治理：此前只认手动锚图，覆盖率≈0）：
 
     1. 镜头卡 ref_overrides_json 的 "__scene__"（溯源窗口手动指定，优先级最高）；
     2. Scene.anchor_path 手动锚图（资产页「设为锚点」）；
-    3. 自动回退：该场景名下的单张成图（非设计图）最新一张；
-       只有设计图时（当前默认情况）→ 裁它的主视图当参考（见 `_scene_main_crop`）。
+    3. 自动回退：该场景名下的单张成图（非设计图）最新一张。
 
     2026-11-29：设计图整张不进场景槽 —— 喂进去等于让首帧学版式。
-    2026-12-06：改成"裁主图再喂"——一律不喂会让场景资产彻底失效（背景空白）。
+    2026-12-07：**删除 `_scene_main_crop()`**。它按固定坐标（x 6%~80%、y 1%~48%）
+    裁旧版场景设计图的主视图，而新版场景板（`design_board.compose_scene_board`）
+    版式已改成「主图 24,112,900,506 通栏」，固定坐标裁出来是拼缝和标签条。
+    新版改为**拼版时另外落一张主视角纯净单图**（meta `plain_view/scene_main`），
+    走上面第 3 步的 `plain` 分支直接命中，不再需要任何裁剪。
     """
     from ..db import AssetImage
     ov = _ref_overrides(shot).get("__scene__")
@@ -1358,9 +1327,10 @@ def _scene_anchor(db, shot: Shot, save_root: Path | None = None) -> str | None:
             plain = r.file_path
     if plain:
         return plain
+    # 只有旧版设计图（没有 plain_view 单图）时才走到这里 —— 不裁了，直接放弃回退，
+    # 让首帧走纯文生图，比喂一张裁歪的拼版图安全。
     if sheet:
-        root = save_root or (ASSETS_ROOT / str(shot.project_id) / "shots")
-        return _scene_main_crop(sheet, root)
+        print(f"[scene_anchor] 场景 {sc.id} 只有设计图、无 plain 单图，跳过场景参考")
     return None
 
 
