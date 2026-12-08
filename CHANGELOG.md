@@ -2,6 +2,19 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **首帧全量迁 Qwen：SDXL 只留 refine + grid（#166，2026-12-09）**：用户口径「先备份 SDXL，然后保留 refine + grid 两条轻量用途，只把首帧全景彻底迁到 Qwen 试一轮」。
+  - **备份先行**：`backups/sdxl_20261209/`（连同 `sdxl_20261209_0715.zip`）收齐 8 个 SDXL 工作流模板（`scene_sdxl / scene_ipadapter / _cn / _dual / _dual_cn / grid_storyboard / refine_img2img / prop_sdxl`）、`data/models.yaml`、`CHANGELOG.md`，以及 10 个含 sdxl 分支的 py（`shot_service / asset_service / design_board / api / model_vocab / aspect / settings / blocking_layout / pose_service / vram`）。
+  - **引擎分流从"按景别挑"改成"首帧一律 Qwen"**：原来 `engine = qwen if _qwen_frame_ok(...) else sdxl`，全景/多人/空镜会落回 SDXL 家族；同一集里两套底模轮换，画风必然断裂（项目 7 s1 特写 vs s2 全景就是现场证据）。现在 `frame_engine="auto"` 直接返回 `qwen`，只有显式传 `frame_engine="sdxl"` 才回退；SDXL 只剩 `refine_img2img`（细化）与 `grid_storyboard`（九宫格）两条轻量用途。空镜/全景的空间一致性改由"场景资产图当 init + denoise 0.85"承担，不再依赖 SDXL ControlNet。
+  - **空镜必须换构图词**：`_wide` 分支原来固定写 `the character stands small within a large space`，空镜（`characters_json` 为空）走这支会被硬塞一个远小人。现在按人数分叉：空镜给 `empty space, no people anywhere, static and still, unoccupied`，负面追加 `person, people, human, figure, silhouette, crowd, passenger, driver, face`。
+  - **实跑（项目 6，`fixed_seed`）**：s5 全景·司机（task 680）→ `p6_s5_first_00015_.png`，车厢纵深、驾驶位、暖顶灯与冷暖对照全部承接场景资产图，画风与资产板同族；s10 全景·陈默（task 681）→ `p6_s10_first_00004_.png`，环境同样稳定，但**纸脱手飘在半空**——查证是提示词自身把一镜塞了四件事（`black car slides silently into bus` + `driver enters with bloody knife` + `handheld tablet` + `blank system list`），远景里模型只能把纸摆在空中。属拆解层"一镜一事"问题，不是引擎问题，留待重写该镜提示词。
+  - **纸面贴字复核**：对 `p6_s2_first_00021_.png` 跑真实链路函数（`apply_paper_text`）确认两步都生效——`blank_paper_ink` 把纸内伪字与红笔一起 inpaint 掉（放大看纸面干净），`paper_text_overlay` 再按四角透视贴「末班车 · 乘客名单」+ 01–06 行 + 红圈；480 宽画幅下纸只有 ~135px，字落到 6–8px，**用户已明确接受**（要看清就单出正面特写镜）。
+
+- **纸类道具区分正反面 + 中景纸字口径确认（#165b，2026-12-09）**：用户口径「人看纸看到的是有字那面；背面内容不得与正面相同；要看清纸上的字就单独出正面特写镜」，并确认「中景手持纸 6–8px 的字够用」。
+  - **设计板**：`_paper_content_spec_raw()` 每个 kind 加 `back`（名单→内部调度批注、车票→乘车须知、报告→复检记录、赠予/通用→`None` 留白）；`paper_face(spec, face)` 取面；`compose_prop_board()` 扁平纸类加**背面样张带**（背面为 None 时画白框写「背面：留白，不印任何文字」）；拼版前先把 hero 复制成 `..._hero_clean_{seed}.png` 再抹字，避免 regenerate 复用已贴字图产生双重影。
+  - **分镜**：`_paper_face_of(shot)` 扫 `subject_action / blocking / beat / dialogue / image_prompt` 判朝向（`turn over / flip over / reverse side / back side / other side / 背面 / 反面 / 翻面`），`_papers` 分支注入朝向句，`apply_paper_text` 按同一面选文本并先 `blank_paper_ink(min_frac=0.035)` 预抹。
+  - **拆解层**：`SLOT_GUIDE["prop"]` 加「正反面铁律（2026-12-09）」+ `back_content` 槽 + 「需要观众读清纸面文字时，单独出一个正面特写镜（俯拍或平视正对、纸占画面 1/3 以上）」。
+  - 坑：提示词里**不能出现 `printed` / `printed side`**——实测加了 `the printed side of the sheet faces up` 后，首帧纸上立刻冒出一排模糊伪中文（`p6_s2_first_00019`），全部改回 `clean and unprinted`。
+
 - **道具资产图当 init：物件镜终于不再"纸的占比靠掷骰子"（#165，2026-12-09）**：用户一句话「道具资产图当 init」。之前同一镜重绘三次，纸从 12% 面积变 3% 再变换站位，程序贴字只能"纸够大就贴"，画面永远不稳定。
   - **新增 `_prop_init_image()`**：遍历本镜 `props_json`，只认带 `paper_spec` 且 `_prop_in_action()` 命中的道具 → 在 `asset_images`（kind='prop'）里挑 **`meta.prop_main / plain_view = True` 的主视角纯净单图**（早期设计板带「设计图/俯视平铺/配色」标注，误取会让首帧学版式，实测出一整张拼版）→ cover 中心裁到目标画幅 → 落 `p{pid}_s{idx}_propinit.png`。
   - **init 选择链插在场景 init 之前**：`frame_type=="first" and prop_init is not False and 本镜无人物` → init = 道具主图、`prop_denoise` 默认 0.62、`init_from="道具资产图"`。只给物件镜用：道具主图是棚拍俯视，拿去当中景手持镜的整幅 init 会把画面变成"放在米黄桌面上的纸"。

@@ -1188,40 +1188,16 @@ def _prop_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path 
 
 
 def _blank_paper_text(path) -> bool:
-    """把 init 图**纸面上的印刷字抹掉**，只留纸。
+    """把 init 图**纸面上的印刷字抹掉**，只留纸（实现见 `design_board.blank_paper_ink`）。
 
     【2026-12-09 实测】道具主图是设计板拼出来的"纸 + 程序贴的中文名单"，
     直接当 img2img init，denoise 0.62 出来的首帧上会出现一排**长得像中文的伪字**
     （`末亊车 · 蘸鬃奢亰` / `鸨脆 0> 礽闪`）——模型把底图的字当成纹理在复刻。
     所以 init 必须是**干净纸**：纸面内容一律由生成后的程序贴。
-    做法是只对纸内**墨迹/红笔**做 inpaint（纸的折痕、光照、投影全部保留）。
     """
     try:
-        import cv2
-        import numpy as np
-        from . import design_board as D
-        img = cv2.imread(str(path))
-        if img is None:
-            return False
-        q = D.paper_quad(img, min_frac=0.05)
-        if q is None:
-            return False
-        h, w = img.shape[:2]
-        poly = np.zeros((h, w), np.uint8)
-        cv2.fillPoly(poly, [q.astype(np.int32)], 255)
-        # 内缩一点，避免把纸的边缘阴影当成字
-        poly = cv2.erode(poly, np.ones((7, 7), np.uint8), iterations=1)
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        b, g, r = img[:, :, 0].astype("int16"), img[:, :, 1].astype("int16"), img[:, :, 2].astype("int16")
-        ink = (gray < 168) & (poly > 0)                      # 墨迹（字、表格线）
-        red = (r > 95) & ((r - b) > 38) & ((r - g) > 38) & (poly > 0)   # 红笔圈、印章
-        m = ((ink | red).astype(np.uint8)) * 255
-        if not m.any():
-            return False
-        m = cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=1)
-        out = cv2.inpaint(img, m, 7, cv2.INPAINT_TELEA)
-        cv2.imwrite(str(path), out)
-        return True
+        from .design_board import blank_paper_ink
+        return blank_paper_ink(path)
     except Exception as _e:
         print(f"[prop-init] 抹字失败: {_e}", flush=True)
         return False
@@ -2101,13 +2077,30 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                   "storyboard grid, frame border, inset image, picture in picture, "
                   "duplicate character, two heads, duplicated face, mirrored image")
     if _wide:
-        _comp = ("wide establishing composition, the character stands small within a large space, "
-                 "full body visible from a distance, the environment occupies most of the frame, "
-                 "strong perspective depth, natural casual posture, feet close together")
-        prompt = _insert_comp(prompt, _comp)
-        neg = (neg + ", " + _PANEL_NEG + ", close-up, extreme close-up, face fills the frame, "
-                      "bust shot, portrait, fighting stance, legs apart, wide-legged stance, "
-                      "battle pose, hero pose, dramatic pose, action figure pose") if neg else _PANEL_NEG
+        # 【2026-12-09 五修】空镜（无人物）走同一支时必须换词：上面那句"character stands
+        # small within a large space"会硬塞一个远小人进来 —— Qwen 对"环境 + 有人"的
+        # 先验极强，不给否定就必出人。空镜给正向的空场描述，再在负面压掉人影。
+        _n_chars_q = 0
+        try:
+            _n_chars_q = len([x for x in json.loads(shot.characters_json or "[]")
+                              if str(x).strip()])
+        except Exception:
+            _n_chars_q = 0
+        if _n_chars_q == 0:
+            _comp = ("wide establishing composition of an empty space, no people anywhere, "
+                     "the whole layout readable from a distance, strong perspective depth, "
+                     "static and still, unoccupied")
+            prompt = _insert_comp(prompt, _comp)
+            neg = (neg + ", " + _PANEL_NEG + ", person, people, human, figure, silhouette, "
+                          "crowd, passenger, driver, face, close-up, portrait") if neg else _PANEL_NEG
+        else:
+            _comp = ("wide establishing composition, the character stands small within a large space, "
+                     "full body visible from a distance, the environment occupies most of the frame, "
+                     "strong perspective depth, natural casual posture, feet close together")
+            prompt = _insert_comp(prompt, _comp)
+            neg = (neg + ", " + _PANEL_NEG + ", close-up, extreme close-up, face fills the frame, "
+                          "bust shot, portrait, fighting stance, legs apart, wide-legged stance, "
+                          "battle pose, hero pose, dramatic pose, action figure pose") if neg else _PANEL_NEG
     elif not _facey and ("hand" in _low or any(k in _size_s for k in ("特写", "近景", "close"))):
         # 物件/手特写：先瘦身，再把紧构图句插到风格词之后（同一条提示词里越靠前越管构图）。
         prompt = _tighten_closeup(prompt)
@@ -2227,6 +2220,23 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # 负面必须分开写，否则压纸的词对屏幕无效（s21 的绿色乱码就是这么漏过去的）。
         _pneg = _SCREEN_NEG if _DEVICE_SCREEN_RE.search(_ptxt) else _PAPER_NEG
         neg = (neg + ", " + _pneg) if neg else _pneg
+        # 【2026-12-09 用户口径】「人看纸，看到的是有字的那面；背面有没有字看情况」。
+        # 朝向必须由本镜动作决定，否则模型会随手把有字的正面甩给镜头、或者把两面
+        # 画成同一面。这里把"哪一面朝观众"写进提示词（贴字环节按同一个面选文本）。
+        _face = _paper_face_of(shot)
+        if _DEVICE_SCREEN_RE.search(_ptxt):
+            pass
+        elif _face == "back":
+            # 【坑】朝向词里**不能出现 printed / printed side**：实测 "the printed side
+            # of the sheet faces up" 会直接激活模型写字，首帧纸上冒出一排模糊伪中文
+            # （`p6_s2_first_00019`）。纸面永远只说"干净未印">
+            prompt = (prompt.rstrip(" ,.") +
+                      ", the sheet is turned over, its reverse side faces the camera, "
+                      "the surface is clean and unprinted")
+        else:
+            prompt = (prompt.rstrip(" ,.") +
+                      ", the sheet faces up toward the camera, flat and fully visible, "
+                      "the surface is clean and unprinted")
     # 【2026-12-08 三修】光靠"道具描述+负面"压不住屏幕伪字，因为**动作句本身在要求写字**。
     # 项目 7 s21 的提示词原文是 `walkie-talkie screen displays rapidly scrolling green
     # numbers counting down` —— 模型忠实执行了这句话，屏幕上就是一串绿色乱码数字。
@@ -2748,6 +2758,24 @@ _PAPER_UI_FRAG_RE = re.compile(
     r"[\w\s'-]{0,24}?(?:interface|ui|hud|window|dashboard|screen content)\b", re.I)
 
 
+# 纸**翻到背面**的动作/描述（2026-12-09）。
+# 用户规则：「人看纸，看到的应该是有字的那面；背面是不是有字看情况，
+# 且背面的文字与正面的文字不应该相同」。所以每一镜都要先判定朝向：
+# 命中这里 → 贴背面那套内容（名单背面是调度批注、车票背面是乘车须知），
+# 没命中 → 正面朝观众、贴正面内容。
+_PAPER_BACK_RE = re.compile(
+    r"\b(?:turn(?:s|ed|ing)?(?:\s+\w+){0,2}\s+over|flip(?:s|ped|ping)?(?:\s+\w+){0,2}\s+over|"
+    r"turned away|reverse side|back side|back of (?:the )?(?:sheet|paper|list|ticket|page)|"
+    r"other side|blank back)\b|背面|反面|翻过|翻面|翻到背", re.I)
+
+
+def _paper_face_of(shot) -> str:
+    """本镜观众看到的是纸的哪一面：`"front"` 或 `"back"`（默认正面）。"""
+    txt = " ".join(str(getattr(shot, k, "") or "") for k in
+                   ("subject_action", "blocking", "beat", "dialogue", "image_prompt"))
+    return "back" if _PAPER_BACK_RE.search(txt) else "front"
+
+
 def _paper_not_screen(prompt: str) -> str:
     """纸类道具镜里，掐掉"把这张纸写成平板"的说法。
 
@@ -3218,12 +3246,15 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 强制切换：params.frame_engine = "qwen" | "sdxl"。
     engine = str(params.get("frame_engine") or "auto").lower()
     if engine == "auto":
-        # 【2026-12-09】物件镜（无人 + 道具资产图 init）必须走 Qwen：只有 Qwen 通道
-        # 接 init（`char_qwen_img2img`），SDXL 那条只做参考图/IPA，init 会被静默忽略 ——
-        # 于是"道具资产图当 init"形同没接（项目 6 s2 物件化后实测出的是空车厢全景）。
-        engine = "qwen" if (_qwen_frame_ok(shot, _shot_chars, prompt)
-                            or (not [_x for _x in _shot_chars if str(_x).strip()]
-                                and _paper_object_shot(db, shot))) else "sdxl"
+        # 【2026-12-09 五修·首帧全量迁 Qwen（用户拍板"试一轮"）】
+        # 此前 auto 分流是"中近景/单人 → Qwen，全景/多人/空镜 → SDXL"。同一部片子里
+        # 两套底模家族轮换，画风必然断裂（项目 7 s1 特写 vs s2 全景就是现场证据）。
+        # 现在首帧**不再按景别挑引擎**：除非调用方显式 `frame_engine="sdxl"`，
+        # 一律走 Qwen —— 与资产设计板同底模同风格锁，整集画风才可能一致。
+        # SDXL 只保留两条轻量用途：refine_img2img（细化）与 grid_storyboard（九宫格）。
+        # 全景/空镜走 Qwen 时的空间关系由"场景资产图当 init + denoise 0.85"承担
+        # （见 `_qwen_frame` 的 scene-init 分支），不再依赖 SDXL ControlNet。
+        engine = "qwen"
     if engine == "qwen":
         return await _qwen_frame(db, task, shot, project, prompt=prompt, neg=neg,
                                  frame_type=frame_type, save_root=save_root,
@@ -3481,6 +3512,7 @@ def apply_paper_text(db, shot, path) -> bool:
         names = [str(x).strip() for x in names if str(x).strip()]
         if not names:
             return False
+        face = _paper_face_of(shot)
         low = " ".join(str(getattr(shot, k, "") or "") for k in
                        ("blocking", "subject_action", "beat", "image_prompt")).lower()
         try:
@@ -3500,8 +3532,22 @@ def apply_paper_text(db, shot, path) -> bool:
                 continue
             if nchar > 0 and not _prop_in_action(str(slots.get("subject") or ""), low):
                 continue
-            if paper_text_overlay(path, spec, path, min_area=0.035, max_area=0.92):
-                print(f"[shot {shot.idx}] 纸面文字已贴：{n}")
+            # 【2026-12-09 三修】模型只要看到"名单/表格"这类词就一定会往纸上画字
+            # （`p6_s2_first_00019/00020`：模糊伪中文 + 手绘表格线，负面压不住）。
+            # 既然字归程序管，就不跟模型较劲：**先把它画的字抹掉，再贴正确的**。
+            # 抹完贴得上 → 纸上是干净的程序中文；纸太小贴不上 → 至少是一张白纸，
+            # 不会留下满纸看不懂的伪字（用户对伪字是零容忍）。
+            try:
+                from .design_board import blank_paper_ink
+                # 阈值必须与下面 overlay 的 min_area 一致：实测 0.05 时这张手持纸
+                # （占画面约 4%）被判"没有纸"，字没抹掉，程序字贴上去成了两层。
+                _bl = blank_paper_ink(path, min_frac=0.035)
+                print(f"[shot {shot.idx}] 纸面预抹字：{'ok' if _bl else 'skip'}", flush=True)
+            except Exception as _e:
+                print(f"[shot {shot.idx}] 纸面预抹字异常: {_e}", flush=True)
+            if paper_text_overlay(path, spec, path, min_area=0.035, max_area=0.92,
+                                  face=face):
+                print(f"[shot {shot.idx}] 纸面文字已贴：{n}（{face}）")
                 return True
     except Exception as e:
         print(f"[paper text] shot {getattr(shot, 'idx', '?')} 贴字失败: {e}")

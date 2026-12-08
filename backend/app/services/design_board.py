@@ -658,7 +658,7 @@ CATEGORY_CN = {"core": "核心叙事道具", "bond": "角色连接道具", "ambi
 
 
 
-def _paper_content_panel(board, draw, box, spec: dict):
+def _paper_content_panel(board, draw, box, spec: dict, caption: str = ""):
     """纸类道具的"纸面内容"面板：**表格式中文样张**，由程序排版。
 
     【2026-12-08 现场（项目 6 system_list / bus_ticket）】用户："前两张设计图不应该是
@@ -670,7 +670,8 @@ def _paper_content_panel(board, draw, box, spec: dict):
     """
     x, y, bw, bh = box
     draw.rectangle([x, y, x + bw, y + bh], outline=LINE, width=2)
-    draw.text((x + 20, y + 12), "纸面内容 · 程序渲染", font=_font(22), fill=SUB)
+    _cap = (caption + " · " if caption else "") + "程序渲染"
+    draw.text((x + 20, y + 12), _cap, font=_font(22), fill=SUB)
     f_n = _font(18)
     note = str(spec.get("note") or "")
     if note:
@@ -723,6 +724,32 @@ _PAPER_KIND_KEYS = (
 
 
 def paper_content_spec(name: str, slots: dict) -> dict:
+    """按道具类型给一份中文纸面内容（名单 / 车票 / 报告）。外层包装，见下。"""
+    return _apply_back_content(_paper_content_spec_raw(name, slots), slots)
+
+
+def _apply_back_content(spec: dict, slots: dict) -> dict:
+    """拆解层若给了中文 `back_content`，用它当背面标题。
+
+    只在**背面本来就有内容**的纸上替换标题；背面留白的纸（generic/given）不去
+    脑补，除非拆解层明确写了 back_content —— 那时才破例排一格。
+    """
+    bk = str((slots or {}).get("back_content") or "").strip()
+    if not (bk and _is_cjk(bk) and len(bk) <= 20):
+        return spec
+    spec = dict(spec)
+    b = spec.get("back")
+    if isinstance(b, dict):
+        b = dict(b)
+        b["title"] = bk
+    else:
+        b = {"title": bk, "header": ("项", "内容"),
+             "rows": [("备注", "按剧情补充")], "mark_row": -1}
+    spec["back"] = b
+    return spec
+
+
+def _paper_content_spec_raw(name: str, slots: dict) -> dict:
     """按道具类型给一份中文纸面内容（名单 / 车票 / 报告）。
 
     【为什么不能直接用 `slots.text_content`】实测项目 6：`system_list` 根本没有这个槽，
@@ -748,7 +775,14 @@ def paper_content_spec(name: str, slots: dict) -> dict:
                          ("03", "周启明", "03", "未到"), ("04", "孙倩", "19", "已上车"),
                          ("05", "吴子豪", "08", "未到"), ("06", "郑文", "21", "—")],
                 "mark_row": 3,
-                "note": "黑笔手写姓名，红笔圈出其中一行；纸面文字全部后期合成"}
+                "note": "黑笔手写姓名，红笔圈出其中一行；纸面文字全部后期合成",
+                # 背面：不重复正面内容，只留一栏调度批注 + 公章（2026-12-09 用户规则：
+                # 「背面的文字与正面的文字不应该相同」）
+                "back": {"title": "内部调度批注",
+                         "header": ("项", "内容"),
+                         "rows": [("批注", "夜班末趟加开一车"), ("签章", "调度室 印"),
+                                  ("日期", "11 月 30 日")],
+                         "mark_row": -1}}
         return spec
     if kind == "ticket":
         return {"kind": kind, "title": given or "夜班公交 · 车票",
@@ -756,25 +790,54 @@ def paper_content_spec(name: str, slots: dict) -> dict:
                 "rows": [("线路", "47 路 · 夜班"), ("日期", "11 月 30 日 23:47"),
                          ("票价", "2 元"), ("票号", "00 37 62"), ("检票", "已盖章")],
                 "mark_row": -1,
-                "note": "雨水浸润边角、字迹略晕；票面信息由程序排版"}
+                "note": "雨水浸润边角、字迹略晕；票面信息由程序排版",
+                "back": {"title": "乘车须知",
+                         "header": ("条款", "内容"),
+                         "rows": [("一", "凭票乘车，当日当次有效"),
+                                  ("二", "票面污损恕不退换"),
+                                  ("三", "服务电话 96 366")],
+                         "mark_row": -1}}
     if kind == "report":
         return {"kind": kind, "title": given or "检验报告单",
                 "header": ("项目", "结果"),
                 "rows": [("样本编号", "A-0731"), ("送检时间", "11 月 30 日"),
                          ("结论", "不匹配"), ("备注", "—")],
                 "mark_row": -1,
-                "note": "报告类道具按此排版；画面内文字由程序合成"}
+                "note": "报告类道具按此排版；画面内文字由程序合成",
+                "back": {"title": "复检记录",
+                         "header": ("次序", "结论"),
+                         "rows": [("第一次", "样本污染"), ("第二次", "不匹配"),
+                                  ("复核人", "张宁")],
+                         "mark_row": -1}}
     if given:
         return {"kind": "given", "title": given, "header": ("条目", "内容"),
                 "rows": [("名称", given), ("用途", str(slots.get("purpose") or "—")[:18])],
                 "mark_row": -1,
-                "note": "拆解层给定的牌面文字；画面内仍由程序合成"}
+                "note": "拆解层给定的牌面文字；画面内仍由程序合成",
+                "back": None}          # 认不出类型的纸：背面留白
     return {"kind": "generic", "title": name or "纸面道具",
             "header": ("条目", "内容"),
             "rows": [("道具", name or "纸面道具"),
                      ("用途", str(slots.get("purpose") or "—")[:18])],
             "mark_row": -1,
-            "note": "未识别纸面类型，仅保留标题示意"}
+            "note": "未识别纸面类型，仅保留标题示意",
+            "back": None}
+
+
+def paper_face(spec: dict, face: str = "front"):
+    """取某一面的排版规格。返回 None 表示这一面**本来就是空白纸**（不贴字、由负向保证）。
+
+    【2026-12-09 用户口径】「人看纸，看到的应该是有字的那面；背面有没有字看情况，
+    但背面的文字与正面的文字不应该相同」。所以背面不是正面的复制：
+    名单背面是调度批注、车票背面是乘车须知、报告背面是复检记录，
+    认不出类型的纸背面就是纯白（既不自造字，也不复用正面内容）。
+    """
+    if not isinstance(spec, dict):
+        return None
+    if face == "back":
+        b = spec.get("back")
+        return b if isinstance(b, dict) else None
+    return spec
 
 
 # ---------------------------------------------------------------------------
@@ -946,17 +1009,63 @@ def paper_quad(img_bgr, min_frac: float = 0.15):
     return _pick(dark)
 
 
+def blank_paper_ink(path, min_frac: float = 0.05) -> bool:
+    """把**纸面上已有的印刷字/红笔**抹掉（inpaint），只留纸本身。返回是否动过。
+
+    【2026-12-09】两处要用：
+    ① 道具主图当 img2img init 时——init 带着程序贴的中文名单，denoise 0.62 会让模型
+       复刻出一排"长得像中文的伪字"（`末亊车 · 蘸鬃奢亰`），所以 init 必须是干净纸；
+    ② 设计板拼版时——hero 若是已贴过字的图（regenerate 复用 / 手动换图），
+       直接再贴会出**双重影**（实测正面标题叠成两层）。贴字前先抹一遍即可幂等。
+    """
+    try:
+        import cv2
+        import numpy as np
+        img = cv2.imread(str(path))
+        if img is None:
+            return False
+        q = paper_quad(img, min_frac=min_frac)
+        if q is None:
+            return False
+        h, w = img.shape[:2]
+        poly = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(poly, [q.astype(np.int32)], 255)
+        poly = cv2.erode(poly, np.ones((7, 7), np.uint8), iterations=1)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        b = img[:, :, 0].astype("int16")
+        g = img[:, :, 1].astype("int16")
+        r = img[:, :, 2].astype("int16")
+        ink = (gray < 168) & (poly > 0)
+        red = (r > 95) & ((r - b) > 38) & ((r - g) > 38) & (poly > 0)
+        m = ((ink | red).astype(np.uint8)) * 255
+        if not m.any():
+            return False
+        m = cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=1)
+        out = cv2.inpaint(img, m, 7, cv2.INPAINT_TELEA)
+        cv2.imwrite(str(path), out)
+        return True
+    except Exception as e:
+        print(f"[paper] 抹字失败: {e}")
+        return False
+
+
 def paper_text_overlay(hero_path, spec: dict, out_path, *, min_area: float = 0.05,
-                       max_area: float = 0.98) -> bool:
+                       max_area: float = 0.98, face: str = "front") -> bool:
     """把 `spec` 的纸面内容按纸的透视贴上去，写到 `out_path`。成功返回 True。
 
     - 只叠墨迹：纸的纹理、折痕、光照、投影全部保留，所以出来的不像"贴纸"；
     - 红笔/印章等**压在上面的笔画**自动避让：原图红色像素膨胀后从 alpha 里抠掉，
       否则程序字会盖住那支压在纸上的红笔。
+    - `face="back"` 贴的是**背面**那套内容（与正面不同）；背面本来就留白的纸
+      返回 False，交给提示词负向保证"整面空白"。
     """
     import cv2
     import numpy as np
     from pathlib import Path as _P
+
+    spec = paper_face(spec, face)
+    if not isinstance(spec, dict):
+        return False
 
     img = cv2.imread(str(hero_path))
     if img is None:
@@ -1100,7 +1209,18 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     if flat and _spec and hero_src:
         txt = out_dir / f"p{pid}_prop{eid}_hero_text_{seed}.png"
         try:
-            if paper_text_overlay(hero_src, _spec, txt):
+            # 先抹掉图面上可能已有的字（**复制一份再抹，不动原图**）。
+            # 幂等：regenerate 复用已贴过字的 hero 时，直接再贴会出双重影（实测标题叠成两层）。
+            import shutil as _sh
+            base = Path(hero_src)
+            clean = out_dir / f"p{pid}_prop{eid}_hero_clean_{seed}.png"
+            try:
+                _sh.copy(base, clean)
+                if blank_paper_ink(clean):
+                    base = clean
+            except Exception:
+                pass
+            if paper_text_overlay(str(base), _spec, txt):
                 hero_src = str(txt)
         except Exception as e:
             print(f"[prop board] paper text overlay failed: {e}")
@@ -1148,14 +1268,35 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     # 【坑】不能用 `board.crop((0, 0, W, H + 130))` 加高 —— crop 超出原图范围会填黑，
     # 样张条直接变一块黑底（实测 2026-12-07）。必须新建画布再 paste。
     if flat or (surface and _is_cjk(surface)):
-        add_h = 470 if flat else 130
+        # 扁平纸类：正面样张 470 + 背面样张 480（背面样张是 2026-12-09 加的，见下）
+        add_h = (470 + 480) if flat else 130
         taller_h = PROP_BOARD_H + add_h
         board2 = Image.new("RGB", (PROP_BOARD_W, taller_h), PARCH)
         board2.paste(board, (0, 0))
         draw2 = ImageDraw.Draw(board2)
         if flat and _spec:
             box = (24, PROP_BOARD_H - 10, PROP_BOARD_W - 48, 430)
-            _paper_content_panel(board2, draw2, box, _spec)
+            _paper_content_panel(board2, draw2, box, _spec,
+                                 caption="正面")
+            # 【2026-12-09】正面之外再给背面样张，且**必须是另一份内容**：
+            # 用户口径「背面的文字与正面的文字不应该相同」。背面没内容
+            # （paper_spec.back 为 None）就明写"背面留白"，避免下次又生成出一张
+            # 印着正面字的背面（模型最常犯的错就是把两面画成同一面）。
+            _back = paper_face(_spec, "back")
+            band = (24, PROP_BOARD_H + 430, PROP_BOARD_W - 48, 430)
+            try:
+                if _back:
+                    _paper_content_panel(board2, draw2, band, _back,
+                                         caption="背面")
+                else:
+                    draw2.rectangle([band[0], band[1], band[0] + band[2],
+                                     band[1] + band[3]], fill=(255, 255, 255),
+                                    outline=(210, 200, 180))
+                    draw2.text((band[0] + 24, band[1] + 18),
+                               "背面：留白，不印任何文字", font=_font(30),
+                               fill=(120, 116, 108))
+            except Exception as _e:
+                print(f"[prop board] 背面样张失败: {_e}")
         else:
             strip = (24, PROP_BOARD_H - 10, PROP_BOARD_W - 48, 110)
             _text_strip(board2, draw2, strip, surface,
