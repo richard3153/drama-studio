@@ -2,6 +2,19 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **道具资产图当 init：物件镜终于不再"纸的占比靠掷骰子"（#165，2026-12-09）**：用户一句话「道具资产图当 init」。之前同一镜重绘三次，纸从 12% 面积变 3% 再变换站位，程序贴字只能"纸够大就贴"，画面永远不稳定。
+  - **新增 `_prop_init_image()`**：遍历本镜 `props_json`，只认带 `paper_spec` 且 `_prop_in_action()` 命中的道具 → 在 `asset_images`（kind='prop'）里挑 **`meta.prop_main / plain_view = True` 的主视角纯净单图**（早期设计板带「设计图/俯视平铺/配色」标注，误取会让首帧学版式，实测出一整张拼版）→ cover 中心裁到目标画幅 → 落 `p{pid}_s{idx}_propinit.png`。
+  - **init 选择链插在场景 init 之前**：`frame_type=="first" and prop_init is not False and 本镜无人物` → init = 道具主图、`prop_denoise` 默认 0.62、`init_from="道具资产图"`。只给物件镜用：道具主图是棚拍俯视，拿去当中景手持镜的整幅 init 会把画面变成"放在米黄桌面上的纸"。
+  - **`seed` / `fixed_seed`**：传具体 `seed` 即复现；`fixed_seed=true` 用 `10007*shot.id + idx` 派生定值；默认仍随机。人物镜的稳定解就是这一条（固定 seed + 生成后程序贴字）。
+  - **三个真缺陷，逐个实测挖出来的**：
+    ① `ShotGenBody` 是白名单，新参数漏写会被静默丢弃 —— 补 `prop_init / prop_denoise / seed / fixed_seed` 并透传进 task `params_json`。
+    ② **无人镜默认走 SDXL，而 SDXL 通道不消费 init** —— "道具资产图当 init"形同没接（s2 物件化后出的是空车厢全景 `00014/00015`，与 init 毫无关系）。新增 `_paper_object_shot()`（无人物 + 纸类道具在本镜动作里），引擎分流改为 `qwen if (_qwen_frame_ok(...) or (无人物 and _paper_object_shot(...))) else sdxl`。
+    ③ **init 自己带着字**：道具主图是设计板拼出来的"纸 + 程序贴的中文名单"，denoise 0.62 出的首帧上会复刻出一排**长得像中文的伪字**（`末亊车 · 蘸鬃奢亰`、`鸨脆 0> 礽闪`、`斜文 25`）。新增 `_blank_paper_text()`：init 落盘后对纸内的**墨迹与红笔**做 inpaint（纸的折痕/光照/投影全保留），把 init 变成干净纸——纸面内容一律由生成后的程序贴。
+  - **满幅纸贴字**：`paper_text_overlay()` 原来 `frac > max_area(0.92)` 直接跳过，而物件镜的纸铺满整幅（`area=1.00 ar=1.73`），贴字整镜落空。改为 `frac >= max_area` 时按整幅矩形贴、不做四边与长宽比校验。
+  - **暗场纸检测**：`paper_quad()` 加第三路判据——夜景里的纸被压到 `V≈100`（s2 实测纸面 BGR(73,83,97)），原来的"亮纸"两路全不中。按"低饱和 + 比画面中位亮度亮 1.18 倍"再找一次，白墙/座椅靠面积与四边守卫挡。
+  - **真实链路实测（task 672→673）**：s2 物件化后走 `img_qwen_image` + 道具 init，首帧 `p6_s2_first_00017_.png` —— 干净纸面 + 程序贴的「末班车 · 乘客名单」+ 表头「序号 姓名 座位 备注」+ 6 行中文人名 + 第 4 行「孙倩 19 已上车」红圈，字按纸面透视、避让原红笔，画风与资产库一致。
+  - 边界（已实测，别重复踩）：人物中景镜的手持纸在 480 宽画幅里只有 ~81px 宽（`w<100`），贴字主动跳过——宁可不贴，也不把字糊上去；这类镜要上字得改成物件特写镜。Qwen 侧仍无 openpose 控制网，多人镜一次喂 4 张会拼成宫格，只喂一人两件套安全。
+
 - **纸面内容进分镜：纸不再被画成平板，字由程序贴上纸（#164，2026-12-09）**：用户口径是「乘客名单不该是一张空白的纸，纸上应该有乘客名单，公交票同理，要在**拆解层**和**后续程序文字拼接**上一起优化」。设计板一侧上一轮已通，本轮把同一条能力接到分镜，并顺手挖出两个"纸被画坏"的真凶。
   - **真凶一：拆解层把纸写成了电子设备**。项目 6 s2 的动作句原文是 `handheld tablet with glitching interface`——所以首帧出来是一块**发蓝光、满屏乱码的平板**，纸上贴字整条链路直接落空（检测不到白纸）。两处同时治：① `SLOT_GUIDE["prop"]` 加"纸类铁律"：名单/车票/协议/报告一律是 paper sheet，严禁写 tablet/ipad/screen/display/interface/hud；② `sanitize_asset_slots()` 代码兜底——当道具带 `text_content`（纸/牌面类）或 subject 含纸类词时，把设备词换成 `paper sheet` 并删掉 `with ... interface` 从句。
   - **真凶二：分镜提示词的纸类词表漏了 list/ticket**。`_PAPER_EN_RE` 只有 paper/report/document…，`blank system list` 不命中 → 整条"空白纸"净化与纸类负面都没挂上。补齐 list/ticket/slip/manifest/roster/memo/note/folio/dossier/logbook。同时 `_PAPER_BLANK_EN` 从"淡黄纸"改成"off-white 纸质纸面 + not a screen / not a tablet / not a backlit panel / no glow"，`_PAPER_NEG` 补 tablet / touch screen / display panel / glowing panel / backlit lcd / blue screen glow / hologram。新增 `_paper_not_screen()`：在纸类镜里把 `tablet|ipad|touchscreen|display panel` 换成 `a plain paper sheet`、把 `with ... interface` 整段删掉，并在 `_papers` 分支里最先执行。

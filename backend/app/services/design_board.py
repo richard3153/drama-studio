@@ -916,21 +916,34 @@ def paper_quad(img_bgr, min_frac: float = 0.15):
     strict = ((b_i > 232) & ((r_i - b_i) < 12)).astype(np.uint8) * 255
     warm = ((v_i >= 145) & (s_i <= 72) & ((r_i - b_i) <= 55)).astype(np.uint8) * 255
     mask = cv2.bitwise_or(strict, warm)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not cnts:
+
+    def _pick(m):
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+        cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cs:
+            return None
+        cc = max(cs, key=cv2.contourArea)
+        if cv2.contourArea(cc) < img_bgr.shape[0] * img_bgr.shape[1] * float(min_frac):
+            return None
+        hl = cv2.convexHull(cc)
+        pr = cv2.arcLength(hl, True)
+        for e in (0.02, 0.03, 0.04, 0.06, 0.08, 0.1):
+            a = cv2.approxPolyDP(hl, e * pr, True)
+            if len(a) == 4:
+                return _order_quad(a)
         return None
-    c = max(cnts, key=cv2.contourArea)
-    if cv2.contourArea(c) < img_bgr.shape[0] * img_bgr.shape[1] * float(min_frac):
-        return None
-    hull = cv2.convexHull(c)
-    peri = cv2.arcLength(hull, True)
-    for eps in (0.02, 0.03, 0.04, 0.06, 0.08, 0.1):
-        ap = cv2.approxPolyDP(hull, eps * peri, True)
-        if len(ap) == 4:
-            return _order_quad(ap)
-    return None
+
+    q = _pick(mask)
+    if q is not None:
+        return q
+    # 【2026-12-09 四修】夜景镜里纸被压到 V≈100（项目 6 s2 首帧实测 BGR(73,83,97)），
+    # 上面那两路"亮纸"判据全不中，贴字整镜跳过。暗场纸的共性是**低饱和 + 比画面
+    # 中位亮度亮**，按这个再找一次；白墙/座位靠面积与四边形状守卫挡。
+    v_med = float(np.median(v_i))
+    dark = ((v_i >= 90) & (s_i <= 82) & ((r_i - b_i) <= 60) &
+            (v_i >= max(80.0, v_med * 1.18))).astype(np.uint8) * 255
+    return _pick(dark)
 
 
 def paper_text_overlay(hero_path, spec: dict, out_path, *, min_area: float = 0.05,
@@ -962,7 +975,15 @@ def paper_text_overlay(hero_path, spec: dict, out_path, *, min_area: float = 0.0
     # 车灯，贴上去就是一片游走的字。面积过小、或长宽比离谱（贴到条形白墙）直接放弃。
     frac = abs(cv2.contourArea(q.astype("float32"))) / float(img.shape[0] * img.shape[1])
     ar = h / max(1.0, float(w))
-    if frac < min_area or frac > max_area or not (0.45 <= ar <= 2.6):
+    if frac >= max_area:
+        # 纸铺满整幅（物件特写镜：道具主图当 init，画面里就只有这张纸）。
+        # 这时"纸就是画布"，直接按整幅矩形贴，不做四边透视与长宽比校验——
+        # 否则 area=1.00 会被当成"贴到白墙上"而整镜跳过贴字（项目 6 s2 实测）。
+        H0, W0 = img.shape[:2]
+        q = np.array([[0, 0], [W0, 0], [W0, H0], [0, H0]], dtype="float32")
+        w, h = W0, H0
+        frac, ar = 1.0, h / max(1.0, float(w))
+    if frac < min_area or not (0.45 <= ar <= 2.6):
         print(f"[paper] 纸面形状不合格（area={frac:.2f} ar={ar:.2f}），跳过贴字")
         return False
 

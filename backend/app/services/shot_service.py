@@ -1105,6 +1105,128 @@ def _scene_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path
         return None
 
 
+def _prop_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path | None:
+    """把**道具资产主图** cover 裁成目标画幅，当物件镜的 img2img init。
+
+    【2026-12-09 用户口径】「道具资产图当 init」——纸/物件特写镜每次重绘，
+    纸的大小、位置、朝向全在掷骰子（项目 6 s2 三版：12% 面积 → 3% 面积 → 换站位），
+    程序贴字只能"纸够大就贴"。用资产主图当 init，纸的占比与俯视角度就是定值。
+
+    只给**不含人物**的物件镜用（`nchar == 0` 且道具在本镜动作里）。原因很实在：
+    道具主图是"棚拍俯视图"，而中景手持镜是"车内平视 + 人手"，机位与场景完全不搭，
+    拿它当整幅 init 会把画面变成一张放在米黄桌面上的纸（denoise 低了不融合、
+    高了纸又糊）。人物镜的稳定解是固定 seed + 生成后程序贴字，不是这张图。
+    """
+    try:
+        from PIL import Image
+        from ..db import AssetImage
+        names = json.loads(shot.props_json or "[]") if isinstance(shot.props_json, str) \
+            else (shot.props_json or [])
+        names = [str(x).strip() for x in names if str(x).strip()]
+        if not names:
+            return None
+        low = " ".join(str(getattr(shot, k, "") or "") for k in
+                       ("blocking", "subject_action", "beat", "image_prompt")).lower()
+        from ..db import Prop
+        for n in names:
+            p = db.scalars(select(Prop).where(Prop.project_id == shot.project_id,
+                                              Prop.name == n)).first()
+            if not p:
+                continue
+            slots = json.loads(p.prompt_json or "{}")
+            if not isinstance(slots.get("paper_spec"), dict):
+                continue          # 只对纸面类道具做 init（别的道具主图是分隔板，不适合）
+            if not _prop_in_action(str(slots.get("subject") or ""), low):
+                continue
+            imgs = db.scalars(select(AssetImage).where(
+                AssetImage.project_id == shot.project_id,
+                AssetImage.kind == "prop").order_by(AssetImage.id.desc())).all()
+            src = None
+            fallback = None
+            for r in imgs:
+                try:
+                    meta = json.loads(r.meta_json or "{}")
+                except Exception:
+                    meta = {}
+                if meta.get("entity_id") != p.id:
+                    continue
+                if not Path(r.file_path).exists():
+                    continue
+                # 【2026-12-09 实测定】只认**主视角纯净单图**（拼版时另外落的那张，
+                # meta.prop_main / plain_view = True）。旧资产没有这个标记，
+                # 早期设计板（带「设计图 / 俯视平铺 / 配色」标注）也会被当成主图——
+                # 拿它当 init 等于让首帧学版式，实测直接出一整张带标注的拼版图。
+                if meta.get("prop_main") or meta.get("plain_view"):
+                    if not _is_design_image(db, r):
+                        src = r.file_path
+                        break
+                    fallback = fallback or r.file_path
+                elif fallback is None and "_main_" in Path(r.file_path).name:
+                    fallback = r.file_path
+            src = src or fallback
+            if not src:
+                continue
+            out = Path(save_root) / f"p{shot.project_id}_s{shot.idx}_propinit.png"
+            if not out.exists():
+                im = Image.open(src).convert("RGB")
+                sw, sh = im.size
+                tr = qw / qh
+                if sw / sh > tr:
+                    nw = int(round(sh * tr))
+                    im = im.crop(((sw - nw) // 2, 0, (sw - nw) // 2 + nw, sh))
+                else:
+                    nh = int(round(sw / tr))
+                    im = im.crop((0, (sh - nh) // 2, sw, (sh - nh) // 2 + nh))
+                im = im.resize((qw, qh), Image.LANCZOS)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                im.save(out)
+                _blank_paper_text(out)
+            return out
+    except Exception as _e:
+        print(f"[prop-init] s{getattr(shot, 'idx', '?')} 失败: {_e}", flush=True)
+    return None
+
+
+def _blank_paper_text(path) -> bool:
+    """把 init 图**纸面上的印刷字抹掉**，只留纸。
+
+    【2026-12-09 实测】道具主图是设计板拼出来的"纸 + 程序贴的中文名单"，
+    直接当 img2img init，denoise 0.62 出来的首帧上会出现一排**长得像中文的伪字**
+    （`末亊车 · 蘸鬃奢亰` / `鸨脆 0> 礽闪`）——模型把底图的字当成纹理在复刻。
+    所以 init 必须是**干净纸**：纸面内容一律由生成后的程序贴。
+    做法是只对纸内**墨迹/红笔**做 inpaint（纸的折痕、光照、投影全部保留）。
+    """
+    try:
+        import cv2
+        import numpy as np
+        from . import design_board as D
+        img = cv2.imread(str(path))
+        if img is None:
+            return False
+        q = D.paper_quad(img, min_frac=0.05)
+        if q is None:
+            return False
+        h, w = img.shape[:2]
+        poly = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(poly, [q.astype(np.int32)], 255)
+        # 内缩一点，避免把纸的边缘阴影当成字
+        poly = cv2.erode(poly, np.ones((7, 7), np.uint8), iterations=1)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        b, g, r = img[:, :, 0].astype("int16"), img[:, :, 1].astype("int16"), img[:, :, 2].astype("int16")
+        ink = (gray < 168) & (poly > 0)                      # 墨迹（字、表格线）
+        red = (r > 95) & ((r - b) > 38) & ((r - g) > 38) & (poly > 0)   # 红笔圈、印章
+        m = ((ink | red).astype(np.uint8)) * 255
+        if not m.any():
+            return False
+        m = cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=1)
+        out = cv2.inpaint(img, m, 7, cv2.INPAINT_TELEA)
+        cv2.imwrite(str(path), out)
+        return True
+    except Exception as _e:
+        print(f"[prop-init] 抹字失败: {_e}", flush=True)
+        return False
+
+
 def _scene_env_split(db, shot: Shot) -> tuple[str, str]:
     """返回 (场景空间词, 光位+可见光提示)。拆开是为了把光词插回**场景槽**位置。
 
@@ -2051,6 +2173,16 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 金属座椅 + 纵深过道），只要让它当 init、只把人物"画进去"，环境一致性就是确定的。
     # 这与"拿脸锁图当 init 会锁死大头构图"不同：这里锁死的正是我们想锁的环境。
     # 画幅差（16:9 锚图 vs 9:16 首帧）用 cover 中心裁切解决，不拉伸。
+    if not init and frame_type == "first" and _p.get("prop_init") is not False \
+            and _nchar_all == 0:
+        # 物件镜（无人物）：纸类道具的资产主图当 init，纸的大小/位置/朝向固定
+        try:
+            _pinit = _prop_init_image(db, shot, save_root, qw, qh)
+            if _pinit:
+                init, denoise, init_from = str(_pinit), float(
+                    _p.get("prop_denoise") or 0.62), "道具资产图"
+        except Exception as _e:
+            print(f"[prop-init] s{shot.idx} 接入失败: {_e}", flush=True)
     if not init and frame_type == "first" and _p.get("scene_init") is not False \
             and any(k in str(getattr(shot, "shot_size", "") or "")
                     for k in ("全景", "远景", "wide", "establish")):
@@ -2366,6 +2498,40 @@ def _qwen_frame_ok(shot: Shot, chars, prompt: str) -> bool:
     if not names:
         return False
     return True
+
+
+async def _paper_object_shot(db, shot: Shot) -> bool:
+    """本镜是不是"纸类物件镜"：无人物 + 纸类道具真在本镜动作里出现。
+
+    用来把这类镜**留在 Qwen 通道**——只有 Qwen 接 img2img init，
+    SDXL 那条会静默忽略 init，道具资产图当底图就白做了。
+    """
+    try:
+        names = json.loads(shot.props_json or "[]") if isinstance(
+            shot.props_json, str) else (shot.props_json or [])
+    except Exception:
+        return False
+    if not isinstance(names, list) or not names:
+        return False
+    low = " ".join(str(getattr(shot, k, "") or "") for k in
+                   ("blocking", "subject_action", "beat", "image_prompt")).lower()
+    from ..db import Prop
+    for n in names:
+        n = str(n).strip()
+        if not n:
+            continue
+        p = db.scalars(select(Prop).where(Prop.project_id == shot.project_id,
+                                          Prop.name == n)).first()
+        if not p:
+            continue
+        try:
+            slots = json.loads(p.prompt_json or "{}")
+        except Exception:
+            continue
+        if isinstance(slots.get("paper_spec"), dict) and \
+                _prop_in_action(str(slots.get("subject") or ""), low):
+            return True
+    return False
 
 
 async def _qwen_t2i(comfy, model, prompt: str, neg: str, refs: list[str],
@@ -3031,7 +3197,19 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 2026-12-06 注：这里曾加过「close-up 且无 face 词 → 负面压 face」的规则，
     # 实测对 s1（"the hand grips the pen"）无效，且会误伤正常的人物特写镜
     # （prompt 写 "close-up, chen mo stares" 不含 face 词就会被压成空镜），已撤除。
-    seed = random.randint(0, 2**31 - 1)
+    # seed：默认随机（保持既有行为）。要复现/微调同一构图时传 seed，或传
+    # fixed_seed=true 让每镜用一个由 shot.id 派生的定值——同一镜重跑构图一致，
+    # 程序贴字与光照调整才有意义（2026-12-09：s2 三版各掷一次骰子，纸的大小全不同）。
+    _sp = params.get("seed")
+    try:
+        seed = int(_sp) if _sp not in (None, "", 0, -1) else 0
+    except Exception:
+        seed = 0
+    if not seed:
+        if params.get("fixed_seed"):
+            seed = 10007 * int(shot.id) + int(shot.idx or 0)
+        else:
+            seed = random.randint(0, 2**31 - 1)
     prefix = f"drama_studio/p{shot.project_id}_s{shot.idx}_{frame_type}"
 
     # ── 首帧引擎分流（2026-12-07，用户拍板的折中方案）─────────────────────
@@ -3040,7 +3218,12 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 强制切换：params.frame_engine = "qwen" | "sdxl"。
     engine = str(params.get("frame_engine") or "auto").lower()
     if engine == "auto":
-        engine = "qwen" if _qwen_frame_ok(shot, _shot_chars, prompt) else "sdxl"
+        # 【2026-12-09】物件镜（无人 + 道具资产图 init）必须走 Qwen：只有 Qwen 通道
+        # 接 init（`char_qwen_img2img`），SDXL 那条只做参考图/IPA，init 会被静默忽略 ——
+        # 于是"道具资产图当 init"形同没接（项目 6 s2 物件化后实测出的是空车厢全景）。
+        engine = "qwen" if (_qwen_frame_ok(shot, _shot_chars, prompt)
+                            or (not [_x for _x in _shot_chars if str(_x).strip()]
+                                and _paper_object_shot(db, shot))) else "sdxl"
     if engine == "qwen":
         return await _qwen_frame(db, task, shot, project, prompt=prompt, neg=neg,
                                  frame_type=frame_type, save_root=save_root,

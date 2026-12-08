@@ -2573,6 +2573,14 @@ class ShotGenBody(BaseModel):
     # 环境/灯光与资产图 1:1 一致；denoise 决定"人物能进来多少"。
     scene_init: bool | None = None       # False = 关掉，退回纯文生图
     scene_denoise: float | None = None   # 默认 0.62；人物进不来可提到 0.8 以上
+    # 物件镜"道具资产图 init"（2026-12-09）：纸类/物件特写（本镜无人物）以道具
+    # 资产主图当 img2img 底图，纸的占比与朝向固定，生成后再由程序贴中文。
+    prop_init: bool | None = None        # False = 关掉
+    prop_denoise: float | None = None    # 默认 0.62
+    # 复现性：seed 给具体值即复现该构图；fixed_seed=true 用 shot.id 派生定值
+    # （同一镜重跑一致，贴字/调光才有意义）。
+    seed: int | None = None
+    fixed_seed: bool | None = None
 
 
 @router.post("/shots/{sid}/frame")
@@ -2593,7 +2601,11 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "cn_hint": b.cn_hint,
                                                "cn_from_first": b.cn_from_first,
                                                "scene_init": b.scene_init,
-                                               "scene_denoise": b.scene_denoise},
+                                               "scene_denoise": b.scene_denoise,
+                                               "prop_init": b.prop_init,
+                                               "prop_denoise": b.prop_denoise,
+                                               "seed": b.seed,
+                                               "fixed_seed": b.fixed_seed},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()
