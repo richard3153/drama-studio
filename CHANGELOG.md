@@ -2,6 +2,17 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **资产图真正进分镜：参考图从"15 镜全空"补到 27/27，场景光源槽归位（#161，2026-12-08）**：用户原话"资产库里的图在分镜中没有完全使用，不然一到分镜画风就完全变掉了"。逐镜 dry run 查出两个硬伤，都是"整条链路没接上"而不是模型不行。
+  - **多人镜与物件特写镜的参考图被整段清空**：`_qwen_frame` 原来写 `if _closeup_no_face(...) or _nchar > 1: refs = []`。项目 7 的 27 镜里，`_closeup_no_face` 命中 15 镜（判定是"特写/近景 + 无面部词"），加上多人镜，等于**大部分镜头一张资产图都没喂**，全靠文字锚词自由发挥。改成三段：物件镜喂道具图、多人镜喂主角两件套、其余喂人物两件套，实测 **27/27 镜有参考，0 空**。
+  - **不能按 `_closeup_no_face` 直接喂道具**：同一条判定会把掐喉特写 s22/s26/s27 算成"物件镜"，喂"协议/报告单"等于把 `_drop_unused_props` 刚摘掉的纸反向塞回画面。正确口径是复用 `_prop_in_action`——**道具只在本镜动作里真被用到时才是主体**，否则回落到人物两件套。另加 `_person_at_center`：blocking 里"画面中心"的主语是人（`passenger at frame center`）时一律不算物件镜，s16 因此从"一张纸的特写"回到"乘客举着协议"。
+  - **主角按 blocking 判定，不按数组顺序**：`_lead_by_blocking` 只认"整个人在画面中心"，明确排除 `passenger's hand at frame center` 这类局部（掐喉镜若按此判会画错人）。需要中文名→英文名映射，新增 `_name_en_map`（读 `characters.prompt_json.name_en`），项目 7 已补 `林默=lin mo`、`乘客=passenger`。
+  - **没有脸锁的角色不再裸奔**：`_face_ref_paths` 原来 `face_lock_path` 为空就 `continue`，该角色在分镜里零参考。现在回退到最新一版正面立绘 `_latest_front_board`。
+  - **场景光源槽从来没进过分镜**（这条最直接）：`_scene_env_tokens` 只取了场景资产的 `space` 槽——"subway car interior with metal seats and handrails"，而定义这个空间光线的 `light` 槽（"dim yellow overhead fluorescent lights, cool blue tones from outside rain"）**完全被丢弃**。所以资产设计图上那对"暖黄顶灯对撞冷蓝车窗"在分镜里一处都打不出来，全片灰暗。现在 `space + light` 一起带出（light 取前 12 词，9 词会截断成 "cool blue tones from"）。
+  - **全景/远景把场景锚图当参考图喂进 Qwen**：原来场景图只被 `grade_to_scene_anchor` 事后调色，而 16:9 锚图与 9:16 首帧的 LAB 均值本来就不是一回事，迁移只会把首帧压暗。现在 `_wide` 分支 `refs = [立绘, 场景图]`，参考图说明改为按顺序逐张点名（`kinds` 驱动：face / body / scene / prop），不再靠 `len(refs)` 猜——三张图不点名会被平均成一张"平均值脸"。
+  - **实测（项目 7）**：s16 从"林默举纸"改成乘客举纸（reference 换人成功）；s3 双人镜喂主角两件套后**没有出宫格**，前景林默与后景风衣乘客区分清楚；**s26 掐喉不再是自掐**——一只带怀表的手从左侧扣住林默咽喉、林默仰头，手明确属于乘客（这条是"补齐 characters + 参考图 + 关系句"三者合力的结果，没用 openpose）；s2 全景加了场景图参考后纵深结构明显更像资产图（过道向远处延伸 + 远处人影），但**暖黄顶灯仍未打亮**，属残留。
+  - **数据层发现的根因**：s26/s27 的 `characters_json` 只有 `["乘客"]`，而 blocking 明写 `Lin Mo's body in background`——角色表丢了被掐者，模型只能画"一个人掐自己"。已改为 `["林默","乘客"]`（被掐者在前，因为画面里露脸的是他）；s22 同。拆解层"blocking 提到但 characters 漏记"这个口径问题**尚未从生成侧治理**，只修了这三镜数据。
+  - 残留：s21（对讲机屏幕特写）道具图生效、对讲机外观对，但构图是半身而非屏幕特写，且屏幕上有绿色乱码数字（纸面伪字治理只覆盖纸质，未覆盖屏幕）。
+
 - **双人镜姿态硬约束：代码绘制 openpose 骨架 + 四条通道实测（#160，2026-12-08）**：掐喉特写（项目 7 s22/s26/s27）反复出成"自己掐自己/自己托下巴"。根因是**局部特写里 Qwen 没有"第二具身体"的概念**，提示词里写 `another man's hand` 也没用——它只会把手接到画里唯一的那个脖子上。所以必须给结构硬约束，而不是继续调词。
   - **骨架图由代码画，不从图里提**：新增 `app/services/pose_service.py`，PIL 直接按 0~1 归一化关键点画 COCO-18 骨架，OpenPose 官方 18 色 + 官方 limbs（这套颜色是关键点类型的编码，自己配色模型读不懂）。画布外的点允许越界，用来表达"人在画外，只有手臂进来"。`POSE_LIB` 现有 `throat_grip` / `throat_grip_xl` 两套配方：掐人者只给肩肘腕三点（不给腿——给了腿必画全身，特写就废），被掐者只给鼻颈双肩双眼双耳。`pose_path_for_shot()` 按镜号落 `s{idx}_pose_{recipe}.png`。不用 `OpenposePreprocessor` 是因为它需要一张"已经画对的源图"，是个死循环。
   - **四条通道实测**：① SDXL（`animagine-xl-3.1` + `controlnet-openpose-sdxl`，strength 0.9 / end 0.85 / 28 steps / cfg 6.0）**有效**——仰头下颌 + 张开手掌从前景罩住喉部，姿态读得通是别人的手；但输出是平涂厚描边的线稿族，且极易压成近乎全黑蓝，不能直接当首帧。② 同一骨架塞进 `TextEncodeQwenImage21` 的 `images` **无效**，出图仍是自掐，证明该通道是弱条件、不认结构。③ `QwenImageControlNetLoader` 挂 `control_v11p_sd15_openpose` **架构不兼容**，报 `expected input[1,64,160,90] to have 4 channels, but got 64 instead`（SD1.5 控制网 4 通道 vs Qwen 64 通道 latent）。④ Qwen img2img denoise 0.5 / 0.72 **换不了画风族**，init 是平涂出来还是平涂。
