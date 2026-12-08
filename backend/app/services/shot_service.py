@@ -1102,6 +1102,98 @@ PROP_SHORT_EN = {
     "车内后视镜": "rearview mirror",
 }
 
+# ── 纸面/屏幕类道具：画面零伪字治理 ─────────────────────────────────────────
+# 【2026-12-08 现场（项目 7 s16）】黄报告特写那一镜，纸上被模型画满乱码汉字
+# （`p7_s16_first_00008_.png`）。前一轮加的通用负面
+# `text, letters, words, numbers, ui labels, watermark` 压不住它——那套词是压
+# "字幕/UI"的，而模型画的是**纸张本身的印刷体纹理**，属于道具材质，不在同一语义里。
+# 治理分两层：正向把纸面写成"空白"，负向补"纸面印刷体/手写笔画"。
+_PAPER_EN_RE = re.compile(
+    r"\b(paper|report|document|notice|letter|form|contract|newspaper|page|screen|"
+    r"phone|tablet|sign|poster|bill|receipt|book|ledger|sheet)\b", re.I)
+_PAPER_CN_KEYS = ("纸", "报告", "文件", "协议", "合同", "报纸", "告示", "信", "屏幕",
+                  "手机", "平板", "名单", "车票", "票", "单", "册", "本子")
+_PAPER_NEG = ("printed characters, printed text on paper, handwriting, ink strokes, "
+              "dense text blocks, typographic texture, filled-in form lines, "
+              "fake chinese characters, unreadable script, calligraphy on the page, "
+              "document filled with writing")
+# 道具是否"这一镜的主体"：subject 里的名词要在 blocking / subject_action 里出现。
+# 只出现同义改写的情况（道具表写 `two-way radio`，分镜写 `holding walkie-talkie`）
+# 靠同义词组兜住。
+_PROP_STOP = {"with", "from", "that", "this", "their", "which", "texture", "stains",
+              "surface", "visible", "lines", "slightly", "handheld", "rugged", "large",
+              "small", "single", "heavy", "metal", "glossy", "yellowed", "crumpled",
+              "folded", "medical", "legal", "transparent", "tempered", "brushed"}
+_PROP_SYN = {
+    "radio": ("walkie", "radio", "talkie"),
+    "report": ("report", "paper", "document", "sheet", "file"),
+    "document": ("document", "paper", "sheet", "contract", "agreement", "file"),
+    "sheet": ("sheet", "paper", "page", "report", "document"),
+    "paper": ("paper", "sheet", "page", "document", "report"),
+    "phone": ("phone", "screen", "tablet", "mobile"),
+    "tablet": ("tablet", "screen", "pad", "phone"),
+    "door": ("door", "glass", "cabin", "gate"),
+}
+
+
+def _prop_in_action(brief: str, low: str) -> bool:
+    """道具是不是这一镜的行动主体（出现在 blocking / subject_action 里）。"""
+    for k in re.findall(r"[a-z]{4,}", str(brief or "").lower()):
+        if k in _PROP_STOP:
+            continue
+        if k in low:
+            return True
+        if any(s in low for s in _PROP_SYN.get(k, ())):
+            return True
+    return False
+
+
+def _prop_brief(db, shot: Shot, limit: int = 2) -> list[str]:
+    """道具的英文外观短句：取 `props.prompt_json.subject` 的首段。
+
+    `PROP_SHORT_EN` 只覆盖项目 2/6 的五个道具，项目 7 的「DNA 报告单」「对讲机」
+    「无赔偿免责协议」都不在里面，所以真名要靠库里 prompt_json 的 subject 反查。
+    """
+    try:
+        from ..db import Prop
+        names = json.loads(shot.props_json or "[]") \
+            if isinstance(shot.props_json, str) else (shot.props_json or [])
+        names = [str(x).strip() for x in names if str(x).strip()]
+        if not names:
+            return []
+        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+        by_name = {p.name: p for p in rows}
+        out: list[str] = []
+        for n in names[:limit]:
+            p = by_name.get(n)
+            subj = ""
+            if p is not None:
+                try:
+                    subj = str(json.loads(p.prompt_json or "{}").get("subject") or "")
+                except Exception:
+                    subj = ""
+            subj = subj.split(",")[0].strip()
+            out.append(subj or PROP_SHORT_EN.get(n, "") or "")
+        return [x for x in out if x]
+    except Exception:
+        return []
+
+
+def _paper_prop(db, shot: Shot) -> list[str]:
+    """这一镜是否"以纸面/屏幕为主体之一"，返回命中的道具英文短句（可能为空）。"""
+    try:
+        names = json.loads(shot.props_json or "[]") \
+            if isinstance(shot.props_json, str) else (shot.props_json or [])
+    except Exception:
+        names = []
+    briefs = _prop_brief(db, shot, limit=4)
+    hit: list[str] = []
+    for i, b in enumerate(briefs):
+        zh = names[i] if i < len(names) else ""
+        if _PAPER_EN_RE.search(b) or any(k in str(zh) for k in _PAPER_CN_KEYS):
+            hit.append(b)
+    return hit
+
 
 def _prop_anchor(db, shot: Shot, save_root: Path) -> str | None:
     """取镜头里**第一个有资产图的道具**，裁成主体方形，供 IPA 槽使用。
@@ -1667,6 +1759,21 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 这里统一在负面里压掉"文字类"内容——屏幕只允许有柔光/色块。
     neg = (neg + ", text, letters, words, numbers, subtitles, ui labels, watermark, "
                   "gibberish writing, logo") if neg else neg
+    # 【2026-12-08 二修】上面那套词压的是"字幕/UI"，压不住**道具材质上的印刷体**：
+    # s16 的黄报告整页被画满乱码汉字。对纸面/屏幕类道具做两层治理——正向把纸面写成
+    # "空白干净无字"，负向补"纸面印刷体/手写笔画/填满的表格线"。正向比负向更管用，
+    # 但两层一起上才稳（实测只加负向时模型改成"很淡的铅笔字"，仍然看得见）。
+    _papers = _paper_prop(db, shot)
+    if _papers:
+        _ptxt = _papers[0]
+        # 逐字替换而不是句尾追加：道具在提示词里的位置是"道具槽"，
+        # 追加到句尾会被后面的人物/光照词稀释（实测 s16 追加版照样满页字）。
+        _blank = _paper_blank(_ptxt)
+        if _blank and _ptxt in prompt:
+            prompt = prompt.replace(_ptxt, _blank)
+        elif _blank:
+            prompt = (prompt.rstrip(" ,.") + ", " + _blank)
+        neg = (neg + ", " + _PAPER_NEG) if neg else _PAPER_NEG
     # 【2026-12-08】多人镜人数硬约束（项目 7 s3）：提示词写的是"林默 + 乘客"两人，
     # 出图却站着三个同款黑发青年——底模对 "two people in frame" 不买账，会自己加
     # 一个背景路人。负向压掉"第三人/人群"，正向由 _multi_layout_hint 写 only N people。
@@ -1976,8 +2083,68 @@ def _garment(look: str) -> str:
     return ", ".join(keep)[:140]
 
 
+_NAME_ALIAS = {"林默": ("lin mo", "linmo"), "陈默": ("chen mo", "chenmo"),
+               "乘客": ("passenger",), "司机": ("driver",), "列车员": ("conductor",)}
+
+# 纸面道具的统一净化描述。
+# 【2026-12-08 实测】原文 "a yellowed medical report sheet with a crumpled texture and
+# water stains" 有两个坑：① "medical report" 一出现，模型就往纸上画表格线和表头字
+# （s17 `00013` 胸前那张纸出现了 grid + "UDDDD" 式伪字）；② "water stains" 让纸面
+# 变成大片黄斑，看起来像脏污。改成只描述"一张空白黄纸"，材质细节一律不写。
+_PAPER_BLANK_EN = ("a single blank pale yellow paper sheet, one flat unfolded sheet only, "
+                   "plain flat paper with soft fiber "
+                   "texture and light creases, empty unprinted surface, "
+                   "not a form and not a document, no ruled lines, no grid, no table, "
+                   "no border, no box, no header, no characters, no writing")
+
+
+def _paper_blank(subject: str) -> str:
+    """纸面/屏幕类道具 → 净化成"空白页"描述；非纸面道具原样返回。"""
+    if _PAPER_EN_RE.search(str(subject or "")):
+        return _PAPER_BLANK_EN
+    return "one single " + str(subject or "").strip()
+
+
+def _side_of(name: str, blocking: str) -> str:
+    """从 blocking 里解析某人站在画面哪边（`passenger at frame left, Lin Mo at frame right`）。
+
+    【2026-12-08 定位到的真 bug】老版 `_compose_prompt` 把 list 第一个角色（林默）
+    硬写成 "the man on the left"，但 s17 的 blocking 是"林默在右、乘客在左"——服装串、
+    道具归属句、动作主语全部左右颠倒。
+    """
+    low = (blocking or "").lower()
+    keys = [name.lower()] + list(_NAME_ALIAS.get(name, ()))
+    for k in keys:
+        m = re.search(re.escape(k) + r"[^,;]{0,30}?(frame left|frame right|left side|right side)", low)
+        if m:
+            return "left" if "left" in m.group(1) else "right"
+    return ""
+
+
+def _restage_action(names: list[str], blocking: str, action: str,
+                    side_map: dict[str, str]) -> str:
+    """把 subject_action 改写成"画面里的位置"说法，供合成指令使用。
+
+    原句是拆解层产出的英文（`passenger tilts the report closer to Lin Mo's face`），
+    名字是拼音/英文别名，合成器看不懂谁是谁，只能靠 the man on the left/right。
+    不做这一步时，s17 的合成指令里**一个动作词都没有**，模型直接照着其中一张
+    单人立绘交差（实测：一次只画林默、一次只画乘客）。
+    """
+    txt = str(action or "").strip()
+    if not txt:
+        return ""
+    for nm in names:
+        side = side_map.get(nm, "")
+        if not side:
+            continue
+        rep = f"the man on the {side}"
+        for k in [nm] + list(_NAME_ALIAS.get(nm, ())):
+            txt = re.sub(re.escape(k), rep, txt, flags=re.I)
+    return txt.strip(" ,.")
+
+
 def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None,
-                    post: dict | None = None) -> str:
+                    post: dict | None = None, props: list[str] | None = None) -> str:
     """合成指令：一张图里恰好两个人；每人的服装按名字点名，禁止互相串。
 
     【2026-12-08 三次试错记录】
@@ -1989,33 +2156,112 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
        否定语义只能写进 positive。
     3. 只写 "same clothes as image 2"：s18 第 3 版两个人**都**变成黑风衣乘客，
        林默的蓝衬衫白领带没了。所以改成把每人的服装串直接写进指令。
+    4. 【本轮】道具不进指令就被擦掉：s17 的黄报告（两人之间）、s20 的对讲机
+       （林默手里）都没画出来——合成器把"另一张单图里没有的东西"当杂物删了。
+       现在把主体道具点名，并交代它相对谁的位置，纸面额外要求空白无字。
     """
     a = names[0] if names else "the first character"
     b = names[1] if len(names) > 1 else "the second character"
     lk = [str(x) for x in (looks or [])]
     g1 = _garment(lk[0]) if len(lk) > 0 else ""
     g2 = _garment(lk[1]) if len(lk) > 1 else ""
-    bk = (getattr(shot, "blocking", "") or "").lower()
+    bk_raw = getattr(shot, "blocking", "") or ""
+    bk = bk_raw.lower()
+    # 左右站位以 blocking 为准（老版本硬编码"第一个角色在左"，s17 正好左右颠倒）
+    side_a = _side_of(a, bk_raw) or "left"
+    side_b = _side_of(b, bk_raw) or ("right" if side_a == "left" else "left")
+    side_map = {a: side_a, b: side_b}
     far = any(k in bk for k in ("shadow", "further back", "behind", "background", "looming"))
     _pose2 = str((post or {}).get(b) or (post or {}).get(names[1] if len(names) > 1 else "") or "")
     _pose_en = {"lie": "lying on the floor", "sit": "sitting", "kneel": "kneeling",
                 "crouch": "crouching", "run": "running", "lean": "leaning on the seat rail"}
     _pw = _pose_en.get(_pose2.split(":")[0].strip().lower() if _pose2 else "", "")
-    where = (f"{_pw} on the right side" if _pw
-             else ("stands further back on the right side" if far else "stands on the right side"))
-    parts = ["one single cinematic frame, exactly two people, no third person"]
-    if g1:
-        parts.append(f"the man on the left wears {g1}")
+    _low_all0 = f"{bk} {str(getattr(shot, 'subject_action', '') or '')}".lower()
+    _close = any(k in _low_all0 for k in ("between", "hands it", "passes", "hand over",
+                                          "hands over", "holds it out", "tilts",
+                                          "closer to", "face"))
+    where = (f"{_pw} on the {side_b} side" if _pw
+             else (f"stands further back on the {side_b} side" if far
+                   else f"stands on the {side_b} side"))
+    if _close and not _pw:
+        where = "is the one in the foreground"
+    # 【2026-12-08 第 4 次实测·构图诊断】"两人左右并列、一样大"这种构图，这条 edit
+    # 链路压不住：s17 连 3 版都是单人（`00008` 林默抱纸、`00010` 乘客单站、`00011`
+    # 林默抱纸），加了动作句也照旧。而 s3 / s24 两个正样本都是**一前一后**（前景人 +
+    # 中景人），说明模型能容纳两人的前提是"两个人有明确纵深差"。所以"道具在两人之间/
+    # 贴近脸"这类镜改成过肩构图：前景那人侧背、中景那人面向镜头。
+    if _close:
+        parts = ["one single cinematic frame, exactly two people, no third person, "
+                 f"over-the-shoulder composition: the man on the {side_b} stands in the "
+                 f"foreground at the {side_b} edge of the frame, turned three-quarters away "
+                 f"from the camera with his shoulder and profile visible, the man on the "
+                 f"{side_a} faces the camera in the middle ground, both men fully in frame, "
+                 "clear difference in depth between the two"]
+        # 【2026-12-08 五修】过肩版会多画一个人：s17 `00015` 出了三个（左侧背身 +
+        # 中间林默 + 右侧风衣），因为道具句把"面对镜头的人"单独点了一次名，模型
+        # 就把他当成第三个主体。这里补一句把人数钉死，前景那位只露背和肩。
+        parts.append("only these two men are in the frame, no third man, the foreground "
+                     "figure is seen only from behind with his face not visible")
     else:
-        parts.append("the man on the left keeps his own outfit")
+        parts = ["one single cinematic frame, exactly two people, no third person, "
+                 "a medium two-shot, both men in the same frame at the same size"]
+    if g1:
+        parts.append(f"the man on the {side_a} wears {g1}")
+    else:
+        parts.append(f"the man on the {side_a} keeps his own outfit")
     if g2:
         parts.append(f"the second man {where} and wears {g2}")
     else:
         parts.append(f"the second man {where}")
     parts.append("his face and hairstyle come from image 2, his outfit stays his own")
+    # 领带/内搭串色治理：s17 `00012`（过肩版）人数终于对了，但中景的乘客内搭变成
+    # "深蓝衬衫+白领带"（那是林默的）——乘客的外观串里本来就没写内搭，模型就顺手
+    # 从前景那人身上借。所以对"风衣/外套类且没写衬衫"的一方，明确要求外套扣紧。
+    _g1l, _g2l = (g1 or "").lower(), (g2 or "").lower()
+    if "tie" in _g1l or "tie" in _g2l:
+        _owner = side_a if "tie" in _g1l else side_b
+        _other = side_b if _owner == side_a else side_a
+        parts.append(f"only the man on the {_owner} wears a tie, the white collar belongs "
+                     f"to him alone; the man on the {_other} has no tie, no white collar")
+    if g2 and ("coat" in _g2l or "jacket" in _g2l) and "shirt" not in _g2l:
+        parts.append(f"the man on the {side_b} keeps his coat buttoned shut, "
+                     "nothing but his own dark collar shows under it")
     parts.append("they are two different men with different faces and different clothes, "
                  "do not swap their outfits, do not dress both of them the same way, "
                  "do not blend their clothing")
+    # 动作句：老版本合成指令里**一个动作词都没有**，模型直接照抄其中一张单人立绘
+    # （s17 实测：一版只画林默抱着纸，一版只画乘客站过道，两次人数都是 1）。
+    _act = _restage_action(names, bk_raw, getattr(shot, "subject_action", "") or "", side_map)
+    if _act:
+        parts.append(f"action: {_act}")
+    # 道具：合成器会把"只在其中一张单图里出现过"的东西当杂物删掉（s17 的黄报告、
+    # s20 的对讲机都是这么丢的），所以必须点名 + 交代它跟谁的关系。
+    # 但**只点名这一镜真正用到的道具**：s24 的 props_json 也挂着"DNA 报告单"（全片
+    # 道具表），那一镜剧情是"林默躺在地上"，硬塞一张纸就又造出一个错误道具。
+    _low_all = f"{bk} {str(getattr(shot, 'subject_action', '') or '')}".lower()
+    # 道具"被单人握持"时点名最稳（s20 对讲机一次就对）；"在两人之间/正在递交"时
+    # 不写死归属人，只说它悬在两人之间、贴近另一人的脸——写"某人手里"会让合成器
+    # 把另一个人整个省掉（s17 `00008`/`00009` 两次都只剩林默）。
+    _pr = [str(p).strip() for p in (props or [])
+           if str(p).strip() and _prop_in_action(str(p), _low_all)]
+    if _pr:
+        _p0 = _pr[0]
+        if any(k in _low_all for k in ("floor", "ground", "dropped", "fallen")):
+            rel = "lying on the floor between them"
+        elif any(k in _low_all for k in ("between", "hands it", "passes", "hand over",
+                                         "hands over", "holds it out", "tilts")):
+            # 【2026-12-08 实测】过肩构图下"前景那人"永远落在 image1（林默）身上——
+            # 模型不按左右，只按图序。所以道具归属改用"面向镜头的那人"（image2=乘客）
+            # 来指，否则纸会跑到前景那人手里，动作方向整个反掉（s17 `00014`）。
+            rel = ("raised between the two men, held out from the foreground hand toward the man "
+                   "who faces the camera")
+        else:
+            rel = f"held by the man on the {side_a} in his hands"
+        _blank = _paper_blank(_p0)
+        parts.append(f"keep the main prop in the frame: {_blank}, small as a hand, {rel}, "
+                     "same shape and color as in the source image")
+        parts.append("only one single sheet is in the frame, the prop is small and never "
+                     "covers or replaces either man, both men stay fully visible")
     parts.append("same subway interior, one light source from the ceiling, "
                  "thick-paint anime style, cinematic color grading, "
                  "single seamless frame, no collage, no split panels")
@@ -2048,6 +2294,10 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
         looks = []
     looks = [str(x) for x in looks] if isinstance(looks, list) else []
 
+    # 道具英文短句（props.prompt_json.subject 首段）：合成指令要点名，
+    # 否则"只在一张单图里出现过"的道具会被当杂物删掉。
+    _props_all = _prop_brief(db, shot, limit=2)
+
     solos: list[Path] = []
     try:
         _post = json.loads(getattr(shot, "posture_json", "") or "{}")
@@ -2075,6 +2325,11 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
                              _POSTURE_EN_S.get(str(_post.get(nm) or ""), ""))
             p = _solo_prompt(p, looks, i, names, getattr(shot, "blocking", "") or "",
                              _POSTURE_EN_S.get(str(_post.get(nm) or ""), ""))
+        # 纸面道具的单人图同样要"空白纸"：主角单人图里那张报告，是合成时唯一
+        # 的道具依据，若单图阶段就糊满伪字，合成只会把伪字一起搬过去。
+        _pp = [x for x in _props_all if _PAPER_EN_RE.search(str(x))]
+        if _pp:
+            p = (p.rstrip(" ,.") + f", {_paper_blank(_pp[0])}")
         out = await _qwen_t2i(comfy, model, p, neg, refs, qw, qh, seed + i,
                              save_root, f"{prefix}_solo{i + 1}")
         solos.append(out)
@@ -2084,7 +2339,7 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     up2 = await comfy.upload_image(str(solos[1]))
     wf = comfy.load_template("char_qwen_edit_multi.json")
     wf = comfy.apply_overrides(wf, {
-        "positive_text": _compose_prompt(names, shot, looks, _post),
+        "positive_text": _compose_prompt(names, shot, looks, _post, _props_all),
         # 【2026-12-08 实测】negative 槽**不能**换成 CLIPTextEncode 的文本：
         # Qwen-Image-Edit(2511) 这条链路 cfg 只有 2.5，negative 一上强文本
         # （third person / extra character ...）画面直接掉成一片黑糊（s18 第 2 版，
