@@ -1170,6 +1170,39 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             return db.scalars(select(table).where(table.project_id == pid,
                                                  table.name == name)).first()
 
+        def _rename_prop_in_shots(_db, _pid, old, new):
+            """道具改名后同步所有分镜的 props_json 引用（props_json = ["系统名单", ...]）。"""
+            rows = _db.scalars(select(Shot).where(Shot.project_id == _pid)).all()
+            hit = 0
+            for sh in rows:
+                raw = (sh.props_json or "").strip()
+                if not raw or old not in raw:
+                    continue
+                try:
+                    arr = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(arr, list):
+                    continue
+                changed = False
+                out = []
+                for it in arr:
+                    if isinstance(it, str) and it == old:
+                        out.append(new)
+                        changed = True
+                    elif isinstance(it, dict) and it.get("name") == old:
+                        it = dict(it, name=new)
+                        out.append(it)
+                        changed = True
+                    else:
+                        out.append(it)
+                if changed:
+                    sh.props_json = json.dumps(out, ensure_ascii=False)
+                    hit += 1
+            if hit:
+                _db.commit()
+            return hit
+
         # ---------- 前置：空槽位候选先做一次批量「设计补全」 ----------
         # 拆解兜底晋升的实体只有名字（"剧本新角色（拆解自动发现，需补全槽位）"），
         # 槽位为空 → base_prompt 为空 → 生成守卫直接拒绝，整批任务 failed。
@@ -1282,7 +1315,22 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 db.refresh(row)
             created["scene_ids"].append(row.id)
         for p in body.props:
+            # 先按原（英文）名取槽位：`_slots_for` 的补全结果按 (类型, 名字) 索引，
+            # 名字改掉之后再去取会取不到，把刚补全的设计丢掉。
             slots = _slots_for("prop", p)
+            # 【2026-12-08】道具名必须中文：拆镜 LLM 给的是英文 slug（system_list /
+            # bus_ticket / bloody_knife），前端卡片、设计板标题、分镜卡三处都会显示它。
+            # 之前只在设计板标题上过了一层 `cn_name`，卡片名仍是 slug，用户看到的就是
+            # "道具资产又回到英文了"。这里落库前就转成中文，并把项目内所有镜头的
+            # props_json 引用一起改掉，否则名字一改分镜就找不到资产。
+            disp = p.name
+            try:
+                from .services.design_board import cn_name as _cn_name
+                disp = await _cn_name(p.name, f"{slots.get('subject') or ''}；{slots.get('purpose') or ''}")
+            except Exception:
+                disp = p.name
+            slot_name = p.name
+            p.name = disp
             row = _dup_row(Prop, p.name)
             if row is not None:
                 if not (row.base_prompt or "").strip():
@@ -1304,6 +1352,9 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 db.commit()
                 db.refresh(row)
             created["prop_ids"].append(row.id)
+            if slot_name != p.name:
+                # 镜头里的旧引用同步成中文名（props_json 是 name 直连，不改就断链）
+                _rename_prop_in_shots(db, pid, slot_name, p.name)
 
         if body.generate_images:
             jobs = ([("portrait", "character", i) for i in created["character_ids"]]

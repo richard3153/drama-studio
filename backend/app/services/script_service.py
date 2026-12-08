@@ -1979,6 +1979,113 @@ def _validate_scene_result(data: dict, assets: dict) -> list[str]:
     return problems
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+async def _localize_prop_names(all_shots: list[dict], new_props: list[dict],
+                               ref_counts: dict, assets: dict, db=None,
+                               project_id: int | None = None) -> dict:
+    """拆解出的道具名一律中文化，并对齐资产库里已有的中文名。
+
+    【2026-12-08 现场】拆镜模型给的是英文 slug（system_list / bus_ticket），而资产库
+    早被改成中文（乘客名单 / 公交票）。后果有三层：① 分镜卡上显示英文；② `_finalize_props`
+    按名字比对库内道具，英文名一个都对不上，于是「库内道具」被当成库外幽灵道具，
+    引用 1 次的直接删掉、引用 ≥2 次的又新建一个英文资产——分镜从此拿不到资产库的图，
+    画风就整段跑偏；③ confirm-candidates 再翻译一次，同一个道具在库里出现两条。
+    所以在 finalize 之前先统一：英→中，并把译文对齐到库内已有名字（互相包含即同一物）。
+    """
+    import asyncio as _aio
+    from .design_board import cn_name
+
+    hints: dict[str, str] = {}
+    for p in new_props:
+        n = (p.get("name") or "").strip()
+        if n:
+            hints[n] = str(p.get("description") or p.get("category") or "")[:80]
+    cand: list[str] = []
+    for sh in all_shots:
+        for x in (sh.get("props") or []):
+            if isinstance(x, str) and x.strip():
+                cand.append(x.strip())
+    cand += list(hints) + [k for k in ref_counts if k]
+    uniq = [n for n in dict.fromkeys(cand) if n and not _CJK_RE.search(n)]
+    if not uniq:
+        return {}
+
+    known = [(p.get("name") or "").strip() for p in (assets.get("props") or [])]
+
+    # 库内道具的英文别名：`subject` 槽位 slug（blank system list with red pen circle →
+    # _blank_system_list_with_red_pen_circle_）。只靠中文译名对齐并不可靠
+    # （system_list 会译成"系统名单"，库里叫"乘客名单"），英文槽位才是同一个东西。
+    aliases: dict[str, str] = {}
+    if db is not None and project_id:
+        try:
+            from ..db import Prop
+            for p in db.scalars(select(Prop).where(Prop.project_id == project_id)).all():
+                sl = json.loads(p.prompt_json or "{}")
+                blob = f" {sl.get('subject', '')} ".lower()
+                aliases[p.name] = re.sub(r"[^a-z0-9]+", "_", blob)
+        except Exception as e:
+            print(f"[breakdown] prop alias build failed: {e}")
+
+    def _match_known(n: str, cn: str) -> str:
+        key = re.sub(r"[^a-z0-9]+", "_", f" {n} ".lower()).strip("_")
+        # 只让**多词短语**（system_list / bus_ticket）走 subject 匹配。单词名（pen / knife）
+        # 会撞进 subject 的修饰语里——"blank system list with red pen circle" 含 "pen"，
+        # 实测把「钢笔」错判成「乘客名单」。单词名一律靠中文名对齐。
+        if key and "_" in key:
+            for k, slug in aliases.items():
+                if f"_{key}_" in slug:
+                    return k
+        if _CJK_RE.search(cn or ""):
+            for k in known:
+                if not k or not _CJK_RE.search(k):
+                    continue
+                if k == cn or k in cn or cn in k:
+                    return k
+        return ""
+
+    async def one(n: str):
+        try:
+            cn = (await cn_name(n, hints.get(n, ""))) or n
+        except Exception:
+            cn = n
+        cn = cn.strip()
+        hit = _match_known(n, cn)
+        if hit:
+            return n, hit
+        return n, cn
+
+    pairs = await _aio.gather(*[one(n) for n in uniq])
+    mp = {a: b for a, b in pairs if b and b != a}
+    if not mp:
+        return {}
+
+    for sh in all_shots:
+        arr = sh.get("props") or []
+        if not arr:
+            continue
+        out: list[str] = []
+        for x in arr:
+            y = mp.get(x, x) if isinstance(x, str) else x
+            if y not in out:
+                out.append(y)
+        sh["props"] = out
+    for p in new_props:
+        n = (p.get("name") or "").strip()
+        if n in mp:
+            p["name"] = mp[n]
+    # 同名合并计数（两个英文 slug 可能都译成同一个中文名）
+    merged: dict[str, int] = {}
+    for k, v in ref_counts.items():
+        kk = mp.get((k or "").strip(), k)
+        merged[kk] = merged.get(kk, 0) + v
+    ref_counts.clear()
+    ref_counts.update(merged)
+    print(f"[breakdown] 道具名中文化 {len(mp)} 条：{mp}")
+    return mp
+
+
 def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
                     ref_counts: dict, prop_notes: dict) -> list[str]:
     """全片口径的道具收尾（必须放在所有场景拆完之后，统一判定一次）。
@@ -2295,6 +2402,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         notes = data.get("_prop_notes", {})
         prop_notes["merged_ambient"] += notes.get("merged_ambient", [])
         prop_notes["skipped"] += notes.get("skipped", [])
+
+    update_progress(db, task, 0.92, "道具名中文化：英文代号 → 中文名，并对齐资产库既有道具")
+    await _localize_prop_names(all_shots, new_props, prop_refs, assets,
+                               db=db, project_id=ep.project_id)
 
     update_progress(db, task, 0.93, "道具口径收尾：全片引用计数 → 晋升核心道具 / 剔除幽灵道具")
     _finalize_props(all_shots, assets, new_props, prop_refs, prop_notes)

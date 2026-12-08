@@ -657,6 +657,125 @@ CATEGORY_CN = {"core": "核心叙事道具", "bond": "角色连接道具", "ambi
 
 
 
+def _paper_content_panel(board, draw, box, spec: dict):
+    """纸类道具的"纸面内容"面板：**表格式中文样张**，由程序排版。
+
+    【2026-12-08 现场（项目 6 system_list / bus_ticket）】用户："前两张设计图不应该是
+    白纸，而是应该上面有内容的，内容不见了"。原因有两个：① 拆解层没给 `text_content`，
+    样张分支直接不进（`system_list`）；② 给了但是英文 slug（`bus_ticket` 的
+    `text_content` 就是字面量 "bus_ticket"），印出来是一串英文标识符。
+    纸类道具的设计图必须"看得出这是什么纸"，所以这里按道具类型（名单/车票/报告）
+    自动排一份中文内容：表头 + 多行 + 红笔圈记号，画面里仍然一个字都不交给模型。
+    """
+    x, y, bw, bh = box
+    draw.rectangle([x, y, x + bw, y + bh], outline=LINE, width=2)
+    draw.text((x + 20, y + 12), "纸面内容 · 程序渲染", font=_font(22), fill=SUB)
+    f_n = _font(18)
+    note = str(spec.get("note") or "")
+    if note:
+        nw = draw.textlength(note, font=f_n)
+        draw.text((x + bw - 20 - nw, y + 15), note, font=f_n, fill=SUB)
+
+    # 纸面标题（居中）
+    f_t = _font(34)
+    title = str(spec.get("title") or "")
+    tw = draw.textlength(title, font=f_t)
+    ty = y + 52
+    draw.text((x + (bw - tw) / 2, ty), title, font=f_t, fill=INK)
+    ty += 54
+    draw.line([x + 40, ty, x + bw - 40, ty], fill=LINE, width=2)
+
+    rows = spec.get("rows") or []
+    header = spec.get("header") or ()
+    ncol = max(1, len(header) or (len(rows[0]) if rows else 1))
+    col_w = (bw - 120) // ncol
+    f_c = _font(24)
+    row_h = 40
+    ty += 16
+    if header:
+        cx = x + 60
+        for i, h in enumerate(header):
+            draw.text((cx, ty), str(h), font=_font(23), fill=SUB)
+            cx += col_w
+        ty += 36
+        draw.line([x + 50, ty, x + bw - 50, ty], fill=LINE, width=1)
+        ty += 10
+    mark = spec.get("mark_row", -1)
+    for ri, row in enumerate(rows):
+        cx = x + 60
+        if isinstance(mark, int) and mark >= 0 and ri == mark:
+            draw.rounded_rectangle([x + 44, ty - 6, x + bw - 44, ty + row_h - 4],
+                                   radius=14, outline=(198, 58, 42), width=3)
+        for i, cell in enumerate(row):
+            draw.text((cx, ty), str(cell), font=f_c, fill=INK)
+            cx += col_w
+        ty += row_h
+        if ty + row_h > y + bh - 6:
+            break
+
+
+_PAPER_KIND_KEYS = (
+    ("manifest", ("manifest", "list", "roster", "ledger", "名单", "名册", "表")),
+    ("ticket", ("ticket", "stub", "票")),
+    ("report", ("report", "记录", "报告")),
+)
+
+
+def paper_content_spec(name: str, slots: dict) -> dict:
+    """按道具类型给一份中文纸面内容（名单 / 车票 / 报告）。
+
+    【为什么不能直接用 `slots.text_content`】实测项目 6：`system_list` 根本没有这个槽，
+    `bus_ticket` 的值是字面量 "bus_ticket"（LLM 把 slug 填进去了）。所以这里只把
+    **中文**的 text_content 当权威，其余一律按类型自动排。
+    """
+    raw = str(slots.get("text_content") or "").strip()
+    low = f"{name} {slots.get('subject','')} {slots.get('purpose','')} {slots.get('details','')}".lower()
+    kind = "generic"
+    for k, keys in _PAPER_KIND_KEYS:
+        if any(w in low for w in keys):
+            kind = k
+            break
+    given = raw if (raw and _is_cjk(raw) and len(raw) <= 24) else ""
+    # 【2026-12-08 二次修正】道具名本身已经中文化（乘客名单 / 公交票），regenerate 会把
+    # 名字写进 `text_content`。如果继续"中文 text_content 一律当权威"，纸面就只剩一行标题，
+    # 又变成用户说的"白纸，内容不见了"。所以：**类型已知时永远排表格**，中文 text_content
+    # 只用来替换标题；只有类型认不出来时才退化成一行给定文字。
+    if kind == "manifest":
+        spec = {"kind": kind, "title": given or "末班车 · 乘客名单",
+                "header": ("序号", "姓名", "座位", "备注"),
+                "rows": [("01", "陈默", "07", "已上车"), ("02", "林月", "12", "—"),
+                         ("03", "周启明", "03", "未到"), ("04", "孙倩", "19", "已上车"),
+                         ("05", "吴子豪", "08", "未到"), ("06", "郑文", "21", "—")],
+                "mark_row": 3,
+                "note": "黑笔手写姓名，红笔圈出其中一行；纸面文字全部后期合成"}
+        return spec
+    if kind == "ticket":
+        return {"kind": kind, "title": given or "夜班公交 · 车票",
+                "header": ("项目", "内容"),
+                "rows": [("线路", "47 路 · 夜班"), ("日期", "11 月 30 日 23:47"),
+                         ("票价", "2 元"), ("票号", "00 37 62"), ("检票", "已盖章")],
+                "mark_row": -1,
+                "note": "雨水浸润边角、字迹略晕；票面信息由程序排版"}
+    if kind == "report":
+        return {"kind": kind, "title": given or "检验报告单",
+                "header": ("项目", "结果"),
+                "rows": [("样本编号", "A-0731"), ("送检时间", "11 月 30 日"),
+                         ("结论", "不匹配"), ("备注", "—")],
+                "mark_row": -1,
+                "note": "报告类道具按此排版；画面内文字由程序合成"}
+    if given:
+        return {"kind": "given", "title": given, "header": ("条目", "内容"),
+                "rows": [("名称", given), ("用途", str(slots.get("purpose") or "—")[:18])],
+                "mark_row": -1,
+                "note": "拆解层给定的牌面文字；画面内仍由程序合成"}
+    return {"kind": "generic", "title": name or "纸面道具",
+            "header": ("条目", "内容"),
+            "rows": [("道具", name or "纸面道具"),
+                     ("用途", str(slots.get("purpose") or "—")[:18])],
+            "mark_row": -1,
+            "note": "未识别纸面类型，仅保留标题示意"}
+
+
 def _text_strip(board, draw, box, text: str, note: str = ""):
     """牌面文字样张：**文字由程序写，模型一个字都不写**。
 
@@ -742,17 +861,26 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
             print(f"[prop board] main plain failed: {e}")
             main_plain = None
 
-    # 有牌面文字就加一条样张（板子动态加高），文字全由程序写。
+    # 纸面内容样张（文字全由程序写）。
+    # 【2026-12-08】原来只在 `slots.text_content` 非空时才加，而且不判语种——
+    # 项目 6 两张纸道具因此一张完全空白（system_list）、一张印着英文 slug（bus_ticket）。
+    # 现在：扁平纸类道具**一律**加面板，且内容按类型自动排中文。
     # 【坑】不能用 `board.crop((0, 0, W, H + 130))` 加高 —— crop 超出原图范围会填黑，
     # 样张条直接变一块黑底（实测 2026-12-07）。必须新建画布再 paste。
-    if surface:
-        taller_h = PROP_BOARD_H + 130
+    _spec = paper_content_spec(name, slots) if flat else None
+    if flat or (surface and _is_cjk(surface)):
+        add_h = 470 if flat else 130
+        taller_h = PROP_BOARD_H + add_h
         board2 = Image.new("RGB", (PROP_BOARD_W, taller_h), PARCH)
         board2.paste(board, (0, 0))
         draw2 = ImageDraw.Draw(board2)
-        strip = (24, PROP_BOARD_H - 10, PROP_BOARD_W - 48, 110)
-        _text_strip(board2, draw2, strip, surface,
-                    "生成时按此样张贴到票面 / 牌面；画面内文字一律不交给模型")
+        if flat and _spec:
+            box = (24, PROP_BOARD_H - 10, PROP_BOARD_W - 48, 430)
+            _paper_content_panel(board2, draw2, box, _spec)
+        else:
+            strip = (24, PROP_BOARD_H - 10, PROP_BOARD_W - 48, 110)
+            _text_strip(board2, draw2, strip, surface,
+                        "生成时按此样张贴到票面 / 牌面；画面内文字一律不交给模型")
         board_path = out_dir / f"p{pid}_prop{eid}_board_{seed}.png"
         board2.save(board_path)
         return board_path, main_plain

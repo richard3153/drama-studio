@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **道具资产"英文名 + 白纸"收口：名字在入库前中文化、纸面内容由代码排版（#163，2026-12-08）**：用户贴项目 6「夜班公交」资产库截图，两个问题——五个道具名又回到英文（`system_list` / `bus_ticket` / `bloody_knife` / `pen` / `rearview_mirror`），前两张设计图是**空白纸**，"内容不见了"。
+  - **英文名的根因不在设计板，在拆解层**：`design_board.cn_name()` 只给设计板标题做翻译，`props.name` 一路原样走完拆解 → 候选 → 入库。而这条链路是环环相扣的：拆镜模型输出英文 slug → 前端卡片显示英文 → 更糟的是 `_finalize_props` 按名字比对"库内道具"，英文名一个都对不上，于是**库内已有的道具被判成库外幽灵道具**：引用 1 次的直接删掉、引用 ≥2 次的又新建一个英文资产。分镜从此拿不到资产库的图（用户反复说的"一到分镜画风就完全变了"就是这么来的），库里还会多出一条重复道具。
+  - **两道闸一起加**：① 拆解阶段 `await _localize_prop_names()`，在 finalize 之前把所有英文 slug 译成中文，并**对齐库内已有中文名**——多词短语走 `subject` 槽位 slug 匹配（`system_list` 命中 `blank_system_list_with_red_pen_circle` → 乘客名单），单词名只走中文名对齐（`pen` 若也走 slug 会撞进 `...red pen circle` 被错判成"乘客名单"，实测踩过）；同名合并计数。② `confirm_candidates()` 入库前再 `await cn_name()` 兜一遍，并 `_rename_prop_in_shots()` 同步该项目所有镜头的 `props_json`（name 是直连键，不同步就断链）。
+  - **白纸是两个独立原因**：`system_list` 的 `prompt_json` 根本没有 `text_content` 槽（样张分支整段不进）；`bus_ticket` 的 `text_content` 是字面量 `bus_ticket`（LLM 把 slug 填进去了）。新增 `paper_content_spec()` + `_paper_content_panel()`：扁平纸类道具**一律**加 470px 纸面内容面板，按类型（名单/车票/报告）自动排中文——名单给「末班车 · 乘客名单」+ 表头 + 6 行虚构姓名 + 红笔圈第 4 行，车票给线路/日期/票价/票号/检票五行；`text_content` 只有在类型认不出时才当权威（否则中文化的道具名会让面板退化回一行标题，又变成白纸）。
+  - **实测（真实链路，非离线脚本）**：`p6_prop1_board_978620253.png` 标题「乘客名单」、纸面 6 行完整、红圈贴合；`p6_prop2_board_2092453762.png` 标题「公交票」、五行票面中文；画面内依旧零伪字（提示词仍写 *left mostly blank, no letters or numbers*）。
+  - **重拆验证**：项目 6 第 1 集重拆后 12 镜的道具全是中文（`["钢笔","乘客名单"]` / `["后视镜"]` / `["染血匕首"]` …），5 条资产全部命中库内既有行，**没有新增英文幽灵道具**（此前每次重拆都会多一堆）。
+  - 边界：`is_flat_prop()` 对名单/车票为 True，匕首/钢笔/后视镜为 False（只有 flat 才加纸面面板，非 flat 道具不会被误加）。
+
+
 - **接着治两条残留：屏幕伪字的指令来源 + 暖黄顶灯的四层压制 + 全景改用场景资产图 init（#162，2026-12-08）**：上一轮留下的两项（s2 顶灯不亮、s21 屏幕伪字且构图偏半身）都已定位并修完，s21 彻底解决，s2 靠"资产图当 init"拿到了稳定解。
   - **屏幕伪字的真凶不是负面词，是动作句本身**：s21 的提示词原文是 `walkie-talkie screen displays rapidly scrolling green numbers counting down` —— 模型忠实执行了这句话，屏幕上就是一串绿色乱码。纸面治理那套（空白纸 + 印刷体负面）对屏幕无效，因为伪字来源是"数字/UI"而不是"印刷体"。新增 `_screen_show_blank()`：把 `screen/display/panel + displays/shows/reads/flashes + numbers|digits|text|code|countdown…` 整段改写成 *"screen glows with a plain bright green backlight, the panel stays blank with no characters"*，**保留设备与光色**（绿色背光就是这一镜的信息点），只把"内容"拿掉。配套 `_SCREEN_NEG`（数字/UI 类负面）与纸类负面分开挂，按道具 brief 是否命中设备词二选一。
   - **`_paper_blank()` 曾把整个对讲机换成一张黄纸**：`_PAPER_EN_RE` 含 `screen|phone|tablet|panel`，命中就返回 `_PAPER_BLANK_EN`——设备类道具的机身、天线、旋钮全部丢失。改成三分支：设备类 → 保留原 brief + 追加"屏幕是纯黑玻璃、不显示任何字符"；纸类 → 整段换空白纸；其余 → 原样。
