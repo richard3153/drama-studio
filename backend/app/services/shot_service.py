@@ -1405,7 +1405,72 @@ def _outfit_ref_for(face_path: str) -> str | None:
     return None
 
 
-def _face_ref_paths(db, shot: Shot, limit: int = 6) -> list[str]:
+_PERSON_WORDS = ("passenger", "commuter", "rider", "driver", "conductor", "guard",
+                 "officer", "man", "woman", "boy", "girl", "person", "people", "figure")
+
+
+def _name_en_map(db, project_id: int) -> dict[str, list[str]]:
+    """中文角色名 → 英文名/称谓（`prompt_json.name_en` + 内置拼音表）。
+
+    拆解层写 blocking 用英文名（`passenger at frame center`），而 characters_json
+    存中文名。没有这层映射，就分不清"画面中心这个人是谁"，参考图只能按数组顺序
+    瞎取（项目 7 s16 因此画成了林默举着乘客的协议）。
+    """
+    out: dict[str, list[str]] = {}
+    try:
+        rows = db.query(Character).filter(Character.project_id == project_id).all()
+    except Exception:
+        return out
+    for r in rows:
+        vals = [str(x).lower() for x in _NAME_ALIAS.get(r.name, ())]
+        try:
+            pj = json.loads(r.prompt_json or "{}")
+        except Exception:
+            pj = {}
+        ne = str(pj.get("name_en") or "").strip().lower()
+        if ne:
+            vals.append(ne)
+        if vals:
+            out[r.name] = vals
+    return out
+
+
+def _lead_by_blocking(db, shot: Shot, names: list[str]) -> str:
+    """从 blocking 里判定"画面主体是谁"，用于参考图挑人。
+
+    【为什么需要】多人镜的参考图只够喂一个人（喂两套会出宫格）。原来按
+    `characters_json` 顺序取第一个，但顺序是拆解层随手排的：项目 7 s16 的
+    blocking 明写 `passenger at frame center, holding yellow report`，
+    characters 却是 `["林默","乘客"]` → 参考图喂了林默，画出来就是林默在拿纸，
+    而这一镜该是乘客举着协议。
+
+    【只认"整个人在画面中心"】必须排除 `passenger's hand at frame center` 这种
+    局部特写：掐喉镜（s22/s26/s27）blocking 都写成"乘客的手在中心"，但画面里
+    露脸的是被掐的林默，把主体判成乘客反而会画错人。
+    """
+    if len(names) < 2:
+        return names[0] if names else ""
+    blk = (getattr(shot, "blocking", "") or "").lower()
+    try:
+        al = _project_aliases(db, shot.project_id)
+    except Exception:
+        al = {}
+    nem = _name_en_map(db, shot.project_id)
+    for m in re.finditer(
+            r"([a-z][a-z .\-]{1,24}?)(?:'s)?\s*(hand|hands|fingers|finger|head|face|eyes)?"
+            r"\s*at (?:the )?(?:frame |picture |image )?center", blk):
+        who, part = m.group(1).strip(), (m.group(2) or "")
+        if part in ("hand", "hands", "fingers", "finger", "head", "face", "eyes"):
+            continue
+        for nm in names:
+            alis = [nm.lower()] + [str(a).lower() for a in (al.get(nm) or [])] \
+                + [x for x in nem.get(nm, [])]
+            if any(a and a in who for a in alis):
+                return nm
+    return names[0]
+
+
+def _face_ref_paths(db, shot: Shot, limit: int = 6, lead: str = "") -> list[str]:
     """本镜出场角色的参考图：**每人两张** —— 面部特写 + 同版正面全身立绘。
 
     用户反复问的那句"资产里已经生成了角色的所有细节，为什么没直接作为参考图"
@@ -1423,6 +1488,9 @@ def _face_ref_paths(db, shot: Shot, limit: int = 6) -> list[str]:
         names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")]
     except Exception:
         return []
+    names = [x for x in names if x]
+    if lead and lead in names:
+        names = [lead] + [x for x in names if x != lead]
     out: list[str] = []
     for nm in names:
         if not nm:
@@ -1437,9 +1505,81 @@ def _face_ref_paths(db, shot: Shot, limit: int = 6) -> list[str]:
             body = _outfit_ref_for(face)
             if body:
                 out.append(body)
+        else:
+            # 【2026-12-08】没有脸锁 ≠ 没有资产图。老项目/手动建的角色常常只生成了
+            # 设计板没钉脸锁，原来这里直接 continue → 该角色在分镜里一张参考都没有，
+            # 全靠文字锚词自由发挥（用户投诉"资产库的图没进分镜"的一半来源）。
+            # 回退到同版正面立绘：脸占比小但仍能定发型/服装/配色/体型。
+            body = _latest_front_board(db, c.id)
+            if body:
+                out.append(body)
         if len(out) >= limit:
             break
     return out[:limit]
+
+
+def _person_at_center(db, shot: Shot) -> bool:
+    """blocking 里"画面中心"的主语是不是一个角色（而不是道具/屏幕）。
+
+    【为什么需要】`_closeup_no_face` 只看"特写/近景 + 无面部词"，项目 7 有 15 镜命中，
+    但其中 s16 的 blocking 是 `passenger at frame center, holding yellow report`
+    —— 画面中心明明站着乘客，只是提示词没写 face 词。若按"物件镜"喂道具图，
+    这一镜会退化成"一张纸的特写"，人整个丢掉。必须再问一遍 blocking。
+    """
+    blk = (getattr(shot, "blocking", "") or "").lower()
+    if "center" not in blk:
+        return False
+    try:
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]") if str(x).strip()]
+    except Exception:
+        names = []
+    if not names:
+        return False
+    try:
+        al = _project_aliases(db, shot.project_id)
+    except Exception:
+        al = {}
+    nem = _name_en_map(db, shot.project_id)
+    for m in re.finditer(
+            r"([a-z][a-z .\-]{1,24}?)(?:'s)?\s*(hand|hands|fingers|finger|head|face|eyes)?"
+            r"\s*at (?:the )?(?:frame |picture |image )?center", blk):
+        who, part = m.group(1).strip(), (m.group(2) or "")
+        if part in ("hand", "hands", "fingers", "finger", "head", "face", "eyes"):
+            continue
+        # ① 命中角色别名表 / 英文名 → 就是这个人
+        for nm in names:
+            alis = [nm.lower()] + [str(a).lower() for a in (al.get(nm) or [])] + nem.get(nm, [])
+            if any(a and a in who for a in alis):
+                return True
+        # ② 命中"人物称谓"词表 → 也算有人在画面中心。
+        # 项目 7 的 blocking 写的是 `passenger at frame center`，而别名表里"乘客"
+        # 存的是一串外观词（hair cut / sides charcoal），对不上名字，所以要有这一层。
+        if any(w in who for w in _PERSON_WORDS):
+            return True
+    return False
+
+
+def _latest_front_board(db, cid: int) -> str | None:
+    """角色最新一版正面全身立绘（`*front*.png`，竖版单人）。"""
+    from ..db import AssetImage
+    try:
+        rows = db.scalars(select(AssetImage).where(
+            AssetImage.character_id == cid).order_by(AssetImage.id.desc()).limit(40)).all()
+    except Exception:
+        return None
+    for r in rows:
+        p = getattr(r, "path", "") or ""
+        if not p or "front" not in Path(p).name.lower() or not Path(p).exists():
+            continue
+        try:
+            from PIL import Image
+            with Image.open(p) as im:
+                w, h = im.size
+        except Exception:
+            continue
+        if w < 600 and h > 600:
+            return p
+    return None
 
 
 _CLOSE_APPAREL = ("shirt", "jacket", "coat", "suit", "tie", "uniform", "sleeve",
@@ -1906,10 +2046,44 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
 # 喂两张立绘后，Qwen 把两张参考当成"多图对照任务"，输出一张 2×3 的宫格拼贴
 # （同一对人重复六次），连 _PANEL_NEG 都压不住。所以多人镜仍然不传参考图，
 # 改为「layout 只写 only N people + 负向压第三人/人群」来控人数。
-        if _closeup_no_face(shot, prompt) or _nchar > 1:
+        _lead_name = ""
+        _prop_ref = None
+        # 【2026-12-08】物件/手特写原来是 `refs = []` —— 人物镜全片里这类镜占比不小，
+        # 等于整镜一张资产图都没用。但**不能直接按 `_closeup_no_face` 就喂道具**：
+        # 那个判定是"特写/近景 + 无面部词"，项目 7 的 27 镜里有 15 镜命中，其中
+        # 掐喉特写 s22/s26/s27 全被算成"物件镜" —— 喂"协议/报告单"等于把
+        # `_drop_unused_props` 刚摘掉的那张纸反向塞回画面。
+        # 正确口径：**道具只有在本镜动作里真的被用到时才是主体**（复用 `_prop_in_action`），
+        # 否则画面主体仍是人（手/喉/眼特写），回落到人物两件套。
+        _obj_shot = False
+        if _closeup_no_face(shot, prompt) and not _person_at_center(db, shot):
+            _act = " ".join(str(getattr(shot, k, "") or "") for k in
+                            ("subject_action", "blocking", "beat", "action_beats_json")).lower()
+            try:
+                _briefs = _prop_brief(db, shot, limit=2)
+            except Exception:
+                _briefs = []
+            _obj_shot = any(_prop_in_action(b, _act) for b in _briefs)
+            if _obj_shot:
+                try:
+                    _prop_ref = _prop_anchor(db, shot, save_root)
+                except Exception:
+                    _prop_ref = None
+            refs = [_prop_ref] if (_prop_ref and Path(_prop_ref).exists()) else []
+        elif _nchar > 1:
             refs = []
         else:
-            refs = _face_ref_paths(db, shot)
+            refs = []
+        if not refs and _nchar >= 1:
+            # 走到这里说明"无脸物件镜但道具没用上"，或多人镜：画面主体是人，
+            # 一律给第一个出场角色的两件套（limit=2 天然只取一个人，不会凑成宫格）。
+            try:
+                _all_names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")
+                              if str(x).strip()]
+            except Exception:
+                _all_names = []
+            _lead_name = _lead_by_blocking(db, shot, _all_names) if len(_all_names) > 1 else ""
+            refs = _face_ref_paths(db, shot, limit=2, lead=_lead_name)
         _multi_ref = False
         # 【2026-12-08】全景/远景只喂立绘，不喂面部特写。
         # 脸锁图是 390×370 的正面大头，进了文本编码器就是把"景别"一起带进来 ——
@@ -1923,9 +2097,30 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             # 【2026-12-08】参考图从"一张脸"扩到"脸 + 立绘"，提示词必须按顺序解释清楚。
             # 只说 "the reference image"（单数）时，两张图会被当成"两张不同的脸"，
             # 模型开始平均它们；点名"第一张定脸、第二张定衣服"才不会串。
-            if _outfit_only:
+            if _prop_ref:
+                # 物件特写：参考图是道具资产，不是人。必须把"这是同一个物件"说死，
+                # 否则模型会把道具设计图当成另一张场景截图。
+                _ref_txt = ("the reference image defines this exact object: same shape, same size "
+                            "proportions, same material, same color, same surface wear and details; ")
+                prompt = (_ref_txt + "reproduce that object as the main subject, ignore the "
+                          "reference's background and framing, " + prompt)
+                neg = (neg + ", different object, different shape, different color, "
+                              "white background, plain white backdrop") if neg else neg
+                _outfit_only = False
+                _lead_name = ""
+            elif _outfit_only:
                 _ref_txt = ("the reference image defines this character's outfit and body build: "
                             "same clothing, same colors, same fabric, same build; ")
+            elif _lead_name and len(refs) >= 2:
+                # 多人镜：两件套只定主角一个人。必须点名"是哪个人"，
+                # 否则模型会把参考当成"画面里所有人都长这样"（两张参考 → 两张同款脸）。
+                _side = _side_of(_lead_name, getattr(shot, "blocking", "") or "")
+                _where = (f"the man on the {_side}" if _side in ("left", "right")
+                          else "the man in the foreground")
+                _ref_txt = (f"the first reference image defines the face of {_where} exactly: same "
+                            "facial features, same eye shape, same eyebrows, same jawline, same "
+                            "hairstyle; the second reference image defines his outfit: same clothing, "
+                            "same colors, same fabric, same body build; ")
             elif len(refs) >= 2:
                 _ref_txt = ("the first reference image defines this character's face exactly: same "
                             "facial features, same eye shape, same eyebrows, same jawline, same "
@@ -1934,8 +2129,9 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             else:
                 _ref_txt = ("the reference image defines this character's face exactly: same facial "
                             "features, same eye shape, same eyebrows, same jawline, same hairstyle; ")
-            prompt = (_ref_txt + "take ONLY the identity and the outfit from the references, "
-                      "ignore their backgrounds, their framing, their poses and their crops, " + prompt)
+            if not _prop_ref:
+                prompt = (_ref_txt + "take ONLY the identity and the outfit from the references, "
+                          "ignore their backgrounds, their framing, their poses and their crops, " + prompt)
             neg = (neg + ", different face, different hairstyle, different person, different clothes, "
                           "different outfit, white background, plain white backdrop, studio backdrop"
                    ) if neg else neg
