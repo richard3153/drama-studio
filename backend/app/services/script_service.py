@@ -79,6 +79,10 @@ SHOT_SCHEMA = {
         "focal_length": "24mm/35mm/50mm/85mm（可空）",
         "focus_transition": "none|rack-focus|pull-focus|follow-focus",
         "blocking": "人物在画面中的位置关系（英文，如 man at frame left, woman at frame right）",
+        # 【2026-12-08】体位硬字段：Qwen 在 wide 镜里对"坐着"这类体位几乎不服从
+        # （项目 7 s2 该坐着被门声惊到，反复重跑都是站姿/扭身）。文字描述进 action
+        # 会被动作从句淹没，必须单独占一个字段，组装时前置到动作之前当构图约束。
+        "posture": "每个入镜角色在这一镜的体位（对象，键=角色名，值只能取 sit|stand|kneel|crouch|lie|run|walk|lean 之一，如 {\"林默\": \"sit\", \"乘客\": \"stand\"}；多人镜每人都要写）",
         "character_path": "人物活动轨迹（英文，如 from left edge walks to the counter then turns back to camera；无位移则空串）",
         "end_action": "动作结束时的姿态（英文，供尾帧使用）",
         "characters": ["入镜角色名，必须引用资产清单或新增候选"],
@@ -692,9 +696,180 @@ def _trim_state(t: str, max_words: int = 9) -> str:
     return ", ".join(out)
 
 
+_POSTURE_KEYS = ("sit", "stand", "kneel", "crouch", "lie", "run", "walk", "lean")
+_POSTURE_HINTS = {
+    "sit": ("sit", "sitting", "seated", "seat", "坐", "座"),
+    "kneel": ("kneel", "kneeling", "knees", "跪"),
+    "crouch": ("crouch", "crouching", "squat", "蹲"),
+    "lie": ("lie", "lying", "lying down", "on the floor", "躺"),
+    "run": ("run", "running", "runs", "跑", "奔"),
+    "walk": ("walk", "walking", "walks", "走"),
+    "lean": ("lean", "leaning", "leaned", "靠"),
+    "stand": ("stand", "standing", "stands", "站"),
+}
+_POSTURE_EN = {"sit": "sitting", "stand": "standing", "kneel": "kneeling",
+               "crouch": "crouching", "lie": "lying down", "run": "running",
+               "walk": "walking", "lean": "leaning"}
+
+
+def _detect_posture(*texts: str) -> str:
+    """从一段文字里认出体位（先精确词，再中文）。未命中返回空串。"""
+    blob = " ".join(t for t in texts if t).lower()
+    if not blob:
+        return ""
+    for key in _POSTURE_KEYS:
+        for w in _POSTURE_HINTS[key]:
+            if w in blob:
+                return key
+    return ""
+
+
+def _norm_posture(raw, names: list[str], *fallback_texts: str) -> dict[str, str]:
+    """归一每人体位：LLM 的 posture → blocking/action 兜底 → 默认 stand。
+
+    【2026-12-08 为什么要这个字段】Qwen 在 wide 镜里对体位的服从度几乎为零：
+    项目 7 s2（"坐着被门声惊到"）先后给出 `he turns toward the door, startled`
+    + wide 姿势负面词，连跑三版全是站立/扭腰。原因是**数据层根本没有体位**
+    ——`state` 是"湿衣服、攥着纸"，`blocking` 是"at frame center, hands gripping"，
+    模型只能按"青年男性"先验摆一个最能出画幅的站姿。体位变成硬字段后，
+    组装时前置到动作之前（`sitting, subway door swings open`），才会真的改构图。
+    """
+    out: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for n in names:
+            v = str(raw.get(n) or "").strip().lower()
+            out[n] = v if v in _POSTURE_KEYS else ""
+    elif isinstance(raw, str) and raw.strip():
+        v = raw.strip().lower()
+        if v in _POSTURE_KEYS:
+            for n in names:
+                out[n] = v
+    for n in names:
+        out.setdefault(n, "")
+    # 缺的用 blocking/action 兜底（同一段文字只能推出一个体位，先给主角）
+    if names and not out.get(names[0]):
+        out[names[0]] = _detect_posture(*fallback_texts)
+    # 【不要默认 stand】未识别时留空。硬塞 "standing" 会把本来就该坐着的镜头
+    # （项目 7 s1：坐在座位上捧纸，但 blocking 只写 "at frame center"）改坏，
+    # 而 wide 镜需要的正是"别站"——宁可不写，也不能写错。
+    return out
+
+
+_SOLO_ALIAS = {"林默": "lin mo", "乘客": "passenger", "司机": "driver", "列车员": "conductor"}
+_SOLO_BODY = re.compile(r"\b(hand|hands|throat|eyes|pupils|mouth|lips|face|fingers)\b", re.I)
+
+
+def _solo_action(blocking: str | None, action: str | None = "",
+                 own_name: str = "", size: str = "") -> str:
+    """单人版里属于"这个人"的那半句动作；判不准就只留体位，不硬塞。
+
+    【2026-12-08 现场（项目 7 s7）】配角（乘客）的单人图被画成了林默——因为
+    单人提示词的 action 槽直接搬了整句 `lin mo turns and runs towards the
+    driver's seat`，乘客那版里照样写着"林默跑向驾驶座"，模型只能照字面画林默。
+
+    【二修】一开始按"第几段"（pos）切，结果 8 个多人镜里 blocking 的顺序并不
+    跟 characters_json 一致：s16 的 blocking 是 `passenger at frame center,
+    holding yellow report`，乘客排第一却是被描述的主体；s20 是 `Lin Mo at
+    frame center holding walkie-talkie`，布局词一过滤整段就没了。改成**按名字
+    匹配**：段里出现本人的英文别称才采用。
+
+    【三修】判不到名字时不再"猜第一段"，直接返回空——单人图只需要一张清晰
+    全身像，动作交给合成指令；猜错动作会让合成把纸/对讲机安到错的人身上。
+    """
+    alias = _SOLO_ALIAS.get(str(own_name or "").strip(), "")
+    segs = [x.strip() for x in (blocking or "").split(",") if x.strip()]
+    cleaned = []
+    for s in segs:
+        s2 = re.sub(r"\bat frame (center|left|right)\b|\bin frame\b|\bin (the )?background\b"
+                    r"|\bbetween them\b|\bat (left|right)\b", " ", s, flags=re.I)
+        s2 = re.sub(r"\s{2,}", " ", s2).strip(" ,")
+        if not s2:
+            continue
+        low = s2.lower()
+        if any(k in low for k in ("shadow", "silhouette", "figure", "stranger",
+                                  "unknown", "unclear", "back to camera")):
+            continue
+        cleaned.append(s2)
+    if alias:
+        for s in cleaned:
+            if alias in s.lower():
+                # 局部特写（手/喉/眼）只在本人就是这一镜的主体时才用；
+                # 否则单人图会变成"一只手"，合成就没法摆人。
+                if _SOLO_BODY.search(s) and not any(k in str(size) for k in ("特写", "近景")):
+                    continue
+                return _clip_words(s, 10)
+        return ""
+    return _clip_words(cleaned[0], 10) if cleaned else ""
+
+
+def _best_action(beat: str, full: str) -> str:
+    """挑动作句：beat 是 full 的开头时，用 full（beat 常常只有半个动作）。
+
+    【2026-12-08 现场（项目 7 s7/s3）】拆解给的 trigger beat 是
+    `lin mo turns`，而 subject_action 是
+    `lin mo turns and runs towards the driver's seat, passenger follows closely`。
+    只取 beat，"跑向驾驶座"这个本镜的核心动作整段消失，提示词剩两个人在原地"转头"。
+    beat 本来就该是 full 的浓缩版，所以只要它出现在 full 开头，就用 full。
+    """
+    b = (beat or "").strip()
+    f = (full or "").strip()
+    if not b:
+        return f
+    if not f:
+        return b
+    norm = lambda x: re.sub(r"[\s,.;:]+", " ", x.lower()).strip()
+    nb, nf = norm(b), norm(f)
+    if len(nb.split()) < 8 and nf.startswith(nb):
+        return f
+    return b
+
+
+def _posture_phrase(posture: dict[str, str], names: list[str], size: str = "") -> str:
+    """体位短句：单人直接给 sitting；多人逐人给 one sitting, one standing。
+
+    特写/近景不注入：这类镜主体是脸或手，"sitting" 只会把构图往全身拽
+    （与 `_carry_state` 同一条规则）。
+    多人同体位合并成 both running —— 逐人写会输出 "one running, one running"，
+    模型读到两个 one 容易理解成"两个人各自跑向两边"，画面反而散。
+    """
+    if any(k in (size or "") for k in ("特写", "近景", "close", "detail")):
+        return ""
+    seq = [posture.get(n, "") for n in names if posture.get(n)]
+    if not seq:
+        return ""
+    if len(seq) == 1:
+        return _POSTURE_EN.get(seq[0], "")
+    if len(set(seq)) == 1:
+        return f"both {_POSTURE_EN.get(seq[0], seq[0])}"
+    return ", ".join(f"one {_POSTURE_EN.get(k, k)}" for k in seq)
+
+
+def _state_has_person(t: str, names: list[str] | None = None) -> bool:
+    """承接句里有没有"人"。纯道具/空镜状态不能当人物承接锚。
+
+    【2026-12-08 现场（项目 7 s7）】s6 是碎纸特写，state 写成
+    `shattered paper pieces floating in air, text visible`。s7 是"两人跑向驾驶座"，
+    却把碎纸整句搬成 `still shattered paper pieces floating in air` ——
+    前一句还在拍纸片，下一句就要求两人狂奔，画面必然对不上。
+    """
+    low = (t or "").lower()
+    if not low:
+        return False
+    for n in names or []:
+        if str(n).strip() and str(n).strip().lower() in low:
+            return True
+    for w in ("hand", "finger", "face", "eye", "body", "clothes", "shirt", "coat",
+              "jacket", "hair", "knee", "shoulder", "fist", "arm", "leg", "throat",
+              "breath", "he ", "she ", "his ", "her ", "they ", "wearing", "holding"):
+        if w in low:
+            return True
+    return False
+
+
 def _carry_state(prev_state: str | None, cur_state: str | None = None,
                  prev_blocking: str | None = None, nchar: int = 1,
-                 cur_size: str = "") -> str:
+                 cur_size: str = "", names: list[str] | None = None,
+                 prev_names: list[str] | None = None) -> str:
     """把上一镜"结束状态"搬进本镜首帧，作为承接锚。
 
     【2026-12-08 现场（项目 7 s1→s2）】短版模板只有 9 个槽，**没有 prev/state**，
@@ -710,13 +885,41 @@ def _carry_state(prev_state: str | None, cur_state: str | None = None,
     # 再塞"上一镜的站位"只会把构图拽远（s10、s27 实测会把背景里的人和手一起画进来）
     if any(k in (cur_size or "") for k in ("特写", "近景", "close", "detail")):
         return ""
+    # 上一镜的人不是本镜的人 → 没有可承接的对象。
+    # 【2026-12-08 现场（项目 7 s8→s9）】s8 是乘客的脸在暗处、眼睛发光（特写），
+    # s9 是林默在全景里听到广播。s9 却承接到 "still passenger's face in shadow,
+    # eyes glowing faintly" —— 画面要求的是"乘客的脸"，实际要拍的是林默站过道，
+    # 两者对不上。承接只在两镜有共同角色时才成立。
+    _pn = [str(x) for x in (prev_names or []) if str(x).strip()]
+    _cn = [str(x) for x in (names or []) if str(x).strip()]
+    if _pn and _cn and not (set(_pn) & set(_cn)):
+        return ""
     t = (prev_state or "").strip().strip(" ,.;")
-    if not _state_is_visual(t):
+    if not (_state_is_visual(t) and _state_has_person(t, names)):
+        t = ""
+    if not t and _state_has_person(prev_blocking or "", names):
         t = _blocking_brief(prev_blocking, nchar)
     if not t:
         return ""
+    # 只出现在特写里才看得清的部位（眼睛/脸/喉结/屏幕）不能当全景的承接锚：
+    # s23（林默翻白眼特写）→ s24（仰拍全景）会拼出 "still Lin Mo's eyes,
+    # rolling violently, one standing, one lying down"，等于要求全景里画一对眼睛。
+    if not any(k in (cur_size or "") for k in ("中景",)):
+        if re.match(r"^(?:(?:the|his|her|their)\s+|\w+(?: \w+)?'s\s+)?"
+                    r"(eyes?|face|mouth|lips|throat|screen|pupils?)\b", t, re.I):
+            return ""
     # 与当前镜同状态时不重复写（连续同状态镜会白吃 6 个词的预算）
     if cur_state and t.lower() == (cur_state or "").strip().strip(" ,.;").lower():
+        return ""
+    # 首段若是纯体位（still sitting），交给 posture 槽去说，避免
+    # "still sitting, holding the paper, one sitting, one standing" 这种连说两遍
+    _segs = [x.strip() for x in t.split(",") if x.strip()]
+    if _segs and _segs[0].lower().split()[0] in (
+            "sitting", "standing", "lying", "kneeling", "crouching", "leaning",
+            "running", "walking"):
+        _segs = _segs[1:]
+        t = ", ".join(_segs)
+    if not t:
         return ""
     words = t.split()
     if len(words) > 9:
@@ -2210,7 +2413,8 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
     # 跨镜承接锚：上一镜 (结束状态, 站位, 人数)。必须在 inherit_states 之后建，
     # 否则账本刚补上的伤/湿/手持物进不了表。
     _state_by_idx = {(x.get("idx") or 0): ((x.get("state") or ""), (x.get("blocking") or ""),
-                                           len(x.get("characters") or []))
+                                           len(x.get("characters") or []),
+                                           list(x.get("characters") or []))
                      for x in shots}
 
     tpl_ff, tid_ff = resolve(db, project_id, "shot_first_frame")
@@ -2243,11 +2447,25 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
         _cs = [_char_short(chars.get(n, {}), _char_budget(len(shot["characters"])))
                for n in shot["characters"]]
         _cs = [x for x in _cs if x]
+        # 角色名 → 外观短句（供同一循环里渲染"单人版"提示词）
+        # 预算放 30 词：22 词会把 age/职业先挤掉（s3 的 solo 只剩
+        # "male, short black hair, ..."），而单人图正是合成时唯一的同脸依据。
+        _cs_map = {n: _char_short(chars.get(n, {}), 30) for n in shot["characters"]}
+        # 每人外观短句按 characters 顺序落库，供"先出单人再合成"重建单人提示词
+        # （从拼好的整句里无法回推哪一段属于谁）
+        shot["_char_looks"] = _cs
         _char_short_join = ", ".join(_cs)
         # 承接锚：上一镜结束时的人在哪、在做什么（state 可视就用 state，否则用 blocking）
-        _pv_state, _pv_blk, _pv_n = _state_by_idx.get((shot.get("idx") or 0) - 1, ("", "", 1))
+        _pv_state, _pv_blk, _pv_n, _pv_names = _state_by_idx.get(
+            (shot.get("idx") or 0) - 1, ("", "", 1, []))
         _state_short = _carry_state(_pv_state, shot.get("state"), _pv_blk, _pv_n,
-                                    slots_en.get("shot_size", ""))
+                                    slots_en.get("shot_size", ""),
+                                    names=shot.get("characters") or [],
+                                    prev_names=_pv_names)
+        # 体位硬字段：LLM 的 posture → blocking/action 兜底 → 默认 stand
+        _posture = _norm_posture(shot.get("posture"), shot.get("characters") or [],
+                                 shot.get("action", ""), shot.get("blocking", ""))
+        shot["_posture"] = _posture
 
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
@@ -2317,10 +2535,11 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
         vars_ff.update({
             # 动作必须挂住人（见 _bind_subject 的现场记录：s2 动作只有"门弹开"，
             # 模型只好自己编姿势，出成迎战站姿）
-            "action": _bind_subject(
-                _action_short(pick_beat(beats, "trigger") or slots_en.get("subject_action", ""),
+            "action": ", ".join(x for x in (_posture_phrase(_posture, shot.get("characters") or [], slots_en.get("shot_size", "")),
+                                             _bind_subject(
+                _action_short(_best_action(pick_beat(beats, "trigger"), slots_en.get("subject_action", "")),
                               shot.get("characters")),
-                shot.get("characters"), slots_en.get("shot_size", "")),
+                shot.get("characters"), slots_en.get("shot_size", ""))) if x),
             "motion": motion_img,
             "lens": lens_tok,
             "atmosphere": _clean(shot.get("atmosphere", "")),
@@ -2336,6 +2555,32 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
             {**slots_en, "light": apply_grade(slots_en.get("light", ""),
                                               (shot.get("light_grade") or "") or _proj_grade)},
             preset, scene_concept, char_looks, lifelike, lifelike_full)
+        # 每人一版"单人首帧提示词"（供多人镜"先出单人再合成"）。
+        # 【为什么在组装层做】运行时从拼好的整句里回剥另一人的外观并不可靠：
+        # `_look_tokens` 会在 `_gen_frame` 里把**所有**登场角色的外观再插一遍，
+        # 两份外观混在一起，按段匹配删哪一份都可能删错（实测把乘客的单人图
+        # 画成了林默）。组装这一层手里有每人的外观短句、单人布局、本人动作和本人体位，
+        # 直接用同一套模板再渲染一遍，才是干净的。
+        if len(shot["characters"]) == 2:
+            _solo = []
+            for _i, _nm in enumerate(shot["characters"]):
+                _v = dict(vars_ff)
+                _v["char_short"] = (_clip_words(char_looks[_i], 30) if _i < len(char_looks)
+                                    else _cs_map.get(_nm, ""))
+                _v["layout"] = ", only one person in frame, no other characters"
+                _v["state_short"] = _state_short if _i == 0 else ""
+                _v["light_short"] = re.sub(r"\bas they\b", "as the figure",
+                                           str(_v.get("light_short") or ""))
+                # 道具槽只给主角：s4（乘客单人特写）出成两个人，就是道具槽里挂着
+                # 别人的"白纸"把第二个人诱导进来了。
+                if _i > 0:
+                    _v["props_short"] = ""
+                _v["action"] = ", ".join(x for x in (
+                    _posture_phrase({_nm: _posture.get(_nm, "")}, [_nm],
+                                    slots_en.get("shot_size", "")),
+                    _solo_action(shot.get("blocking"), slots_en.get("subject_action"), _nm, slots_en.get("shot_size", ""))) if x)
+                _solo.append(render(tpl_ff, _v))
+            shot["_solo_prompts"] = [x for x in _solo if len(x) > 20]
         shot["prompt_template_id"] = tid_ff
 
         # 2) 尾帧：动作收束（aftermath）
@@ -2450,6 +2695,11 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             camera_angle=sh.get("camera_angle", ""), focal_length=sh.get("focal_length", ""),
             focus_transition=sh.get("focus_transition", "none"),
             blocking=sh.get("blocking", ""), character_path=sh.get("character_path", ""),
+            char_looks_json=json.dumps(sh.get("_char_looks") or [], ensure_ascii=False),
+            solo_prompts_json=json.dumps(sh.get("_solo_prompts") or [], ensure_ascii=False),
+            posture_json=json.dumps(_norm_posture(
+                sh.get("posture"), _uniq_names(sh.get("characters", []) or []),
+                sh.get("action", ""), sh.get("blocking", "")), ensure_ascii=False),
             subject_action=sh.get("action", ""), light=sh.get("image_slots", {}).get("light", ""),
             composition=sh.get("image_slots", {}).get("composition", ""),
             characters_json=json.dumps(_uniq_names(sh.get("characters", [])), ensure_ascii=False),
@@ -2538,6 +2788,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "beat": (getattr(r, "beat", "") or "").strip().lower(),
             "task": (getattr(r, "task", "") or "").strip().lower(),
             "state": (getattr(r, "state", "") or "").strip(),
+            "posture": json.loads(getattr(r, "posture_json", "") or "{}"),
             "dialogue": r.dialogue or "", "sfx": r.sfx or "",
             "atmosphere": getattr(r, "atmosphere", "") or "",
             "vfx_type": getattr(r, "vfx_type", "") or "",
@@ -2553,7 +2804,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
     apply_continuity(dicts)
     # 承接锚查表：idx → (该镜结束状态, 站位描述, 人数)，供下一镜 state_short 使用
     _state_by_idx = {d0["idx"]: ((d0.get("state") or ""), (d0.get("blocking") or ""),
-                                 len(d0.get("characters") or []))
+                                 len(d0.get("characters") or []),
+                                 list(d0.get("characters") or []))
                      for d0 in dicts}
 
     tpl_ff, tid_ff = resolve(db, project_id, "shot_first_frame")
@@ -2582,10 +2834,16 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                for n in d["characters"]]
         _cs = [x for x in _cs if x]
         _char_short_join = ", ".join(_cs)
+        _cs_map = {n: _char_short(chars.get(n, {}), 30) for n in d["characters"]}
 
-        _pv_state, _pv_blk, _pv_n = _state_by_idx.get((d.get("idx") or 0) - 1, ("", "", 1))
+        _pv_state, _pv_blk, _pv_n, _pv_names = _state_by_idx.get(
+            (d.get("idx") or 0) - 1, ("", "", 1, []))
         _state_short = _carry_state(_pv_state, d.get("state"), _pv_blk, _pv_n,
-                                    r.shot_size or "")
+                                    r.shot_size or "",
+                                    names=d.get("characters") or [],
+                                    prev_names=_pv_names)
+        _posture = _norm_posture(d.get("posture"), d.get("characters") or [],
+                                 d.get("action", ""), d.get("blocking", ""))
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
             "style_lock": s["style_lock"] if char_looks else style_lock_for("scene", preset),
@@ -2635,10 +2893,11 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 与拆解组装同一套规则（_bind_subject / _strip_dup_size）：
             # 重组装是"就地重算全部镜头提示词"的入口，两处不一致的话，
             # 点了「重组装提示词」也改不动主语缺失和景别重复（2026-12-08 实测踩到）
-            "action": _bind_subject(
-                _action_short(pick_beat(d["action_beats"], "trigger") or d["action"],
+            "action": ", ".join(x for x in (_posture_phrase(_posture, d.get("characters") or [], r.shot_size or ""),
+                                             _bind_subject(
+                _action_short(_best_action(pick_beat(d["action_beats"], "trigger"), d["action"]),
                               d.get("characters")),
-                d.get("characters"), r.shot_size or ""),
+                d.get("characters"), r.shot_size or "")) if x),
             "motion": _motion_image_tokens(d.get("motion") or {}),
             "lens": _en_lens(d.get("focal_length", "")),
             "atmosphere": _clean(r.atmosphere), "framing": _fr2,
@@ -2650,6 +2909,26 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         })
         r.image_prompt = render(tpl_ff_shot, v)
         r.prompt_template_id = tid_x
+        # 重组装同样回写每人外观短句（顺序同 characters_json）
+        r.char_looks_json = json.dumps(char_looks or [], ensure_ascii=False)
+        if len(d.get("characters") or []) == 2:
+            _solo2 = []
+            for _i, _nm in enumerate(d.get("characters") or []):
+                _v2 = dict(v)
+                _v2["char_short"] = (_clip_words(char_looks[_i], 30) if _i < len(char_looks)
+                                     else _cs_map.get(_nm, ""))
+                _v2["layout"] = ", only one person in frame, no other characters"
+                _v2["state_short"] = _state_short if _i == 0 else ""
+                _v2["light_short"] = re.sub(r"\bas they\b", "as the figure",
+                                            str(_v2.get("light_short") or ""))
+                if _i > 0:
+                    _v2["props_short"] = ""
+                _v2["action"] = ", ".join(x for x in (
+                    _posture_phrase({_nm: _posture.get(_nm, "")}, [_nm], r.shot_size or ""),
+                    _solo_action(d.get("blocking"), d.get("action"), _nm, r.shot_size or "")) if x)
+                _solo2.append(render(tpl_ff_shot, _v2))
+            r.solo_prompts_json = json.dumps([x for x in _solo2 if len(x) > 20],
+                                             ensure_ascii=False)
         v2 = dict(common)
         _fr_end2 = _en_size(r.framing_end or r.shot_size)
         v2.update({"end_action": _bind_subject(
@@ -3205,4 +3484,6 @@ async def refine_text(db, task, params: dict) -> dict:
                                       model=params.get("model") or effective_model(),
                                       temperature=LLM_TEMP)
     return {"text": text}
+
+
 

@@ -1679,6 +1679,21 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 而同一提示词纯文生图（诊断 `qdiagp_A`）一次就正常。
     # 需要保持构图/承接上一镜时，用 params.keep_composition / params.chain_from_prev 显式开启。
 
+    # 【2026-12-08】多人镜走"先出单人再合成"（用户拍板的高成本路线）。
+    # 触发条件：≥2 个角色、首帧、不处于接力/保构图重刷（那两种已有 init，构图由 init 决定）。
+    # params.multi_compose=false 可关掉做对照实验。
+    # 【2026-12-08 二修】特写/近景不做合成：s5「一只伸出的手」、s22「掐喉」这类镜的
+    # 主体是局部（手/喉/眼），两张"单人全身图"没有身份意义，合成器也摆不出这个机位；
+    # 交给原来的一图多人链路更合理。
+    _sz_raw = str(getattr(shot, "shot_size", "") or "")
+    _local_shot = any(k in _sz_raw for k in ("特写", "close", "detail"))
+    if _nchar_all >= 2 and frame_type == "first" and not init and not _local_shot \
+            and _p.get("multi_compose") is not False and _p.get("multi_compose") != False:
+        return await _qwen_multi_compose(db, task, shot, project, prompt=prompt, neg=neg,
+                                         frame_type=frame_type, save_root=save_root,
+                                         prefix=prefix, w=w, h=h, seed=seed, comfy=comfy,
+                                         model=model, qw=qw, qh=qh)
+
     if init:
         update_progress(db, task, 0.18,
                         f"Qwen 首帧（init={init_from}，denoise {denoise}，构图承接）")
@@ -1806,6 +1821,289 @@ def _qwen_frame_ok(shot: Shot, chars, prompt: str) -> bool:
     if not names:
         return False
     return True
+
+
+async def _qwen_t2i(comfy, model, prompt: str, neg: str, refs: list[str],
+                   qw: int, qh: int, seed: int, save_root: Path, prefix: str) -> Path:
+    """单次 Qwen 文生图（可带参考图）——抽出来给"先出单人再合成"复用。"""
+    wf = comfy.apply_overrides(comfy.load_template("char_portrait_qwen.json"), {
+        "positive_text": prompt, "negative_text": neg,
+        "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
+        "KSampler.seed": seed,
+        "UNETLoader.unet_name": model["weight"],
+    })
+    if refs:
+        idx = comfy.index_by_class(wf)
+        enc = (idx.get("TextEncodeQwenImage21") or [None])[0]
+        imgs: dict[str, list] = {}
+        nid = 20
+        for i, p in enumerate(refs, start=1):
+            try:
+                up = await comfy.upload_image(p)
+            except Exception:
+                continue
+            wf[str(nid)] = {"class_type": "LoadImage", "inputs": {"image": up}}
+            imgs[f"image_{i}"] = [str(nid), 0]
+            nid += 1
+        if enc and imgs:
+            # resolution=0：参考图按自身分辨率拼进序列（1024 会把脸压糊）
+            wf[enc]["inputs"]["images"] = imgs
+            wf[enc]["inputs"]["resolution"] = 0
+    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
+    if not out:
+        raise ComfyUIError(f"Qwen 单人图生成没有返回文件（{prefix}）")
+    return out[0]
+
+
+# 单人图用的体位词（中文键 → 英文短语），与 script_service._POSTURE_EN 同一套取值
+_POSTURE_EN_S = {"sit": "sitting", "stand": "standing", "kneel": "kneeling",
+                 "crouch": "crouching", "lie": "lying on the floor", "run": "running",
+                 "walk": "walking", "lean": "leaning against the door frame"}
+
+
+def _refs_for_name(db, shot: Shot, name: str) -> list[str]:
+    """单人参考图：[面部特写, 同版正面立绘]（与 `_face_ref_paths` 同一取法）。"""
+    c = db.scalars(select(Character).where(
+        Character.project_id == shot.project_id, Character.name == name)).first()
+    if c is None:
+        return []
+    face = getattr(c, "face_lock_path", "") or ""
+    if not face or not Path(face).exists():
+        return []
+    out = [face]
+    body = _outfit_ref_for(face)
+    if body:
+        out.append(body)
+    return out
+
+
+# 多人布局/体位短语：单人版必须整段清掉，否则单人图里也会画出"第二个人"的站位
+_SOLO_DROP = ("people in frame", "one person in frame", "no other characters",
+              "clear gaps", "at left", "at right", "at frame left", "at frame right",
+              "in the foreground", "further back", "one sitting", "one standing",
+              "one lying", "one running", "one walking", "one leaning", "one kneeling",
+              "one crouching", "both standing", "both running", "both sitting")
+
+
+def _solo_prompt(prompt: str, looks: list[str], keep_i: int,
+                 names: list[str] | None = None, blocking: str = "",
+                 posture_word: str = "") -> str:
+    """从双人提示词里剥出"只有第 keep_i 个人"的版本。
+
+    【为什么需要】"先出单人再合成"的第一步必须真的只画一个人：把整句双人提示词
+    直接拿去生成，出来的还是一张双人图，等于没拆。
+    可剥的三类内容：
+      · 别人的外观段 —— 外观短句已随镜头落库（`char_looks_json`），按逗号段精确删除；
+      · 布局/体位段 —— 关键词固定（people in frame / at left / one sitting …），整段丢；
+      · 配角版还要剥掉"主角的戏" —— 承接句（still holding the paper）和点名主角的
+        动作句（lin mo turns head to left）都是主角的，配角照抄就会画成"两个人各拿一张纸"。
+        配角动作改由 blocking 派生（"moving towards center"），这段本来就写的是配角在干嘛。
+    """
+    parts = [p.strip() for p in (prompt or "").split(",") if p.strip()]
+    drop: set[int] = set()
+    for i, lk in enumerate(looks or []):
+        if i == keep_i or not lk:
+            continue
+        for seg in [x.strip() for x in str(lk).split(",") if x.strip()]:
+            for j, p in enumerate(parts):
+                if j in drop:
+                    continue
+                if p.lower() == seg.lower():
+                    drop.add(j)
+                    break
+    _lead = ""
+    if keep_i > 0:
+        # 配角版：把"主角的戏"整段摘掉。
+        # 区间 = 从第 3 段（承接/动作开始处）到"本角色外观段"之前 —— 这一段全是
+        # state_short 和主角动作（s3 实测是 "still holding the paper" /
+        # "looking up as the door opens" / "lin mo turns head sharply to left"）。
+        # 不去逐词判断英文人名（"lin mo" 与 characters 里的中文名对不上，判不出来），
+        # 改按位置整段切；切掉的戏换成语料里本来就写配角在干嘛的 blocking。
+        _first = ""
+        if keep_i < len(looks) and looks[keep_i]:
+            _first = str(looks[keep_i]).split(",")[0].strip()
+        k = len(parts)
+        if _first:
+            for j in range(len(parts) - 1, 1, -1):
+                if parts[j].lower() == _first.lower():
+                    k = j
+                    break
+        if 2 < k <= len(parts):
+            for j in range(2, k):
+                drop.add(j)
+        # 配角动作：blocking 里"谁在动"那句（去掉 at frame left/center 这类布局词）
+        for seg in [x.strip() for x in (blocking or "").split(",") if x.strip()]:
+            sl = seg.lower()
+            if any(k2 in sl for k2 in ("frame center", "frame left", "frame right",
+                                       "at left", "at right", "in frame")):
+                continue
+            _lead = seg
+            break
+    out = [p for j, p in enumerate(parts) if j not in drop]
+    out = [p for p in out if not any(k in p.lower() for k in _SOLO_DROP)]
+    solo = "only one person in frame, no other characters"
+    # 幂等：这个函数会被调用两次（`_gen_frame` 的 `_look_tokens` 会把所有人外观
+    # 再插一遍，所以要再剥一次），第二次进来时不能叠加出两句 solo 指令。
+    out = [p for p in out if p.lower() != solo.lower()]
+    if len(out) >= 2:
+        out = out[:2] + [solo] + out[2:]
+    else:
+        out = out + [solo]
+    if posture_word:
+        out = [p for p in out if p.lower() != posture_word.lower()]
+        out = out[:3] + [posture_word] + out[3:]
+    if _lead:
+        out = out[:4] + [_lead] + out[4:]
+    return ", ".join(out)
+
+
+def _garment(look: str) -> str:
+    """从外观长句里抽出"服装"那一串（`+` 连接的套装),用于合成指令点名。
+
+    【为什么要单独抽】合成 prompt 只写 "same clothes as image 2" 是软约束，
+    实测 s18 第 3 版两个人**都**被套上了乘客的黑风衣——模型把两张图当成了
+    "同一套衣服的两种穿法"。把每人的服装用颜色+品类写死，才有区分度。
+    """
+    t = str(look or "")
+    segs = [x.strip() for x in t.split(",")]
+    keep = []
+    for s in segs:
+        low = s.lower()
+        if any(k in low for k in ("shirt", "tie", "trousers", "pants", "coat", "jacket",
+                                  "suit", "boots", "shoes", "sweater", "vest", "uniform",
+                                  "skirt", "dress", "hoodie", "trench")):
+            keep.append(s.replace("+", ", "))
+    return ", ".join(keep)[:140]
+
+
+def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None,
+                    post: dict | None = None) -> str:
+    """合成指令：一张图里恰好两个人；每人的服装按名字点名，禁止互相串。
+
+    【2026-12-08 三次试错记录】
+    1. 第一版 "keep the person from the first image ... add the person from the
+       second image"：s18 出了**三个人**（右侧多一个黑衬衫青年）——"add"这个动词
+       让模型以为还能再加人，两张单人图各自的背景人物也被保留。
+    2. 加强否定词到 negative 槽（CLIPTextEncode 文本）：s18 直接掉成一片黑糊
+       （`00008`，只剩剪影）——这条 edit 链路 cfg 只有 2.5，吃不消强 negative。
+       否定语义只能写进 positive。
+    3. 只写 "same clothes as image 2"：s18 第 3 版两个人**都**变成黑风衣乘客，
+       林默的蓝衬衫白领带没了。所以改成把每人的服装串直接写进指令。
+    """
+    a = names[0] if names else "the first character"
+    b = names[1] if len(names) > 1 else "the second character"
+    lk = [str(x) for x in (looks or [])]
+    g1 = _garment(lk[0]) if len(lk) > 0 else ""
+    g2 = _garment(lk[1]) if len(lk) > 1 else ""
+    bk = (getattr(shot, "blocking", "") or "").lower()
+    far = any(k in bk for k in ("shadow", "further back", "behind", "background", "looming"))
+    _pose2 = str((post or {}).get(b) or (post or {}).get(names[1] if len(names) > 1 else "") or "")
+    _pose_en = {"lie": "lying on the floor", "sit": "sitting", "kneel": "kneeling",
+                "crouch": "crouching", "run": "running", "lean": "leaning on the seat rail"}
+    _pw = _pose_en.get(_pose2.split(":")[0].strip().lower() if _pose2 else "", "")
+    where = (f"{_pw} on the right side" if _pw
+             else ("stands further back on the right side" if far else "stands on the right side"))
+    parts = ["one single cinematic frame, exactly two people, no third person"]
+    if g1:
+        parts.append(f"the man on the left wears {g1}")
+    else:
+        parts.append("the man on the left keeps his own outfit")
+    if g2:
+        parts.append(f"the second man {where} and wears {g2}")
+    else:
+        parts.append(f"the second man {where}")
+    parts.append("his face and hairstyle come from image 2, his outfit stays his own")
+    parts.append("they are two different men with different faces and different clothes, "
+                 "do not swap their outfits, do not dress both of them the same way, "
+                 "do not blend their clothing")
+    parts.append("same subway interior, one light source from the ceiling, "
+                 "thick-paint anime style, cinematic color grading, "
+                 "single seamless frame, no collage, no split panels")
+    return ", ".join(parts)
+
+
+async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt: str, neg: str,
+                              frame_type: str, save_root: Path, prefix: str,
+                              w: int, h: int, seed: int, comfy, model,
+                              qw: int, qh: int) -> Path:
+    """多人镜：先每人出一张单人图，再用 Qwen-Image-Edit 合成成一张。
+
+    【为什么绕这一圈（用户 2026-12-08 拍板的高成本路线）】
+    双人镜一次成图时，第二个人物**完全不被锚定**：项目 7 s3 的 40 岁乘客被画成
+    另一个年轻帅哥，因为他只占提示词里 12 个词，底模按"青年男性"先验自己补了一个人。
+    把两张立绘同时塞进 `TextEncodeQwenImage21` 也不行 —— 实测输出 2×3 宫格拼贴，
+    Qwen 把多图当成"多图对照任务"。唯一可靠的多图通道是 `TextEncodeQwenImageEditPlus`
+    （edit 模型，image1/image2 各自独立编码，指令式合成）。
+    代价：每人一张单人图（~35s）+ 一次编辑合成（~5min），一镜约 6 分钟。
+    """
+    try:
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]") if str(x).strip()]
+    except Exception:
+        names = []
+    if len(names) < 2:
+        raise ComfyUIError("多人合成通道要求至少两个角色")
+    try:
+        looks = json.loads(getattr(shot, "char_looks_json", "") or "[]")
+    except Exception:
+        looks = []
+    looks = [str(x) for x in looks] if isinstance(looks, list) else []
+
+    solos: list[Path] = []
+    try:
+        _post = json.loads(getattr(shot, "posture_json", "") or "{}")
+    except Exception:
+        _post = {}
+    for i, nm in enumerate(names[:2]):
+        refs = _refs_for_name(db, shot, nm)
+        if not refs:
+            raise ComfyUIError(f"角色「{nm}」没有面部/立绘参考图，无法先出单人")
+        update_progress(db, task, 0.2 + i * 0.15,
+                        f"先出单人 {i + 1}/{min(len(names), 2)}：{nm}（单人构图，不带另一人）")
+        # 优先用组装层落库的单人提示词：它是在"每人外观/单人布局/本人动作/本身体位"
+        # 都还分离着的时候渲染出来的，干净。运行时的 `_solo_prompt` 只作为兜底
+        # （老数据没有这一列时），因为它必须从拼好的整句里回剥，`_look_tokens`
+        # 又会把所有角色外观再插一遍，实测会把乘客的单人图画成林默。
+        p = ""
+        try:
+            _sp = json.loads(getattr(shot, "solo_prompts_json", "") or "[]")
+        except Exception:
+            _sp = []
+        if isinstance(_sp, list) and i < len(_sp) and str(_sp[i]).strip():
+            p = str(_sp[i]).strip()
+        if not p:
+            p = _solo_prompt(prompt, looks, i, names, getattr(shot, "blocking", "") or "",
+                             _POSTURE_EN_S.get(str(_post.get(nm) or ""), ""))
+            p = _solo_prompt(p, looks, i, names, getattr(shot, "blocking", "") or "",
+                             _POSTURE_EN_S.get(str(_post.get(nm) or ""), ""))
+        out = await _qwen_t2i(comfy, model, p, neg, refs, qw, qh, seed + i,
+                             save_root, f"{prefix}_solo{i + 1}")
+        solos.append(out)
+
+    update_progress(db, task, 0.55, "编辑合成：Qwen-Image-Edit（image1=单人A，image2=单人B）")
+    up1 = await comfy.upload_image(str(solos[0]))
+    up2 = await comfy.upload_image(str(solos[1]))
+    wf = comfy.load_template("char_qwen_edit_multi.json")
+    wf = comfy.apply_overrides(wf, {
+        "positive_text": _compose_prompt(names, shot, looks, _post),
+        # 【2026-12-08 实测】negative 槽**不能**换成 CLIPTextEncode 的文本：
+        # Qwen-Image-Edit(2511) 这条链路 cfg 只有 2.5，negative 一上强文本
+        # （third person / extra character ...）画面直接掉成一片黑糊（s18 第 2 版，
+        # `p7_s18_first_00008_.png` 只剩一个剪影）。否定语义全部写进 positive 里，
+        # negative 继续用 ConditioningZeroOut（空）。
+        # 两个 LoadImage 用 Class@序号 语法分别指（节点顺序即 image1 / image2）
+        "LoadImage@0.image": up1, "LoadImage@1.image": up2,
+        "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
+        "KSampler.seed": seed + 99,
+        "UNETLoader.unet_name": "qwen_image_edit_2511_fp8_e4m3fn.safetensors",
+    })
+    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=1800)
+    if not out:
+        raise ComfyUIError("Qwen-Image-Edit 合成没有返回文件")
+    if (qw, qh) != (w, h):
+        from PIL import Image
+        with Image.open(out[0]) as im:
+            im.convert("RGB").resize((w, h), Image.LANCZOS).save(out[0])
+    return out[0]
 
 
 # 【历史分支，已停用，2026-12-08】原来的两种判断：
@@ -3746,3 +4044,5 @@ async def generate_shot_talk(db, task, params: dict) -> dict:
     update_progress(db, task, 1.0, "说话镜头成片写入镜头卡")
     return {"shot_id": shot.id, "video_path": str(out[0]), "frames": frames,
             "audio_sec": round(audio_sec, 2)}
+
+

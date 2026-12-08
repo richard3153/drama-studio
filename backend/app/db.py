@@ -151,6 +151,12 @@ class Shot(Base):
     beat: Mapped[str] = mapped_column(String(16), default="")  # 叙事拍点：hook/pressure/escalation/turn/peak/cliffhanger/atmosphere（留存波形，驱动张力词注入）
     task: Mapped[str] = mapped_column(String(16), default="")  # 镜头叙事任务（一镜一事）：establish/reveal/action/reaction/insert/transition
     state: Mapped[str] = mapped_column(String(80), default="")  # 本镜结束时的持久状态（流血/湿透/持物），供同场景下一镜继承
+    posture_json: Mapped[str] = mapped_column(Text, default="{}")
+    # 每镜每人的外观短句（顺序同 characters_json）。供"先出单人再合成"重建单人提示词：
+    # 不存这一列，运行时无法从拼好的整句里分辨哪一段外观属于谁。
+    char_looks_json: Mapped[str] = mapped_column(Text, default="[]")
+    # 每个角色一版"单人首帧提示词"（顺序同 characters_json），多人镜合成链路用
+    solo_prompts_json: Mapped[str] = mapped_column(Text, default="[]")  # 每人体位 {"林默":"sit"}（sit/stand/kneel/crouch/lie/run/walk/lean）
     blocking: Mapped[str] = mapped_column(Text, default="")             # 人物画面占位关系
     character_path: Mapped[str] = mapped_column(Text, default="")       # 人物活动轨迹（起→终）
     subject_action: Mapped[str] = mapped_column(Text, default="")
@@ -338,6 +344,9 @@ def _migrate():
             ("beat", "VARCHAR(16) DEFAULT ''"),
             ("task", "VARCHAR(16) DEFAULT ''"),
             ("state", "VARCHAR(80) DEFAULT ''"),
+            ("posture_json", "TEXT DEFAULT '{}'"),
+            ("char_looks_json", "TEXT DEFAULT '[]'"),
+            ("solo_prompts_json", "TEXT DEFAULT '[]'"),
             ("atmosphere", "TEXT DEFAULT ''"),
             ("mood_tags_json", "TEXT DEFAULT '[]'"),
             ("vfx_type", "VARCHAR(30) DEFAULT 'none'"),

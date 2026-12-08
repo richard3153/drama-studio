@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **多人镜"先出单人再合成"落地 + 单人提示词改到组装层生成（#158，2026-12-08）**：s3 的 40 岁乘客一直被画成年轻帅哥（他只占提示词 ~12 个词，底模按"青年男性"先验补人）。用户拍板走高成本路线：每人先出一张单人图，再用 Qwen-Image-Edit 合成。这轮把链路从"运行时回剥"改成"组装层生成"，并跑了 9 个多人镜验证。
+  - **单人提示词必须在组装层生成，不能运行时回剥**：`_gen_frame` 里的 `_look_tokens` 会把 `characters_json` 里**所有**角色的外观锚词再插一遍，运行时想从拼好的整句里按段删掉"别人"必然删错——实测 solo1 图里照样出现第二个人，solo2 被画成了主角。改为在 `_assemble_shot_prompts` / `reassemble_episode_prompts` 里循环每人复制一份变量字典，覆盖 `char_short`（本人完整外观 30 词）、`layout`（`, only one person in frame, no other characters`，**带前导逗号**，模板是 `{props_short}{layout}` 直连）、`state_short`（只给主角）、`props_short`（配角清空）、`action`，同一套模板渲染第二遍，落库到新列 `solo_prompts_json`（`char_looks_json` 同步回写）。`_qwen_multi_compose` 优先读该列，`_solo_prompt` 只做老数据兜底。
+  - **配角动作按名字匹配，不按段落序号**：第一版按"第几段"切 blocking，8 个多人镜里有 4 个顺序对不上——s16 的 blocking 是 `passenger at frame center, holding yellow report`（乘客排第一却是主体），s20 是 `Lin Mo at frame center holding walkie-talkie`（布局词一过滤整段就没了），s5/s22/s24 的 `characters_json` 还是乘客在前。改为 `_SOLO_ALIAS`（林默→lin mo / 乘客→passenger / 司机→driver）按名字命中，命中不到就只留体位、不猜。布局短语（at frame center 等）改为**段内剔除**而非整段丢弃。
+  - **特写/close-up 镜跳过合成**：s5（伸出的手）、s22（掐喉）主体是局部，两张单人全身图没有身份意义，合成器也摆不出这个机位；分流条件加 `_local_shot`（只在 `shot_size` 含"特写/close/detail"时跳过，近景仍走合成）。
+  - **合成指令三次试错（都已记档，别再走回头路）**：① `keep the first image / add the second` → s18 出**三个人**（"add"让模型以为还能加人，两张单图的背景人物也保留）；② 把否定词写成文本塞进 negative（新增 CLIPTextEncode 节点）→ s18 直接掉成一片黑糊只剩剪影，这条 edit 链路 cfg 只有 2.5，**吃不消强 negative，必须继续用 ConditioningZeroOut**；③ 只写 `same clothes as image 2` → s18 两人**都**变成黑风衣乘客，主角的蓝衬衫白领带消失，s20 前景被混成"蓝衬衫+灰风衣"。最终版：把每人的服装串（`_garment()` 抽 shirt/tie/trousers/coat/boots 这类段）直接写进指令点名，加 `exactly two people, no third person` + `do not swap/dress both the same way/blend their clothing`，并按 `posture_json` 给第二人加体位（s24 由此拿到 `lying on the floor on the right side`）。
+  - **实测结果（9 镜）**：s3 / s18 / s20 / s24 合成可用——s24 最成功（乘客站左侧低头、林默躺过道，蓝衬衫白领带与黑风衣区分清楚）；s7 两人一跑一跟；s5 / s16 / s22 走原链路（特写）；**s17 两人同框但黄报告没画出来**、**s18 乘客内搭与主角串成蓝衬衫**、**s22 背景莫名出现火光、色调偏橙**。耗时：单人 2×35s + 合成约 5~6 分钟，一镜 7~8 分钟。
+  - **新发现的伪字问题（未修）**：s16（黄报告特写）纸张上被模型画满乱码汉字，与"画面零伪字、文字交给代码渲染"的既定要求冲突。修法方向：props 命中 paper/report/screen/sign 时对文生图链路追加 `text, letters, words, handwriting, gibberish characters` 负向；edit 链路不能加（见上）。
+  - **仍未解**：① 合成器对"服装区分"只有部分服从（s18 内搭仍串色）；② 合成 prompt 没带道具，s17 的黄报告、s20 的对讲机都被省掉；③ `_qwen_multi_compose` 里 solo 阶段的 `neg` 仍沿用整镜负面词，与单人图并不完全匹配。
+
 - **承接槽断链修复 + 全片时间锚 + 多人人数约束 + 场景调色（#157，2026-12-08）**：用户追一句"同分镜 1 和分镜 2，查后续分镜同样问题并修复"。查下去发现上一轮的 `state_short` 承接机制**根本没生效**——模板补丁只改了 DB，而后端每次启动 `seed_templates()` 都用代码里的 `SYSTEM_TEMPLATES` 覆盖 `is_system=1` 的模板，重启一次补丁就没了。这轮把补丁落到源码，并连带修掉三个同源问题。
   - **模板补丁必须进代码，不能只改 DB**：`prompt_templates.py` 的 `shot_first_frame` / `shot_end_frame` 在 `framing_short` / `framing_end_short` 之后插入 `{% if state_short %}, {{ state_short }}{% endif %}`。项目 6/7 的覆盖模板（id 7/8/13/14）同样是 `is_system=1`，随代码统一同步，不必再手工 patch 数据库。
   - **承接句被截成残句**：s3 拼出 `still sitting, still holding the paper, looking up as the` —— 按词数硬截断把一个逗号段切成半句。新增 `_trim_state()`：按逗号段贪心累加、段内重复的 `still ` 去掉、单段超长时截词后剔除介词/冠词收尾（`as/the/at/of/to` 等），并替换 `_carry_state` 里的 `" ".join(words[:9])`。
