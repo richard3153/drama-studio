@@ -1088,10 +1088,27 @@ def _scene_env_tokens(db, shot: Shot) -> str:
         if cut in txt:
             txt = txt.split(cut)[0]
     txt = txt.strip(" ,.")
-    # 只收英文（中文场景名对 SDXL 无效，混进去只会稀释 token）
-    if not txt or not all(c.isascii() for c in txt) or len(txt.split()) < 3:
+    # 【2026-12-08】把场景资产的 `light` 槽也带出来。
+    # 现场证据：`p7_scene2_main` 的资产图是"暖黄顶灯 + 冷蓝窗光"的冷暖对撞，
+    # 而分镜首帧整片灰暗、一处暖光都没有。查下来 `_scene_env_tokens` 只取了
+    # `space`（"subway car interior with metal seats and handrails"），
+    # 场景级光源 `dim yellow overhead fluorescent lights, cool blue tones from outside rain`
+    # **从来没进过提示词** —— 每镜只用自己那句 shots.light，于是那个空间的固定光
+    # 一条不剩。这就是用户说的"一到分镜画风就变掉了"最直接的一条。
+    slight = ""
+    try:
+        _pj = json.loads(getattr(sc, "prompt_json", "") or "{}") if sc is not None else {}
+        _l = str(_pj.get("light") or "").strip()
+        if _l and all(c.isascii() for c in _l):
+            slight = " ".join(_l.split()[:12])
+    except Exception:
+        slight = ""
+    # 只收英文（中文场景名对底模无效，混进去只会稀释 token）
+    if txt and (not txt.isascii() or len(txt.split()) < 3):
+        txt = ""
+    if not txt and not slight:
         return ""
-    return txt
+    return ", ".join(x for x in (txt, slight) if x)
 
 
 PROP_SHORT_EN = {
@@ -2093,48 +2110,72 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         if _wide and len(refs) >= 2 and not _multi_ref:
             refs = refs[1:2]
             _outfit_only = True
+        # 【2026-12-08】场景设计图进 Qwen 参考序列（全景/远景先开门）。
+        # 现场证据：s2 全景 vs `p7_scene2_main_1298487580.png` —— 资产图里
+        # "暖黄顶灯对撞冷蓝车窗"的冷暖反差在分镜里整个消失，整片被压成灰暗。
+        # 根因是场景图从来没进过 Qwen：它只被 `grade_to_scene_anchor` 事后调色，
+        # 而两图幅面比例差太多（16:9 锚图 vs 9:16 首帧），LAB 均值迁移只会把首帧压暗。
+        # 全景/远景本来就是"人小、环境大"，把场景图当**环境参考**喂进去最安全。
+        _sc = None
+        if _wide:
+            try:
+                _sc = _scene_anchor(db, shot, save_root)
+            except Exception:
+                _sc = None
+            if _sc and Path(_sc).exists():
+                refs = list(refs) + [str(_sc)]
+            else:
+                _sc = None
         if refs:
-            # 【2026-12-08】参考图从"一张脸"扩到"脸 + 立绘"，提示词必须按顺序解释清楚。
-            # 只说 "the reference image"（单数）时，两张图会被当成"两张不同的脸"，
-            # 模型开始平均它们；点名"第一张定脸、第二张定衣服"才不会串。
+            # 【2026-12-08】参考图从"一张脸"扩成"脸 + 立绘 + 环境"后，不能再靠 len(refs)
+            # 猜每张是什么：必须按顺序逐张点名，否则三张图会被模型平均成一张"平均值脸"。
+            _ORD = ("first", "second", "third", "fourth")
+            kinds: list[str] = []
+            for p in refs:
+                n = Path(str(p)).name.lower()
+                if _sc and str(p) == str(_sc):
+                    kinds.append("scene")
+                elif _prop_ref and str(p) == str(_prop_ref):
+                    kinds.append("prop")
+                elif "face" in n:
+                    kinds.append("face")
+                else:
+                    kinds.append("body")
+            segs: list[str] = []
+            for i, k in enumerate(kinds):
+                w_ord = _ORD[i] if i < len(_ORD) else f"image {i + 1}"
+                if k == "face":
+                    seg = (f"the {w_ord} reference image defines this character's face exactly: "
+                           "same facial features, same eye shape, same eyebrows, same jawline, "
+                           "same hairstyle")
+                    if _lead_name and len(refs) > 2:
+                        _side = _side_of(_lead_name, getattr(shot, "blocking", "") or "")
+                        _where = (f"the man on the {_side}" if _side in ("left", "right")
+                                  else "the man in the foreground")
+                        seg += f" (that is {_where})"
+                    segs.append(seg)
+                elif k == "body":
+                    segs.append(f"the {w_ord} reference image defines the outfit and body build: "
+                                "same clothing, same colors, same fabric, same build")
+                elif k == "scene":
+                    segs.append(f"the {w_ord} reference image defines the location and the lighting: "
+                                "same space, same set dressing, same colors, same light sources, "
+                                "same time of day")
+                elif k == "prop":
+                    segs.append(f"the {w_ord} reference image defines this exact object: same shape, "
+                                "same size proportions, same material, same color, same surface wear")
+            _ref_txt = "; ".join(segs) + "; "
             if _prop_ref:
-                # 物件特写：参考图是道具资产，不是人。必须把"这是同一个物件"说死，
-                # 否则模型会把道具设计图当成另一张场景截图。
-                _ref_txt = ("the reference image defines this exact object: same shape, same size "
-                            "proportions, same material, same color, same surface wear and details; ")
                 prompt = (_ref_txt + "reproduce that object as the main subject, ignore the "
                           "reference's background and framing, " + prompt)
                 neg = (neg + ", different object, different shape, different color, "
                               "white background, plain white backdrop") if neg else neg
-                _outfit_only = False
-                _lead_name = ""
-            elif _outfit_only:
-                _ref_txt = ("the reference image defines this character's outfit and body build: "
-                            "same clothing, same colors, same fabric, same build; ")
-            elif _lead_name and len(refs) >= 2:
-                # 多人镜：两件套只定主角一个人。必须点名"是哪个人"，
-                # 否则模型会把参考当成"画面里所有人都长这样"（两张参考 → 两张同款脸）。
-                _side = _side_of(_lead_name, getattr(shot, "blocking", "") or "")
-                _where = (f"the man on the {_side}" if _side in ("left", "right")
-                          else "the man in the foreground")
-                _ref_txt = (f"the first reference image defines the face of {_where} exactly: same "
-                            "facial features, same eye shape, same eyebrows, same jawline, same "
-                            "hairstyle; the second reference image defines his outfit: same clothing, "
-                            "same colors, same fabric, same body build; ")
-            elif len(refs) >= 2:
-                _ref_txt = ("the first reference image defines this character's face exactly: same "
-                            "facial features, same eye shape, same eyebrows, same jawline, same "
-                            "hairstyle; the second reference image defines the outfit: same clothing, "
-                            "same colors, same fabric, same body build; ")
             else:
-                _ref_txt = ("the reference image defines this character's face exactly: same facial "
-                            "features, same eye shape, same eyebrows, same jawline, same hairstyle; ")
-            if not _prop_ref:
-                prompt = (_ref_txt + "take ONLY the identity and the outfit from the references, "
-                          "ignore their backgrounds, their framing, their poses and their crops, " + prompt)
-            neg = (neg + ", different face, different hairstyle, different person, different clothes, "
-                          "different outfit, white background, plain white backdrop, studio backdrop"
-                   ) if neg else neg
+                prompt = (_ref_txt + "take ONLY the identity, the outfit and the location from the "
+                          "references, ignore their framing, their poses and their crops, " + prompt)
+                neg = (neg + ", different face, different hairstyle, different person, "
+                              "different clothes, different outfit, white background, "
+                              "plain white backdrop, studio backdrop") if neg else neg
         wf = comfy.apply_overrides(comfy.load_template("char_portrait_qwen.json"), {
             "positive_text": prompt, "negative_text": neg,
             "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
