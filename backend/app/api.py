@@ -1331,6 +1331,12 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 disp = p.name
             slot_name = p.name
             p.name = disp
+            # 纸类道具：入库前就把"纸上印什么"定死（中文），别再让下游看到空白纸
+            try:
+                from .services.design_board import ensure_paper_slots
+                slots = ensure_paper_slots(p.name, slots)
+            except Exception:
+                pass
             row = _dup_row(Prop, p.name)
             if row is not None:
                 if not (row.base_prompt or "").strip():
@@ -2085,6 +2091,15 @@ async def regenerate(body: RegenerateIn):
                     slots["text_content"] = tname
                     entity.prompt_json = json.dumps(slots, ensure_ascii=False)
                     db.commit()
+        if body.entity_type == "prop" and slots:
+            # 老资产（#163 之前入库的）槽位里没有 paper_spec：重渲染时补上并落库，
+            # 否则拼版只能每次现算，分镜侧也拿不到统一的纸面内容。
+            from .services.design_board import ensure_paper_slots
+            fixed = ensure_paper_slots(getattr(entity, "name", "") or "", slots)
+            if fixed != slots:
+                slots = fixed
+                entity.prompt_json = json.dumps(slots, ensure_ascii=False)
+                db.commit()
         if slots:
             if body.entity_type == "character":
                 prompt = assemble_character_design_prompt(slots, preset)

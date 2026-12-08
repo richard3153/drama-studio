@@ -288,15 +288,16 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
         if part == "hero":
             # 【实测 2026-12-07】只写 "partly illegible" 三版都还是满纸伪英文名字。
             # 根因是 `details`（"white paper with handwritten names, red pen ink"）被原样
-            # 注入 —— 等于命令模型把"很多名字"写出来。这一格**不注入 details**，
-            # 改成"大面积留白 + 顶部几笔淡铅笔痕"，宁可像一张还没填写的名单。
-            # 具体姓名是叙事层和「📝 改字」的事，不需要模型逐字可读。
+            # 注入 —— 等于命令模型把"很多名字"写出来。这一格**不注入 details**。
+            # 【2026-12-09】红圈也撤掉了：圈要落在某个名字上，模型随手圈一个空圈对不上，
+            # 改由程序在文字层画（`_paper_face_layer` 的 mark_row）。模型这边只要一张
+            # 干净的空白纸 + 好光照，字和圈全部后期贴。
             return ", ".join(x for x in (
                 f"top-down view of the single {subject} lying flat and centered",
                 "slight curl at the paper edges, even soft studio light",
-                "the sheet is mostly empty white paper with wide blank margins, "
-                "only a red circle mark and two short red underline strokes on the sheet, "
-                "no lines of text, no paragraphs, no readable words, no printed letters",
+                "the sheet is completely blank white paper, empty and unprinted, "
+                "wide blank margins, no handwriting, no red marks, no stamps, "
+                "no lines of text, no readable words, no printed letters",
                 era,
                 "warm beige parchment background", lock, tail) if x)
         if part == "ortho":
@@ -776,6 +777,248 @@ def paper_content_spec(name: str, slots: dict) -> dict:
             "note": "未识别纸面类型，仅保留标题示意"}
 
 
+# ---------------------------------------------------------------------------
+# 纸面内容 → 直接贴回主视图那张纸上（2026-12-09）
+# ---------------------------------------------------------------------------
+# 上一版把纸面内容做成"版面下方的一块样张"，纸上还是空白 —— 用户看的是那张白纸：
+# 「乘客名单它不应该是一个空白的纸，纸上应该有乘客名单」。所以内容必须**贴到纸上**：
+# ① 程序按纸的透视四角 warp 一张墨迹层上去（纸纹、光照、投影全部保留，因为只叠墨）；
+# ② 红笔圈也由程序画，落在 mark_row 那一行，不再靠模型随手圈一个空圈。
+
+_PAPER_INK = (36, 38, 50)
+_PAPER_RED = (198, 52, 40)
+
+
+def _paper_face_layer(spec: dict, w: int, h: int):
+    """按目标纸面尺寸排一张"墨迹层"（RGBA，纸底色全透明）。"""
+    from PIL import Image, ImageDraw
+
+    ss = 2                                  # 超采样：透视缩放后字才不毛
+    W, H = max(1, int(w * ss)), max(1, int(h * ss))
+    # 小纸字号补偿：分镜里手持的名单只有 ~140×180px，按 0.030H 排出来的字
+    # 缩到成片就是 8~10px，糊成一团。短边越小，字号比例放大（上限 1.6 倍），
+    # 行高本身由 body_h/nrow 算，不会因此重叠（0.030*1.6 < 最小行高 0.052）。
+    _k = max(1.0, min(1.6, 210.0 / max(1.0, float(min(w, h)))))
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    mx = int(W * 0.10)
+    top = int(H * 0.085)
+    inner_w = W - mx * 2
+
+    f_t = _font(max(14, int(H * 0.048 * _k)))
+    title = str(spec.get("title") or "")
+    if title:
+        tw = d.textlength(title, font=f_t)
+        if tw > inner_w:
+            for size in range(f_t.size - 2, 12, -2):
+                f_t = _font(size)
+                tw = d.textlength(title, font=f_t)
+                if tw <= inner_w:
+                    break
+        d.text((mx + (inner_w - tw) / 2, top), title, font=f_t, fill=_PAPER_INK)
+    top += int(H * 0.078)
+
+    header = spec.get("header") or ()
+    rows = spec.get("rows") or []
+    # 【小纸紧凑模式】分镜手持的纸只有 140px 宽，四列（序号/姓名/座位/备注）
+    # 每列不到 30px，中文会互相压成一团（项目 6 s2 实测）。窄纸改成单列文本：
+    # 每行拼成 "01 张三 7"，红圈仍按行号落。
+    compact = w < 230
+    if compact:
+        # 只留"序号 姓名"两段：3 段在 140px 宽的纸上必然横向打架
+        rows = [" ".join([str(c).strip() for c in row
+                          if str(c).strip() and str(c).strip() != "-"][:2])
+                for row in rows]
+        header = ()
+        ncol = 1
+    ncol = max(1, len(header) or (len(rows[0]) if rows else 1)) if not compact else 1
+    col_w = inner_w / ncol
+    f_c = _font(max(11, int(H * 0.030 * _k)))
+
+    # 行高自适应：行少就把行拉开填满纸面，否则内容全挤在纸上半截、下半截一大片白
+    body_top = top + (int(H * 0.048) if header else 0) + int(H * 0.016)
+    body_h = H - int(H * 0.09) - body_top
+    nrow = max(1, len(rows))
+    rh = int(min(max(body_h / nrow, H * (0.070 if compact else 0.052)),
+                 H * (0.100 if compact else 0.082)))
+
+    if header:
+        for i, t in enumerate(header):
+            d.text((mx + col_w * i, top), str(t), font=_font(max(11, int(H * 0.028 * _k))),
+                   fill=(96, 88, 76))
+        top += int(H * 0.048)
+        d.line([mx, top, mx + inner_w, top], fill=(120, 110, 96), width=max(1, int(H * 0.003)))
+        top += int(H * 0.016)
+
+    mark = spec.get("mark_row", -1)
+    for ri, row in enumerate(rows):
+        if top + rh > H - int(H * 0.06):
+            break
+        if isinstance(mark, int) and mark >= 0 and ri == mark:
+            # 手绘感红圈：一条半径带轻微扰动的闭合曲线（三层偏移椭圆会画成"两只眼睛"）
+            import math
+            cx = mx + inner_w * 0.5
+            cy = top + rh * 0.46
+            rx = inner_w * 0.5 + W * 0.012
+            ry = rh * 0.52
+            pts = []
+            for k in range(56):
+                a = 2 * math.pi * k / 56
+                jit = 1 + 0.028 * math.sin(a * 3 + 0.8) + 0.018 * math.cos(a * 5 + 2.1)
+                pts.append((cx + rx * math.cos(a) * jit, cy + ry * math.sin(a) * jit))
+            pts.append(pts[0])
+            d.line(pts, fill=_PAPER_RED, width=max(2, int(H * 0.0035)), joint="curve")
+        if compact:
+            # 每行按纸宽收缩字号，避免横向溢出（小纸 + 3 段内容容易超宽）
+            _line = str(row)
+            _fs, _ff = f_c.size, f_c
+            while _fs > max(9, int(H * 0.020)) and \
+                    d.textlength(_line, font=_ff) > inner_w * 0.96:
+                _fs -= 1
+                _ff = _font(_fs)
+            d.text((mx, top), _line, font=_ff, fill=_PAPER_INK)
+        else:
+            for i, cell in enumerate(row):
+                d.text((mx + col_w * i, top), str(cell), font=f_c, fill=_PAPER_INK)
+        top += rh
+    return layer
+
+
+def _order_quad(pts):
+    """四角排序成 左上 / 右上 / 右下 / 左下。"""
+    import numpy as np
+    p = np.asarray(pts, dtype="float32").reshape(-1, 2)
+    s = p.sum(axis=1)
+    diff = np.diff(p, axis=1).ravel()
+    return np.array([p[int(np.argmin(s))], p[int(np.argmin(diff))],
+                     p[int(np.argmax(s))], p[int(np.argmax(diff))]], dtype="float32")
+
+
+def paper_quad(img_bgr, min_frac: float = 0.15):
+    """从主视图里找那张纸的四角。找不到返回 None（调用方退化为不贴字）。
+
+    【2026-12-09 三修】原来的判据 `b>232 且 r-b<12` 只认"打印纸白"，
+    分镜首帧里纸是**米黄、被夜灯压暗**的（项目 6 s2 实测纸面 RGB≈(235,224,198)，
+    B=198 直接被排除 → "找不到纸面四角"，字一个也没贴上）。改成 HSV 的
+    "亮 + 低饱和 + 允许淡暖"：V≥145 且 S≤72 且 r-b≤55。白衬衫/白墙仍可能命中，
+    靠下面的面积与长宽比守卫挡住。
+    """
+    import cv2
+    import numpy as np
+
+    b, g, r = cv2.split(img_bgr)
+    b_i = b.astype("int16")
+    r_i = r.astype("int16")
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    v_i = hsv[:, :, 2].astype("int16")
+    s_i = hsv[:, :, 1].astype("int16")
+    strict = ((b_i > 232) & ((r_i - b_i) < 12)).astype(np.uint8) * 255
+    warm = ((v_i >= 145) & (s_i <= 72) & ((r_i - b_i) <= 55)).astype(np.uint8) * 255
+    mask = cv2.bitwise_or(strict, warm)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    c = max(cnts, key=cv2.contourArea)
+    if cv2.contourArea(c) < img_bgr.shape[0] * img_bgr.shape[1] * float(min_frac):
+        return None
+    hull = cv2.convexHull(c)
+    peri = cv2.arcLength(hull, True)
+    for eps in (0.02, 0.03, 0.04, 0.06, 0.08, 0.1):
+        ap = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(ap) == 4:
+            return _order_quad(ap)
+    return None
+
+
+def paper_text_overlay(hero_path, spec: dict, out_path, *, min_area: float = 0.05,
+                       max_area: float = 0.98) -> bool:
+    """把 `spec` 的纸面内容按纸的透视贴上去，写到 `out_path`。成功返回 True。
+
+    - 只叠墨迹：纸的纹理、折痕、光照、投影全部保留，所以出来的不像"贴纸"；
+    - 红笔/印章等**压在上面的笔画**自动避让：原图红色像素膨胀后从 alpha 里抠掉，
+      否则程序字会盖住那支压在纸上的红笔。
+    """
+    import cv2
+    import numpy as np
+    from pathlib import Path as _P
+
+    img = cv2.imread(str(hero_path))
+    if img is None:
+        return False
+    q = paper_quad(img, min_frac=min_area)
+    if q is None:
+        print(f"[paper] 找不到纸面四角，跳过贴字：{_P(str(hero_path)).name}")
+        return False
+    w = int(max(np.linalg.norm(q[0] - q[1]), np.linalg.norm(q[3] - q[2])))
+    h = int(max(np.linalg.norm(q[0] - q[3]), np.linalg.norm(q[1] - q[2])))
+    # 小纸门槛：分镜里手持的名单只有 ~140×180px（480 宽的首帧），原来卡 160
+    # 会把这类正常镜头全挡掉（项目 6 s2 实测 w=141 → 直接放弃贴字）。
+    if w < 100 or h < 100:
+        return False
+    # 面积/长宽比守卫：设计板里纸本来就占大半画面，但分镜首帧里"白"可能是墙、衬衫、
+    # 车灯，贴上去就是一片游走的字。面积过小、或长宽比离谱（贴到条形白墙）直接放弃。
+    frac = abs(cv2.contourArea(q.astype("float32"))) / float(img.shape[0] * img.shape[1])
+    ar = h / max(1.0, float(w))
+    if frac < min_area or frac > max_area or not (0.45 <= ar <= 2.6):
+        print(f"[paper] 纸面形状不合格（area={frac:.2f} ar={ar:.2f}），跳过贴字")
+        return False
+
+    layer = _paper_face_layer(spec, w, h)
+    # 【坑】`_paper_face_layer` 内部按 ss=2 超采样，返回的层是 2w×2h。
+    # src 四点必须用**层自己的尺寸**，写成 w/h 只会取到左上四分之一，
+    # 字被放大一倍且向右下溢出纸面（2026-12-09 实测第一版就是这样）。
+    lw, lh = layer.size
+    bgra = cv2.cvtColor(np.array(layer), cv2.COLOR_RGBA2BGRA)
+    src = np.array([[0, 0], [lw, 0], [lw, lh], [0, lh]], dtype="float32")
+    M = cv2.getPerspectiveTransform(src, q.astype("float32"))
+    warped = cv2.warpPerspective(bgra, M, (img.shape[1], img.shape[0]),
+                                 flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0))
+    alpha = warped[:, :, 3].astype("float32") / 255.0
+    if alpha.max() <= 0:
+        return False
+
+    b = img[:, :, 0].astype("int16")
+    g = img[:, :, 1].astype("int16")
+    r = img[:, :, 2].astype("int16")
+    red = ((r > 105) & ((r - b) > 45) & ((r - g) > 45)).astype(np.uint8)
+    if red.any():
+        red = cv2.dilate(red, np.ones((9, 9), np.uint8), iterations=1)
+        alpha[red > 0] = 0
+    a3 = alpha[:, :, None]
+    out = img.astype("float32") * (1 - a3) + warped[:, :, :3].astype("float32") * a3
+    cv2.imwrite(str(out_path), out.clip(0, 255).astype(np.uint8))
+    return True
+
+
+def ensure_paper_slots(name: str, slots: dict) -> dict:
+    """拆解层兜底：纸类道具必须带"纸上印什么"（中文），并落一份可复用的 `paper_spec`。
+
+    【2026-12-09 用户口径】「乘客名单不应该是一张空白的纸，纸上应该有乘客名单」。
+    只靠 LLM 填 `text_content` 靠不住（项目 6 实测：一个是空槽，一个填的是 slug
+    `bus_ticket`），所以在入库前用代码按类型生成规格，落进 prompt_json：
+    `text_content` 给下游提示词/卡片看，`paper_spec` 给拼版与分镜贴字用。
+    """
+    if not isinstance(slots, dict) or not slots:
+        return slots
+    try:
+        from ..style_presets import is_flat_prop
+    except Exception:
+        return slots
+    if not is_flat_prop(str(slots.get("subject") or ""), str(slots.get("details") or ""), name):
+        return slots
+    spec = paper_content_spec(name, slots)
+    out = dict(slots)
+    if not isinstance(out.get("paper_spec"), dict):
+        out["paper_spec"] = spec
+    cur = str(out.get("text_content") or "").strip()
+    if not cur or not _is_cjk(cur):
+        out["text_content"] = str(spec.get("title") or "")
+    return out
+
+
 def _text_strip(board, draw, box, text: str, note: str = ""):
     """牌面文字样张：**文字由程序写，模型一个字都不写**。
 
@@ -826,7 +1069,22 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     draw = ImageDraw.Draw(board)
     f_lab = _font(28)
 
-    _paste_contain(board, draw, got.get("hero"), P_BOX_HERO,
+    # 纸面内容：先算出来，主视图那格就要贴上去（不能只做版面下方的样张）
+    if flat and not isinstance(slots.get("paper_spec"), dict):
+        slots = dict(slots)
+        slots["paper_spec"] = paper_content_spec(name, slots)
+    _spec = (slots.get("paper_spec") if flat else None) or \
+        (paper_content_spec(name, slots) if flat else None)
+    hero_src = got.get("hero")
+    if flat and _spec and hero_src:
+        txt = out_dir / f"p{pid}_prop{eid}_hero_text_{seed}.png"
+        try:
+            if paper_text_overlay(hero_src, _spec, txt):
+                hero_src = str(txt)
+        except Exception as e:
+            print(f"[prop board] paper text overlay failed: {e}")
+
+    _paste_contain(board, draw, hero_src, P_BOX_HERO,
                    "主视角 · 俯视平铺" if flat else "主视角 · 参考", f_lab)
 
     # 多视图：**整张显示，不切格**。
@@ -850,9 +1108,10 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     _swatch_block(board, draw, P_BOX_SWATCH, "配色", got.get("hero"))
     _title(draw, PROP_BOARD_W, name, "道具设计图", cat_cn)
 
-    # 主视角纯净单图：另存一份不裁不标的原图，只给分镜当参考
+    # 主视角纯净单图：另存一份不裁不标的原图，只给分镜当参考。
+    # 【2026-12-09】贴过纸面内容的那张（hero_src）才是分镜该拿的 —— 否则分镜里
+    # 道具参考图又是一张白纸，首帧生成出来自然还是白纸。
     main_plain = None
-    hero_src = got.get("hero")
     if hero_src and Path(hero_src).exists():
         try:
             main_plain = out_dir / f"p{pid}_prop{eid}_main_{seed}.png"
@@ -867,7 +1126,6 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     # 现在：扁平纸类道具**一律**加面板，且内容按类型自动排中文。
     # 【坑】不能用 `board.crop((0, 0, W, H + 130))` 加高 —— crop 超出原图范围会填黑，
     # 样张条直接变一块黑底（实测 2026-12-07）。必须新建画布再 paste。
-    _spec = paper_content_spec(name, slots) if flat else None
     if flat or (surface and _is_cjk(surface)):
         add_h = 470 if flat else 130
         taller_h = PROP_BOARD_H + add_h

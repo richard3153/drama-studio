@@ -2,6 +2,14 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **纸面内容进分镜：纸不再被画成平板，字由程序贴上纸（#164，2026-12-09）**：用户口径是「乘客名单不该是一张空白的纸，纸上应该有乘客名单，公交票同理，要在**拆解层**和**后续程序文字拼接**上一起优化」。设计板一侧上一轮已通，本轮把同一条能力接到分镜，并顺手挖出两个"纸被画坏"的真凶。
+  - **真凶一：拆解层把纸写成了电子设备**。项目 6 s2 的动作句原文是 `handheld tablet with glitching interface`——所以首帧出来是一块**发蓝光、满屏乱码的平板**，纸上贴字整条链路直接落空（检测不到白纸）。两处同时治：① `SLOT_GUIDE["prop"]` 加"纸类铁律"：名单/车票/协议/报告一律是 paper sheet，严禁写 tablet/ipad/screen/display/interface/hud；② `sanitize_asset_slots()` 代码兜底——当道具带 `text_content`（纸/牌面类）或 subject 含纸类词时，把设备词换成 `paper sheet` 并删掉 `with ... interface` 从句。
+  - **真凶二：分镜提示词的纸类词表漏了 list/ticket**。`_PAPER_EN_RE` 只有 paper/report/document…，`blank system list` 不命中 → 整条"空白纸"净化与纸类负面都没挂上。补齐 list/ticket/slip/manifest/roster/memo/note/folio/dossier/logbook。同时 `_PAPER_BLANK_EN` 从"淡黄纸"改成"off-white 纸质纸面 + not a screen / not a tablet / not a backlit panel / no glow"，`_PAPER_NEG` 补 tablet / touch screen / display panel / glowing panel / backlit lcd / blue screen glow / hologram。新增 `_paper_not_screen()`：在纸类镜里把 `tablet|ipad|touchscreen|display panel` 换成 `a plain paper sheet`、把 `with ... interface` 整段删掉，并在 `_papers` 分支里最先执行。
+  - **纸面检测判据重写**：`paper_quad()` 原来只认"打印纸白"（`b>232 且 r-b<12`），而分镜里的纸是**米黄 + 被夜灯压暗**的（s2 实测纸面 RGB≈(235,224,198)，B=198 被直接排除，日志一直刷"找不到纸面四角"）。改成 HSV 判据 `V>=145 且 S<=72 且 r-b<=55`，与旧判据取并集；面积阈值参数化 `min_frac`（设计板 0.15、分镜 0.035）；尺寸门槛 160→100（s2 的手持纸只有 141x178）。
+  - **小纸排版**：`_paper_face_layer()` 加字号补偿 `_k = clamp(210/min(w,h), 1.0, 1.6)`；纸宽 <230px 走 **compact 单列**（只留"序号 姓名"两段，4 列在 140px 宽上必然互相压成一团），行距下限抬到 0.070H、上限 0.100H，每行再按纸宽逐行缩字号（不低于 0.020H）。
+  - **实测**：s2 首帧 `p6_s2_first_00011_.png` 从"发光平板"变成**一张空白米色纸**（纸类净化生效）；离线对同一张图跑 `paper_text_overlay` 成功把「末班车 · 乘客名单」+ 6 行序号姓名 + 第 4 行手绘红圈按透视贴上（`_test/s2_papertext3.png`）；真实链路 `00012` 那版纸只有 ~85px 宽，`w<100` 主动跳过贴字（宁可不贴，也不把字糊上去）。
+  - 残留：Qwen 同一镜每次重绘构图都不同（00011 纸大、00012 纸小、人还换了站位），贴字只能"纸够大就贴"。要彻底稳定得走"场景/道具资产图当 init"那条路，未在本轮处理。
+
 - **道具资产"英文名 + 白纸"收口：名字在入库前中文化、纸面内容由代码排版（#163，2026-12-08）**：用户贴项目 6「夜班公交」资产库截图，两个问题——五个道具名又回到英文（`system_list` / `bus_ticket` / `bloody_knife` / `pen` / `rearview_mirror`），前两张设计图是**空白纸**，"内容不见了"。
   - **英文名的根因不在设计板，在拆解层**：`design_board.cn_name()` 只给设计板标题做翻译，`props.name` 一路原样走完拆解 → 候选 → 入库。而这条链路是环环相扣的：拆镜模型输出英文 slug → 前端卡片显示英文 → 更糟的是 `_finalize_props` 按名字比对"库内道具"，英文名一个都对不上，于是**库内已有的道具被判成库外幽灵道具**：引用 1 次的直接删掉、引用 ≥2 次的又新建一个英文资产。分镜从此拿不到资产库的图（用户反复说的"一到分镜画风就完全变了"就是这么来的），库里还会多出一条重复道具。
   - **两道闸一起加**：① 拆解阶段 `await _localize_prop_names()`，在 finalize 之前把所有英文 slug 译成中文，并**对齐库内已有中文名**——多词短语走 `subject` 槽位 slug 匹配（`system_list` 命中 `blank_system_list_with_red_pen_circle` → 乘客名单），单词名只走中文名对齐（`pen` 若也走 slug 会撞进 `...red pen circle` 被错判成"乘客名单"，实测踩过）；同名合并计数。② `confirm_candidates()` 入库前再 `await cn_name()` 兜一遍，并 `_rename_prop_in_shots()` 同步该项目所有镜头的 `props_json`（name 是直连键，不同步就断链）。

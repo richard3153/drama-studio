@@ -3163,7 +3163,8 @@ SLOT_FIELDS = {
     "character": ("identity", "ethnicity", "appearance", "face", "hair", "clothing", "makeup",
                   "accessories", "expression", "pose", "chibi", "palette"),
     "scene": ("space", "era", "elements", "light", "mood"),
-    "prop": ("category", "subject", "purpose", "era", "details", "material", "interaction"),
+    "prop": ("category", "subject", "purpose", "era", "details", "material", "interaction",
+             "text_content"),
 }
 
 SLOT_GUIDE = {
@@ -3186,7 +3187,15 @@ SLOT_GUIDE = {
              "subject=物品本体的可画描述——必须写清它**是什么物件**（外形/尺寸/结构/表面标记），"
              "禁止把中文名字原样当 subject（实测「传票」只写名字，画面生成出一口铜钟）；"
              "purpose=剧情功能；era=时代标签；details=形状,纹理,铭刻；material=材质与色彩；"
-             "interaction=与角色的交互方式（core/bond 必填）。英文短语，subject/details/material 必填。"),
+             "interaction=与角色的交互方式（core/bond 必填）。英文短语，subject/details/material 必填。"
+             "text_content=这张纸/这块牌面上**实际印着什么**（中文，仅名单/车票/票证/报告/"
+             "牌子类道具填写）：要写出条目本身，如名单→「序号 姓名 座位 备注 + 六行姓名」、"
+             "车票→「线路 47 路·夜班 / 日期 / 票价 / 票号」；**禁止填英文代号**"
+             "（bus_ticket / system_list 这种），非纸类道具留空串。"
+             "纸类铁律：名单/车票/协议/报告一律是**纸**，subject 只能写 paper sheet / "
+             "printed paper list / paper ticket 这类纸质描述，"
+             "严禁写成 tablet / ipad / phone / screen / display / interface / hud 等电子设备词"
+             "（实测写 tablet 会画出满屏乱码的发光平板，整条链路都救不回来）。"),
 }
 
 
@@ -3266,6 +3275,23 @@ def sanitize_asset_slots(etype: str, slots: dict) -> dict:
         # 熄灭/无读数。
         scr_re = _re.compile(r"(digit|number|numbers|readout|countdown|rolling\s+\d|"
                              r"数显|数字|读数|倒计时|秒数|计时)", _re.I)
+        # (d) 纸类道具被写成电子设备：实测「乘客名单」subject 是
+        # `handheld tablet with glitching interface`，资产板和首帧都成了发光平板，
+        # 后面"纸上贴中文"整条链路全部落空（检测不到白纸）。有 text_content
+        # （纸/牌面类）或 subject 带纸类词时，设备词一律改回纸质描述。
+        _subj0 = str(out.get("subject") or "")
+        _paperish = bool(str(out.get("text_content") or "").strip()) or bool(
+            _re.search(r"paper|sheet|card|ticket|receipt|report|document|form|notice|"
+                       r"list|roster|memo|纸|单|票|券|协议|报告|名单", _subj0, _re.I))
+        if _paperish and _subj0:
+            _dev_re = _re.compile(r"\b(?:tablet|ipad|touchscreen|touch screen|smartphone|"
+                                  r"phone screen|display panel|led panel|lcd panel)\b", _re.I)
+            if _dev_re.search(_subj0):
+                _fixed = _dev_re.sub("paper sheet", _subj0)
+                _fixed = _re.sub(r"\s*with\s+(?:a\s+|an\s+|the\s+)?"
+                                 r"(?:glitching|glowing|scrolling|digital|flickering)?\s*"
+                                 r"interface\b", "", _fixed, flags=_re.I)
+                out["subject"] = _re.sub(r"\s{2,}", " ", _fixed).strip(" ,")
         for k in ("subject", "details", "material"):
             orig = out.get(k) or ""
             if not orig:

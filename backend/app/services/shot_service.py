@@ -1195,13 +1195,18 @@ PROP_SHORT_EN = {
 # 治理分两层：正向把纸面写成"空白"，负向补"纸面印刷体/手写笔画"。
 _PAPER_EN_RE = re.compile(
     r"\b(paper|report|document|notice|letter|form|contract|newspaper|page|screen|"
-    r"phone|tablet|sign|poster|bill|receipt|book|ledger|sheet)\b", re.I)
+    r"phone|tablet|sign|poster|bill|receipt|book|ledger|sheet|list|ticket|slip|"
+    r"manifest|roster|memo|note|folio|dossier|logbook)\b", re.I)
 _PAPER_CN_KEYS = ("纸", "报告", "文件", "协议", "合同", "报纸", "告示", "信", "屏幕",
                   "手机", "平板", "名单", "车票", "票", "单", "册", "本子")
 _PAPER_NEG = ("printed characters, printed text on paper, handwriting, ink strokes, "
               "dense text blocks, typographic texture, filled-in form lines, "
               "fake chinese characters, unreadable script, calligraphy on the page, "
-              "document filled with writing")
+              "document filled with writing, "
+              # 【2026-12-09 现场（项目 6 s2）】名单被画成了发蓝光的平板：模型把
+              # "list / 名单" 理解成移动设备。纸道具必须先把"屏幕化"压掉。
+              "tablet, touch screen, display panel, glowing panel, backlit lcd, "
+              "monitor, smartphone, ui window, blue screen glow, hologram")
 # 道具是否"这一镜的主体"：subject 里的名词要在 blocking / subject_action 里出现。
 # 只出现同义改写的情况（道具表写 `two-way radio`，分镜写 `holding walkie-talkie`）
 # 靠同义词组兜住。
@@ -2076,6 +2081,9 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             _papers = [p for p in _papers if p not in _dropped]
     if _papers:
         _ptxt = _papers[0]
+        # 先把"这张纸被写成平板"的说法掐掉（`handheld tablet with glitching interface`），
+        # 否则模型画的是发光设备，后面贴字/检测白纸全都无从下手。
+        prompt = _paper_not_screen(prompt)
         # 逐字替换而不是句尾追加：道具在提示词里的位置是"道具槽"，
         # 追加到句尾会被后面的人物/光照词稀释（实测 s16 追加版照样满页字）。
         _blank = _paper_blank(_ptxt)
@@ -2521,9 +2529,10 @@ _NAME_ALIAS = {"林默": ("lin mo", "linmo"), "陈默": ("chen mo", "chenmo"),
 # water stains" 有两个坑：① "medical report" 一出现，模型就往纸上画表格线和表头字
 # （s17 `00013` 胸前那张纸出现了 grid + "UDDDD" 式伪字）；② "water stains" 让纸面
 # 变成大片黄斑，看起来像脏污。改成只描述"一张空白黄纸"，材质细节一律不写。
-_PAPER_BLANK_EN = ("a single blank pale yellow paper sheet, one flat unfolded sheet only, "
-                   "plain flat paper with soft fiber "
-                   "texture and light creases, empty unprinted surface, "
+_PAPER_BLANK_EN = ("a single blank off-white paper sheet, a physical sheet of paper, matte paper surface, "
+                   "one flat unfolded sheet only, plain flat paper with soft fiber "
+                   "texture and light creases, empty unprinted surface, not a screen, "
+                   "not a tablet, not a backlit panel, no glow, "
                    "not a form and not a document, no ruled lines, no grid, no table, "
                    "no border, no box, no header, no characters, no writing")
 
@@ -2561,6 +2570,30 @@ def _screen_show_blank(prompt: str) -> str:
         return f"{m.group(1)} {glow}, the panel stays blank with no characters"
 
     return _SCREEN_SHOW_RE.sub(_rep, prompt or "")
+
+
+# 纸被写成平板：`a handheld tablet with glitching interface`
+_PAPER_AS_SCREEN_RE = re.compile(
+    r"\b(?:a |an |the |his |her |their )?(?:handheld |small |large |glowing |lit |digital |printed )?"
+    r"(?:tablet|ipad|touchscreen|touch screen|phone screen|display panel|led panel)\b", re.I)
+_PAPER_UI_FRAG_RE = re.compile(
+    r"\b(?:with|bearing|showing|displaying|streaming)\s+(?:a |an |the )?"
+    r"(?:glitching|glowing|scrolling|holographic|digital|animated|flickering|blank|blue|green)?"
+    r"[\w\s'-]{0,24}?(?:interface|ui|hud|window|dashboard|screen content)\b", re.I)
+
+
+def _paper_not_screen(prompt: str) -> str:
+    """纸类道具镜里，掐掉"把这张纸写成平板"的说法。
+
+    【2026-12-09 现场（项目 6 s2）】拆解层把"乘客名单"写成了
+    `handheld tablet with glitching interface`，于是首帧出来是一块发蓝光、
+    满屏乱码的平板——后面所有"贴纸面文字"的逻辑都无从下手（检测不到白纸）。
+    纸就是纸：把 tablet/ipad/touchscreen 换成 paper sheet，UI 短语整段删掉。
+    """
+    t = _PAPER_UI_FRAG_RE.sub("", str(prompt or ""))
+    t = _PAPER_AS_SCREEN_RE.sub("a plain paper sheet", t)
+    t = re.sub(r"\s+,", ",", t)
+    return re.sub(r"\s*,\s*,+", ", ", t).strip(" ,")
 
 
 def _paper_blank(subject: str) -> str:
@@ -3244,6 +3277,54 @@ def grade_to_scene_anchor(db, shot: Shot, img_path: str, alpha: float = 0.7) -> 
     return True
 
 
+def apply_paper_text(db, shot, path) -> bool:
+    """镜头里那张纸也要有内容（2026-12-09）。
+
+    用户的现场口径是「乘客名单不该是一张空白纸」。资产设计板上已经把字贴上去了，
+    但分镜首帧是模型重画的，纸上又变回空白。这里在首帧落盘后，把同一份 `paper_spec`
+    按画面里那张纸的透视再贴一次 —— 纸张来源是道具资产 `prompt_json.paper_spec`，
+    也就是拆解层定的那份内容，全片一致。
+
+    只对"纸是本镜主体"的镜头做（`_prop_in_action` 命中，或本镜没有人物）。
+    手持/倾斜的纸照样能贴（透视变换跟纸走），但面积与长宽比不合格就放弃，
+    否则文字会糊到白墙、白衬衫上。
+    """
+    try:
+        import json as _json
+        from ..db import Prop
+        from .design_board import paper_text_overlay
+        names = _json.loads(shot.props_json or "[]") if isinstance(shot.props_json, str) \
+            else (shot.props_json or [])
+        names = [str(x).strip() for x in names if str(x).strip()]
+        if not names:
+            return False
+        low = " ".join(str(getattr(shot, k, "") or "") for k in
+                       ("blocking", "subject_action", "beat", "image_prompt")).lower()
+        try:
+            chars = _json.loads(shot.characters_json or "[]") if isinstance(
+                shot.characters_json, str) else (shot.characters_json or [])
+            nchar = len(chars) if isinstance(chars, list) else 0
+        except Exception:
+            nchar = 0
+        for n in names:
+            p = db.scalars(select(Prop).where(Prop.project_id == shot.project_id,
+                                              Prop.name == n)).first()
+            if not p:
+                continue
+            slots = _json.loads(p.prompt_json or "{}")
+            spec = slots.get("paper_spec") if isinstance(slots, dict) else None
+            if not isinstance(spec, dict):
+                continue
+            if nchar > 0 and not _prop_in_action(str(slots.get("subject") or ""), low):
+                continue
+            if paper_text_overlay(path, spec, path, min_area=0.035, max_area=0.92):
+                print(f"[shot {shot.idx}] 纸面文字已贴：{n}")
+                return True
+    except Exception as e:
+        print(f"[paper text] shot {getattr(shot, 'idx', '?')} 贴字失败: {e}")
+    return False
+
+
 async def generate_shot_frame(db, task, params: dict) -> dict:
     """params: shot_id, frame_type=first|end"""
     shot = db.get(Shot, params["shot_id"])
@@ -3260,6 +3341,13 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
         except Exception:
             pass
     update_progress(db, task, 0.9, "写入镜头卡")
+    # 纸面内容：本镜的纸（名单/车票/协议）由程序贴中文，模型那边始终是空白纸
+    if params.get("paper_text", True):
+        try:
+            if apply_paper_text(db, shot, path):
+                update_progress(db, task, 0.92, "纸面文字：程序贴合")
+        except Exception as e:
+            print(f"[paper text] skip: {e}")
     if frame_type == "end":
         shot.end_frame_path = str(path)
     else:
