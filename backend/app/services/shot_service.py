@@ -1072,13 +1072,44 @@ def _scene_row(db, shot: Shot):
     return None
 
 
-def _scene_env_tokens(db, shot: Shot) -> str:
-    """场景的英文环境描述（去掉版式词），给"没有可喂场景参考图"时兜底。
+def _scene_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path | None:
+    """把场景资产图 cover 裁切成首帧画幅，作为 img2img 的 init（全景镜专用）。
 
-    2026-11-29：场景资产只有设计图 → 场景 IPA 槽空出来，画面环境全靠提示词，
-    而提示词里的场景名是中文（"ICU 病房"），SDXL 读不懂 → 首帧变成一面素墙。
-    这里把场景资产英文描述里的环境短语（"hospital room with medical equipment and beds"）
-    补进提示词，环境才有信号。
+    为什么不直接喂参考图：参考图是"弱条件"，Qwen 会保留大结构但重掷细节，
+    灯光每版都变；init 是"强条件"，denoise 0.62 时空间/光源基本是确定的。
+    cover（等比缩放 + 中心裁切）而不是拉伸：横图裁成竖幅只丢掉左右两侧的座椅，
+    中央过道与天花板灯带完整保留 —— 正好是全景要的东西。
+    """
+    try:
+        from PIL import Image
+        src = _scene_anchor(db, shot, save_root)
+        if not src or not Path(src).exists():
+            return None
+        out = Path(save_root) / f"p{shot.project_id}_s{shot.idx}_sceneinit.png"
+        if out.exists():
+            return out
+        im = Image.open(src).convert("RGB")
+        sw, sh = im.size
+        tr = qw / qh
+        if sw / sh > tr:
+            nw = int(round(sh * tr))
+            im = im.crop(((sw - nw) // 2, 0, (sw - nw) // 2 + nw, sh))
+        else:
+            nh = int(round(sw / tr))
+            im = im.crop((0, (sh - nh) // 2, sw, (sh - nh) // 2 + nh))
+        im = im.resize((qw, qh), Image.LANCZOS)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        im.save(out)
+        return out
+    except Exception:
+        return None
+
+
+def _scene_env_split(db, shot: Shot) -> tuple[str, str]:
+    """返回 (场景空间词, 光位+可见光提示)。拆开是为了把光词插回**场景槽**位置。
+
+    2026-12-08：光词原来一律追加到提示词末尾，Qwen 的文本编码器对末尾服从度最低，
+    于是"顶灯亮"这句基本等于没写（s2 三版实测）。插回场景词后面才吃得到权重。
     """
     sc = _scene_row(db, shot)
     txt = ((getattr(sc, "description", "") or "") if sc else "")
@@ -1100,6 +1131,12 @@ def _scene_env_tokens(db, shot: Shot) -> str:
         _pj = json.loads(getattr(sc, "prompt_json", "") or "{}") if sc is not None else {}
         _l = str(_pj.get("light") or "").strip()
         if _l and all(c.isascii() for c in _l):
+            # 【2026-12-08 三修】把 "dim / dimly / faint" 这类**自我削弱**的副词摘掉。
+            # 场景资产写的 `dim yellow overhead fluorescent lights` 与资产图本身不符
+            # （图上灯带是亮着的暖白），而这句原样进提示词等于命令模型"把灯画暗"，
+            # 再叠加 night + 冷蓝窗光，画面必然整片压黑（s2 连续三版实测）。
+            _l = re.sub(r"\b(dim|dimly|faint|faintly|very low|barely lit)\s+", "",
+                        _l, flags=re.I)
             slight = " ".join(_l.split()[:12])
     except Exception:
         slight = ""
@@ -1107,8 +1144,39 @@ def _scene_env_tokens(db, shot: Shot) -> str:
     if txt and (not txt.isascii() or len(txt.split()) < 3):
         txt = ""
     if not txt and not slight:
+        return "", ""
+    _hint = _light_visible_hint(slight)
+    return txt, ", ".join(x for x in (slight, _hint) if x)
+
+
+def _scene_env_tokens(db, shot: Shot) -> str:
+    """场景的英文环境描述（去掉版式词），给"没有可喂场景参考图"时兜底。
+
+    2026-11-29：场景资产只有设计图 → 场景 IPA 槽空出来，画面环境全靠提示词，
+    而提示词里的场景名是中文（"ICU 病房"），SDXL 读不懂 → 首帧变成一面素墙。
+    这里把场景资产英文描述里的环境短语（"hospital room with medical equipment and beds"）
+    补进提示词，环境才有信号。
+    """
+    txt, tail = _scene_env_split(db, shot)
+    return ", ".join(x for x in (txt, tail) if x)
+
+
+def _light_visible_hint(light: str) -> str:
+    """把光源色温翻译成"可见的光斑/受光面"，让灯真的出现在画面里。"""
+    low = (light or "").lower()
+    if not low:
         return ""
-    return ", ".join(x for x in (txt, slight) if x)
+    out: list[str] = []
+    if any(k in low for k in ("yellow", "warm", "amber", "tungsten", "incandescent")):
+        out.append("warm ceiling light strips glowing along the car roof, "
+                   "warm pools of light on the floor and seats")
+    if any(k in low for k in ("green",)):
+        out.append("green glow washing over the nearby surfaces")
+    if any(k in low for k in ("red", "emergency")):
+        out.append("red indicator glow on the walls")
+    if any(k in low for k in ("blue", "cool", "rain", "moon")):
+        out.append("cool blue light spilling in from the windows")
+    return ", ".join(out[:2])
 
 
 PROP_SHORT_EN = {
@@ -1972,6 +2040,21 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     elif frame_type == "first" and _p.get("keep_composition") \
             and shot.first_frame_path and Path(shot.first_frame_path).exists():
         init, denoise, init_from = shot.first_frame_path, 0.5, "本镜上一版"
+    # 【2026-12-08 四修·全景用场景资产图当 init】
+    # 前面四版 s2（纯文生图，参考图从"立绘+场景"到"只有场景"）全部失败在同一个点：
+    # 空间关系每次重掷，顶灯亮不亮全看运气。资产图本身已经画对了（暖灯带 + 冷蓝车窗 +
+    # 金属座椅 + 纵深过道），只要让它当 init、只把人物"画进去"，环境一致性就是确定的。
+    # 这与"拿脸锁图当 init 会锁死大头构图"不同：这里锁死的正是我们想锁的环境。
+    # 画幅差（16:9 锚图 vs 9:16 首帧）用 cover 中心裁切解决，不拉伸。
+    if not init and frame_type == "first" and _p.get("scene_init") is not False \
+            and any(k in str(getattr(shot, "shot_size", "") or "")
+                    for k in ("全景", "远景", "wide", "establish")):
+        try:
+            _sinit = _scene_init_image(db, shot, save_root, qw, qh)
+            if _sinit:
+                init, denoise, init_from = str(_sinit), float(_p.get("scene_denoise") or 0.85), "场景资产图"
+        except Exception as _e:
+            print(f"[scene-init] s{shot.idx} 失败: {_e}", flush=True)
     # 【2026-12-07】画面内零伪字：陈默手里永远有"平板"，模型一定会往屏幕上糊字
     # （`p6_s2_first_00009`：屏幕上是成片绿色伪英文）。用户对伪字是零容忍，
     # 这里统一在负面里压掉"文字类"内容——屏幕只允许有柔光/色块。
@@ -2000,13 +2083,35 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             prompt = prompt.replace(_ptxt, _blank)
         elif _blank:
             prompt = (prompt.rstrip(" ,.") + ", " + _blank)
-        neg = (neg + ", " + _PAPER_NEG) if neg else _PAPER_NEG
+        # 屏幕类与纸类的伪字来源不是一回事：纸是"印刷体/手写笔画"，屏幕是"数字/UI"，
+        # 负面必须分开写，否则压纸的词对屏幕无效（s21 的绿色乱码就是这么漏过去的）。
+        _pneg = _SCREEN_NEG if _DEVICE_SCREEN_RE.search(_ptxt) else _PAPER_NEG
+        neg = (neg + ", " + _pneg) if neg else _pneg
+    # 【2026-12-08 三修】光靠"道具描述+负面"压不住屏幕伪字，因为**动作句本身在要求写字**。
+    # 项目 7 s21 的提示词原文是 `walkie-talkie screen displays rapidly scrolling green
+    # numbers counting down` —— 模型忠实执行了这句话，屏幕上就是一串绿色乱码数字。
+    # 只有把"屏幕显示 XX"这一动作改写成"屏幕泛光、不显示内容"，伪字才可能归零；
+    # 真正的倒计时数字属于后期合成层（字幕/贴图），不归底模画。
+    prompt = _screen_show_blank(prompt)
+    # 同理，"突然的冷暖对比"这类叙事句不是光位（项目 7 s2）。这里再兜一次：
+    # 存储的 image_prompt 是早前组装的，模板侧改了也追不到存量镜头。
+    try:
+        from .script_service import _light_detemporal
+        prompt = _light_detemporal(prompt)
+    except Exception:
+        pass
     # 【2026-12-08】"背景凭空加元素"第三道保险：场景与提示词都没有火时，压掉火/烟/
     # 橙色主光。s22 的橙光根因是 light 槽的承接叙事（已在 script_service 修掉），
     # 这里防的是模型自己脑补"上一镜烧起来了"。
     if not any(k in _low for k in ("fire", "flame", "burn", "spark", "smoke",
                                    "explosion", "ember", "torch", "candle")):
-        neg = (neg + ", fire, flames, sparks, explosion, smoke, embers, orange glow") \
+        # 【2026-12-08 二修】原来这里压的是 `orange glow`，结果把**暖黄顶灯**也一起压了。
+        # 现场：项目 7 的场景资产 `light` 明明写着 "dim yellow overhead fluorescent lights"，
+        # 全片却一处暖光都打不出来，画面清一色灰蓝（s2/s3 连续多版）。
+        # 暖黄灯光在语义上就是 orange/yellow glow，泛压等于自断光源。
+        # 收窄成"火/烟/天空"这些真正的火场特征，火色本身仍由 fire/flames/sparks 兜住。
+        neg = (neg + ", fire, flames, sparks, explosion, smoke, embers, burning orange sky, "
+                      "orange fire glow, wall of fire, blurred orange background") \
             if neg else neg
     # 【2026-12-08】多人镜人数硬约束（项目 7 s3）：提示词写的是"林默 + 乘客"两人，
     # 出图却站着三个同款黑发青年——底模对 "two people in frame" 不买账，会自己加
@@ -2123,7 +2228,18 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             except Exception:
                 _sc = None
             if _sc and Path(_sc).exists():
-                refs = list(refs) + [str(_sc)]
+                if init_from == "场景资产图":
+                    # init 已经是这张场景图了，再当参考图喂一遍等于"空镜强化"，
+                    # 人物会被环境吞掉（出成空车厢）。这时参考图改成喂立绘，
+                    # 让编码器知道"要往这个空间里放这样一个人"。
+                    refs = _face_ref_paths(db, shot, limit=2)
+                    if len(refs) >= 2:
+                        refs = refs[1:2]
+                    _outfit_only = True
+                    _sc = None
+                else:
+                    refs = [str(_sc)]
+                    _outfit_only = False
             else:
                 _sc = None
         if refs:
@@ -2412,11 +2528,57 @@ _PAPER_BLANK_EN = ("a single blank pale yellow paper sheet, one flat unfolded sh
                    "no border, no box, no header, no characters, no writing")
 
 
+_DEVICE_SCREEN_RE = re.compile(
+    r"\b(radio|walkie|talkie|phone|smartphone|tablet|monitor|console|dashboard|"
+    r"screen|display|handset|device)\b", re.I)
+_SCREEN_BLANK_SUFFIX = (", its display panel is a plain unlit dark glass surface with a soft "
+                        "uniform glow, completely blank, no characters, no digits, no icons, "
+                        "no menu, no ui overlay")
+_SCREEN_NEG = ("screen text, digital numbers on screen, led digits, glowing characters, "
+               "ui overlay, menu text, app icons, subtitle bar, battery icon")
+# 屏幕"显示内容"的动作句：`screen displays/shows/reads ... numbers/digits/code ...`
+_SCREEN_SHOW_RE = re.compile(
+    r"(?:the )?(?:small |tiny |lit |glowing )?(screen|display|panel|lcd)\s+"
+    r"(?:displays?|shows?|reads?|flashes?)\s+"
+    r"[^,]*?\b(?:numbers?|digits?|text|characters?|words?|codes?|data|readings?|"
+    r"icons?|menu|countdown|symbols?)\b[^,]*", re.I)
+
+
+def _screen_show_blank(prompt: str) -> str:
+    """把"屏幕显示 XX"改写成"屏幕泛光、无内容"，掐掉屏幕伪字的**指令来源**。
+
+    负面词与"空白屏"描述都只是补救，真正让模型写字的是动作句本身：
+    `screen displays rapidly scrolling green numbers counting down`。
+    这里保留设备与光色（绿色背光能造氛围、也是这一镜的信息点），只把"内容"去掉。
+    实测触发词：displays / shows / reads / flashes + numbers|digits|text|code|countdown…
+    """
+    def _rep(m: re.Match) -> str:
+        seg = m.group(0).lower()
+        color = next((c for c in ("green", "red", "blue", "amber", "white")
+                      if c in seg), "")
+        glow = f"glows with a plain bright {color} backlight" if color \
+            else "glows with a plain soft backlight"
+        return f"{m.group(1)} {glow}, the panel stays blank with no characters"
+
+    return _SCREEN_SHOW_RE.sub(_rep, prompt or "")
+
+
 def _paper_blank(subject: str) -> str:
-    """纸面/屏幕类道具 → 净化成"空白页"描述；非纸面道具原样返回。"""
-    if _PAPER_EN_RE.search(str(subject or "")):
+    """纸面/屏幕类道具 → 净化成"空白"描述；非纸面道具原样返回。
+
+    【2026-12-08 现场（项目 7 s21）】对讲机屏幕特写那镜，屏幕上是成片绿色乱码数字。
+    根因不只是负面压不住，而是这个函数把**整个对讲机**替换成了 `_PAPER_BLANK_EN`
+    ——一张空白黄纸。设备类道具不能整段换掉（机身、天线、旋钮都得留），
+    只能追加一句"屏幕是纯黑玻璃、不显示任何字符"，把字压掉而保留物件。
+    """
+    s = str(subject or "").strip()
+    if not s:
+        return ""
+    if _DEVICE_SCREEN_RE.search(s):
+        return "one single " + s + _SCREEN_BLANK_SUFFIX
+    if _PAPER_EN_RE.search(s):
         return _PAPER_BLANK_EN
-    return "one single " + str(subject or "").strip()
+    return "one single " + s
 
 
 def _side_of(name: str, blocking: str) -> str:
@@ -2770,7 +2932,12 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 靠提示词里的中文场景名 "ICU 病房" 底模读不懂 → 补英文环境短语）
     etok = _scene_env_tokens(db, shot)
     if etok and etok[:16].lower() not in prompt.lower():
-        prompt = prompt + ", " + etok
+        # 优先插回"场景槽"（空间词在原句里的位置），而不是句尾追加。
+        _txt, _tail = _scene_env_split(db, shot)
+        if _txt and _txt in prompt and _tail:
+            prompt = prompt.replace(_txt, f"{_txt}, {_tail}", 1)
+        else:
+            prompt = prompt + ", " + etok
     # 中文道具名 → 英文主体词（道具改名后镜头卡里会残留中文名，SDXL 不认）
     prompt = _localize_props(db, shot, prompt)
     # 【2026-12-07】多人镜的空间关系写成词。SDXL 那边已经有站位深度图当结构 hint，

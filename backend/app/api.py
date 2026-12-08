@@ -2503,6 +2503,10 @@ class ShotGenBody(BaseModel):
     cn_pose: float | None = None         # openpose 强度，默认 0.55
     cn_hint: str | None = None           # 显式构图 hint 图（默认自动挑：首帧>白模>场景锚）
     cn_from_first: bool | None = None    # False = 不用上一版首帧当 hint
+    # 全景镜"场景资产图 init"（2026-12-08）：以场景设计图当 img2img 底图，
+    # 环境/灯光与资产图 1:1 一致；denoise 决定"人物能进来多少"。
+    scene_init: bool | None = None       # False = 关掉，退回纯文生图
+    scene_denoise: float | None = None   # 默认 0.62；人物进不来可提到 0.8 以上
 
 
 @router.post("/shots/{sid}/frame")
@@ -2521,7 +2525,9 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "cn_depth": b.cn_depth,
                                                "cn_pose": b.cn_pose,
                                                "cn_hint": b.cn_hint,
-                                               "cn_from_first": b.cn_from_first},
+                                               "cn_from_first": b.cn_from_first,
+                                               "scene_init": b.scene_init,
+                                               "scene_denoise": b.scene_denoise},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()

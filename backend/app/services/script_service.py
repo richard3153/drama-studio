@@ -1018,6 +1018,22 @@ _LIGHT_STORY_RE = re.compile(
     r"|still lingering|lingering|left over from|leftover|remains? from|remaining from"
     r"|after (the )?(previous|last) (scene|shot)|carried over|from before)", re.I)
 _LIGHT_NEUTRAL = "dim interior lighting"
+# 【2026-12-08】第二类非光位句：写的是"变化/对比"而不是光源。
+# 项目 7 s2 的 light 是 `sudden contrast between warm interior and dark exterior`
+# —— "sudden" 是时间副词，"contrast between A and B" 是修辞结构，模型读不出
+# "顶灯是什么颜色、窗光从哪来"。改写成 "A against B" 保留冷暖对照，去掉叙事外壳。
+_LIGHT_VAGUE_RE = re.compile(
+    r"(?:a |the )?(?:sudden|abrupt|sharp|stark)\s+contrast\s+between\s+"
+    r"([^,]+?)\s+and\s+([^,]+)", re.I)
+
+
+def _light_detemporal(base: str) -> str:
+    if not base:
+        return base
+    # 用 sub 而不是 search+重建：这个函数也会被拿整条长提示词调用（运行时兜底），
+    # 直接返回 m.group 会把句子里除了这一小段以外的内容全部丢掉。
+    return _LIGHT_VAGUE_RE.sub(
+        lambda m: f"{m.group(1).strip()} against {m.group(2).strip()}", base)
 
 
 def _light_short(light: str) -> str:
@@ -1052,6 +1068,7 @@ def _light_short_grade(light: str, grade_key: str, tod: str = "") -> str:
     # 否则模型会照着字面在背景里画火光/爆炸余烬（项目 7 s22 实测）。
     if base and _LIGHT_STORY_RE.search(base):
         base = _LIGHT_NEUTRAL
+    base = _light_detemporal(base)
     t = ""
     low = (base or "").lower()
     if tod and not any(w in low for w in _TIME_WORDS):
