@@ -1195,6 +1195,43 @@ def _paper_prop(db, shot: Shot) -> list[str]:
     return hit
 
 
+def _drop_unused_props(db, shot: Shot, prompt: str) -> tuple[str, list[str]]:
+    """特写/近景里把"这一镜根本没用到的道具"从提示词里摘掉。
+
+    【2026-12-08 现场（项目 7 s22）】掐喉特写的提示词里挂着
+    "a yellowed medical report sheet with a crumpled texture and water stains" ——
+    `props_json` 记的是**本集道具并集**，不是这一镜真正上手的道具。特写里凭空多
+    一张纸，模型为了把它装进画面就会把镜头拉开、再补一组"拿着纸的场景"，这正是
+    用户说的"背景凭空加元素"。判定复用 `_prop_in_action`：道具名没出现在
+    blocking / subject_action 里就整段删掉，只对特写/近景生效（中全景里道具
+    可能只是摆在环境里，blocking 不一定点名）。
+    """
+    try:
+        act = " ".join([str(getattr(shot, "blocking", "") or ""),
+                        str(getattr(shot, "subject_action", "") or ""),
+                        str(getattr(shot, "beat", "") or "")]).lower()
+    except Exception:
+        act = ""
+    removed: list[str] = []
+    for b in _prop_brief(db, shot, limit=4):
+        if _prop_in_action(b, act):
+            continue
+        segs = [s.strip() for s in (prompt or "").split(",") if s.strip()]
+        keys = [w for w in re.findall(r"[a-z]{4,}", b.lower()) if w not in _PROP_STOP]
+        out: list[str] = []
+        for s in segs:
+            low = s.lower()
+            hit = b.lower() in low or sum(1 for k in keys if k in low) >= 2
+            if hit and any(k in low for k in ("paper", "sheet", "report", "document",
+                                              "form", "contract", "phone", "tablet",
+                                              "screen", "radio", "walkie")):
+                continue
+            out.append(s)
+        prompt = ", ".join(out)
+        removed.append(b)
+    return prompt, removed
+
+
 def _prop_anchor(db, shot: Shot, save_root: Path) -> str | None:
     """取镜头里**第一个有资产图的道具**，裁成主体方形，供 IPA 槽使用。
 
@@ -1420,6 +1457,23 @@ _CLOSE_SCENE = ("interior with", "rearview", "mirror", "seats", "seat ", "seat,"
                 "no other characters", "clear gaps between them", "left", "right")
 
 
+_CLOSE_LOWER = ("trousers", "pants", "skirt", "dress", "shoe", "boot", "sock")
+
+
+def _strip_lower(seg: str) -> str:
+    """服装段内部摘掉腰以下（"shirt+white tie+khaki trousers" → "shirt+white tie"）。
+
+    特写里只要袖口/领口，裤子和鞋一旦留在提示词里，模型就会为了把它们画出来
+    重新拉开成全身（`_CLOSE_DROP` 里已记过这个坑），但 `_CLOSE_APPAREL` 命中
+    "shirt" 时整段是保留下来的，下装就跟着漏进去。
+    """
+    parts = re.split(r"\s*\+\s*", seg or "")
+    if len(parts) < 2:
+        return seg
+    keep = [p for p in parts if not any(k in p.lower() for k in _CLOSE_LOWER)]
+    return " + ".join(keep) if keep else seg
+
+
 def _tighten_closeup(prompt: str) -> str:
     """物件/手特写镜的提示词瘦身：把"人物叙述 + 场景大词"摘掉，只留物件与光。
 
@@ -1442,7 +1496,7 @@ def _tighten_closeup(prompt: str) -> str:
             style.append(p)
             continue
         if any(k in low for k in _CLOSE_APPAREL):
-            body.append(p)
+            body.append(_strip_lower(p))
             continue
         if any(k in low for k in _CLOSE_DROP):
             continue
@@ -1713,6 +1767,13 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # 硬压只会换来更差的构图。要真正的"只有手和纸"，得走参考图/局部重绘，另立项。
         _comp = ("extreme close-up framing, the object and the hand fill the whole frame, "
                  "shallow depth of field, no full body, no wide view")
+        # 【2026-12-08 现场（项目 7 s26）】瘦身把"两个人"的锚点删干净之后，掐喉特写
+        # 变成了"他自己托着下巴"（`p7_s26_first_00007`）——画面里只有一个脖子，
+        # 模型只能让手摸自己的。这里补一句最短的人-人关系：手属于甲、脖子属于乙。
+        if ("throat" in _low or "neck" in _low) and (
+                "two people" in _low or "only two" in _low or _low.count("'s") >= 2):
+            _comp += (", one man's hand clamped around another man's throat, "
+                      "two different men, the throat belongs to the man being held")
         prompt = _insert_comp(prompt, _comp)
         neg = (neg + ", " + _PANEL_NEG + ", full body, wide shot, wide angle, "
                       "establishing shot, room interior") if neg else _PANEL_NEG
@@ -1764,6 +1825,15 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # "空白干净无字"，负向补"纸面印刷体/手写笔画/填满的表格线"。正向比负向更管用，
     # 但两层一起上才稳（实测只加负向时模型改成"很淡的铅笔字"，仍然看得见）。
     _papers = _paper_prop(db, shot)
+    # 【2026-12-08】特写/近景先摘掉"这一镜没用到的道具"：s22 掐喉特写里凭空多出
+    # 一张黄报告，模型为了装下它把镜头拉开、补了一组持纸场景。放在 `_paper_prop`
+    # 之前做，删掉的道具同时从 `_papers` 里剔除，否则下面又会把它"补"回句尾。
+    _dropped: list[str] = []
+    _size_sz = str(getattr(shot, "shot_size", "") or "")
+    if any(k in _size_sz for k in ("特写", "近景", "close")):
+        prompt, _dropped = _drop_unused_props(db, shot, prompt)
+        if _dropped:
+            _papers = [p for p in _papers if p not in _dropped]
     if _papers:
         _ptxt = _papers[0]
         # 逐字替换而不是句尾追加：道具在提示词里的位置是"道具槽"，
@@ -1774,6 +1844,13 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         elif _blank:
             prompt = (prompt.rstrip(" ,.") + ", " + _blank)
         neg = (neg + ", " + _PAPER_NEG) if neg else _PAPER_NEG
+    # 【2026-12-08】"背景凭空加元素"第三道保险：场景与提示词都没有火时，压掉火/烟/
+    # 橙色主光。s22 的橙光根因是 light 槽的承接叙事（已在 script_service 修掉），
+    # 这里防的是模型自己脑补"上一镜烧起来了"。
+    if not any(k in _low for k in ("fire", "flame", "burn", "spark", "smoke",
+                                   "explosion", "ember", "torch", "candle")):
+        neg = (neg + ", fire, flames, sparks, explosion, smoke, embers, orange glow") \
+            if neg else neg
     # 【2026-12-08】多人镜人数硬约束（项目 7 s3）：提示词写的是"林默 + 乘客"两人，
     # 出图却站着三个同款黑发青年——底模对 "two people in frame" 不买账，会自己加
     # 一个背景路人。负向压掉"第三人/人群"，正向由 _multi_layout_hint 写 only N people。

@@ -1008,6 +1008,18 @@ def _framing_angle_short(size_raw: str, angle_raw: str = "") -> str:
     return f"{size}, {ang}" if size else ang
 
 
+# 【2026-12-08 现场（项目 7 s22）】"背景凭空加元素"第一大来源：`light` 槽里写着
+# "red glow from earlier scene still lingering in the background" 这种**承接叙事**。
+# 它读起来像照明说明，实际是上一镜的剧情残留，进提示词后模型照字面画了一片火光，
+# 掐喉特写的背景被烧成橙色。光位槽只允许物理光（方向/性质/色温），凡是"从前一镜
+# 留下来的""还没散去"这类相对时间的描述一律不认，换成中性室内光。
+_LIGHT_STORY_RE = re.compile(
+    r"(from (the )?(earlier|previous|last|prior) (scene|shot|frame|moment)"
+    r"|still lingering|lingering|left over from|leftover|remains? from|remaining from"
+    r"|after (the )?(previous|last) (scene|shot)|carried over|from before)", re.I)
+_LIGHT_NEUTRAL = "dim interior lighting"
+
+
 def _light_short(light: str) -> str:
     """光位（≤7 词）：只留光源方向与性质，删掉解释性从句。"""
     return _clip_words(_clean(light).split(",")[0], 7)
@@ -1036,6 +1048,10 @@ def _light_short_grade(light: str, grade_key: str, tod: str = "") -> str:
     from ..light_grades import grade_short
     gs = grade_short(grade_key)
     base = _clean(light).split(",")[0].strip()
+    # 承接叙事型"光"（"上一镜的红光还留在背景"）不是光位：整段换成中性室内光，
+    # 否则模型会照着字面在背景里画火光/爆炸余烬（项目 7 s22 实测）。
+    if base and _LIGHT_STORY_RE.search(base):
+        base = _LIGHT_NEUTRAL
     t = ""
     low = (base or "").lower()
     if tod and not any(w in low for w in _TIME_WORDS):
@@ -1044,7 +1060,9 @@ def _light_short_grade(light: str, grade_key: str, tod: str = "") -> str:
                 t = v
                 break
     if not gs:
-        return ", ".join(x for x in (t, _light_short(light)) if x)
+        # 注意用 base 而不是 _light_short(light)：base 才带上面那道承接叙事过滤，
+        # 早前这里回读原句，s22 的 "red glow from earlier scene…" 照样进提示词。
+        return ", ".join(x for x in (t, _clip_words(base, 7)) if x)
     # 预算分配：时间 1 词 + 光位 5 词 + 预设 5 词。原光位那句常很长（"harsh overhead
     # sunlight casting deep shadows under nose and chin"），不先裁就会把预设整段
     # 挤出窗口（实测 golden_hour 只活下来一个 "golden hour"）。
