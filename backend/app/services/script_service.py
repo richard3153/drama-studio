@@ -65,6 +65,13 @@ CANDIDATE_SCHEMA = {
         "details": "形状,纹理,铭刻细节（英文填写）",
         "material": "材质与色彩（英文填写）",
         "interaction": "与角色的交互方式（英文，如手指紧扣扳手；bond类必填）",
+        # 【2026-12-09 #182】带字纸的牌面内容：写进这里才真的会被画在纸上
+        # （design_board 用 PIL 直接渲染这段中文，不靠模型自己写）。
+        # 不填的话 surface_text 只能拿道具名兜底，出图就是一张写着「乘客名单」四个字的纸。
+        "text_content": "纸面/牌面上要印的中文（**带字纸必填**，其余留空串）："
+                        "名单写 3-5 行「姓名 + 座位/站名 + 时间」，"
+                        "票券写站名 + 票价 + 编号 + 日期，信件写称呼 + 正文首句，"
+                        "合同写标题 + 双方姓名；只写纸面上真有的字，不要写描述",
     }],
 }
 
@@ -1993,6 +2000,13 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "- characters/scene/props 只能引用资产清单中的名字；清单没有的新实体放入 new_*（同样格式）\n"
         "- new_props 只列核心叙事道具（推动剧情的信物/武器）与角色连接道具（与人物强绑定的随身物），"
         "并给 category=core/bond；货架、门窗等环境陈设一律不列（它们属于场景槽位 elements）\n"
+        "- **带字的纸一律列进 props（硬性要求，2026-12-09 用户口径）**：名单 / 名册 / 车票 / 票据 / "
+        "信件 / 合同 / 证件 / 报纸 / 告示 / 病历 / 账单 这类**纸面本身就是信息**的道具，"
+        "哪怕全片只出现一次、只有一秒钟，也必须列进 props（category=core），"
+        "并在 description 里写清纸上该有什么（谁的名字、哪一站、多少钱、什么日期），"
+        "**同时把纸上真正要印的字填进 text_content**（3-5 行，姓名/站名/座位/时间），"
+        "这是后面出图时程序直接画在纸上的那几行字，留空就会变成一张白纸或只写个标题；"
+        "**不要**把它当成环境陈设省掉——省掉之后演员就成了空手做动作，画面里那张纸也会变成白纸\n"
         "- scene 字段填该镜头所在场景名；\n"
         "- **一镜一事**：每一镜的 task 必须与其内容一致——只交代空间填 establish，只让观众看清证据/信物"
         "填 reveal 或 insert，关键台词后的听者脸填 reaction，一个完整动作回合填 action，换场专用镜填 transition；"
@@ -2694,6 +2708,12 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
        资产库里根本不存在的幽灵道具（bus_seats / handrails / blood …），
        它们拿不到任何参考图，用户看到的就是"资产库的图在分镜里完全没用上"。
        现在一律从镜头里剔除，只保留库内道具与本片晋升的新道具。
+
+    #182 补第三个口子：**带字的纸不该走"出现 ≥2 次"的门槛**。
+    名单/车票/信件这类纸质道具全片往往只出现一次（拆开看只有那一个特写镜），
+    但它恰恰是这一集的叙事证据——旧规则把它当环境陈设丢掉，镜头上就只剩
+    演员空手做动作，或者纸上什么都没有。所以纸张文字类道具 cnt>=1 直接晋升，
+    并且在 description 里点名"纸面必须写真实内容"，给后面补槽位的 LLM 一个硬提示。
     """
     known = {p.get("name", "") for p in assets.get("props", [])} | \
             {p.get("name", "") for p in new_props}
@@ -2702,10 +2722,14 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
     for name, cnt in sorted(ref_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         if name in known:
             continue
-        if cnt >= 2:
-            new_props.append({"name": name,
-                              "description": f"剧本关键道具（全片出现{cnt}次，自动晋升）",
-                              "category": "core"})
+        if cnt >= 2 or _is_text_paper_prop(name):
+            if cnt >= 2:
+                desc = f"剧本关键道具（全片出现{cnt}次，自动晋升）"
+            else:
+                desc = ("纸质文本道具（全片出现 1 次，按「带字纸」规则直接晋升）："
+                        "牌面必须有真实内容——按本集剧本里的姓名 / 站名 / 金额 / 时间写，"
+                        "text_content 槽位给出 3-5 行可读文字，禁止画成空白纸")
+            new_props.append({"name": name, "description": desc, "category": "core"})
             known.add(name)
             promoted.append(name)
     drop = {n for n in ref_counts if n not in known}
@@ -2716,6 +2740,48 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
                 sh["props"] = props
         prop_notes.setdefault("skipped", []).extend(sorted(drop))
     return promoted
+
+
+# 带字纸张识别（#182）：命中即"纸面必须有字"，不参与"出现≥2 次"的晋升门槛。
+# 词表跟 text_prop.TEXT_PROP_WORDS 保持同源（那边管"出图时把字写上去"，
+# 这边管"别在拆解阶段把它当环境陈设扔掉"），但这里只收**纸张/票券/证件**，
+# 不收匾额碑刻这类固定物——那些属于场景槽位，不是能拿在手里的道具。
+_TEXT_PAPER_WORDS = (
+    "名单", "名录", "名册", "花名册", "清单", "表格", "登记表", "签到表",
+    "座位表", "排班表", "值班表", "台账", "登记簿", "病历", "处方", "诊断书",
+    "车票", "公交票", "门票", "机票", "船票", "火车票", "月票", "乘车证",
+    "票据", "小票", "收据", "发票", "账单", "汇款单", "转账单",
+    "通行证", "工作证", "学生证", "身份证", "出入证", "工牌", "胸牌", "名片",
+    "信件", "书信", "信纸", "便签", "纸条", "字条", "手札", "遗嘱", "密令",
+    "合同", "契约", "协议", "档案", "卷宗", "文件", "报告", "报纸", "剪报",
+    "告示", "通知", "通告", "启事", "通缉令", "寻人", "地图", "舆图",
+    "征召", "文书", "公文", "诏书", "圣旨", "符纸", "符箓",
+)
+_TEXT_PAPER_EN = (
+    "list", "roster", "manifest", "ledger", "register", "ticket", "receipt",
+    "invoice", "bill", "form", "document", "contract", "letter", "note",
+    "memo", "report", "newspaper", "clipping", "notice", "permit", "pass",
+    "badge", "certificate", "map", "chart", "file", "dossier",
+)
+
+
+def _is_text_paper_prop(name: str) -> bool:
+    """这个道具名是不是"带字的纸"（名单/车票/信/合同…）。
+
+    判据故意只用**名字**：拆解阶段这个名字就是镜头里被引用的那个词，
+    description 还没补全，拿槽位去判会跟 text_prop.looks_textual 重复且更松。
+    英文名按整词匹配（strip 掉复数 s），避免 "list" 命中 "playlist of …" 这类。
+    """
+    n = (name or "").strip()
+    if not n:
+        return False
+    if any(w in n for w in _TEXT_PAPER_WORDS):
+        return True
+    if any("a" <= ch.lower() <= "z" for ch in n):
+        import re as _re
+        words = {w.rstrip("s") for w in _re.findall(r"[a-z]+", n.lower())}
+        return bool(words & {w.rstrip("s") for w in _TEXT_PAPER_EN})
+    return False
 
 
 # ============================================================
@@ -4844,7 +4910,17 @@ _PREFILL_RULES = {
              "'dense printed text' / 'legible' / 'readable' / 'handwriting' / 'handwritten rows' / "
              "'rolling digits' / 'countdown numbers' —— "
              "底模只会画出一屏伪字。要么写 'blank surface with faint printed texture, no readable letters'，"
-             "要么只描述纸纹、折痕、一处红色印章、一行看不清楚的墨迹；屏幕写成 'display dark and unlit'。"),
+             "要么只描述纸纹、折痕、一处红色印章、一行看不清楚的墨迹；屏幕写成 'display dark and unlit'。"
+             "**text_content 是唯一例外，也是带字纸的硬要求（#182）**："
+             "名单 / 名录 / 车票 / 票据 / 信件 / 合同 / 证件 / 报纸 / 告示 / 病历 / 账单 这类"
+             "「纸面本身就是信息」的道具，text_content **必须填中文正文 3-5 行**"
+             "（名单写「姓名 + 座位/站名 + 时间」，票券写「站名 + 票价 + 编号 + 日期」，"
+             "信写「称呼 + 正文首句」，合同写「标题 + 双方姓名」），"
+             "内容要来自剧本片段里的人名、站名、时间，不要编造剧本外的角色；"
+             "这串中文**不进底模提示词**，是由程序直接画在纸面上的，所以写具体内容不会产生伪字；"
+             "其余普通器物（对讲机、手电、方向盘）text_content 一律留空串。"
+             "**category 沿用输入里给的那个**（core=推动剧情、bond=角色随身物），"
+             "不要改判成 ambient——叙事地位由拆解判定，这里只补外观。"),
 }
 
 

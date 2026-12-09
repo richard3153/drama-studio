@@ -1166,20 +1166,31 @@ def _text_strip(board, draw, box, text: str, note: str = ""):
         draw.text((x + bw - 20 - nw, y + 15), note, font=f_n, fill=SUB)
 
     avail_h = bh - 62
-    f_big = _font(min(42, avail_h))
-    tw = draw.textlength(text, font=f_big)
-    while tw > bw - 60 and f_big.size > 24:
-        f_big = _font(f_big.size - 2)
-        tw = draw.textlength(text, font=f_big)
-    lines = [text]
-    if tw > bw - 60:
-        lines = _wrap(draw, text, f_big, bw - 60)[:2]
+    # 【2026-12-09 坑】text_content 现在是多行（名单/车票正文 3~5 行），
+    # `draw.textlength()` 遇到含 \n 的字符串直接抛
+    # `can't measure length of multiline text`，整张板在拼版这一步失败（任务 724）。
+    # 这里先拆行，再按"行数 + 最长行"一起决定字号，最后逐行左对齐画。
+    raw = [ln.strip() for ln in str(text or "").replace("\\n", "\n").split("\n") if ln.strip()]
+    if not raw:
+        return
+    f_big = _font(max(20, min(42, avail_h // max(1, len(raw)) + 8)))
+    for ln in raw:
+        while draw.textlength(ln, font=f_big) > bw - 60 and f_big.size > 20:
+            f_big = _font(f_big.size - 2)
+    lines = []
+    for ln in raw:
+        if draw.textlength(ln, font=f_big) > bw - 60:
+            lines.extend(_wrap(draw, ln, f_big, bw - 60))
+        else:
+            lines.append(ln)
     line_h = int(f_big.size * 1.3)
+    # 行数溢出就裁尾（样张是"照着贴"的示意，不需要印全）
+    while len(lines) > 1 and line_h * len(lines) > avail_h:
+        lines.pop()
     block_h = line_h * len(lines)
     ty = y + 46 + max(0, (avail_h - block_h) // 2)
     for ln in lines:
-        draw.text((x + (bw - draw.textlength(ln, font=f_big)) / 2, ty),
-                  ln, font=f_big, fill=INK)
+        draw.text((x + 30, ty), ln, font=f_big, fill=INK)
         ty += line_h
 
 

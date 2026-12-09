@@ -599,9 +599,12 @@ def is_flat_prop(subject: str = "", details: str = "", name: str = "") -> bool:
     blob = " ".join(str(x or "") for x in (subject, details, name)).lower()
     if not blob.strip():
         return False
-    if any(w in blob for w in FLAT_PROP_EXCLUDE):
-        return False
     import re as _re
+    # 【2026-12-09 坑】反例原来是 `w in blob` 子串匹配，"standard A5 paper" 里的
+    # "standard" 命中 "stand"，把一张标准纸判成非扁平 → 正反面样张不出、又退回
+    # 单行 text_strip（多行即崩）。反例也必须是整词。
+    if any(_re.search(rf"\b{_re.escape(w)}s?\b", blob) for w in FLAT_PROP_EXCLUDE):
+        return False
     return any(_re.search(rf"\b{_re.escape(w)}\b", blob) for w in FLAT_PROP_WORDS)
 
 # 设计图负向：拦"多物件重复/两套主角"和"衣物目录拼贴"。

@@ -1251,7 +1251,15 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             # 批量补全漏项时，退回原槽位里的非空字段（category 之类）不至于丢，
             # 主体词由调用方 fallback_subject 兜底
             if got:
-                return got
+                # #182：**category 不许被补全降级**。拆解把「纸质名单」判成 core
+                # （它推动剧情：名单上少了个人），补全的 LLM 却按"一张纸"给了 ambient，
+                # 于是资产卡上显示成环境陈设。核心/连接道具的叙事地位由拆解决定，
+                # 补全只负责外观。
+                merged = dict(got)
+                src_cat = str((c.slots or {}).get("category") or "").strip().lower()
+                if src_cat in ("core", "bond"):
+                    merged["category"] = src_cat
+                return script_service.sanitize_asset_slots(etype, merged)
             return script_service.sanitize_asset_slots(
                 etype, c.slots if isinstance(c.slots, dict) else {})
 

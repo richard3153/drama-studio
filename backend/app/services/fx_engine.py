@@ -139,6 +139,46 @@ def layer_rain(t: float, w: int, h: int, rng, density: float = 1.0):
     return rgb, a
 
 
+def layer_rain_glass(t: float, w: int, h: int, rng, density: float = 0.55):
+    """窗玻璃上的雨痕（#182，室内镜专用）。
+
+    和 layer_rain 的物理差别：rain 是"人站在雨里"——满屏斜向雨丝高速下坠；
+    这层是"人隔着玻璃看雨"——**水珠挂着，几乎不动，只沿玻璃缓慢下滑**，
+    每颗后面带一条短拖尾。室内镜直接叠满屏雨丝，等于在客厅里下雨，
+    是典型的"背景凭空加元素"（项目 8 镜 1 车厢特写就中过这一枪）。
+
+    刻意做得克制：珠体直径 1.5~4.5px，密度只有雨丝的两成，alpha 封顶 0.5，
+    目的是"窗外在下雨"的氛围，不是给画面糊一层水膜。
+    """
+    n = int(90 * max(0.15, density))
+    r = rng
+    x0 = r.uniform(0, w, n)
+    y0 = r.uniform(-0.1 * h, 1.1 * h, n)
+    rad = r.uniform(1.5, 4.5, n)
+    spd = r.uniform(4, 30, n)            # 像素/秒：最慢的几乎黏在玻璃上
+    wob = r.uniform(0.5, 2.2, n)         # 横向摆动（玻璃表面不平，珠会走之字）
+    ph = r.uniform(0, 6.28, n)
+    y = (y0 + spd * t) % (h + 80) - 40
+    x = x0 + np.sin(t * 0.7 + ph) * wob
+    # 珠体（圆点）+ 拖尾（沿下滑方向拉一条柔线，长度随速度走）
+    body = dot_field(x, y, rad, (h, w))
+    tail_len = rad * 1.6 + spd * 0.12
+    tail = seg_field([[(float(x[i]), float(y[i])),
+                       (float(x[i]), float(y[i]) - float(tail_len[i]))]
+                      for i in range(n)],
+                     np.maximum(rad * 0.45, 0.5), (h, w))
+    a = np.clip(body * 0.62 + tail * 0.22, 0, 0.5)
+    # 中心淡出：人物脸/手都在画面中部，水珠在中间会读成"汗"。隔着玻璃看雨，
+    # 视觉上本来就是四周挂水、中间透亮，所以中间压到 28%、只留淡淡的湿感。
+    yy, xx = np.mgrid[0:h, 0:w]
+    nx = np.abs(xx - w * 0.5) / (w * 0.5)
+    ny = np.abs(yy - h * 0.46) / (h * 0.5)
+    edge = np.clip((np.maximum(nx, ny * 0.85) - 0.45) / 0.55, 0, 1)
+    a = a * (0.28 + 0.72 * edge).astype(np.float32)
+    rgb = np.zeros((h, w, 3), np.float32) + np.array([198, 216, 236], np.float32) / 255.0
+    return rgb, a.astype(np.float32)
+
+
 def layer_fog(t: float, w: int, h: int, rng, density: float = 0.6):
     base = value_noise(w, h, 64, rng)
     fine = value_noise(w, h, 24, rng)
@@ -296,6 +336,11 @@ def render_frame(base: np.ndarray, t: float, layers, rng, w: int, h: int, cache:
 
         if kind == "rain":
             rgb, a = layer_rain(t, w, h, rng, density)
+            out = out * (1 - a[..., None]) + rgb * a[..., None]
+
+        elif kind == "rain_glass":
+            # 室内镜的"窗外雨"（#182）：玻璃雨痕，不是满屏雨丝
+            rgb, a = layer_rain_glass(t, w, h, rng, density)
             out = out * (1 - a[..., None]) + rgb * a[..., None]
 
         elif kind == "fog":

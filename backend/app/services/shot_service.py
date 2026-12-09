@@ -773,6 +773,39 @@ def _action_tokens(shot, kind: str) -> str:
     return action_tokens(_action_level(shot), kind)
 
 
+# 镜头是不是"室内"（#182）：int_ext 是拆解层硬字段，取值中英混用（内/外/INT/EXT/内景…）。
+# 判不出来就返回 None —— 这种情况宁可不改，也不要按名字瞎猜把室外的雨关掉。
+_INT_MARKS = ("内", "室内", "内景", "INT", "INTERIOR", "INSIDE")
+_EXT_MARKS = ("外", "室外", "外景", "EXT", "EXTERIOR", "OUTSIDE")
+
+# 本镜提到"窗"的证据词：室内镜只有明确拍到窗/玻璃，才有资格叠玻璃雨痕。
+_WINDOW_WORDS = ("窗", "玻璃", "挡风", "雨刷", "车窗外", "窗外", "窗台", "落地窗",
+                 "window", "glass", "windshield", "wiper", "pane")
+
+
+def _indoor_shot(shot) -> bool | None:
+    """True=室内 / False=室外 / None=判不出（int_ext 空或写成 INT/EXT 双值）。"""
+    v = str(getattr(shot, "int_ext", "") or "").strip().upper()
+    if not v:
+        return None
+    if "INT/EXT" in v or "内/外" in v or "内外" in v:
+        return None
+    ext = any(m in v for m in _EXT_MARKS)
+    ind = any(m in v for m in _INT_MARKS)
+    if ind and not ext:
+        return True
+    if ext and not ind:
+        return False
+    return None
+
+
+def _shot_text_blob(shot) -> str:
+    """这一镜所有可能描述环境的文字（用来找"窗"的证据）。"""
+    keys = ("atmosphere", "blocking", "subject_action", "composition",
+            "vfx_note", "scene_name", "light", "state")
+    return " ".join(str(getattr(shot, k, "") or "") for k in keys).lower()
+
+
 def _vfx_tokens(shot, kind: str) -> str:
     """特效词库 token（#81，kind: image/video）：vfx_type/vfx_note 显式优先，
     正文关键词兜底；非特效镜返回空串。
@@ -781,6 +814,10 @@ def _vfx_tokens(shot, kind: str) -> str:
     这些效果改由 fx_engine 出片后逐帧叠，如果提示词里再写一遍 heavy rain，
     模型会自己画一场雨，和程序层叠成两套雨——一个歪、一个直，很难看。
     首帧提示词不动：首帧得有雨的氛围，i2v 承接才自然。
+
+    #182 补一条**室内**规则：室内的镜（int_ext=内）不管 image 还是 video，
+    雨词一律剔除。原因和程序层同一件事——模型不认识"我在室内"，
+    提示词里写 heavy rain 它就往车厢里下。首帧那条"要留雨的氛围"只管室外镜。
     """
     from .vfx_vocab import detect_vfx, vfx_tokens
     keys = detect_vfx(getattr(shot, "vfx_type", "") or "",
@@ -789,6 +826,11 @@ def _vfx_tokens(shot, kind: str) -> str:
                       getattr(shot, "blocking", "") or "",
                       getattr(shot, "atmosphere", "") or "",
                       getattr(shot, "sfx", "") or "")
+    if keys and _indoor_shot(shot) is True:
+        kept = [k for k in keys if k != "rain_storm"]
+        if len(kept) != len(keys):
+            logger.info("室内镜 %s 提示词剔除雨词（int_ext=内）", getattr(shot, "id", "?"))
+        keys = kept
     if kind == "video" and keys:
         try:
             fx_cfg = app_settings.load().get("fx") or {}
@@ -4281,6 +4323,33 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                                  getattr(shot, "sfx", "") or "")
             fx_w, fx_h = _res(project)
             fx_layers = fx_engine.layers_for_keys(fx_keys, fx_cfg)
+            # ── 室内不下雨（#182）─────────────────────────────────────────
+            # 雨丝是"人站在雨里"的表达。室内镜直接叠满屏雨，等于在车厢里下雨——
+            # 这是"背景凭空加元素"里最扎眼的一种（项目 8 镜 1 就中过）。
+            # 分三种处理：
+            #   室外（int_ext=外）→ 原样保留全屏雨；
+            #   室内 + 本镜提到窗/玻璃（车窗、雨刷、落地窗）→ 换成玻璃雨痕层
+            #     （水珠挂着缓慢下滑，不是斜雨丝），才是"隔着玻璃看雨"；
+            #   室内 + 没提窗 → 雨直接去掉，只留雾/闪电等其它层。
+            # int_ext 判不出来（空 / INT-EXT 双值）时不动，宁可不改也不瞎猜。
+            if fx_layers and _indoor_shot(shot) is True:
+                _win = any(w in _shot_text_blob(shot) for w in _WINDOW_WORDS)
+                _mode = str(fx_cfg.get("indoor_rain", "glass")).lower()
+                _kept, _changed = [], False
+                for _ly in fx_layers:
+                    if _ly.get("kind") != "rain":
+                        _kept.append(_ly)
+                        continue
+                    _changed = True
+                    if _win and _mode != "off":
+                        _kept.append({"kind": "rain_glass",
+                                      "density": float(fx_cfg.get("rain_glass_density", 0.55))})
+                        logger.info("fx 室内镜 %s：全屏雨 → 玻璃雨痕（本镜拍到窗）", shot.id)
+                    else:
+                        logger.info("fx 室内镜 %s：去掉雨层（int_ext=内，%s）",
+                                    shot.id, "未拍到窗" if _win is False else "indoor_rain=off")
+                if _changed:
+                    fx_layers = _kept
             # 逐镜开关（分镜页勾掉的特效层）。"all" 一刀全关，其余按层名过滤。
             # 必须在每种特效各自判之前算好，否则关了雨雾光晕还是照叠
             _foff = {x.strip() for x in (getattr(shot, "fx_off", "") or "").split(",") if x.strip()}
@@ -4288,7 +4357,11 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             if _alloff:
                 fx_layers = []
             elif _foff:
-                fx_layers = [x for x in fx_layers if x.get("kind") not in _foff]
+                # rain_glass 也是"雨"：用户在前端点掉「雨」时，室内换出来的
+                # 玻璃雨痕要一起关，否则关了开关画面里还有水珠
+                fx_layers = [x for x in fx_layers
+                             if x.get("kind") not in _foff
+                             and not (x.get("kind") == "rain_glass" and "rain" in _foff)]
             # 镜头光晕（#177）：强光直射镜头才有。位置/颜色从这一镜的文字里认
             # （拆解写的 flare 描述优先，其次 light / atmosphere / vfx_note）。
             # 光晕本身是镜片组对强光的反应，模型画不出来，只能程序叠。

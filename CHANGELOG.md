@@ -2,7 +2,14 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
-- **清库后从零冒烟 + 全页面截图 + README 换血（#181，2026-12-09）**：SDXL 首帧退役（#178~#180）之后的回归验证。历史项目与历史产物清掉，新建 `冒烟测试 P8`（9:16 / `anime_2d`），**全程只用 HTTP API 驱动，一次界面都没点**——前端 SPA 没有路由（全靠 stage state），脚本化点按容易假阳性，走 API 反而能确定"每一环真的跑了"。
+- **带字纸进道具库 + 室内镜不再下雨（#182，2026-12-09）**：接 #181 冒烟暴露的两个真问题。
+  - **修 1 · 带字的纸被当环境陈设丢掉**：根因双份。① `script_service._finalize_props` 只让「全片引用 ≥2 次」的库外道具晋升，名单/票券往往只出现 1 次 → 直接丢；② `text_prop.TEXT_PROP_WORDS` 词表里**有「名录」却没有「名单」**，`surface_text("乘客名单")` 返回空串，纸面自然没字。改法：词表补齐现代都市题材全部带字纸（名单/清单/名册/登记表/签到表/座位表/排班表/价目表/表格/申请单/台账/病历/处方/车票/公交票/门票/机票/月票/乘车证/小票/收据/发票/账单/汇款单/通行证/工作证/学生证/出入证/工牌/名片/报纸/通知/启事…），`TEXT_PROP_EXCLUDE` 追加「表格软件/票据夹/名单夹」；`_finalize_props` 晋升条件改成 `cnt>=2 or _is_text_paper_prop(name)`（英文按整词去复数匹配，避免 `playlist` 命中 `list`），带字纸的 description 写死「牌面必须有真实内容，text_content 给出 3-5 行可读文字，禁止画成空白纸」；拆解 schema 新增 `text_content` 槽位，system prompt 加硬规则。
+  - **补全阶段两处会反悔的地方也堵了**：`_PREFILL_RULES["prop"]` 原文有「纸上/屏幕上不许写可读文字或数字」，会把 LLM 吓到不敢填 `text_content` —— 已注明这是唯一例外、这串字不进底模提示词而由程序画，所以不会产生伪字；`api.py._slots_for` 加 category 保护，候选自带 `core/bond` 时不许被补全降级成 `ambient`（实测补全把「纸质名单」判成了环境陈设）。
+  - **修 2 · 室内镜也在下雨**：`fx_engine._FX_MAP["rain_storm"]` 返回全屏 `rain` 层，`shot_service` 没有内外景判据。新增 `layer_rain_glass()`：90×density 颗水珠（半径 1.5~4.5px）缓慢下滑 + sin 横向摆动，珠体 + 沿下滑方向拖尾，alpha 封顶 0.5，并带中心淡出（中心权重 0.28 / 边缘 1.0，避免水珠落脸被读成汗）。`shot_service` 新增 `_indoor_shot()`（`INT/EXT`、「内/外」双值、空值 → 一律返回 None 不动，宁可不改也不瞎猜）+ 三段治理：室外原样、室内且文本提到「窗」→ 换 `rain_glass`、室内没提窗 → 雨层直接去掉，三条都落日志。
+  - **真机验证**：重拆 ep5 两次（task 722/723）→ `prop_notes.skipped` 里「纸质名单」消失、走 `_finalize_props` 自动晋升（props id=10，`text_content` 5 行）；道具图 task 725 出图，**主视角平铺图上真印着中文名单**（序号/姓名/座位/备注 6 行，红笔圈出第 04 行「孙倩 已上车」），板面下方「正面/背面」两张样张内容互不相同（背面是「内部调度批注」），符合「背面不得与正面相同」；`main_plain` 单图也带字，分镜当参考/init 不会是白纸。镜 56 重跑视频（task 726）成片抽帧 t=1.0s/2.5s：车厢内干净，无全屏雨丝（`vfx_type=none`）。
+  - **顺带修掉本轮自己引入的崩溃**：道具板拼版在 `can't measure length of multiline text` 上失败（task 724 failed）——`_text_strip()` 直接拿多行 `text_content` 喂 `draw.textlength()`。改成先按 `\n` 拆行、按「行数 + 最长行」一起定字号、逐行左对齐画、溢出裁尾。
+  - **又挖出一个老 bug**：`is_flat_prop()` 的反例表用子串匹配，`standard A5 paper` 里的 `standard` 命中 `stand` → 一张标准纸被判成非扁平，正反面样张不出、退回单行 strip（多行即崩）。反例改成整词（容复数）。回归自检：`paper sheet/ticket/bus ticket/notebook` → True，`ballpoint pen/pistol/bookend/photo frame stand` → False。
+  - **单测**：`_t_182.py` 44 项全绿（带字纸识别 18 / `_finalize_props` 7 / 回归 1 / `text_prop` 4 / 室内判定 7 / 玻璃雨痕层 5 / `render_frame` 2）。：SDXL 首帧退役（#178~#180）之后的回归验证。历史项目与历史产物清掉，新建 `冒烟测试 P8`（9:16 / `anime_2d`），**全程只用 HTTP API 驱动，一次界面都没点**——前端 SPA 没有路由（全靠 stage state），脚本化点按容易假阳性，走 API 反而能确定"每一环真的跑了"。
   - **链路与耗时（真机 RTX 4070 Laptop 8GB 实测）**：大纲 task 713 → 剧本 714（~1 分钟）→ 拆解 715（9 镜）→ `confirm-candidates` 槽位重铸（`base_prompt` 669/701/1474 字符，非空）→ 资产 716/717/718（角色板 5 步 + 场景板 4 步，**6 分钟**）→ 首帧 719/720（**40-50 秒/镜**）→ 视频 721（H3 turbo + rain/fog 后期 + 光影稳定，**90 秒**）。
   - **首帧迁 Qwen 后的实际效果**：镜 1 特写一次过，VL 质检 `pass`「六项通过（100 分）」；人物与资产板同脸，**手里的乘客名单是带表格和字迹的纸**，不是白纸——这一直是用户反复提的点，这次在无人干预的默认链路里自然成立了。镜 2 中景同批出图也正常。
   - **`confirm-candidates` 的派单口子还在**：它只给**本次新建**的实体派 asset 任务，同名 dup 不再派；要重出图必须走 `POST /api/regenerate`。本轮属性资产出图就是走 `/regenerate`，三个任务串行跑完。
