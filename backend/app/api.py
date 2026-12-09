@@ -2626,10 +2626,10 @@ class ShotGenBody(BaseModel):
     # 不合格换种子重跑；结果写回 shots.qc_status/qc_note（分镜页标红依据）。
     qc: bool | None = None            # False = 本次不出质检
     qc_retry: int | None = None       # 不合格自动重跑次数，默认 1，上限 3
-    # 首帧引擎强制切换（2026-12-09）：auto 已默认 qwen；显式传 sdxl 可切回 SDXL
-    # 通道（双 IPA + ControlNet 精确站位）。留口子是为了同一镜同 seed 做 A/B 对比，
-    # 也是多人/全景镜在 Qwen 上站不住时的回退路径。
-    frame_engine: str | None = None   # qwen | sdxl | auto
+    # 首帧引擎（2026-12-09 定稿）：**只有 Qwen 一条**。传 `sdxl` 不再切通道，
+    # 会被降级成 qwen 并在任务进度里写明（A/B 实测 SDXL 同 seed 下结构崩坏，
+    # 见 CHANGELOG #178）。留着这个参数是为了兼容旧前端/旧脚本，别让请求 422。
+    frame_engine: str | None = None   # qwen | auto（sdxl 已停用，降级 qwen）
 
 
 @router.post("/shots/{sid}/frame")

@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **SDXL 退出首帧链路（#179，2026-12-09）**：用户看完 #178 的 A/B 对比后拍板"退掉 SDXL 首帧通道，保留 refine 和 grid 两条轻量用途"。执行的是**删代码**，不是加开关。
+  - **删了什么**：`_gen_frame` 里 171 行 SDXL 首帧实现——双路/单路 IPAdapter 锁脸、槽位分配（脸/场景锚/道具主体）、ControlNet depth+openpose 规划、骨架预检、尾帧 img2img 续接、纯文生图兜底。现在函数从提示词组装直接 `return await _qwen_frame(...)`，中间没有第二次判断。
+  - **顺带作废的还有一段"假选型"**：`_gen_frame` 开头原本按风格族从 SDXL 池点名底模（3d/photo→RealVisXL、anime/paint→AnimagineXL）并写进 `task.model_key`，但真正通道是 Qwen —— 于是任务列表里显示的是 SDXL 底模名，实际出图是 Qwen。这段一起删了，`task.model_key` 现在由 `_qwen_frame` 的 `pick_model(..., model_key="img_qwen_image")` 写，实测任务 709/710 落库都是 `img_qwen_image`。
+  - **`frame_engine=sdxl` 怎么处理**：不报错、**降级成 qwen**，并在任务进度里写一句 + 落一行日志 `[frame] s6 请求 frame_engine=sdxl → 已停用，降级 Qwen-Image`。理由是进度条这条活不过半秒（紧接着被 Qwen 的 0.18/0.22 覆盖），而 `_server.out.log` 事后可查。不抛错是为了旧前端、旧脚本、任务重放不至于把整镜打成 failed。API `ShotGenBody.frame_engine` 保留（兼容），注释改成"sdxl 已停用，降级 qwen"。
+  - **留给 SDXL 的两条用途，确认仍在**：① `refine_img2img`（3D 白模，锁 `img_realvisxl`，`allowed_families={"sdxl"}`）；② `grid_storyboard`（九宫格拼版，`ref_image_key(fam)` + sdxl 池 + `_ipa_gen(ipa_weight)`）。两条都实测读代码确认没被这次删除波及。
+  - **前端同步清掉两个骗人的旋钮**：分镜页原有一排「锁脸 0.55/0.70/0.85」+「构图 depth/both/off」+「深度强度」——首帧不再走 IPA/ControlNet 后，这三个传到后端只会被忽略，界面却看起来还在控制构图。现在删掉「构图」「深度强度」两个下拉与对应 state；「锁脸」保留并改名为「九宫格锁脸」（只有拼版还在用），`gen()` 里 `ipa_weight` 只在 `kind==='grid'` 时才带。设置页两条 SDXL 档的 hint 也从"首帧 IPAdapter 锁脸底模"改成"九宫格拼版/3D 白模底图用"。`npm run build` 通过（946.78 kB）。
+  - **死代码留了清单**：`_img2img` / `_cn_plan` / `_pose_preflight` / `_cn_hint_fit` / `_face_crop_path` 现在零调用点，没删（删要连带清 `CN_*` 常量与 hint 缓存目录，属独立清理），已在文件头注释标成"原 SDXL 首帧专用、别再往里加东西"。`_ipa_gen` 不算死代码：九宫格在用。
+  - **真机验证**：镜 45（中景）带 `frame_engine=sdxl` 提交 → 任务 709 出图，`model_key=img_qwen_image`，画面与资产板同族；镜 46（特写）同样带 sdxl → 任务 710 + 日志确认降级。两张都进了镜头卡（`p6_s5_first_00016_.png`、`p6_s6_first_*.png`）。
+
 - **接触增幅 / 光影分段 / 逐镜特效开关 / 首帧通道可强制（#178，2026-12-09）**：四条来自同一轮拍板（用户逐条过完十项决策）。
   - **接触"再重点"**：`contact_sag` 2.6→**4.6**（≈短边 0.96%）、`contact_rebound` 0.9→**1.5**、`contact_settle` 0.45→**0.60**（落得更慢更沉）、`contact_grip_hold` 0.06→**0.10**（≈2.4 帧@24fps，卡帧才看得见）、`contact_push` 1.4→**2.4**。原值确实偏保守——2.6px 在 960 高度的片上不到 0.3%，肉眼看是"信号抖了一下"而不是重量。
   - **光影分段（用户选"分段取基准"而不是全片统一）**：`light_fx.build_plan(..., segment=True)` 先用 `_smooth`（边缘复制的移动平均，避免把片头片尾拉出假边）压掉高频，再用 `_segments` 做**最小残差分段**（`thr=0.10`、`min_len=10`、`depth=2` → 最多 3 段），每段取自己的中值当曝光基准，`tint` 也按段算，返回值多一个 `segments`。全片中值的问题：一集里"夜戏→开灯→白天"会被压成同一个亮度，关灯那一下等于没拍。

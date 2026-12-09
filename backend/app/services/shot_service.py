@@ -144,8 +144,15 @@ CN_MODE_DEFAULT = "depth"    # 默认只开 depth。openpose 实测副作用大�
 # 只有姿态与表情能小幅推进；再高就会换脸换景（等于又变成两次独立生成）。
 END_FRAME_DENOISE = 0.42
 
-# 首帧引擎分流（2026-12-07 折中方案）：单人 + 中景/近景/特写 → Qwen（与角色设计板同底模），
-# 其余（空镜/多人/全景/动作）→ SDXL + IPAdapter + ControlNet。可用 frame_engine=sdxl/qwen 强制。
+# 首帧引擎（2026-12-09 定稿）：**只有 Qwen-Image 一条**。资产板 100% 是 Qwen 出的，
+# 首帧必须同族，整集画风才可能一致。SDXL 已从首帧链路退出，只保留两条轻量用途：
+# `refine_img2img`（细化）与 `grid_storyboard`（九宫格）；`frame_engine=sdxl`
+# 现在会**降级为 qwen 并在进度里说明**，不再真的切过去（对比实测见 CHANGELOG #178：
+# 同镜同 seed 下 SDXL 版结构崩坏——腿劈叉、碎玻璃当图层贴脸前、比例错位）。
+# 遗留：文件里还留着原 SDXL 首帧专用、**现在没有任何调用点**的四个函数 ——
+# `_img2img`、`_cn_plan`、`_pose_preflight`、`_cn_hint_fit`（外加 `_face_crop_path`）。
+# 它们没删是因为删了要连带清 `CN_*` 常量和 hint 缓存目录，属于独立清理；但**别再往里加东西**，
+# 首帧相关的任何新逻辑都写在 `_qwen_frame` 里。`_ipa_gen` 例外：九宫格拼版还在用它。
 QWEN_FRAME_SIZES = ("特写", "近景", "中景")
 # 以同场景上一镜为 init 时的重绘强度：构图承接，姿态小幅推进
 QWEN_CHAIN_DENOISE = 0.55
@@ -2555,6 +2562,9 @@ def _qwen_frame_ok(shot: Shot, chars, prompt: str) -> bool:
     空镜（characters 为空）仍走 SDXL 的场景锚图 img2img：场景设计图本身就是 Qwen 出的，
     以它为 init 重绘，画风跟着设计图走，不受底模影响。
     需要 ControlNet 精确站位时用 `frame_engine=sdxl` 手动切回。
+    【2026-12-09 作废】上面这句"切回 sdxl"已撤销：A/B 实测（CHANGELOG #178）SDXL 在同镜
+    同 seed 下结构崩坏，精确站位的收益抵不过崩图代价。现在首帧只有 Qwen 一条通道，
+    `frame_engine=sdxl` 会被降级成 qwen 而不是真的切过去。
     """
     names = [str(x).strip() for x in (chars or []) if str(x).strip()]
     if not names:
@@ -3131,26 +3141,12 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     preset = (project.style_preset if project else "") or "anime_2d"
     genre = (getattr(project, "genre", "") if project else "") or ""
     fam = style_family(preset)
-    # 首帧必须走 SDXL IPAdapter 通道（锁脸），但底模要与风格族对齐：
-    # 3d/photo → RealVisXL（写实渲染，贴合 Qwen-Image 资产的角色板质感）；
-    # anime/paint → AnythingXL（动漫/绘柄）。
-    # 此前只传 style_family 不点名底模：3d 在 SDXL 池内没有任何模型 styles 命中，
-    # 按 tier 平局落到字典首个 = AnythingXL 动漫底模 → 3D 国风项目首帧出成 2D 动漫，
-    # 视频 I2V 继承首帧 → 视频角色与角色板「换人换画风」（#91 治理）。
-    # 2026-11-26 修复（角色不一致的真凶）：分族固定底模，一集之内不再换画风。
-    #   photo / 3d → RealVisXL（真 SDXL 写实向）：实测 s5 用 "3D chinese animation style"
-    #    提示词 + RealVisXL + IPA 出的就是 3D 国风渲染脸，与角色板一致（s5 是正样本）。
-    #    s1 之前出"写实中年学者"不是底模错，而是 prompt 里混进了写实摄影词（film grain /
-    #    visible pores / unretouched）+ 没锁住脸 → 已在 style_presets 按族分支 + shot_service 修掉。
-    #   anime / paint → Animagine XL 3.1（真 SDXL 动漫底模，2026-11-26 由 hf-mirror 接入；
-    #    AnythingXL_v50 实测只有 1.99GB / 单 SD1.5 CLIP，实为 SD1.5，不再当 SDXL 用）。
-    frame_key = ref_image_key(fam)
-    model_key, model = await pick_model("scene", "low", model_key=frame_key,
-                                        style_family=fam,
-                                        allowed_families=frozenset(("sdxl",)))
-    task.model_key = model_key
-    task.vram_gb = model["vram_gb"]
-
+    # 【2026-12-09 定稿：首帧只剩 Qwen 一条通道】这里原来要按风格族从 SDXL 池里点名底模
+    # （3d/photo→RealVisXL、anime/paint→AnimagineXL）并写进 task.model_key。现在提前到
+    # 函数末尾无条件走 `_qwen_frame`，底模由它自己 `pick_model("scene","high",
+    # model_key="img_qwen_image")` 定，这段 sdxl 选型整个作废。
+    # 保留 `fam` 是因为下面还有 `_default_w` / `real` 两处按族取值的旧逻辑在（虽已不走），
+    # 以及 `_look_tokens` 等兜底函数内部仍按风格族分支。
     prompt = shot.end_frame_prompt if frame_type == "end" else shot.image_prompt
     if frame_type == "end" and not (prompt or "").strip():
         # 【2026-12-08】尾帧提示词为空时回落，而不是整镜失败。
@@ -3292,197 +3288,26 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             seed = random.randint(0, 2**31 - 1)
     prefix = f"drama_studio/p{shot.project_id}_s{shot.idx}_{frame_type}"
 
-    # ── 首帧引擎分流（2026-12-07，用户拍板的折中方案）─────────────────────
-    # 中近景/特写单人镜 → Qwen（与资产板同底模同风格锁，画风与五官对得上）；
-    # 全景/多人/空镜/动作 → 原 SDXL 通道（要双 IPA 分人、要 ControlNet 控构图）。
-    # 强制切换：params.frame_engine = "qwen" | "sdxl"。
-    engine = str(params.get("frame_engine") or "auto").lower()
-    if engine == "auto":
-        # 【2026-12-09 五修·首帧全量迁 Qwen（用户拍板"试一轮"）】
-        # 此前 auto 分流是"中近景/单人 → Qwen，全景/多人/空镜 → SDXL"。同一部片子里
-        # 两套底模家族轮换，画风必然断裂（项目 7 s1 特写 vs s2 全景就是现场证据）。
-        # 现在首帧**不再按景别挑引擎**：除非调用方显式 `frame_engine="sdxl"`，
-        # 一律走 Qwen —— 与资产设计板同底模同风格锁，整集画风才可能一致。
-        # SDXL 只保留两条轻量用途：refine_img2img（细化）与 grid_storyboard（九宫格）。
-        # 全景/空镜走 Qwen 时的空间关系由"场景资产图当 init + denoise 0.85"承担
-        # （见 `_qwen_frame` 的 scene-init 分支），不再依赖 SDXL ControlNet。
-        engine = "qwen"
-    if engine == "qwen":
-        return await _qwen_frame(db, task, shot, project, prompt=prompt, neg=neg,
-                                 frame_type=frame_type, save_root=save_root,
-                                 prefix=prefix, w=w, h=h, seed=seed, comfy=comfy)
-
-    # 一致性第一保险：SDXL IPAdapter 锁脸，默认开。
-    # 有角色参考图就走 IPA（脸/发型/服装基调锁住，构图交给提示词）；
-    # use_ref=0 的镜（纯空镜、群像、无人镜）才走纯文生图。
-    refs = [] if params.get("use_ref") is False else _char_ref_paths(db, shot, limit=2)
-    # 2026-12-06 记录（**结论：这条路走不通，已回退**）：
-    # 试过让"手/物件特写镜"不吃人脸参考（refs=[]）→ 出成纯空车厢（场景图里没有手）；
-    # 再试连场景锚图也不吃（纯文生图）→ 出成雨窗空镜。两种都丢了主体动作，
-    # 还不如"出一张脸特写"。要真正出手，得给这类镜头单独喂**手部裁切参考**，
-    # 属于后续工作，不在当前链路里硬塞。
-    # 2026-12-06：动漫/绘画底模的身份锁要更强。IPA_WEIGHT=0.5 是在 **RealVisXL 写实**上
-    # 三组对照调出来的（0.75 会把参考图的旧衣服一起搬）；换到 AnimagineXL 动漫底模后，
-    # 0.5 完全压不住动漫模型自带的"标准帅脸"先验 —— 实测资产库的陈默浓眉短脸，
-    # 分镜首帧却是长脸细眉，用户直接判定"不是一个人"。写真族保持 0.5，动漫/绘画族提到 0.72。
-    _default_w = IPA_WEIGHT if fam == "photo" else round(IPA_WEIGHT * 1.44, 3)
-    ipa_weight = float(params.get("ipa_weight") or _default_w)
-    scene_ref = None if params.get("use_scene_ref") is False else _scene_anchor(db, shot, save_root)
-    scene_ipa_w = float(params.get("scene_ipa_weight") or 0.3)
-    # 2026-12-06：**道具特写镜把槽1 让给道具图**。
-    # 单角色镜的两槽本来是「脸 + 场景」，道具图根本挤不进来（这就是"资产库的图没用上"
-    # 最彻底的一条）。但特写/近景镜的画面中心是那个物件，背景只需要一个虚化的环境色，
-    # 拿槽位喂场景图是浪费 —— 所以特写/近景 + 有道具资产 → 槽1 = 道具主体裁切，
-    # 场景退化为提示词里的环境词。中景/全景仍保持「脸 + 场景」，因为空间关系更重要。
-    _size_s = str(getattr(shot, "shot_size", "") or "")
-    _prop_close = any(k in _size_s for k in ("特写", "近景", "close", "detail"))
-    prop_ref = _prop_anchor(db, shot, save_root) if _prop_close else None
-    # 2026-11-26 实测：3D 族把脸权重抬到 0.85 后，IPA 直接连参考图的纯白底都抄了回来
-    # （角色资产是白底定妆照）→ 画面背景全白、构图崩。锁脸强度保持 0.75/0.4 不变。
-    # real：photo 走全量写实锁脸负面；3d 走"只锁脸型 + 反写实"版（见 _ipa_gen）
-    real = "photo" if fam == "photo" else ("3d" if fam == "3d" else "")
-    # 【2026-12-05】尾帧一律以首帧为底图续接（img2img），不再"另起一次文生图"。
-    # 现场证据：s10 首帧是"走廊门口两黑衣人 + 护士背身"，尾帧是"病房内 4 人平视"
-    # （同一句提示词里的外观词，两次独立生成抽到的是两组不同的人 + 两个不同取景）。
-    # H3 双帧 i2v 拿到这对首尾帧后要在 4 秒内从 A 形变到 B：0.3s 暗糊、1.5s 出现
-    # 两医生叠影、3.0s 直接 fade to black —— 用户看到的"糊成色块"就是这么来的。
-    # 同源续接后首尾帧共享构图/光线/站位，动作只做小幅推进，i2v 才是"动起来"。
-    _ff = shot.first_frame_path
-    if (frame_type == "end" and params.get("end_from_first") is not False
-            and _ff and Path(_ff).exists()):
-        denoise = float(params.get("end_denoise") or END_FRAME_DENOISE)
-        update_progress(db, task, 0.15,
-                        f"尾帧续接首帧（img2img denoise {denoise}，构图/服装/光线继承首帧）")
-        try:
-            out = await _img2img(comfy, model, prompt, neg, _ff, w, h, denoise, 26, 6.0,
-                                 seed, save_root, prefix)
-            if out:
-                return out[0]
-        except Exception as e:  # 续接失败才回落独立生成，不阻断出图
-            if _is_infra_error(e):
-                raise
-            update_progress(db, task, 0.18, f"尾帧续接失败 → 回落独立生成：{e}")
-    # ControlNet 构图通道（2026-12-06）：SDXL IPA 锁脸、ControlNet 锁构图，两件事分开管。
-    # hint 优先级见 _cn_plan；没有 hint 就不开（凭空开等于给模型一张随机地图）。
-    # 【2026-12-06 修】这段原来放在尾帧续接**之前**：尾帧走 img2img 根本不带 CN，却照样
-    # 白裁一张 hint 副本（tmp_ref 里越堆越多）、还在进度条上谎报"构图控制：depth+openpose"。
-    # 挪到续接之后，尾帧直接 return 就不算了。
-    _has_chars = bool([x for x in _shot_chars if str(x).strip()])
-    cn = _cn_plan(db, shot, params, has_chars=_has_chars, save_root=save_root, w=w, h=h)
-    if cn.get("hint"):
-        cn["hint"] = _cn_hint_fit(cn["hint"], w, h, save_root)
-        if not cn.get("hint"):
-            cn = {"mode": "off", "hint": None, "reason": "hint 比例裁切失败"}
-            update_progress(db, task, 0.16, "构图控制：hint 处理失败 → 关闭 ControlNet")
-        else:
-            layers = "depth+openpose" if cn["mode"] == "both" else cn["mode"]
-            update_progress(db, task, 0.16,
-                            f"构图控制：{layers}（hint=「{cn['hint_from']}」）")
-    # 场景锁定（方案五）只作用于【无角色入镜】的镜头：锚图是无人场景图，
-    # 对有人镜做锚图 img2img 等于从提示词凭空重画人物，IPA 锁脸被完全跳过
-    # → 后期分镜人物变形/换人（#74 修复：有人镜一律先走 IPA 锁脸通道，
-    #   场景一致性由双 IPA 的场景锚槽位（weight 0.4）承担，两全）。
-    if refs:
-        multi = len(refs) >= 2
-        # 2026-11-27：喂给 IPA 的参考一律先裁成"只剩脸"（见 _face_crop_path 的实测记录），
-        # 否则参考图的旧衣服/白底会被一起迁移，提示词里的服装描述失效。
-        refs = [_face_crop_path(p, save_root) for p in refs]
-        if multi:
-            # 2026-12-05 修复：原来这里把两张脸左右拼成一张"双人格参考"再喂槽0，
-            # 而 IPA_WF_DUAL 的设计本来就是两条链式 IPA（各喂一张单人脸）——
-            # 拼接图的版式会被 IPAdapter 一起学走，实测 s10（病人躺床 + 护士 + 两人进门）
-            # 直接出成"两张脸并排"的肖像拼版，i2v 再从这个版式插值出糊画面。
-            # 既然工作流本来就是双路，就让两条路各吃一张单人脸，不再拼版。
-            ref = refs[0]
-            update_progress(db, task, 0.2,
-                            f"IPAdapter 双人双路锁脸（{Path(refs[0]).name} + "
-                            f"{Path(refs[1]).name}，weight {ipa_weight}）")
-        else:
-            ref = refs[0]
-            extra = ""
-            if match := (prop_ref or scene_ref):
-                extra = (f" + 道具主体（weight 0.45）" if prop_ref
-                         else f" + 场景锚图（weight {scene_ipa_w}）")
-            update_progress(db, task, 0.2,
-                            f"IPAdapter 锁脸（{Path(ref).name}，weight {ipa_weight}）{extra}")
-        # 骨架预检（2026-12-06）：hint 里没人时 OpenposePreprocessor 出全黑图，
-        # ControlNet 会把它当"画面里没有人"强推，反而把人物抹掉 —— 先验一次占比。
-        if cn.get("hint") and cn["mode"] in ("both", "pose") and not cn.get("pose_skip"):
-            try:
-                ratio = await _pose_preflight(comfy, cn["hint"], save_root)
-                if ratio < CN_POSE_MIN_RATIO:
-                    cn["pose_skip"] = True
-                    update_progress(db, task, 0.21,
-                                    f"骨架预检：hint 未检出人形（{ratio:.4f}）→ 只开 depth")
-            except Exception as e:
-                cn["pose_skip"] = True
-                update_progress(db, task, 0.21, f"骨架预检失败 → 只开 depth：{e}")
-        # 槽1 的优先级：全景双人镜的环境锚 > 第二名角色脸 > 特写镜的道具主体 > 场景锚图
-        # 【2026-12-07】全景/远景里第二张脸没有任何信息量（人只有画面高度的 1/4），
-        # 却把"脸"的语义强度拉满 —— 这是 s3 反复崩成大头/人偶的一条主轴。
-        _wide_shot = any(k in _size_s for k in ("全景", "远景", "wide", "full shot"))
-        _wide_env = bool(multi and _wide_shot)
-        if _wide_env:
-            # 全景多人：结构（环境 + 站位）已经全在 depth hint 里，IPA 只留**一个主角的脸**、
-            # 低位短程。第二张脸在这个尺寸下没有信息量，却会把"脸"的语义强度拉满 ——
-            # s3 从 00009 到 00014 反复崩成大头/人偶/座椅状，主因就是两路脸在内耗。
-            slot2 = None
-            slot2_w = None
-        else:
-            slot2 = refs[1] if multi else (prop_ref or scene_ref)
-            slot2_w = ipa_weight if multi else (0.45 if prop_ref else scene_ipa_w)
-        try:
-            use_dual = bool(slot2)
-            out = await _ipa_gen(comfy, model, prompt, neg, ref, w, h, seed, 26, 6.0,
-                                 ipa_weight, save_root, prefix, multi=use_dual, real=real,
-                                 ref_path2=slot2,
-                                 weight2=slot2_w,
-                                 people=multi, cn=cn, wide_multi=_wide_env)
-            if out:
-                return out[0]
-        except Exception as e:  # 锁脸失败不阻断出图，回落文生图
-            if _is_infra_error(e):
-                raise
-            update_progress(db, task, 0.25, f"IPAdapter 失败 → 回落文生图：{e}")
-    elif scene_ref and params.get("scene_lock") is not False:
-        # 空镜/无人镜 + 场景锁定（默认开）：直接以锚图为底图 img2img，环境还原度最高
-        update_progress(db, task, 0.2,
-                        f"场景锁定：空镜锚图 img2img（denoise {params.get('scene_denoise', 0.45)}）")
-        out = await _img2img(comfy, model, prompt, neg, scene_ref, w, h,
-                             float(params.get("scene_denoise") or 0.45), 26, 6.0,
-                             seed, save_root, prefix)
-        if out:
-            return out[0]
-    elif scene_ref:
-        # 空镜 + 场景锁定显式关闭：单 IPA 挂锚图（锁环境风格与元素，构图交给提示词）
-        update_progress(db, task, 0.2, f"IPAdapter 场景锚图（{Path(scene_ref).name}，weight {scene_ipa_w}）")
-        try:
-            out = await _ipa_gen(comfy, model, prompt, neg, scene_ref, w, h, seed, 26, 6.0,
-                                 scene_ipa_w, save_root, prefix, real=real, cn=cn)
-            if out:
-                return out[0]
-        except Exception as e:
-            if _is_infra_error(e):
-                raise
-            update_progress(db, task, 0.25, f"场景 IPA 失败 → 回落文生图：{e}")
-
-    wf = comfy.load_template(FRAME_WF)
-    overrides = {
-        "positive_text": prompt,
-        "negative_text": neg,
-        "EmptyLatentImage.width": w,
-        "EmptyLatentImage.height": h,
-        "KSampler.seed": seed,
-        "KSampler.steps": 26,
-        "KSampler.cfg": 6.0,
-    }
-    if model.get("family") == "sdxl":
-        overrides["CheckpointLoaderSimple.ckpt_name"] = model["weight"]
-    wf = comfy.apply_overrides(wf, overrides)
-    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
-    if not out:
-        raise ComfyUIError("首帧生成没有返回文件")
-    return out[0]
+    # ── 首帧引擎：只剩 Qwen 一条（2026-12-09 定稿）──────────────────────────
+    # 曾经是"中近景→Qwen / 全景多人空镜→SDXL"的折中分流，后来 auto 一律 Qwen，
+    # 现在把 SDXL 分支整个删掉。依据（CHANGELOG #178 的 A/B）：同一镜同 seed，
+    # SDXL 版腿劈叉、碎玻璃当图层贴在脸前、躯干比例错位 —— 不是画风差异，是结构崩坏；
+    # 而它唯一的独占优势（ControlNet 精确站位）在这种崩坏面前没有意义。
+    # 全景/多人的空间关系改由"场景资产图当 init + denoise 0.85 + 站位词 + 先出单人再合成"
+    # 承担（见 `_qwen_frame` 的 scene-init 分支与 `_qwen_multi_compose`）。
+    _req = str(params.get("frame_engine") or "auto").lower()
+    if _req == "sdxl":
+        # 不抛错：外部还可能有带 frame_engine=sdxl 的调用（A/B 脚本、旧前端、旧任务重放），
+        # 抛错会让整镜 failed。降级并在进度里写明，比静默吞掉好排查。
+        update_progress(db, task, 0.14,
+                        "frame_engine=sdxl 已停用（A/B 实测结构崩坏）→ 改走 Qwen-Image")
+        # 进度条这条活不过半秒（紧接着就被 Qwen 的 0.18/0.22 覆盖），所以同时落一行日志：
+        # 谁在请求 sdxl 通道，事后只在 _server.out.log 里查得到。
+        print(f"[frame] s{shot.idx} 请求 frame_engine=sdxl → 已停用，降级 Qwen-Image",
+              flush=True)
+    return await _qwen_frame(db, task, shot, project, prompt=prompt, neg=neg,
+                             frame_type=frame_type, save_root=save_root,
+                             prefix=prefix, w=w, h=h, seed=seed, comfy=comfy)
 
 
 def grade_to_scene_anchor(db, shot: Shot, img_path: str, alpha: float = 0.7) -> bool:

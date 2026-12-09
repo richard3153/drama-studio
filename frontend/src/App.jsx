@@ -780,12 +780,10 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   const [meshFor, setMeshFor] = useState(null)   // 正在 3D 视口里看的镜头
   const [meshBusy, setMeshBusy] = useState({})   // shotId -> true
   const [busy, setBusy] = useState({})       // shotId -> 'frame'|'end'|'video'|'grid'
-  const [ipaW, setIpaW] = useState(0.70)     // IPAdapter 锁脸强度三档：0.55 / 0.70 / 0.85
-  // 构图控制（SDXL ControlNet）：depth 钉机位/站位，openpose 钉肢体。
-  // 实测 openpose 单独用会把中景推成贴脸特写、叠在 depth 后面带几何块伪影，
-  // 所以默认只开 depth；动作镜（开门/持械/打斗）才手动切「深度+骨架」。
-  const [cnMode, setCnMode] = useState('depth')
-  const [cnDepth, setCnDepth] = useState(0.68)   // 0.55 太弱（构图被 IPA 抢走），0.68/0.75 都能钉住
+  const [ipaW, setIpaW] = useState(0.70)     // 九宫格锁脸强度三档：0.55 / 0.70 / 0.85
+  // 【2026-12-09】原来的「构图控制（SDXL ControlNet depth/openpose）」两个状态已删除：
+  // 首帧全量迁到 Qwen-Image 后不再有 ControlNet 通道，这两个旋钮传到后端只会被忽略，
+  // 留在界面上等于骗人。九宫格拼版仍走 SDXL，锁脸强度因此保留。
   const [refsFor, setRefsFor] = useState(null)   // 正在看参考溯源的 shotId
   const [refsData, setRefsData] = useState(null)
   const isAnime = !styleLock || /anime|paint|国潮|动漫|水墨|美漫|日系|古风/.test(styleLock)
@@ -795,12 +793,8 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
     setGenMsg(`${kind} 任务已提交，可在任务面板看进度（低显存卡单镜视频可能 30-60 分钟，慢是正常的，不会中途掐断）`)
     try {
       const payload = { ...(body || {}) }
-      if (kind === 'frame' || kind === 'grid') payload.ipa_weight = ipaW
-      // 构图控制只在首帧生效；尾帧走「以首帧为底图 img2img」，构图天然继承
-      if (kind === 'frame' && (!body || body.frame_type !== 'end')) {
-        payload.cn_mode = cnMode
-        if (cnMode !== 'off') payload.cn_depth = cnDepth
-      }
+      // 锁脸强度只有九宫格（SDXL 拼版）还在用；首帧走 Qwen，传了也没人接。
+      if (kind === 'grid') payload.ipa_weight = ipaW
       if (kind === 'video' && getVideoKey()) payload.model_key = getVideoKey()
       const r = await post(`/shots/${id}/${kind}`, payload)
       return r
@@ -1104,21 +1098,10 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
 
             <div className="shot-ops">
               <div className="ops-row">
-                <span className="ops-label" title="IPAdapter 锁脸强度">锁脸
+                <span className="ops-label" title="九宫格拼版的 IPAdapter 锁脸强度（首帧已走 Qwen，不经 IPA）">九宫格锁脸
                   <select value={ipaW} onChange={e => setIpaW(Number(e.target.value))} style={{ marginLeft: 4, width: 'auto', fontSize: 11, padding: '2px 16px 2px 4px', backgroundPosition: 'right 2px center' }}>
                     <option value={0.55}>0.55</option><option value={0.70}>0.70</option><option value={0.85}>0.85</option>
                   </select>
-                </span>
-                <span className="ops-label" title="ControlNet 构图控制：depth 钉机位/人物站位，openpose 钉肢体骨位。openpose 单独用会把中景推成特写，动作镜才切「深度+骨架」">构图
-                  <select value={cnMode} onChange={e => setCnMode(e.target.value)} style={{ marginLeft: 4, width: 'auto', fontSize: 11, padding: '2px 16px 2px 4px', backgroundPosition: 'right 2px center' }}>
-                    <option value="depth">深度</option>
-                    <option value="both">深度+骨架</option>
-                    <option value="off">关</option>
-                  </select>
-                  {cnMode !== 'off' &&
-                    <select value={cnDepth} onChange={e => setCnDepth(Number(e.target.value))} title="深度控制强度：太低构图被锁脸参考抢走，太高画面板结" style={{ marginLeft: 4, width: 'auto', fontSize: 11, padding: '2px 16px 2px 4px', backgroundPosition: 'right 2px center' }}>
-                      <option value={0.55}>0.55</option><option value={0.68}>0.68</option><option value={0.75}>0.75</option>
-                    </select>}
                 </span>
                 <button className="small" disabled={!!busy[s.id]}
                   onClick={() => gen(s.id, 'frame', { frame_type: 'first' })}>
@@ -3405,11 +3388,11 @@ function SettingsModal({ open, onClose }) {
                     value={cfg.models?.video_shift ?? 8}
                     onChange={e => set('models', 'video_shift', Number(e.target.value))} />
                 </CfgField>
-                <CfgField label="参考生图 · 写实/3D 族" hint="首帧 IPAdapter 锁脸底模，只能 SDXL 族">
+                <CfgField label="参考生图 · 写实/3D 族" hint="九宫格拼版与 3D 白模底图用的 SDXL 档（首帧已迁 Qwen，不再走这条）">
                   <ModelSelect value={cfg.models?.ref_image_photo} options={opts.ref_image}
                     onChange={v => set('models', 'ref_image_photo', v)} />
                 </CfgField>
-                <CfgField label="参考生图 · 动漫/手绘族" hint="动漫族首帧与九宫格底模">
+                <CfgField label="参考生图 · 动漫/手绘族" hint="九宫格拼版底模（SDXL 动漫档）；首帧已迁 Qwen，此档只影响宫格">
                   <ModelSelect value={cfg.models?.ref_image_anime} options={opts.ref_image}
                     onChange={v => set('models', 'ref_image_anime', v)} />
                 </CfgField>
