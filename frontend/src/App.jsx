@@ -40,6 +40,12 @@ async function api(path, opts) {
   const r = await fetch(API + withProject(path), opts)
   if (!r.ok) {
     const t = await r.text()
+    // #188/#189：被项目边界拦下时（404「该资源不属于当前项目」）给一个可读提示。
+    // 这种请求失败不一定是 bug——切项目时旧页面的残留请求、浏览器后退留下的地址都会撞上，
+    // 静默吞掉用户只会看到"页面空白什么都没说"，直接抛原文又太吵。走一个全局提示条。
+    if (r.status === 404 && /不属于本项目|不属于当前项目|不属于项目/.test(t)) {
+      try { window.dispatchEvent(new CustomEvent('scope-blocked', { detail: t })) } catch (e) { /* 忽略 */ }
+    }
     // 后端错误是 {"detail":"..."}，直接抛原文会把 JSON 甩到用户脸上；
     // 重名项目这类可操作的提示必须可读（409「已有同名项目…」）。
     try {
@@ -5297,14 +5303,38 @@ export default function App() {
   // 会带着旧项目号，被后端 #188 边界判成跨项目访问直接 404，页面空白。
   // 这里只是给模块级变量赋值，幂等，严格模式重复渲染也无害。
   setCurrentProject(projectId)
+  // #189：跨项目拦截的提示条状态（8 秒自动消失，也可手动关）
+  const [scopeWarn, setScopeWarn] = useState('')
+  useEffect(() => {
+    let timer = null
+    const onBlocked = () => {
+      setScopeWarn('1')
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => setScopeWarn(''), 8000)
+    }
+    window.addEventListener('scope-blocked', onBlocked)
+    return () => {
+      window.removeEventListener('scope-blocked', onBlocked)
+      if (timer) clearTimeout(timer)
+    }
+  }, [])
   const refreshTasks = () => api('/tasks?limit=10').then(setTasks)
   // 页面加载/重开时先 REST 拉一次任务列表：SSE 只推增量事件，
   // 不回放正在跑的任务，缺这次拉取会导致重开页面任务栏一直"空闲"（#79）
   useEffect(() => { refreshTasks() }, [])
+  // #189：跨项目请求被后端拦下（404「该资源不属于当前项目」）时弹一条可读提示。
+  // 触发源是 api() 里的全局事件——那里最全，任何页面的任何请求都覆盖得到。
   const needProject = stage !== 'projects' && !project
 
   return (
     <>
+      {scopeWarn && (
+        <div className="scope-warn" role="alert">
+          <b>该内容不属于当前项目</b>
+          <span>已自动拦下，避免串到别的项目。若是切换项目后的残留请求，刷新页面即可。</span>
+          <button className="small ghost" onClick={() => setScopeWarn('')}>知道了</button>
+        </div>
+      )}
       <div className="layout">
         <StageNav stage={stage} setStage={setStage} hasProject={!!project}
           openSettings={() => setCfgOpen(true)} />

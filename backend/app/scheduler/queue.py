@@ -174,7 +174,17 @@ _TASK_LOOKUPS = (
     ("scene_id", "scenes", None, None),
     ("prop_id", "props", None, None),
     ("asset_id", "asset_images", None, None),
+    # 别名：连贯性/转场类任务用 from_/to_ 前缀；泛型实体写在 entity_type + entity_id 里
+    ("from_shot_id", "shots", None, None),
+    ("to_shot_id", "shots", None, None),
 )
+_TASK_ENTITY_TABLES = {
+    "character": "characters", "characters": "characters",
+    "scene": "scenes", "scenes": "scenes",
+    "prop": "props", "props": "props",
+    "shot": "shots", "shots": "shots",
+    "episode": "episodes", "episodes": "episodes",
+}
 
 
 @event.listens_for(TaskRecord, "before_insert")
@@ -206,6 +216,18 @@ def _fill_task_scope(mapper, connection, target):
             dirty = True
         if target.project_id is not None and (snap is None or params.get(snap) is not None):
             break                           # 归属已定、快照也不用补，不必再看后面
+    # 泛型实体：{"entity_type": "prop", "entity_id": 9}（rebuild_slots 等用这种写法）
+    if target.project_id is None and params.get("entity_id") and params.get("entity_type"):
+        tbl = _TASK_ENTITY_TABLES.get(str(params["entity_type"]).lower())
+        if tbl:
+            try:
+                row = connection.execute(
+                    text(f"SELECT project_id FROM {tbl} WHERE id = :i"),
+                    {"i": int(params["entity_id"])}).first()
+            except (TypeError, ValueError):
+                row = None
+            if row is not None and row[0]:
+                target.project_id = int(row[0])
     if dirty:
         target.params_json = json.dumps(params, ensure_ascii=False)
 
