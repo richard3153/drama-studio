@@ -1282,6 +1282,44 @@ def _drop_unused_props(db, shot: Shot, prompt: str) -> tuple[str, list[str]]:
     return prompt, removed
 
 
+def _in_project(project_id: int, path) -> bool:
+    """参考图是否属于本项目的目录（#184）。
+
+    现场：用户反馈"新建的 P8 资产库没被用上，反而用了以前项目的图"。
+    数据层并没有跨项目串（资产表都带 project_id），但**参考图路径这一层没有任何
+    归属校验**——`ref_overrides_json` 的历史值、`Scene.anchor_path` 的遗留指向、
+    手动指定过的路径，只要文件还在就会被直接喂进编码器。清库只清数据不清目录时，
+    旧项目的图就成了"幽灵参考图"：画面画风、人物长相全按旧项目走。
+    这里统一硬拦：路径必须落在 `data/projects/<pid>/` 下，否则丢弃并报出来。
+    """
+    try:
+        p = Path(str(path or ""))
+        # 库里存的多是相对 backend/ 的路径（`data/projects/8/assets/...`），
+        # 必须按 BASE_DIR 解析，不能按进程 cwd —— 否则换个启动目录就会把
+        # 本项目的图当成"跨项目"全部拦掉。
+        if not p.is_absolute():
+            p = BASE_DIR / p
+        p = p.resolve()
+        root = (BASE_DIR / "data" / "projects" / str(project_id)).resolve()
+        p.relative_to(root)
+        return p.exists()
+    except Exception:
+        return False
+
+
+def _keep_project_refs(project_id: int, paths, where: str = "") -> list[str]:
+    """过滤掉不属于本项目的参考图，并打印被拦下的路径。"""
+    out: list[str] = []
+    for p in paths or []:
+        if not p:
+            continue
+        if _in_project(project_id, p):
+            out.append(str(p))
+        else:
+            print(f"[#184] 拦下跨项目参考图（{where}）：{p}", flush=True)
+    return out
+
+
 def _prop_anchor(db, shot: Shot, save_root: Path) -> str | None:
     """取镜头里**第一个有资产图的道具**，裁成主体方形，供 IPA 槽使用。
 
@@ -1337,7 +1375,7 @@ def _prop_anchor(db, shot: Shot, save_root: Path) -> str | None:
                     meta = {}
                 if int(meta.get("entity_id") or 0) != int(p.id):
                     continue
-                if not (r.file_path and Path(r.file_path).exists()):
+                if not (r.file_path and _in_project(shot.project_id, r.file_path)):
                     continue
                 # 纯净主视单图优先（同一次生成里最新的一份）；整张设计板只作兜底，
                 # 因为它是拼版：多格 + 中文信息栏，喂给 IPAdapter 会把格线和字一起带进画面。
@@ -1565,7 +1603,44 @@ def _face_ref_paths(db, shot: Shot, limit: int = 6, lead: str = "") -> list[str]
                 out.append(body)
         if len(out) >= limit:
             break
-    return out[:limit]
+    return _keep_project_refs(shot.project_id, out[:limit], "角色")
+
+
+def _multi_face_refs(db, shot: Shot, max_people: int = 3) -> list[str]:
+    """多人镜：**每个角色各一张脸**，而不是只喂第一个人（#184）。
+
+    【为什么以前只喂一个人】`_qwen_frame` 里多人镜先用 `_face_ref_paths(limit=2)`
+    兜底，而单人就是"脸 + 立绘"两张 —— 第一个角色就把额度吃满，第二个人从头到尾
+    没有任何参考图，只能靠文字锚词自由生成。用户看到的"小角色一到分镜就变脸、
+    画风跟资产库不是一套"，根因就在这里。
+
+    【为什么不喂立绘】历史结论（2026-12-08）：两张全身立绘同时进 Qwen 文本编码器，
+    模型会把它们当成"多图对照任务"，直接输出 2×3 宫格拼贴（连 `_PANEL_NEG` 都压不住）。
+    脸裁图信息量小、不带版式，每人一张是安全上限；≤3 人，超出只取前 3（前景优先由
+    `lead` 排序保证）。
+    """
+    try:
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")]
+    except Exception:
+        return []
+    names = [x for x in names if x][:max_people]
+    out: list[str] = []
+    for nm in names:
+        c = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id, Character.name == nm)).first()
+        if c is None:
+            print(f"[#184] 多人镜参考：角色「{nm}」在本项目资产库里不存在，跳过", flush=True)
+            continue
+        face = c.face_lock_path or ""
+        if face and Path(face).exists():
+            out.append(face)
+            continue
+        body = _latest_front_board(db, c.id)
+        if body:
+            out.append(body)
+        else:
+            print(f"[#184] 多人镜参考：角色「{nm}」既无脸锁也无立绘", flush=True)
+    return _keep_project_refs(shot.project_id, out, "多人镜")
 
 
 def _person_at_center(db, shot: Shot) -> bool:
@@ -1610,16 +1685,41 @@ def _person_at_center(db, shot: Shot) -> bool:
 
 
 def _latest_front_board(db, cid: int) -> str | None:
-    """角色最新一版正面全身立绘（`*front*.png`，竖版单人）。"""
+    """角色最新一版正面全身立绘（竖版单人，`*front*.png`）。
+
+    【2026-12-10 修 ①】原来这里写的是 `getattr(r, "path", "")` —— `AssetImage` 的列名
+    是 `file_path`，没有 `path` 属性，所以本函数**一直返回 None**。
+    【2026-12-10 修 ②】光改列名还不够：compose 拼角色板时拆出来的立绘
+    （`p8_board_front_<ver>.png`）**根本不写 asset_images 表**，表里只有
+    `p8_portrait7_board_*.png`（整板 1480 宽）和 `p8_portrait7_face_*.png`，
+    两条都过不了"含 front + 竖版单人"的筛子 —— 函数照样恒为 None。
+    所以先按版本号从脸锁反查同版正面立绘（`_outfit_ref_for`），再走表里旧命名兜底。
+    """
     from ..db import AssetImage
+    pid = None
+    try:
+        c = db.get(Character, cid)
+        if c is not None:
+            pid = c.project_id
+            lock = getattr(c, "face_lock_path", "") or ""
+            if lock and _in_project(pid, lock):
+                p = _outfit_ref_for(lock)
+                if p and _in_project(pid, p):
+                    return p
+    except Exception:
+        pid = None
     try:
         rows = db.scalars(select(AssetImage).where(
             AssetImage.character_id == cid).order_by(AssetImage.id.desc()).limit(40)).all()
     except Exception:
         return None
     for r in rows:
-        p = getattr(r, "path", "") or ""
-        if not p or "front" not in Path(p).name.lower() or not Path(p).exists():
+        p = getattr(r, "file_path", "") or ""
+        if not p or "front" not in Path(p).name.lower():
+            continue
+        if pid is not None and not _in_project(pid, p):
+            continue
+        if not Path(p).exists():
             continue
         try:
             from PIL import Image
@@ -1838,13 +1938,18 @@ def _scene_anchor(db, shot: Shot, save_root: Path | None = None) -> str | None:
     走上面第 3 步的 `plain` 分支直接命中，不再需要任何裁剪。
     """
     from ..db import AssetImage
+    # #184：手动指定与锚点都要过归属校验——清库只清数据不清目录时，
+    # 旧的 ref_overrides / anchor_path 指向的文件还在，就会把旧项目的场景图
+    # 当成"本镜场景"喂进去（用户说的"用了以前项目的资产库"就是这么来的）。
     ov = _ref_overrides(shot).get("__scene__")
-    if ov and Path(ov).exists():
-        return ov
+    if ov and _in_project(shot.project_id, ov):
+        return str(ov)
+    if ov:
+        print(f"[#184] 场景 overrides 被拦下（不属于项目 {shot.project_id}）：{ov}", flush=True)
     sc = _scene_row(db, shot)
     if not sc:
         return None
-    if getattr(sc, "anchor_path", "") and Path(sc.anchor_path).exists():
+    if getattr(sc, "anchor_path", "") and _in_project(shot.project_id, sc.anchor_path):
         return sc.anchor_path
     # 自动回退：meta.entity_id 挂在该场景名下的场景图（最新优先）
     imgs = db.scalars(select(AssetImage).where(
@@ -1860,7 +1965,7 @@ def _scene_anchor(db, shot: Shot, save_root: Path | None = None) -> str | None:
         if meta.get("entity_id") != sc.id:
             continue
         p = Path(r.file_path)
-        if not p.exists():
+        if not p.exists() or not _in_project(shot.project_id, p):
             continue
         # 【2026-11-29】场景资产本身就出「场景设计图」（多面板+箭头标注+色卡+羊皮纸），
         # 它的 refine 衍生图以前没继承 design_sheet 标记，被当成普通成图喂进场景 IPA 槽
@@ -2177,9 +2282,8 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         except Exception:
             _nchar = 1
         # 【2026-12-08 实测结论】多人镜传"每人一张立绘"会直接崩：s3（林默 + 乘客）
-# 喂两张立绘后，Qwen 把两张参考当成"多图对照任务"，输出一张 2×3 的宫格拼贴
-# （同一对人重复六次），连 _PANEL_NEG 都压不住。所以多人镜仍然不传参考图，
-# 改为「layout 只写 only N people + 负向压第三人/人群」来控人数。
+        # 喂两张立绘后，Qwen 把两张参考当成"多图对照任务"，输出一张 2×3 的宫格拼贴
+        # （同一对人重复六次），连 _PANEL_NEG 都压不住。所以多人镜改传"每人一张脸"。
         _lead_name = ""
         _prop_ref = None
         # 【2026-12-08】物件/手特写原来是 `refs = []` —— 人物镜全片里这类镜占比不小，
@@ -2205,20 +2309,18 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                     _prop_ref = None
             refs = [_prop_ref] if (_prop_ref and Path(_prop_ref).exists()) else []
         elif _nchar > 1:
-            refs = []
+            # 【2026-12-10 #184】多人镜原先是 `refs = []`（注释说"两张脸会互相污染"），
+            # 然后被下面的兜底用 `_face_ref_paths(limit=2)` 填成"第一个人两张"——
+            # 结果第二个人一张参考图都没有，出图必然换脸、换衣服、换画风。
+            # 现在改成"每人一张脸裁图"：脸图信息量小、不带版式，不会触发宫格拼贴；
+            # 立绘仍不喂（两张全身立绘会把 Qwen 带进"多图对照"任务，实测出 2×3 宫格）。
+            refs = _multi_face_refs(db, shot, max_people=3)
         else:
             refs = []
-        if not refs and _nchar >= 1:
-            # 走到这里说明"无脸物件镜但道具没用上"，或多人镜：画面主体是人，
-            # 一律给第一个出场角色的两件套（limit=2 天然只取一个人，不会凑成宫格）。
-            try:
-                _all_names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")
-                              if str(x).strip()]
-            except Exception:
-                _all_names = []
-            _lead_name = _lead_by_blocking(db, shot, _all_names) if len(_all_names) > 1 else ""
-            refs = _face_ref_paths(db, shot, limit=2, lead=_lead_name)
-        _multi_ref = False
+        _multi_ref = len(refs) > 1
+        if not refs and _nchar == 1:
+            # 单人：脸 + 立绘两件套（顺序固定，`_qwen_frame` 按顺序解释）
+            refs = _face_ref_paths(db, shot, limit=2)
         # 【2026-12-08】全景/远景只喂立绘，不喂面部特写。
         # 脸锁图是 390×370 的正面大头，进了文本编码器就是把"景别"一起带进来 ——
         # 这正是 s2 出成"占满画面的大头"的另一半原因。全景里人脸只有几十像素，
@@ -2254,6 +2356,19 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                     _outfit_only = False
             else:
                 _sc = None
+        refs = _keep_project_refs(shot.project_id, refs, "首帧")
+        if refs:
+            # #184：把实际喂进去的参考图打印出来，便于事后核对"到底用的哪几张"
+            print(f"[#184] s{shot.idx} 首帧参考图 {len(refs)} 张: "
+                  + " | ".join(Path(str(x)).name for x in refs), flush=True)
+        _multi_names: list[str] = []
+        if _multi_ref and refs:
+            try:
+                _multi_names = [str(x).strip() for x in
+                                json.loads(shot.characters_json or "[]")
+                                if str(x).strip()][:len(refs)]
+            except Exception:
+                _multi_names = []
         if refs:
             # 【2026-12-08】参考图从"一张脸"扩成"脸 + 立绘 + 环境"后，不能再靠 len(refs)
             # 猜每张是什么：必须按顺序逐张点名，否则三张图会被模型平均成一张"平均值脸"。
@@ -2276,7 +2391,23 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                     seg = (f"the {w_ord} reference image defines this character's face exactly: "
                            "same facial features, same eye shape, same eyebrows, same jawline, "
                            "same hairstyle")
-                    if _lead_name and len(refs) > 2:
+                    if _multi_names and _multi_ref and i < len(_multi_names):
+                        # #184：多人镜每人一张脸，必须逐张指认，否则模型把两张脸
+                        # 平均成一个"既不像 A 也不像 B"的人。
+                        _side = ""
+                        try:
+                            _side = _side_of(_multi_names[i],
+                                             getattr(shot, "blocking", "") or "")
+                        except Exception:
+                            _side = ""
+                        if _side in ("left", "right"):
+                            seg += (f" (that is the character on the {_side}; a different "
+                                    "person from the other reference images — keep both faces "
+                                    "distinct)")
+                        else:
+                            seg += (" (a different person from the other reference images — "
+                                    "keep both faces distinct, do NOT merge them)")
+                    elif _lead_name and len(refs) > 2:
                         _side = _side_of(_lead_name, getattr(shot, "blocking", "") or "")
                         _where = (f"the man on the {_side}" if _side in ("left", "right")
                                   else "the man in the foreground")
@@ -2328,8 +2459,14 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 # 实测同一提示词下 res=0 的五官明显更贴资产板。
                 wf[enc]["inputs"]["images"] = imgs
                 wf[enc]["inputs"]["resolution"] = 0
+                _src = ("每人一张脸" if _multi_names
+                        else "脸锁 + 立绘" if len(imgs) > 1
+                        else "单张脸锁" if kinds and kinds[0] == "face"
+                        else "场景图" if kinds and kinds[0] == "scene"
+                        else "道具图" if kinds and kinds[0] == "prop"
+                        else "资产图")
                 update_progress(db, task, 0.22,
-                                f"Qwen 首帧参考图 {len(imgs)} 张（资产脸锁 + 正面立绘）")
+                                f"Qwen 首帧参考图 {len(imgs)} 张（{_src}）")
     out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
     if not out:
         raise ComfyUIError("Qwen 首帧生成没有返回文件")

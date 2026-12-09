@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **资产库的图真正进到分镜里：多人镜每人一张脸 + 参考图归属校验（#184，2026-12-10）**：用户原话——"新建的冒烟测试 P8 模型，生成的新资产库没有被使用，反而用了之前项目的资产库，资产库在分镜的参考图应用匹配需要优化修复"。
+  - **数据层其实没有跨项目串**：只读诊断 10 镜，库里只有项目 8 的 2 角色 / 1 场景 / 1 道具，`assets` 目录全是 `p8_` 前缀，`_face_ref_paths` / `_scene_anchor` / `_prop_anchor` 的 SQL 全都带 `project_id`。真正的病在**参数与回退**这一层，查出三个。
+  - **① 多人镜只喂第一个角色（用户感受的直接来源）**：`_face_ref_paths(limit=2)` 里"单人 = 脸 + 立绘"两张，第一个角色吃满额度就 `break` → 镜 4/5/6/8/9/10（陈默 + 林晚）拿到的全是陈默的两张，**林晚一张参考都没有**，只能靠文字锚词自由生成 —— 换脸、换衣服、画风漂移。新增 `_multi_face_refs(db, shot, max_people=3)`：每角色一张脸裁图，无脸锁回落 `_latest_front_board`，**不喂立绘**（历史踩过：两张全身立绘会让 Qwen 出 2×3 宫格）。
+  - **② `_latest_front_board()` 恒为 None（两层）**：一是写了 `getattr(r, "path", "")`，而 `AssetImage` 的列名是 `file_path`；二是**改完列名仍为 None** —— compose 拼角色板时拆出来的立绘 `p8_board_front_<ver>.png` 根本不写 `asset_images` 表，表里只有整板（1480 宽）和脸裁图，两条都过不了"含 front + 竖版单人"的筛子。改为先按版本号从脸锁反查同版正面立绘（复用 `_outfit_ref_for`），再走表里旧命名兜底。
+  - **③ 参考图路径没有任何归属校验**：`ref_overrides_json` 的历史值、`Scene.anchor_path` 的遗留指向、手动指定过的路径，只要文件还在就直接喂编码器 —— 清库只清数据不清目录时，旧项目的图就是"幽灵参考图"。新增 `_in_project(project_id, path)`（相对路径按 `BASE_DIR` 解析后 `relative_to(data/projects/<pid>)`，避免换个启动目录就把本项目图全拦掉）+ `_keep_project_refs()`（丢弃并打印 `[#184] 拦下跨项目参考图`），接在 `_face_ref_paths` 末行、`_multi_face_refs`、`_qwen_frame` 参考序列末、`_scene_anchor` 的 overrides 与 `anchor_path` 两个直返口、`_prop_anchor` 的资产行筛选。
+  - **提示词也逐张点名**：多人镜每张脸后面追加 `(that is the character on the left/right; a different person from the other reference images — keep both faces distinct, do NOT merge them)`，否则模型把两张脸平均成一个"既不像 A 也不像 B"的人。进度条文案从写死的"资产脸锁 + 正面立绘"改成按实际来源显示（每人一张脸 / 脸锁+立绘 / 场景图 / 道具图）。
+  - **真机验证**：镜 4（特写、陈默 + 林晚）重跑首帧 task 728，日志 `[#184] s4 首帧参考图 2 张: p8_portrait7_face_811269121.png | p8_portrait8_face_1005351404.png`；出图 `p8_s4_first_00002_.png` 双人同框、**无宫格拼贴**，陈默的深蓝夹克 + 胸袋纽扣 + 工装裤与资产板 `p8_board_front_811269121.png` 一致（修前 00001 穿的是带臂章的制服款）。VL 质检仍判 `景别偏中景`（特写 + 双人本来难，与本次修复无关，留给拆解/提示词层）。
+  - **单测**：`_t_184.py` 25 项全绿（`_in_project` 8 / 过滤 2 / 立绘回退 5 / 多人脸 6 / 单人镜 2 / 场景跨项目 4），`_t_182.py` 44 项与 `_t_183.py` 30 项仍全绿。
+
 - **室内场景不许出现降水：把闸门从"图层"补到"提示词"（#183，2026-12-10）**：用户看片后的原话——"车内、室内这种场景有下雨特效不符合事实，需要把控住"。
   - **上一轮 #182 只关了图层，雨其实还在**：镜 1 的 `vfx_type=none`，程序层确实没叠雨（室内判据已经摘掉了 `rain` 图层），但成片里雨丝、湿发、湿肩、地上雨点一样不少——因为 `video_prompt` 里本来就写着 `heavy rain streaks visible against the light, wet hair and soaked shoulders, raindrops bouncing on the ground, steady heavy rain falls through the whole shot`。模型一丝不苟照着画。**关图层却留着提示词，等于两套闸门互相抵消。**
   - **新增 `services/weather_gate.py`**：纯文本闸门，`strip_indoor_weather(text) -> (新文本, 命中段)`。英文按多词短语整段删（`heavy rain` / `rain-streaked` / `raindrops` / `wet·soaked·damp` / `puddles` / `snow` / `lightning` / `thunder` / `splash on` / `bouncing off the ground` 等 22 条），刻意不写裸 `\brain\b`——那会误伤 `brain`、`rainbow`、`train`、`grain`、`drainpipe`，实测这五个都保住了。中文按词替换，`雨夜→夜` 保住夜景不把整句抹黑。段级判定：英文段删完实词不足原来的 40% 就整段丢，不留 `visible against the light` 这种碎片。
