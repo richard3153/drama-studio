@@ -40,7 +40,9 @@ _EN_PATTERNS = (
     r"\b(?:through|against|in) (?:the )?rain\b",
     r"\bdrizzle\b|\bdrizzling\b|\bdrizzly\b",
     r"\bdownpour\b|\bmonsoon\b|\btyphoon\b",
-    r"\bthunder(?:storm|ous|s)?\b|\blightning\b",
+    # 【2026-12-10 #186 修】lightning 单独处理（见 _LIGHTNING_PATTERNS）：
+    # 室内"窗外闪电把屏幕照成黑白"是合理叙事，一刀切会把句子删成 "by flash"。
+    r"\bthunder(?:storm|ous|s)?\b",
     r"\bpuddles?\b",
     r"\bwet (?:ground|street|streets|pavement|asphalt|road|floor)\b",
     r"\bwet (?:hair|shoulders?|clothes?|clothing|jacket|coat|shirt|uniform)\b",
@@ -49,11 +51,21 @@ _EN_PATTERNS = (
     r"\bclings? and drips?\b",
     r"\bsplash(?:es|ing)? (?:on|off|against|across)\b",
     r"\bbouncing off (?:the )?(?:ground|floor|umbrellas?|roof)\b",
-    r"\bon (?:the )?(?:wet )?ground\b",
+    # 【#186 修】原来是 `\bon (?:the )?(?:wet )?ground\b`，把
+    # "kneeling position on ground"（跪地）也算成降水删了。只认明确"湿的地面"。
+    r"\bon (?:the )?wet ground\b",
     r"\bdripping wet\b|\bsodden\b|\bdrenched\b",
     r"\bsnow(?:fall|falls|falling|flakes?|ing|y)?\b",
     r"\bblizzard\b|\bsleet\b|\bhail(?:stone|storm)?s?\b",
     r"\bflooded\b|\bflood(?:ing)?\b",
+)
+
+# 室内"全屏闪电"才删：bolt / storm / sky 里劈下来的那种。
+# `lightning flash` / `lightning through the window` 保留——那是室内真实会看到的光。
+_LIGHTNING_PATTERNS = (
+    r"\blightning (?:bolt|bolts|storm|strikes?|striking|splits?|splitting)\b",
+    r"\blightning (?:in|across) the sky\b",
+    r"\blightning (?:lights? up|illuminates?) the (?:sky|room|whole)\b",
 )
 
 # ---------- 中文：命中即替换（"雨夜"保留夜色，不能整句抹掉夜景） ----------
@@ -94,6 +106,11 @@ def _apply(seg: str) -> tuple[str, bool]:
     hit = False
     t = seg
     for pat in _EN_PATTERNS:
+        t2, n = re.subn(pat, " ", t, flags=re.I)
+        if n:
+            hit = True
+            t = t2
+    for pat in _LIGHTNING_PATTERNS:
         t2, n = re.subn(pat, " ", t, flags=re.I)
         if n:
             hit = True

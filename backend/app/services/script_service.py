@@ -2044,6 +2044,11 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "室内写「玻璃上有水痕／窗外雨声」，**不要**写雨落在人物身上、地上，也别写湿透（state 里的"
         "「湿透」指衣服状态，可以保留，但不要写「雨水顺着下巴滴」这类动态）；"
         "下雪、雷电、狂风同理，只在室外镜才写\n"
+        "- **真实场景逻辑（硬性要求，2026-12-10 用户口径）**：每一镜落笔前先自问『这在现实里成立吗』——"
+        "室内 / 车厢 / 电梯 / 地下车库不写降水、不写『露天』『头顶天光直射』；"
+        "夜戏不写正午烈日、日戏不写月光；写『画面里只有一个人』之前先数一遍 characters 有几个人；"
+        "单镜 3~6 秒。**宁可不写，也不要为了气氛编一个物理上不可能的画面**——"
+        "这类矛盾落库前会被程序闸门直接改掉并记进体检报告，但改出来的句子通常不如一次写对\n"
         "- **一镜一事**：每一镜的 task 必须与其内容一致——只交代空间填 establish，只让观众看清证据/信物"
         "填 reveal 或 insert，关键台词后的听者脸填 reaction，一个完整动作回合填 action，换场专用镜填 transition；"
         "同一镜不允许同时承担两个以上叙事任务（多任务镜头是把构图、动作、情绪挤进一张图，是人物变脸与构图崩坏的第一来源）\n"
@@ -4182,6 +4187,16 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
 def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
     """镜头卡落库（故事板数据层）：重建本集 shots（重拆即覆盖，保留已生成首尾帧路径）。"""
     from ..db import Shot
+    # 【#186】真实场景逻辑闸门：拆解是 LLM 写的，它只顺着语气编，不管物理与生活常识。
+    # 凡是有唯一正确答案的矛盾（室内下雨、室内写露天、夜戏写正午烈日、说"只有一个人"
+    # 却有两个角色、单镜 9 秒）在这里直接改；需要人判断的只记问题不擅自动。
+    try:
+        from .scene_logic import audit_shots, format_report
+        shots, _issues = audit_shots(shots)
+        if _issues:
+            print(format_report(_issues), flush=True)
+    except Exception as e:      # 闸门自身失败不能挡住落库
+        print(f"[#186] 场景逻辑闸门失败（原样落库）：{e}", flush=True)
     old = db.scalars(select(Shot).where(Shot.episode_id == episode_id)).all()
     keep = {(o.idx): o for o in old}
     for o in old:

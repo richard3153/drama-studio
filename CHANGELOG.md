@@ -2,6 +2,28 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **真实场景逻辑闸门：给拆解层加一套"常识体检"，并清了一遍存量镜头卡（#186，2026-12-10）**：用户原话——"拆解层里增加一个真实场景逻辑判断机制，避免不符合认知的状态出现，作为脏数据清理修复"。
+  - **为什么不能只靠提示词**：#183 已经在 system prompt 里写了"室内不许下雨"，但库里照样躺着 10 个镜头卡写着 `blurred city lights through rain-streaked windows`（那是 #183 之前拆的）。**提示词只管得住"下一次拆解"，管不住"已经落库的脏数据"**，所以这一版做成可复用的纯函数闸门：新拆解落库前跑一次，存量读出来也能再跑一次。
+  - **新增 `services/scene_logic.py`**，9 条规则，刻意分两级——**只自动改有唯一正确答案的，判不出的一律只报不改**：
+    | 规则 | 级别 | 做什么 |
+    |---|---|---|
+    | `indoor_weather` | fix | 室内镜剔除降水/湿身（复用 `weather_gate.strip_indoor_weather`） |
+    | `indoor_open_sky` | fix | 室内删 `open sky` / 露天 / 天光直射 |
+    | `night_sun` | fix | 夜戏把"正午烈日"换成 `cool night ambient light` |
+    | `day_moon` | fix | 日戏删 moonlight / 月光 |
+    | `headcount_conflict` | fix | 文案说"只有一个人"而 characters 有两人 → 按实际人数改写 |
+    | `duration_range` | fix | 单镜收进 3~6 秒（用户口径） |
+    | `wet_without_water` | warn | 全镜没有任何水源却写"湿透" |
+    | `paper_in_rain` | warn | 室外雨中拿纸（建议另拆定格镜） |
+    | `axis_conflict` | warn | 同一角色同镜既在左又在右 |
+  - **两条护栏**：① 判不出内外景（`_int_ext` 返回 None，空值或 INT-EXT 双值）时**全部跳过**——宁可漏报一镜，也不要给室外镜误删雨（室外下雨是剧情本身）；② `warn` 只进报告，永远不动文本。
+  - **接入点**：`script_service.persist_shots()` 开头 `audit_shots()` + `format_report()`，try 包住（闸门自己出异常不挡落库）；拆解 system prompt 在 #183 那段后加"真实场景逻辑（硬性要求，2026-12-10 用户口径）"段落，把 6 条 fix 规则写成硬约束。
+  - **顺手修了 #183 闸门的两处误伤**（清理存量时暴露，只改有唯一答案的那部分）：
+    - `\bon (?:the )?(?:wet )?ground\b` 把 `body center of gravity sinks into kneeling position on ground`（跪地）当成降水删掉 → 收窄为只匹配 `on the wet ground`。
+    - `\blightning\b` 一刀切把 `screen torn into black and white by lightning flash`（窗外闪电映在屏幕上）删成 `... by flash` → 拆出 `_LIGHTNING_PATTERNS`，只删 `lightning bolt` / `lightning in the sky` / 全屏闪，保留 `lightning flash` 这种室内真实会看到的光。
+  - **存量清理实测**（项目 8 ep5，11 镜 + 1 定格镜）：dry-run 报 10 项、全部 `fix` 级、`warn` 0 项 — 镜 1 剔 7 段（雨丝/湿发/湿肩/地上雨点/雨痕车窗）、镜 3~10 各剔 1 段（`through rain-streaked windows`）、镜 11 剔 3 段（劈天闪电/雷云/雨痕车窗）。写库前先备份 `data/drama_studio.bak_186.sqlite3`，`--apply` 写回 10 镜，复查镜 1/3/4/11 的 `video_prompt` 均为 `through windows`，无碎片残留、无语法断裂。
+  - **单测**：`_t_186.py` 35 项全绿（内外景 5 / 室内降水 3 / 室外不动 2 / 露天 3 / 夜戏烈日 3 / 日戏月光 2 / 人数冲突 4 / 时长 3 / 湿透无水 2 / 雨中纸 1 / 越轴 1 / 汇总 3 / 不误伤 2）；`_t_183.py` 30 项、`_t_184.py` 25 项仍全绿。`wet_without_water` 首跑不触发的原因记一笔：`_WATER` 里塞了 `wet/damp/湿`（**结果词当来源词用，自己说服自己**），已改为只列水源词（rain/water/splash/sweat/tear/blood/puddle/河/水/雨/汗/泪/血）。
+  - **存量清理脚本**：`backend/_t_186_clean.py`（默认 dry-run，`--apply` 写库），日后重拆或换项目可直接复用。
 - **纸面文字只给"定格镜"：拆一镜静态道具图呈现名单，全程不过模型（#185，2026-12-10）**：接 #182/#183，用户选了"拆一个独立的正面特写镜、用静态道具图定格呈现文字"。
   - **为什么不能再让模型画**：中景手持纸只有 ~160px 宽，程序贴的中文落到 6~8px；模型自己画的字必然是伪字，而且**每帧字形都在变**——镜 56 的视频尾段模型自己把镜头推到纸上，5 秒里 4 秒是乱码。让 i2v 把纸面拍清楚，本质上是要它"逐帧复现同一段文字"，做不到。
   - **新增"道具定格镜"**（`motion_json` 里带 `still_prop` 即触发，不改表结构）：
