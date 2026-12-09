@@ -7,6 +7,8 @@
   → 资产库强制引用（消灭二次理解）→ 代码模板组装提示词（第二/四章公式，LLM 只填槽位）
 - 全程温度 0.3 + 内容级校验
 """
+import asyncio
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -78,26 +80,26 @@ SHOT_SCHEMA = {
         "camera_angle": "平视|俯拍|仰拍|过肩|POV|航拍|斜角",
         "focal_length": "24mm/35mm/50mm/85mm（可空）",
         "focus_transition": "none|rack-focus|pull-focus|follow-focus",
-        "blocking": "人物在画面中的位置关系（英文，如 man at frame left, woman at frame right）",
+        "blocking": "人物在画面中的位置关系（中文，如 左侧男人、右侧女人、中间茶几）",
         # 【2026-12-08】体位硬字段：Qwen 在 wide 镜里对"坐着"这类体位几乎不服从
         # （项目 7 s2 该坐着被门声惊到，反复重跑都是站姿/扭身）。文字描述进 action
         # 会被动作从句淹没，必须单独占一个字段，组装时前置到动作之前当构图约束。
         "posture": "每个入镜角色在这一镜的体位（对象，键=角色名，值只能取 sit|stand|kneel|crouch|lie|run|walk|lean 之一，如 {\"林默\": \"sit\", \"乘客\": \"stand\"}；多人镜每人都要写）",
-        "character_path": "人物活动轨迹（英文，如 from left edge walks to the counter then turns back to camera；无位移则空串）",
-        "end_action": "动作结束时的姿态（英文，供尾帧使用）",
+        "character_path": "人物活动轨迹（中文，如 从左边缘走到柜台前再转向镜头；无位移则空串）",
+        "end_action": "动作结束时的姿态（中文，供尾帧使用）",
         "characters": ["入镜角色名，必须引用资产清单或新增候选"],
         "props": ["道具名"],
         "dialogue": "该镜头台词原文（无则空串）", "sfx": "【音效】内容（无则空串）",
-        "subject_action": "谁在做什么，客观具体可视觉化（英文，禁止抽象形容词）",
-        "light": "本镜头光影（英文）",
-        "composition": "构图与角度，如过肩/仰视（英文）",
+        "subject_action": "谁在做什么，客观具体可视觉化（**中文**，禁止抽象形容词）",
+        "light": "本镜头光影（中文，如 冷蓝月光从车窗斜切进来）",
+        "composition": "构图与角度（**中文**，如 过肩、仰视、三分构图）",
         "beat": "叙事拍点：hook|pressure|escalation|turn|peak|cliffhanger|atmosphere（按留存波形分配，见拆解要求）",
         "task": "镜头叙事任务（一镜一事）：establish|reveal|action|reaction|insert|transition（必填）",
         "state": "本镜结束时的持久状态（中文关键词即可，如 流血/湿透/攥着刀/跪地；无则空串，供跨镜继承）",
         "transition_in": "hard_cut|match_cut|whip_pan|object_pass|light_flash|dissolve（与上一镜的转场方式）",
-        "atmosphere": "本镜头氛围描述（英文，如 tense pre-dawn office with cold blue shadows；无则空串）",
+        "atmosphere": "本镜头氛围描述（**中文**，如 阴冷黎明的办公室、蓝色冷影；无则空串）",
         "vfx_type": "none|slow_motion|time_freeze|glow|energy|explosion|lightning|rain|fog|petals|light_rays|wind|shatter|water|flashback（无特效填 none；每镜最多 2 种）",
-        "vfx_note": "特效描述（英文：特效是什么+触发时机+环境反应，如 'golden light flares at the counterattack, illuminating the floor'；无特效空串）",
+        "vfx_note": "特效描述（**中文**：特效是什么+触发时机+环境反应，如 金光在反击瞬间炸开，照亮地面；无特效空串）",
     }],
     "new_characters": [], "new_scenes": [], "new_props": [],
 }
@@ -485,19 +487,45 @@ def _scene_short(scene_concept: str) -> str:
     return _clip_words(main, 12)
 
 
+_PAPER_LIKE_RE = re.compile(
+    r"\b(paper|list|ticket|letter|photo|note|card|document|roster|manifest|receipt|form|"
+    r"newspaper|page|sheet|book|certificate)\b", re.I)
+
+
 def _props_short(props: str) -> str:
-    """道具（≤8 词）：只留第一个道具的可见主体，丢掉冗述与互动尾巴。"""
+    """道具短槽（≤12 词，最多 2 件）。
+
+    【2026-12-09 现场】原实现"只留第一个道具"，s1 的 props=["钢笔","乘客名单"]
+    于是名单被整件丢掉，首帧只剩一只握笔的手——纸凭空消失（用户反复报的
+    "纸不见了 / 资产图没被用上"）。现在保留 2 件，并让**纸类/信物**优先占位：
+    纸是叙事证据，钢笔只是次要动作件，被截断时该舍的是后者。
+    """
     p = _clean(props)
     if not p:
         return ""
     p = re.sub(r"^props in scene:\s*", "", p, flags=re.I)
     p = p.split(", characters naturally")[0]
-    # 每个道具是 "subject, details, material"，多个道具用 ";" 连——只留第一个道具的 subject
-    first = p.split(";")[0].split(",")[0].strip()
-    first = re.sub(r"\bprops? in scene:\s*", "", first, flags=re.I)
-    # "a crumpled piece of paper resembling a currency voucher" → "a currency voucher"
-    first = re.sub(r"\ba [\w\s]{1,40}?resembling (?:an? )?", "a ", first, flags=re.I)
-    return _clip_words(re.sub(r"\s+", " ", first).strip(" ,"), 6)
+    subs = []
+    for chunk in p.split(";"):
+        s = chunk.split(",")[0].strip()
+        s = re.sub(r"\bprops? in scene:\s*", "", s, flags=re.I)
+        # "a crumpled piece of paper resembling a currency voucher" → "a currency voucher"
+        s = re.sub(r"\ba [\w\s]{1,40}?resembling (?:an? )?", "a ", s, flags=re.I)
+        s = _clip_words(re.sub(r"\s+", " ", s).strip(" ,"), 5)
+        if s and s not in subs:
+            subs.append(s)
+    if not subs:
+        return ""
+    paper = [s for s in subs if _PAPER_LIKE_RE.search(s)]
+    keep = []
+    if paper:
+        keep.append(paper[0])
+    for s in subs:
+        if s not in keep:
+            keep.append(s)
+        if len(keep) >= 2:
+            break
+    return _clip_words(", ".join(keep[:2]), 12)
 
 
 _CHINESE_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -1597,17 +1625,24 @@ def _beat_tokens(beat: str) -> str:
 
 
 def _act_level(shot: dict) -> str:
-    """动作镜识别（打斗词库）：看 subject_action/blocking/dialogue/sfx 命中打击/追逐词。"""
-    return detect_action(shot.get("action", ""), shot.get("blocking", ""),
+    """动作镜识别（打斗词库）：看 subject_action/blocking/dialogue/sfx 命中打击/追逐词。
+
+    2026-12-09：镜头卡内容已改中文，词库仍是英文 → 一律读 `_en` 英文副本。
+    """
+    return detect_action(_en_of(shot, "action", shot.get("action", "")),
+                         _en_of(shot, "blocking", shot.get("blocking", "")),
                          shot.get("dialogue", ""), shot.get("sfx", ""))
 
 
 def _vfx_tokens(shot: dict, kind: str) -> str:
     """特效镜识别（特效词库 #81）：vfx_type/vfx_note 显式标注优先，正文关键词兜底。
     允许多特效并存但封顶 2 个（词库层控制），词序稳定可断言。"""
-    return vfx_tokens(detect_vfx(shot.get("vfx_type", ""), shot.get("vfx_note", ""),
-                                 shot.get("action", ""), shot.get("blocking", ""),
-                                 shot.get("atmosphere", ""), shot.get("sfx", ""),
+    return vfx_tokens(detect_vfx(shot.get("vfx_type", ""),
+                                 _en_of(shot, "vfx_note", shot.get("vfx_note", "")),
+                                 _en_of(shot, "action", shot.get("action", "")),
+                                 _en_of(shot, "blocking", shot.get("blocking", "")),
+                                 _en_of(shot, "atmosphere", shot.get("atmosphere", "")),
+                                 shot.get("sfx", ""),
                                  shot.get("dialogue", "")), kind)
 
 
@@ -1899,17 +1934,18 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "- **一镜一事**：每一镜的 task 必须与其内容一致——只交代空间填 establish，只让观众看清证据/信物"
         "填 reveal 或 insert，关键台词后的听者脸填 reaction，一个完整动作回合填 action，换场专用镜填 transition；"
         "同一镜不允许同时承担两个以上叙事任务（多任务镜头是把构图、动作、情绪挤进一张图，是人物变脸与构图崩坏的第一来源）\n"
-        "- **时间预算**：一集约 90s ≈ 12~18 镜，单镜 3~8s；hook 与 cliffhanger 段镜头短而狠（2~4s），"
+        "- **时间预算**：单镜 3~6 秒，镜数不设上下限；hook 与 cliffhanger 段镜头短而狠（3~4s），"
         "establish/insert 可给足 4~6s；整集不要前松后紧，也不要把 30 秒塞进一镜\n"
         "- **状态账本**：state 只写会延续到后续镜头的持久状态（流血/湿透/衣衫破损/跪地/手里一直攥着的东西），"
         "瞬时动作不写；同一场戏里状态变了（包扎了、换了衣服）要在该镜 state 里写明\n"
-        "- subject_action/light/composition 用英文、客观具体、可视觉化，禁止抽象形容词（帅气/霸气）\n"
+        "- subject_action/light/composition **一律用中文**（英文由后台统一转换，不需要你写）、"
+        "客观具体、可视觉化，禁止抽象形容词（帅气/霸气）\n"
         "- subject_action 必须写到身体部位级（谁+身体部位+做什么+朝向），"
-        "如 'she grips the pen tightly, knuckles white, eyes fixed on the contract'；"
+        "如 '她死死攥住钢笔，指节发白，眼睛盯住合同'；"
         "禁止整段氛围式描写；表情写微表情状态不写形容词\n"
         "- 打斗/追逐镜头的 subject_action 必须写成可执行的动作分解："
-        "谁用什么部位/武器打向谁哪里、对方如何格挡或受击（如 'he swings a right fist toward "
-        "the man's jaw, the man raises his forearm to block'）；"
+        "谁用什么部位/武器打向谁哪里、对方如何格挡或受击（如 '他挥右拳砸向对方面门，"
+        "对方抬起前臂格挡'）；"
         "禁止只写'激烈打斗/扭打在一起'这类不可执行的概括；每镜一个完整动作回合\n"
         "- 有特效的镜头必须填 vfx_type（none/slow_motion/time_freeze/glow/energy/"
         "explosion/lightning/rain/fog/petals/light_rays/wind/shatter/water/flashback）"
@@ -1929,7 +1965,7 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "- **单镜时长 3~6 秒（2026-12-09 用户口径）**：镜数**不设上限也不设下限**，"
         "该拆几镜就拆几镜——戏多就多拆，戏少就少拆，不许为了凑数注水、也不许把两件事压进一镜省镜头。"
         "一个 90 秒的场正常就是 15~25 镜，别只出 6 镜。"
-        "subject_action / composition / light 各 ≤ 12 个英文词；"
+        "subject_action / composition / light 各 ≤ 20 个汉字；"
         "focal_length / vfx_note / state / posture / notes 没有把握就留空字符串，"
         "**不要为了填满字段写解释**；dialogue 只写台词行、不加注释。"
         "宁可某镜少写一个可选字段，也绝不能把 JSON 写断（写断=整次拆解作废，实测一次要跑 9 分钟）\n"
@@ -2438,6 +2474,27 @@ def _spawn_shot(base: dict, seg: str, char_pool: list[str]) -> dict:
     return new
 
 
+def _clamp_durations(all_shots: list[dict], prop_notes: dict) -> None:
+    """单镜时长钳到 3~6 秒（用户 2026-12-09 口径）。
+
+    为什么需要：`_spawn_shot` 生成的承接镜按"时长减半"处理，12s 以上的镜头
+    会掉到 2s 甚至 1s；LLM 偶尔也直接写 2。硬钳比事后手改可靠。
+    """
+    fixed = []
+    for sh in all_shots:
+        try:
+            d = int(round(float(sh.get("duration") or 4)))
+        except Exception:
+            d = 4
+        nd = max(3, min(6, d))
+        if nd != d:
+            fixed.append({"idx": sh.get("idx"), "from": d, "to": nd})
+            sh["duration"] = nd
+    if fixed:
+        prop_notes.setdefault("duration_clamped", []).extend(
+            f's{ x["idx"]}: {x["from"]}s→{x["to"]}s' for x in fixed)
+
+
 def _enforce_one_beat(all_shots: list[dict], assets: dict,
                       new_props: list[dict], prop_notes: dict) -> None:
     prop_pool = {}
@@ -2894,6 +2951,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     # 同镜最多一个入场事件（黑车滑入 + 司机持刀入场挤一镜 → 模型各画一半）。
     _enforce_one_beat(all_shots, assets, new_props, prop_notes)
 
+    # 【2026-12-09】单镜 3~6 秒硬钳：拆镜时"承接镜时长减半"会产出 2 秒镜
+    # （task 696 的 s13 只有 2s）。用户口径是单镜 3~6 秒，这里兜底钳死。
+    _clamp_durations(all_shots, prop_notes)
+
     # 同一角色的两种称呼合并（否则会建两个角色资产、两张脸）
     merged_chars = _merge_character_aliases(all_shots, assets, new_chars)
     if merged_chars:
@@ -2909,8 +2970,8 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     update_progress(db, task, 0.95, "组装每镜头首帧/尾帧/视频提示词（风格锁+运动向量+活人感）")
     lip = bool(project.lifelike) if project else True
     lfull = bool(getattr(project, "lifelike_full", 0)) if project else False
-    _assemble_shot_prompts(db, ep.project_id, preset, all_shots, new_chars, new_scenes,
-                           lifelike=lip, lifelike_full=lfull)
+    await _assemble_shot_prompts(db, ep.project_id, preset, all_shots, new_chars, new_scenes,
+                                 lifelike=lip, lifelike_full=lfull)
     persist_shots(db, ep.id, ep.project_id, all_shots)
 
     ep.status = "broken_down"
@@ -2994,9 +3055,111 @@ def _dedup(items: list[dict]) -> list[dict]:
     return out
 
 
-def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
-                           new_chars: list[dict], new_scenes: list[dict],
-                           lifelike: bool = True, lifelike_full: bool = False):
+def _has_cn(s: str) -> bool:
+    return bool(re.search(r"[\u4e00-\u9fff]", s or ""))
+
+
+# 镜头卡上"内容描述"字段：前端/数据库一律中文，组装英文提示词时读 `_en` 副本。
+_EN_SLOT_FIELDS = ("action", "blocking", "light", "composition", "end_action",
+                   "state", "atmosphere", "vfx_note", "character_path")
+
+
+_EN_CACHE_PATH = Path(__file__).resolve().parents[2] / "data" / "zh2en_cache.json"
+
+
+def _zh2en_cache_load() -> dict:
+    try:
+        return json.loads(_EN_CACHE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _zh2en_cache_save(cache: dict) -> None:
+    try:
+        _EN_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _EN_CACHE_PATH.write_text(json.dumps(cache, ensure_ascii=False, indent=0),
+                                  encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _zh2en_key(text: str) -> str:
+    return hashlib.sha1(text.strip().encode("utf-8")).hexdigest()[:16]
+
+
+async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
+    """把镜头卡的中文内容字段批量翻成英文，写进 shot['_en']（后台用，不落库）。
+
+    用户口径（2026-12-09）：提示词输入全中文、英文只做后台转换、前端不显示英文。
+    所以拆解输出中文 → 组装英文提示词前在这里统一过一次翻译；翻译失败时
+    各取值点自动回退中文原值（宁可能力弱一点，也不能整条链路断掉）。
+    译文按「中文原文 hash」落盘缓存：rebuild-prompts 反复重组装时不再调 LLM。
+    """
+    cache = _zh2en_cache_load()
+    items: dict[str, str] = {}
+    for i, sh in enumerate(shots):
+        slots = sh.get("image_slots") or {}
+        for f in _EN_SLOT_FIELDS:
+            if f in ("light", "composition"):
+                v = str(slots.get(f) or "")
+            elif f == "action":
+                v = str(sh.get("action") or "")
+            else:
+                v = str(sh.get(f) or "")
+            v = v.strip()
+            if not v:
+                continue
+            if not _has_cn(v):
+                sh.setdefault("_en", {})[f] = v      # 本来就是英文，直接用
+                continue
+            k = _zh2en_key(v)
+            if cache.get(k):
+                sh.setdefault("_en", {})[f] = cache[k]
+            else:
+                items[f"{i}|{f}"] = v
+    for sh in shots:
+        sh.setdefault("_en", {})
+    if not items:
+        return
+    sys_p = ("你是影视分镜的中文→英文译者。把中文镜头描述译成简洁、具体、可视觉化的英文短语："
+             "保留人名/地名并用拼音，动词具体，不加评论、不加引号、不加句号。"
+             "只输出一个 JSON 对象，键与输入完全一致，值为英文字符串。")
+    prompt = json.dumps(items, ensure_ascii=False)
+    try:
+        data = await _chat_json(prompt, sys_p, model=model, num_ctx=8192, num_predict=6144)
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    for k, zh in items.items():
+        i_s, f = k.split("|", 1)
+        v = data.get(k)
+        if isinstance(v, str) and v.strip() and not _has_cn(v):
+            shots[int(i_s)].setdefault("_en", {})[f] = v.strip()
+            cache[_zh2en_key(zh)] = v.strip()
+    _zh2en_cache_save(cache)
+
+
+def _translate_shot_slots_sync(shots: list[dict]) -> None:
+    """同步包装（供 rebuild-prompts 这类同步路由用；缓存命中时不产生 LLM 调用）。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            asyncio.run(_translate_shot_slots(shots))
+        except Exception:
+            pass
+
+
+def _en_of(shot: dict, field: str, fallback: str = "") -> str:
+    """取某字段的英文本（无则回退原值）。"""
+    v = ((shot.get("_en") or {}).get(field) or "").strip()
+    return v or (fallback or "")
+
+
+async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
+                                 new_chars: list[dict], new_scenes: list[dict],
+                                 lifelike: bool = True, lifelike_full: bool = False):
     """每镜头首帧/尾帧/视频提示词组装（M2.6 源码级增强版）。
 
     流程（借鉴 Jellyfish shot_video_prompt_pack + ArcReel 模板引擎）：
@@ -3033,16 +3196,20 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
 
     s = get_style(preset)
 
+    # 中文内容字段 → 英文副本（后台翻译；前端/数据库仍保留中文）
+    await _translate_shot_slots(shots)
+
     # 0) 连续性预计算：动作拍点 + 屏幕朝向 + 承接关系（就地写入 shots）
     for shot in shots:
-        shot["action_beats"] = split_beats(shot.get("action", ""))
+        shot["action_beats"] = split_beats(_en_of(shot, "action", shot.get("action", "")))
         shot.setdefault("atmosphere", "")
     golden.inherit_states(shots)   # 跨镜持久状态账本（伤/湿/手持物）→ carried_state
     apply_continuity(shots)
     _fix_empty_blocking(shots)     # "characters 有人、blocking 写空镜" 的自相矛盾数据
     # 跨镜承接锚：上一镜 (结束状态, 站位, 人数)。必须在 inherit_states 之后建，
     # 否则账本刚补上的伤/湿/手持物进不了表。
-    _state_by_idx = {(x.get("idx") or 0): ((x.get("state") or ""), (x.get("blocking") or ""),
+    _state_by_idx = {(x.get("idx") or 0): (_en_of(x, "state", x.get("state") or ""),
+                                           _en_of(x, "blocking", x.get("blocking") or ""),
                                            len(x.get("characters") or []),
                                            list(x.get("characters") or []))
                      for x in shots}
@@ -3071,7 +3238,8 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
                             model_tokens("sdxl", "image")]))
         _props = single_moment(_prop_tokens_for(
             shot.get("props") or _match_prop_names(
-                [shot.get("action", ""), shot.get("blocking", "")], props_db),
+                [_en_of(shot, "action", shot.get("action", "")),
+                 _en_of(shot, "blocking", shot.get("blocking", ""))], props_db),
             props_db))
         # 短版变量（分镜走 77-token 一块，见 prompt_templates.shot_first_frame）
         _cs = [_char_short(chars.get(n, {}), _char_budget(len(shot["characters"])))
@@ -3088,7 +3256,8 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
         # 承接锚：上一镜结束时的人在哪、在做什么（state 可视就用 state，否则用 blocking）
         _pv_state, _pv_blk, _pv_n, _pv_names = _state_by_idx.get(
             (shot.get("idx") or 0) - 1, ("", "", 1, []))
-        _state_short = _carry_state(_pv_state, shot.get("state"), _pv_blk, _pv_n,
+        _state_short = _carry_state(_pv_state, _en_of(shot, "state", shot.get("state") or ""),
+                                    _pv_blk, _pv_n,
                                     slots_en.get("shot_size", ""),
                                     names=shot.get("characters") or [],
                                     prev_names=_pv_names)
@@ -3112,10 +3281,10 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
             # 多人同框的空间锚点（2026-12-05）：短版模板原来只有外观串没有站位，
             # 三人镜被底模压成并排大头；此槽自带前导逗号，模板里直接 {{ layout }}
             "layout": _multi_layout_hint(shot.get("characters"), char_looks,
-                                                shot.get("blocking", "")),
+                                                _en_of(shot, "blocking", shot.get("blocking") or "")),
             "scene_short": _scene_short(scene_concept),
             "props_short": _props_short(_props),
-            "light_short": _light_short_grade(slots_en.get("light", ""),
+            "light_short": _light_short_grade(_en_of(shot, "light", slots_en.get("light", "")),
                                                (shot.get("light_grade") or "") or _proj_grade,
                                                shot.get("tod", "")),
             "framing_short": _framing_angle_short(slots_en.get("shot_size", ""),
@@ -3160,29 +3329,31 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
         # 1) 首帧：动作起拍（trigger），构图/景别/光影
         _fr = _en_size(slots_en.get("shot_size", ""))
         _comp = _clean(", ".join(x for x in [
-            slots_en.get("composition", ""), shot.get("composition_anchor", "")] if x))
+            _en_of(shot, "composition", slots_en.get("composition", "")),
+            shot.get("composition_anchor", "")] if x))
         vars_ff = dict(common)
         vars_ff.update({
             # 动作必须挂住人（见 _bind_subject 的现场记录：s2 动作只有"门弹开"，
             # 模型只好自己编姿势，出成迎战站姿）
             "action": ", ".join(x for x in (_posture_phrase(_posture, shot.get("characters") or [], slots_en.get("shot_size", "")),
                                              _bind_subject(
-                _action_short(_best_action(pick_beat(beats, "trigger"), slots_en.get("subject_action", "")),
+                _action_short(_best_action(pick_beat(beats, "trigger"),
+                                           _en_of(shot, "action", slots_en.get("subject_action", ""))),
                               shot.get("characters")),
                 shot.get("characters"), slots_en.get("shot_size", ""))) if x),
             "motion": motion_img,
             "lens": lens_tok,
-            "atmosphere": _clean(shot.get("atmosphere", "")),
+            "atmosphere": _clean(_en_of(shot, "atmosphere", shot.get("atmosphere", ""))),
             "prev": _clean(shot.get("prev_summary", "")),
             "framing": _fr,
             "angle": _en_angle(shot.get("camera_angle", "")),
-            "light": _clean(apply_grade(slots_en.get("light", ""),
+            "light": _clean(apply_grade(_en_of(shot, "light", slots_en.get("light", "")),
                                         (shot.get("light_grade") or "") or _proj_grade)),
             "composition": _strip_dup_size(_comp, _fr),
         })
         rendered = render(tpl_ff, vars_ff)
         shot["image_prompt"] = rendered if len(rendered) > 20 else assemble_shot_prompt(
-            {**slots_en, "light": apply_grade(slots_en.get("light", ""),
+            {**slots_en, "light": apply_grade(_en_of(shot, "light", slots_en.get("light", "")),
                                               (shot.get("light_grade") or "") or _proj_grade)},
             preset, scene_concept, char_looks, lifelike, lifelike_full)
         # 每人一版"单人首帧提示词"（供多人镜"先出单人再合成"）。
@@ -3208,7 +3379,9 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
                 _v["action"] = ", ".join(x for x in (
                     _posture_phrase({_nm: _posture.get(_nm, "")}, [_nm],
                                     slots_en.get("shot_size", "")),
-                    _solo_action(shot.get("blocking"), slots_en.get("subject_action"), _nm, slots_en.get("shot_size", ""))) if x)
+                    _solo_action(_en_of(shot, "blocking", shot.get("blocking") or ""),
+                                 _en_of(shot, "action", slots_en.get("subject_action")),
+                                 _nm, slots_en.get("shot_size", ""))) if x)
                 _solo.append(render(tpl_ff, _v))
             shot["_solo_prompts"] = [x for x in _solo if len(x) > 20]
         shot["prompt_template_id"] = tid_ff
@@ -3220,16 +3393,18 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
             vars_ef.update({
                 # 尾帧同样要挂人：只写"冷气涌入"的话，模型会把人物再编一遍
                 "end_action": _bind_subject(
-                    _clean(pick_beat(beats, "aftermath") or slots_en.get("end_action", "")),
+                    _clean(pick_beat(beats, "aftermath")
+                           or _en_of(shot, "end_action", slots_en.get("end_action", ""))),
                     shot.get("characters"), slots_en.get("framing_end", "") or slots_en.get("shot_size", "")),
                 "motion": motion_img,
                 "prev": _clean(shot.get("prev_summary", "")),
                 "framing_end": _fr_end,
-                "composition": _strip_dup_size(_clean(slots_en.get("composition", "")), _fr_end),
+                "composition": _strip_dup_size(
+                    _clean(_en_of(shot, "composition", slots_en.get("composition", ""))), _fr_end),
             })
             rendered = render(tpl_ef, vars_ef)
             shot["end_frame_prompt"] = rendered if len(rendered) > 20 else assemble_end_frame_prompt(
-                {**slots_en, "light": apply_grade(slots_en.get("light", ""),
+                {**slots_en, "light": apply_grade(_en_of(shot, "light", slots_en.get("light", "")),
                                                   (shot.get("light_grade") or "") or _proj_grade)},
                 preset, scene_concept, char_looks, lifelike, lifelike_full)
         else:
@@ -3238,14 +3413,15 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
         # 3) 关键帧：动作峰值（peak），供宫格故事板/补帧使用
         vars_kf = dict(common)
         vars_kf.update({
-            "action": _clean(pick_beat(beats, "peak") or slots_en.get("subject_action", "")),
-            "atmosphere": _clean(shot.get("atmosphere", "")),
+            "action": _clean(pick_beat(beats, "peak")
+                             or _en_of(shot, "action", slots_en.get("subject_action", ""))),
+            "atmosphere": _clean(_en_of(shot, "atmosphere", shot.get("atmosphere", ""))),
             "prev": _clean(shot.get("prev_summary", "")),
             "framing": _en_size(slots_en.get("shot_size", "")),
             "angle": _en_angle(shot.get("camera_angle", "")),
-            "light": _clean(apply_grade(slots_en.get("light", ""),
+            "light": _clean(apply_grade(_en_of(shot, "light", slots_en.get("light", "")),
                                         (shot.get("light_grade") or "") or _proj_grade)),
-            "composition": _clean(slots_en.get("composition", "")),
+            "composition": _clean(_en_of(shot, "composition", slots_en.get("composition", ""))),
         })
         shot["key_frame_prompt"] = render(tpl_ff, vars_kf)
 
@@ -3275,8 +3451,8 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
                 model_tokens(vfamily, "video"),
                 action_tokens(_act_level(shot), "video"),
                 _vfx_tokens(shot, "video")) if x),
-            "blocking": _clean(shot.get("blocking", "")),
-            "character_path": _clean(shot.get("character_path", "")),
+            "blocking": _clean(_en_of(shot, "blocking", shot.get("blocking", ""))),
+            "character_path": _clean(_en_of(shot, "character_path", shot.get("character_path", ""))),
             "focus": shot.get("focus_transition", "") if shot.get("focus_transition") != "none" else "",
             "prev": _clean(shot.get("prev_summary", "")),
             "continuity": _clean(shot.get("continuity_guidance", "")),
@@ -3288,7 +3464,7 @@ def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
         else:
             shot["video_prompt"] = ", ".join(x for x in [
                 s["style_lock"] if char_looks else style_lock_for("scene", preset), scene_concept,
-                _clean(shot["image_slots"].get("subject_action")),
+                _clean(_en_of(shot, "action", shot["image_slots"].get("subject_action"))),
                 motion_vid, cam_seg, MOTION_STABILITY, _en_size(shot["shot_size"]),
                 _en_angle(shot.get("camera_angle", "")), s["motion_hint"]] if x)
         # 转场词注入（方案三）：head=本镜如何从上镜过渡，tail=本镜镜尾如何过渡到下镜。
@@ -3428,12 +3604,15 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                             "composition": r.composition, "shot_size": r.shot_size,
                             "framing_end": r.framing_end},
         })
+    # 中文内容字段 → 英文副本（缓存优先；缓存全命中时仍是零 LLM）
+    _translate_shot_slots_sync(dicts)
     for d in dicts:
-        d["action_beats"] = split_beats(d["action"])
+        d["action_beats"] = split_beats(_en_of(d, "action", d["action"]))
     golden.inherit_states(dicts)   # 跨镜持久状态账本
     apply_continuity(dicts)
     # 承接锚查表：idx → (该镜结束状态, 站位描述, 人数)，供下一镜 state_short 使用
-    _state_by_idx = {d0["idx"]: ((d0.get("state") or ""), (d0.get("blocking") or ""),
+    _state_by_idx = {d0["idx"]: (_en_of(d0, "state", d0.get("state") or ""),
+                                 _en_of(d0, "blocking", d0.get("blocking") or ""),
                                  len(d0.get("characters") or []),
                                  list(d0.get("characters") or []))
                      for d0 in dicts}
@@ -3458,7 +3637,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                             model_tokens("sdxl", "image")]))
         _props = single_moment(_prop_tokens_for(
             d.get("props") or _match_prop_names(
-                [d.get("action", ""), d.get("blocking", "")], props_db),
+                [_en_of(d, "action", d.get("action", "")),
+                 _en_of(d, "blocking", d.get("blocking", ""))], props_db),
             props_db))
         _cs = [_char_short(chars.get(n, {}), _char_budget(len(d["characters"])))
                for n in d["characters"]]
@@ -3468,7 +3648,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
 
         _pv_state, _pv_blk, _pv_n, _pv_names = _state_by_idx.get(
             (d.get("idx") or 0) - 1, ("", "", 1, []))
-        _state_short = _carry_state(_pv_state, d.get("state"), _pv_blk, _pv_n,
+        _state_short = _carry_state(_pv_state, _en_of(d, "state", d.get("state") or ""),
+                                    _pv_blk, _pv_n,
                                     r.shot_size or "",
                                     names=d.get("characters") or [],
                                     prev_names=_pv_names)
@@ -3485,10 +3666,11 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "style_short": shot_style_short(preset),
             "char_short": _char_short_join,
             "layout": _multi_layout_hint(d.get("characters"), char_looks,
-                                           d.get("blocking", "")),
+                                           _en_of(d, "blocking", d.get("blocking", ""))),
             "scene_short": _scene_short(scene_concept),
             "props_short": _props_short(_props),
-            "light_short": _light_short_grade(r.light, (r.light_grade or "") or _proj_grade,
+            "light_short": _light_short_grade(_en_of(d, "light", r.light or ""),
+                                              (r.light_grade or "") or _proj_grade,
                                               getattr(r, "tod", "") or ""),
             "framing_short": _framing_angle_short(r.shot_size or "", r.camera_angle or ""),
             "framing_end_short": _framing_angle_short(
@@ -3525,17 +3707,19 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 点了「重组装提示词」也改不动主语缺失和景别重复（2026-12-08 实测踩到）
             "action": ", ".join(x for x in (_posture_phrase(_posture, d.get("characters") or [], r.shot_size or ""),
                                              _bind_subject(
-                _action_short(_best_action(pick_beat(d["action_beats"], "trigger"), d["action"]),
+                _action_short(_best_action(pick_beat(d["action_beats"], "trigger"),
+                                           _en_of(d, "action", d["action"])),
                               d.get("characters")),
                 d.get("characters"), r.shot_size or "")) if x),
             "motion": _motion_image_tokens(d.get("motion") or {}),
             "lens": _en_lens(d.get("focal_length", "")),
-            "atmosphere": _clean(r.atmosphere), "framing": _fr2,
+            "atmosphere": _clean(_en_of(d, "atmosphere", r.atmosphere or "")), "framing": _fr2,
             "prev": _clean(d.get("prev_summary", "")),
             "angle": _en_angle(r.camera_angle), "light": _clean(apply_grade(
-                r.light, (r.light_grade or "") or _proj_grade)),
+                _en_of(d, "light", r.light or ""), (r.light_grade or "") or _proj_grade)),
             "composition": _strip_dup_size(_clean(", ".join(x for x in [
-                r.composition, d.get("composition_anchor", "")] if x)), _fr2),
+                _en_of(d, "composition", r.composition or ""),
+                d.get("composition_anchor", "")] if x)), _fr2),
         })
         r.image_prompt = render(tpl_ff_shot, v)
         r.prompt_template_id = tid_x
@@ -3555,30 +3739,37 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                     _v2["props_short"] = ""
                 _v2["action"] = ", ".join(x for x in (
                     _posture_phrase({_nm: _posture.get(_nm, "")}, [_nm], r.shot_size or ""),
-                    _solo_action(d.get("blocking"), d.get("action"), _nm, r.shot_size or "")) if x)
+                    _solo_action(_en_of(d, "blocking", d.get("blocking") or ""),
+                                 _en_of(d, "action", d.get("action") or ""),
+                                 _nm, r.shot_size or "")) if x)
                 _solo2.append(render(tpl_ff_shot, _v2))
             r.solo_prompts_json = json.dumps([x for x in _solo2 if len(x) > 20],
                                              ensure_ascii=False)
         v2 = dict(common)
         _fr_end2 = _en_size(r.framing_end or r.shot_size)
         v2.update({"end_action": _bind_subject(
-                       _action_short(pick_beat(d["action_beats"], "aftermath") or d["action"],
+                       _action_short(pick_beat(d["action_beats"], "aftermath")
+                                     or _en_of(d, "action", d["action"]),
                                      d.get("characters")),
                        d.get("characters"), r.framing_end or r.shot_size or ""),
                    "motion": _motion_image_tokens(d.get("motion") or {}),
                    "prev": _clean(d.get("prev_summary", "")),
                    "framing_end": _fr_end2,
-                   "composition": _strip_dup_size(_clean(r.composition), _fr_end2)})
+                   "composition": _strip_dup_size(
+                       _clean(_en_of(d, "composition", r.composition or "")), _fr_end2)})
         r.end_frame_prompt = render(tpl_ef, v2) if r.needs_end_frame else ""
         v3 = dict(common)
         v3.update({
-            "action": _bind_subject(_clean(pick_beat(d["action_beats"], "peak") or d["action"]),
+            "action": _bind_subject(_clean(pick_beat(d["action_beats"], "peak")
+                                          or _en_of(d, "action", d["action"] or "")),
                                     d.get("characters"), r.shot_size or ""),
-            "atmosphere": _clean(r.atmosphere),
+            "atmosphere": _clean(_en_of(d, "atmosphere", r.atmosphere or "")),
             "prev": _clean(d.get("prev_summary", "")),
             "framing": _en_size(r.shot_size), "angle": _en_angle(r.camera_angle),
-            "light": _clean(apply_grade(r.light, (r.light_grade or "") or _proj_grade)),
-            "composition": _strip_dup_size(_clean(r.composition), _en_size(r.shot_size)),
+            "light": _clean(apply_grade(_en_of(d, "light", r.light or ""),
+                                        (r.light_grade or "") or _proj_grade)),
+            "composition": _strip_dup_size(
+                _clean(_en_of(d, "composition", r.composition or "")), _en_size(r.shot_size)),
         })
         r.key_frame_prompt = render(tpl_ff, v3)
 
@@ -3598,8 +3789,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 model_tokens(vfamily, "video"),
                 action_tokens(_act_level(d), "video"),
                 _vfx_tokens(d, "video")) if x),
-            "blocking": _clean(r.blocking),
-            "character_path": _clean(r.character_path),
+            "blocking": _clean(_en_of(d, "blocking", r.blocking or "")),
+            "character_path": _clean(_en_of(d, "character_path", r.character_path or "")),
             "focus": r.focus_transition if r.focus_transition != "none" else "",
             "prev": _clean(d.get("prev_summary", "")),
             "continuity": _clean(d.get("continuity_guidance", "")),

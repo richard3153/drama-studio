@@ -2,6 +2,18 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **提示词输入全中文，英文只做后台转换（#168，2026-12-09）**：用户口径「整个程序所有的提示词输入应该都是中文，如果为了方便计算机理解才转成英文，这个英文转换应该在后台，而不是在前端显示为英文」。**先改镜头层**（资产 slots 的同类改造挂在下一版）。
+  - **schema 中文化**：`SHOT_SCHEMA` 里 `subject_action / light / composition / blocking / character_path / end_action / atmosphere / vfx_note` 的填写要求全部从「英文填写」改成「**中文**」，示例一并换成中文（`她死死攥住钢笔，指节发白`）。枚举字段（`camera_move / posture / vfx_type / transition_in` …）仍是英文值，因为它们是**值域不是文案**，前端另有中文映射。`_breakdown_scene` 的 system prompt 同步改口：「subject_action/light/composition 一律用中文（英文由后台统一转换，不需要你写）」。
+  - **新增后台翻译层 `_translate_shot_slots()`**：组装英文提示词前，把每镜的中文内容字段批量喂给 qwen3.5:4b，产出 `shot["_en"]` 副本（**不落库**，前端与数据库里永远是中文）。译文按「中文原文 sha1」写进 `data/zh2en_cache.json`，同一句话第二次出现时零 LLM。
+  - **`_en_of(shot, field, fallback)` 统一取值**：`_assemble_shot_prompts` 与 `reassemble_episode_prompts` 里所有进模板的取值点（action / blocking / light / composition / end_action / state / atmosphere / character_path / vfx_note）改为读英文副本；翻译失败或未命中时回退中文原值，链路不断。
+  - **词库层必须一起改**：`_act_level()`（打斗词库）与 `_vfx_tokens()`（特效词库）原来直接读 `shot["action"]`，action 变中文后英文词表一条都命中不了，打斗/特效编排词会集体失效——现在同样读 `_en`。
+  - **缓存让 rebuild-prompts 仍是"零 LLM"**：`_translate_shot_slots_sync()` 在同步路由里跑（`asyncio.run` + 缓存命中即返回），点「重组装提示词」不会因为多一层翻译而卡住。
+  - **顺带修两个真 bug（都是这轮真机挖出来的）**：
+    - **单镜 2 秒**：`_spawn_shot` 的承接镜按"时长减半"生成，12s 镜头会掉到 2s。新增 `_clamp_durations()` 把单镜硬钳进 3~6 秒，`prop_notes.duration_clamped` 记账。
+    - **纸在提示词里整个消失（真因）**：`_props_short()` 原来"只留第一个道具"，而 s1 的 props 是 `["钢笔","乘客名单"]` —— 第一个是钢笔，名单被整件丢掉，首帧只剩一只握笔的手。改成**保留 2 件且纸类/信物优先占位**（`paper/list/ticket/letter/photo/document/...`），并压到 12 词以内。这条直接对应「纸不见了 / 资产图用不上」。
+  - **实测（项目 6 ep1）**：task 696 → 16 镜 64 秒，中文内容 + 英文提示词都正确，但 s13 只有 2 秒；task 697（加时长钳）→ 19 镜 66 秒，单镜 3~4 秒全部合规；task 698（加道具短槽修复）→ 15 镜 58 秒，s1 提示词同时出现 `trembles left hand gripping pen rapidly writing names on blank system list` 与道具槽 `blank system list with red pen circle`。三份结果的 `image_prompt / end_frame_prompt / video_prompt / key_frame_prompt` **中文残留数均为 0**。
+  - **真机教训**：改中文前一定要先确认"下游是谁在吃这串字"。这次只要漏改 `_act_level` / `_vfx_tokens` / `_props_short` 任一处，表面上提示词还是英文、能出图，但打斗词、特效词、纸类道具会静默消失——最难查的那种坏。
+
 - **分镜口径改回"不限镜数、单镜 3~6 秒"（#167b，2026-12-09）**：用户口径「不做分镜数量限制，单镜 3-6 秒」。
   - prompt 里"单场 8~10 镜"的预算约束整段删掉，改成「镜数不设上下限，该拆几镜拆几镜；单镜 3~6 秒；一个 90 秒的场正常 15~25 镜」，并明确「不许为了凑数注水，也不许把两件事压进一镜省镜头」。
   - **必须同时抬输出预算**，否则不限镜数立刻回到截断：`num_ctx 11264 → 16384`、`num_predict 6144 → 12288`（约装 25 镜）。原来的 6144 上限在 14 镜就撞死（input 2255 + output 6144）。
