@@ -1740,13 +1740,30 @@ def _load_asset_lists(db, project_id: int) -> dict:
                         .where(Scene.project_id == project_id)).all()
     props = db.scalars(select(Prop)
                        .where(Prop.project_id == project_id)).all()
+
+    def _prop_brief(p):
+        """道具清单额外带上 subject 与"是不是纸"。
+
+        【2026-12-09 #167】一镜一事硬闸要在**英文动作句**里找道具，只给中文名
+        永远匹配不上（"乘客名单" vs `list`），结果 10 镜 props 被清一空。
+        带上 subject 槽位（如 `blank system list with red pen circle`）才能按
+        "物体本体词 + 纸类通用词"匹配。
+        """
+        try:
+            slots = json.loads(p.prompt_json or "{}")
+        except Exception:
+            slots = {}
+        return {"name": p.name,
+                "subject": str(slots.get("subject") or ""),
+                "paper": isinstance(slots.get("paper_spec"), dict)}
+
     return {
         "characters": [{"name": c.name, "look": _flatten_slots(
             json.loads(c.prompt_json or "{}")) or c.base_prompt[:120]} for c in chars],
         "scenes": [{"name": s.name,
                     "concept": _slots_concept(json.loads(s.prompt_json or "{}")) or s.base_prompt[:120]}
                    for s in scenes],
-        "props": [{"name": p.name} for p in props],
+        "props": [_prop_brief(p) for p in props],
     }
 
 
@@ -1814,6 +1831,25 @@ def _prop_tokens_for(prop_names: list[str] | None, props_rows: dict) -> str:
         out += ", " + "; ".join(interacts)
     out += (", characters naturally holding and using the props, "
             "props and characters integrated in one coherent scene")
+    # 【2026-12-09 #167】纸类道具必须"被手捏住"。
+    # 现场：s10 全景里那张名单被模型摆在半空、离开手 40px，像贴上去的。
+    # 只写 holding 不够（远景里模型会省略手），要把"手指压住纸边、纸接触手掌"写死，
+    # 并显式否定"漂浮/悬空/放在桌面"。
+    _flat = []
+    for n in prop_names or []:
+        row = props_rows.get(n)
+        if row is None:
+            continue
+        try:
+            slots = json.loads(getattr(row, "prompt_json", "{}") or "{}")
+        except Exception:
+            continue
+        if isinstance(slots.get("paper_spec"), dict):
+            _flat.append(n)
+    if _flat:
+        out += (", the sheet is gripped in the character's hand with fingers curled "
+                "over its edge, paper touching the palm, not floating, not suspended "
+                "in the air, not lying on a surface")
     return out
 
 
@@ -1890,6 +1926,18 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "开场定场镜用缓推或拉（交代空间）；角色有位移时优先跟/移/手持；对话正反打用固定或缓推+过肩；"
         "情绪强调用慢速推近（camera_speed=slow, camera_dir=in）；紧张/动作段落用 fast 或 whip\n"
         "- camera_speed 按情绪分配，不要全部 slow：日常对话 normal、氛围铺垫 slow、冲突/追逐 fast\n"
+        "- **输出预算硬约束（2026-12-09 #167）**：单个场景出 **8~10 镜**，超过 12 镜必定被截断作废"
+        "（实测 14 镜 = 6000+ token 撞死 6144 上限，整次拆解白跑）；"
+        "但**不许为了省 token 把戏压扁**——单镜 8~12 秒，全场总时长要撑得住本集戏量，"
+        "只出 6 镜 × 4 秒（27 秒）那种属于漏戏，必须重写；"
+        "subject_action / composition / light 各 ≤ 12 个英文词；"
+        "focal_length / vfx_note / state / posture / notes 没有把握就留空字符串，"
+        "**不要为了填满字段写解释**；dialogue 只写台词行、不加注释。"
+        "宁可少写一镜，也绝不能把 JSON 写断（写断=整次拆解作废，实测一次要跑 9 分钟）\n"
+        "- **一镜一件事（2026-12-09 硬规则）**：一个镜头里只允许**一个**人物动作回合 + "
+        "**一个**入场事件。不要把「车滑进站」和「司机持刀上车」写进同一句 subject_action。"
+        "本镜动作里真的出现（拿着/摊开/指着/看着/被用上）的道具，**必须**写进 props，"
+        "否则下游拿不到道具参考图；没出现的道具一个都不要写\n"
         "- 只输出 JSON"
     )
     prompt = (f"剧本场景：\n{_scene_script_text(scene)}\n\n{asset_lines}\n\n"
@@ -1897,12 +1945,15 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
     # 分镜 JSON 一镜二十来个字段，12~18 镜很容易把输出预算写满被切断
     # （现场 #430：`Unterminated string starting …`，10% 直接失败）。
     # 给足输出预算 + 截断时压短字段重试，而不是整集拆解作废。
+    # 2026-12-09 实测：qwen3.5:4b 在 4.7 t/s 下，6144 输出预算跑满 8 分钟仍被截断
+    # （input 2255 + output 6144 = 8399，正好撞上限）→ 单场降到 8~10 镜，
+    # 可选字段允许留空，把 token 花在 subject_action 上。
     data = await _chat_json(
         prompt, system, model=model, num_ctx=11264, num_predict=6144,
         recover_hint=("上次输出在 JSON 中途被截断。请重新输出**完整闭合**的 JSON："
-                      "每镜的 subject_action/composition/light 各压到 15 词以内，"
-                      "dialogue 只保留台词，可选项没有把握就留空字符串，"
-                      "镜头数以 10~12 个为限，务必写完最后的 }。"))
+                      "本场只出 6~8 镜，每镜的 subject_action/composition/light 各压到 10 词以内，"
+                      "只填必需字段（no/shot_size/camera/subject_action/characters/props/beat/dialogue），"
+                      "其余字段一律留空字符串，务必写完最后的 }。"))
     for k, default in (("shots", []), ("new_characters", []),
                        ("new_scenes", []), ("new_props", [])):
         if not isinstance(data.get(k), list):
@@ -2119,6 +2170,430 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
                 sh["props"] = props
         prop_notes.setdefault("skipped", []).extend(sorted(drop))
     return promoted
+
+
+# ============================================================
+# 2026-12-09 #167 拆解层「一镜一事」硬闸
+# ------------------------------------------------------------
+# `_breakdown_scene` 的 system prompt 里"同一镜不允许同时承担两个以上叙事任务"
+# 已经写了一整年，LLM 仍然稳定违反。项目 6 s10（全景·黑车滑入）就是标本：
+#   action = "black car slides silently into bus, driver enters with bloody knife"
+#   props  = ["乘客名单"]
+# 两件事挤一镜 → 模型只能各画一半：车画了、人画了、**纸被摆在半空**。
+# 名单在这句动作里根本没出现，也没人持有它。
+# 这一层不靠提示词，落库前用代码判两条：
+#   ① 道具不在本镜动作/构图文本里 → 从本镜剔除（"背景凭空加元素"的根治位）；
+#   ② 同镜出现 ≥2 个"入场事件" → 只留第一个，其余删掉并记进 prop_notes（可追溯）。
+# 裁剪只针对入场/离场动词，不碰普通动作从句（"grips the pen, knuckles white,
+# eyes fixed on the contract" 这种三从句描写是合法的，不能被误伤）。
+# ============================================================
+
+_ENTRANCE_RE = re.compile(
+    r"\b(enters?|entering|arrives?|arriving|shows?\s+up|leaves?|exits?)\b"
+    r"|\b(walks?|steps?|comes?|slides?|drives?|bursts?|appears?|fades?|moves?)\b"
+    r"[^,.;]{0,20}?\b(in|into|inside|out|through|forward|toward|towards)\b", re.I)
+# 注意别把 approaches/advances 算入场："walks forward with knife, approaches man"
+# 是同一主体的动作延续，算成两个事件会把一镜切成两镜（实测误裁）。
+
+# 道具英文同义词：分镜动作句里常说 blade / dagger，而资产里叫 knife。
+# 不认这层同义，s11「a blade presses against his throat」会把「染血匕首」剔掉。
+_EN_PROP_SYN = {
+    "knife": ("blade", "dagger"),
+    "pen": ("ballpoint", "fountain pen"),
+    "list": ("roster", "manifest", "ledger"),
+    "ticket": ("pass", "fare"),
+    "sheet": ("page", "folio"),
+    "mirror": ("rearview",),
+}
+
+# 中文角色名 ←→ 英文动作句里的代称（英文 action 不会写中文名）
+_ROLE_EN = {
+    "司机": ("driver",),
+    "陈默": ("chen mo", "chen", "the man"),
+    "乘客": ("passenger",),
+    "神秘人": ("ghostly figure", "figure", "stranger", "silhouette"),
+    "林默": ("lin mo", "lin"),
+    "林跃": ("lin yue", "yue"),
+    "林秋": ("lin qiu", "qiu"),
+}
+
+# 坑（2026-12-09 实测）：真实拆解出的 subject_action 是**中文**，
+# 只写英文正则在真机上一条也命中不了（s5「黑色轿车无声滑入车厢，神秘人手持
+# 染血匕首走向陈默」两个事件照样同镜）。这里补中文入场/离场动词。
+_ENTRANCE_ZH = ("走进", "走入", "步入", "踏入", "迈入", "进入", "进来", "滑入",
+                "驶入", "冲进", "闯进", "闯入", "冲入", "现身",
+                "出现", "登场", "走来", "走近", "靠近", "逼近", "走向",
+                "扑向", "直逼", "冲到", "跨进", "跨出",
+                "走出", "出去", "离开", "退场", "上车", "下车")
+
+# 道具中文名里的"类别字"→ 中文动作句里可能出现的同义表达。
+# 例：道具「乘客名单」的动作句写"手握着钢笔在纸上快速书写"——
+# 字面上没有"名单"三个字，但"纸/书写"足以说明这张纸在本镜里。
+_ZH_PROP_HINTS = (
+    ("名单", ("名单", "纸", "单子", "表格", "名册", "写着", "书写", "写下", "写", "念", "读", "翻")),
+    ("票", ("票", "纸", "车票", "打孔", "撕", "攥着票")),
+    ("纸", ("纸", "纸张", "纸面", "纸片")),
+    ("刀", ("刀", "匕首", "刀刃", "刀身")),
+    ("笔", ("笔", "钢笔", "笔尖", "书写", "写下", "写")),
+    ("镜", ("镜", "后视镜", "镜面", "倒影")),
+)
+
+_PAPER_WORDS = ("paper", "sheet", "list", "roster", "manifest", "document",
+                "report", "ticket", "slip", "memo", "form", "contract",
+                "letter", "page", "card", "notice")
+_ZH_PAPER_WORDS = ("纸", "名单", "单子", "表格", "名册", "车票", "票", "文件",
+                   "报告", "信", "卡", "书写", "写下", "写着", "念", "读", "翻")
+
+# 动作句里"人拿起了道具"的通用动词（中英）。命中即视为道具确实在本镜画面里。
+_HOLD_RE = re.compile(
+    r"(hold|holds|holding|held|grip|grips|gripping|clutch|clutching|hand|hands|"
+    r"carry|carrying|read|reads|reading|unfold|unfolds|unfolding|raise|raises|"
+    r"raise it|wave|waves|press|presses|trace|traces|scrutinize|scan|scans|"
+    r"拿|握|攥|捏|递|翻|摊|举|读|按|夹|插|别)", re.I)
+
+
+def _prop_visual_words(name: str, prop_pool: dict) -> list[str]:
+    """道具名 → 用于动作文本匹配的关键词（**只取物体本体词**）。
+
+    坑（2026-12-09 实测）：最初把 `base_prompt` 整段拆词，结果道具里出现
+    `bus` / `night` 这类场景词 —— s10 的动作句写着 "black car slides into bus"，
+    于是「乘客名单」被判成"在动作里出现过"，硬闸整条失效（名单照样被摆到半空）。
+    现在只从 subject/details/material 取，并且只取**名词短语的最后一个词**
+    （`blank system list with red pen circle` → `list`，`bloody knife` → `knife`）。
+    """
+    words: list[str] = []
+    if name:
+        words.append(name)
+    row = prop_pool.get(name)
+    raw = ""
+    if row is not None:
+        try:
+            slots = json.loads(getattr(row, "prompt_json", "{}") or "{}")
+            raw = " ".join(str(slots.get(k) or "") for k in
+                           ("subject", "details", "material"))
+        except Exception:
+            raw = ""
+    head = re.split(r"[;,]", raw)[0]
+    head = re.split(r"\b(?:with|in|on|at|for|to|from|holding|attached)\b", head)[0]
+    toks = [w for w in re.findall(r"[A-Za-z]{3,}", head.lower())]
+    stop = {"blank", "plain", "white", "red", "black", "blue", "grey", "gray",
+            "dark", "light", "small", "large", "big", "old", "new", "used",
+            "torn", "crumpled", "stained", "bloody", "the", "and", "paper",
+            "system", "simple", "thin", "thinly", "folded", "stack", "piece"}
+    body = [w for w in toks if w not in stop]
+    if body:
+        words.append(body[-1])          # 名词短语尾词 = 物体本体
+        if len(body) >= 2:
+            words.append(" ".join(body[-2:]))
+    return [w for w in words if w]
+
+
+def _prop_zh_words(name: str) -> list[str]:
+    """道具中文名 → 中文动作句里的同义关键词（中文匹配用）。"""
+    zh = [name] if name else []
+    for key, syns in _ZH_PROP_HINTS:
+        if key in (name or ""):
+            zh.extend(syns)
+    seen, out = set(), []
+    for w in zh:
+        if w and w not in seen:
+            seen.add(w)
+            out.append(w)
+    return out
+
+
+def _prop_hit(name: str, text: str, prop_pool: dict) -> bool:
+    """本镜动作文本里是否真的出现了该道具（中文优先，英文兜底）。"""
+    if not name or not text:
+        return False
+    if str(name) in text:
+        return True
+    for w in _prop_zh_words(str(name)):
+        if w and w in text:
+            return True
+    low = text.lower()
+    for w in _prop_visual_words(str(name), prop_pool):
+        # 必须词边界：子串匹配时 pen 会命中 "door bursts open"（open 里就有 pen）
+        for cand in (w.lower(),) + tuple(_EN_PROP_SYN.get(w.lower(), ())):
+            if len(cand) >= 3 and re.search(rf"\b{re.escape(cand)}\b", low):
+                return True
+    return False
+
+
+def _chars_in_text(seg: str, char_pool: list[str]) -> list[str]:
+    """从动作句里认出角色：中文名直接匹配，英文代称走 `_ROLE_EN`。"""
+    out = []
+    low = seg.lower()
+    for nm in char_pool:
+        if nm and nm in seg:
+            out.append(nm)
+            continue
+        for alias in _ROLE_EN.get(nm, ()):
+            if re.search(rf"\b{re.escape(alias)}\b", low):
+                out.append(nm)
+                break
+    return out
+
+
+def _get_act(sh: dict) -> str:
+    """取本镜动作句。
+
+    坑（2026-12-09 实测）：拆解中间结构里动作句落在 **`action`** 键上
+    （`_breakdown_scene` 组装时 `"action": _s(shot.get("subject_action"))`），
+    顶层根本没有 `subject_action`。阶段 1 一开始只读后者，`act` 恒为空字符串，
+    「多事件裁剪」在真机上一次都没触发过（离线测试用例手写了 subject_action，
+    所以测试全绿、真机空转）。
+    """
+    return str(sh.get("action") or sh.get("subject_action") or "")
+
+
+def _set_act(sh: dict, val: str) -> None:
+    sh["action"] = val
+    sh["subject_action"] = val
+
+
+def _shot_action_text(sh: dict) -> str:
+    """本镜的"动作文本"：拆解中间结构里主体动作叫 `action`，落库后才改名
+    `subject_action`。两个都必须读——只读 `subject_action` 时这里恒为空，
+    道具全被判成"不在动作里"（2026-12-09 实测：10 镜 props 被清一空）。
+
+    被"一镜一事"裁过的镜头（`_beat_cut`）只认裁剪后的动作句：blocking /
+    state 里还留着被裁掉的旧事件（"手持染血匕首走向陈默"），读进来会让
+    道具校验把匕首又挂回只剩"轿车滑入"的空镜上。
+    """
+    if sh.get("_beat_cut"):
+        return _get_act(sh).lower()
+    return " ".join(str(sh.get(k) or "") for k in
+                    ("action", "subject_action", "blocking", "beat",
+                     "dialogue", "state")).lower()
+
+
+def _prop_hit_strict(name: str, text: str, prop_pool: dict) -> bool:
+    """补漏用的严格命中：道具中文名整体 / 英文本体词（词边界）。
+
+    为什么补漏不能用宽松词表：`公交票` 的类别词里有「纸」，`后视镜` 有「镜」，
+    "在纸上书写"会把车票补进来、"抵住镜面"会把后视镜补进来——全是错的。
+    也不用中文 2-gram：`公交票` 的「公交」会撞上"公交车"。
+    """
+    if not name or not text:
+        return False
+    nm = str(name)
+    if nm in text:
+        return True
+    low = text.lower()
+    for w in _prop_visual_words(nm, prop_pool):
+        for cand in (w.lower(),) + tuple(_EN_PROP_SYN.get(w.lower(), ())):
+            if len(cand) >= 3 and re.search(rf"\b{re.escape(cand)}\b", low):
+                return True
+    return False
+
+
+def _entrance_count(text: str) -> int:
+    """文本里的入场/离场事件数（中文按长词优先吃掉，避免"走向"被"走"重复计）。"""
+    if not text:
+        return 0
+    n = len(_ENTRANCE_RE.findall(text))
+    t = text
+    for w in sorted(_ENTRANCE_ZH, key=len, reverse=True):
+        if w in t:
+            n += t.count(w)
+            t = t.replace(w, "　")
+    return n
+
+
+def _spawn_shot(base: dict, seg: str, char_pool: list[str]) -> dict:
+    """把"被裁掉的第二个事件"补成一个独立镜头。
+
+    只裁不补会把剧情丢掉（"轿车滑入 + 神秘人持刀走向"裁完只剩空镜，持刀爆点没了），
+    所以裁下来的那一段直接升格成下一镜：中景、固定机位、承接同场景同光影。
+    """
+    new = dict(base)
+    new["subject_action"] = seg
+    new["action"] = seg
+    new["shot_size"] = "中景"
+    new["framing_start"] = "中景"
+    new["framing_end"] = "中景"
+    new["camera_move"] = "固定"
+    new["camera"] = "固定"
+    new["blocking"] = ""
+    new["character_path"] = ""
+    new["end_action"] = ""
+    new["props"] = []
+    new["dialogue"] = ""
+    new["sfx"] = ""
+    try:
+        new["duration"] = max(2.0, round(float(base.get("duration") or 4) / 2, 1))
+    except Exception:
+        new["duration"] = 3.0
+    new["needs_end_frame"] = False
+    new["transition_in"] = "承接"
+    slots = dict(base.get("image_slots") or {})
+    slots.update({"subject_action": seg, "shot_size": "中景", "framing_end": "中景"})
+    new["image_slots"] = slots
+    # 只保留在这段里真出现的角色，识别不出来就留原镜第一人
+    chars = _chars_in_text(seg, char_pool)
+    if not chars:
+        chars = [c for c in (base.get("characters") or []) if c][:1]
+    new["characters"] = chars
+    new["_split_from"] = True
+    return new
+
+
+def _enforce_one_beat(all_shots: list[dict], assets: dict,
+                      new_props: list[dict], prop_notes: dict) -> None:
+    prop_pool = {}
+    try:
+        for p in assets.get("props", []) or []:
+            nm = p.get("name") if isinstance(p, dict) else getattr(p, "name", "")
+            if nm:
+                prop_pool[nm] = p if not isinstance(p, dict) else _MiniRow(p)
+    except Exception:
+        prop_pool = {}
+    char_pool: list[str] = []
+    try:
+        for c in assets.get("characters", []) or []:
+            nm = c.get("name") if isinstance(c, dict) else getattr(c, "name", "")
+            if nm:
+                char_pool.append(str(nm))
+    except Exception:
+        char_pool = []
+    dropped_props: list[str] = []
+    trimmed: list[str] = []
+    spawned: list[str] = []
+    refilled: list[str] = []
+    duplicated: list[str] = []
+
+    # ---- 阶段 1：裁事件（同镜 ≥2 个入场/离场 → 只留第一个，其余收集待补镜）
+    inserts: list[tuple[int, list[str]]] = []
+    for i, sh in enumerate(all_shots):
+        tag = f"s{sh.get('no', sh.get('idx', '?'))}"
+        act = _get_act(sh)
+        if not act or _entrance_count(act) < 2:
+            continue
+        parts = [p.strip() for p in re.split(r"[，,。；;]+", act) if p.strip()]
+        # 从**第一个入场事件段之后**全部切走：中间夹着的修饰短语（"walking
+        # directly towards chen mo"）跟着后一段走，否则留在前镜会变成病句
+        # （实测 s9 裁完剩 "a black car slides into the bus，walking towards chen mo"）
+        cut_at = None
+        for idx, seg in enumerate(parts):
+            if _entrance_count(seg) >= 1:
+                cut_at = idx + 1
+                break
+        if cut_at is None or cut_at >= len(parts):
+            continue
+        kept, spill = parts[:cut_at], parts[cut_at:]
+        if kept:
+            _set_act(sh, "，".join(kept))
+        if spill:
+            spill_act = "，".join(spill)
+            trimmed.append(f"{tag}·{spill_act}")
+            sh["_beat_cut"] = True
+            inserts.append((i, [spill_act]))
+
+    # ---- 阶段 2：倒序插入承接镜（倒着插，前面的下标不会被顶偏）
+    for i, segs in reversed(inserts):
+        base = all_shots[i]
+        for k, seg in enumerate(segs):
+            all_shots.insert(i + 1 + k, _spawn_shot(base, seg, char_pool))
+            spawned.append(f"s{i + 1}→{seg}")
+
+    # ---- 阶段 2a：完全重复的镜头去重
+    # 实测 task 690 出现 s10/s12 与 s11/s13 两组逐字相同的 subject_action，
+    # 13 镜里有 4 镜是复制品，等于白占时长与渲染预算。
+    seen_act: dict[str, int] = {}
+    dup_idx: list[int] = []
+    for i, sh in enumerate(all_shots):
+        key = re.sub(r"\s+", " ", _get_act(sh).strip().lower())
+        if not key:
+            continue
+        if key in seen_act:
+            dup_idx.append(i)
+            duplicated.append(f"s{i + 1}·{key[:40]}")
+        else:
+            seen_act[key] = i
+    for i in reversed(dup_idx):
+        all_shots.pop(i)
+
+    # ---- 阶段 2b：镜号重排（插镜后必须连续；persist_shots 按 idx 落库/继承）
+    for i, sh in enumerate(all_shots):
+        sh["idx"] = i + 1
+        sh["no"] = i + 1
+
+    # ---- 阶段 3：道具双向对齐
+    # 剔除：挂在镜上但动作里没有（纸被凭空摆进半空的主因）
+    # 补漏：动作里明确写了但 props 没列（插出来的承接镜、以及模型漏给的道具）
+    for sh in all_shots:
+        tag = f"s{sh.get('no', sh.get('idx', '?'))}"
+        text = _shot_action_text(sh)
+        props = [p for p in (sh.get("props") or []) if str(p).strip()]
+        if not text.strip():
+            continue
+        keep = []
+        for p in props:
+            hit = _prop_hit(str(p), text, prop_pool)
+            if not hit:
+                # 纸类道具允许被"纸/表格/票据"这类通用词（中英）代指
+                if _is_paper_prop(p, prop_pool) and (
+                        any(a in text for a in _ZH_PAPER_WORDS)
+                        or any(re.search(rf"\b{a}\b", text) for a in _PAPER_WORDS)):
+                    hit = True
+            if hit:
+                keep.append(p)
+            else:
+                dropped_props.append(f"{tag}·{p}")
+        for name in prop_pool:
+            if name in keep:
+                continue
+            if _prop_hit_strict(str(name), text, prop_pool):
+                keep.append(name)
+                refilled.append(f"{tag}·{name}")
+        if keep != props:
+            sh["props"] = keep
+
+    # ---- 阶段 4：结果记账
+    if dropped_props:
+        prop_notes.setdefault("prop_not_in_action", []).extend(dropped_props)
+    if trimmed:
+        prop_notes.setdefault("multi_event_trimmed", []).extend(trimmed)
+    if spawned:
+        prop_notes.setdefault("multi_event_spawned", []).extend(spawned)
+    if refilled:
+        prop_notes.setdefault("prop_refilled", []).extend(refilled)
+    if duplicated:
+        prop_notes.setdefault("duplicate_shot_removed", []).extend(duplicated)
+
+
+def _is_paper_prop(name: str, prop_pool: dict) -> bool:
+    row = prop_pool.get(name)
+    if row is not None and getattr(row, "_paper", False):
+        return True
+    raw = ""
+    if row is not None:
+        try:
+            slots = json.loads(getattr(row, "prompt_json", "{}") or "{}")
+            if isinstance(slots.get("paper_spec"), dict):
+                return True
+            raw = " ".join(str(slots.get(k) or "") for k in ("subject", "details"))
+        except Exception:
+            raw = ""
+        raw += " " + str(getattr(row, "base_prompt", "") or "")
+    raw = raw.lower()
+    return any(w in raw for w in ("paper", "sheet", "list", "ticket", "document",
+                                  "report", "card", "form", "letter"))
+
+
+class _MiniRow:
+    """把 props 候选 dict 包成有属性的对象，兼容 _prop_visual_words 的读取方式。"""
+
+    def __init__(self, d: dict):
+        self.subject = str(d.get("subject") or "")
+        self._paper = bool(d.get("paper"))
+        self.prompt_json = json.dumps(
+            {"subject": d.get("subject"), "details": d.get("details"),
+             "material": d.get("material"),
+             "paper_spec": ({"_": 1} if d.get("paper") else None)},
+            ensure_ascii=False)
+        self.base_prompt = str(d.get("base_prompt") or d.get("description") or "")
 
 
 def _finalize_scenes(all_shots: list[dict], assets: dict,
@@ -2409,6 +2884,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
 
     update_progress(db, task, 0.93, "道具口径收尾：全片引用计数 → 晋升核心道具 / 剔除幽灵道具")
     _finalize_props(all_shots, assets, new_props, prop_refs, prop_notes)
+
+    # 【2026-12-09 #167】一镜一事硬闸：道具必须真在本镜动作里（否则纸被凭空摆进画面），
+    # 同镜最多一个入场事件（黑车滑入 + 司机持刀入场挤一镜 → 模型各画一半）。
+    _enforce_one_beat(all_shots, assets, new_props, prop_notes)
 
     # 同一角色的两种称呼合并（否则会建两个角色资产、两张脸）
     merged_chars = _merge_character_aliases(all_shots, assets, new_chars)

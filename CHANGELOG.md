@@ -2,6 +2,19 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **拆解层"一镜一事"硬闸：道具必须真在本镜动作里，多事件拆成独立镜（#167，2026-12-09）**：用户口径「现在就动拆解层这条」——纸被摆到半空 / 画风断裂 / 资产图用不上，根子都在拆解把多件事塞进了一镜。落 `script_service.py` 的四段式 `_enforce_one_beat()`，挂在 `breakdown_episode` 的 `_finalize_props` 之后。
+  - **① 裁事件**：同镜出现 ≥2 个入场/离场事件（`黑色轿车滑入` + `神秘人持刀走向陈默`）只留第一个。英文走 `_ENTRANCE_RE`，中文走 `_ENTRANCE_ZH`（走进/滑入/驶入/走向/扑向/逼近 …，按长词优先吃掉，"走向"不会被"走"重复计）。
+  - **② 补承接镜（关键）**：只裁不补会把剧情丢掉——裁下来的第二段直接 `_spawn_shot()` 升格成下一镜（中景/固定机位/`transition_in=承接`/时长减半/角色只留在这段里真出现的），`prop_notes.multi_event_spawned` 记录。倒序插入，插完统一重排 `idx/no`（`persist_shots` 按 idx 落库）。
+  - **③ 道具双向对齐**：挂在镜上但动作里没有 → 剔除（`prop_not_in_action`）；动作里明确写了但 props 没列 → 补回（`prop_refilled`）。先裁事件再校验道具，否则匕首会挂在只剩"轿车滑入"的空镜上。
+  - **四个真坑（全是真机实测挖的）**：
+    - **中文 action 匹配全灭**：真实拆解出的 `subject_action` 是**中文**（`手握着钢笔在纸上快速书写`），而第一版硬闸整段按英文词写的，一条都命中不了——s1 的「乘客名单」被自己剔掉了（动作里明明写着"在纸上书写"）。新增 `_prop_zh_words()` + `_ZH_PROP_HINTS`（名单→纸/单子/书写/念/读，刀→刀/匕首/刀刃，笔→笔/钢笔/笔尖，镜→镜/后视镜/镜面）做中文优先匹配，英文兜底。
+    - **字段名 `action` vs `subject_action`**：中间结构里主体动作叫 `action`，落库才改名。只读后者时 `_shot_action_text()` 恒为空，10 镜 props 被清一空。
+    - **子串匹配 `pen` 命中 `open`**：`door bursts open` 把「钢笔」补进了空镜。英文词一律改词边界 `\b…\b`。
+    - **补漏不能用宽松词表**：`公交票` 的类别词含「纸」、`后视镜` 含「镜」，"在纸上书写"会补车票、"抵住镜面"会补后视镜。补漏改 `_prop_hit_strict()`：只认中文名整体 + 英文词边界本体词。
+  - **输出预算另一条硬约束**：qwen3.5:4b 在 `num_ctx=11264 / num_predict=6144` 下，12~18 镜 × 20 字段必被截断（input 2255 + output 6144 = 8399 顶死，task 682 报 `LLM 结构化输出失败`）。system prompt 末尾加「输出预算硬约束」：单场 8~10 镜、`subject_action/composition/light` 各 ≤12 词、可选字段留空；`recover_hint` 改"只出 6~8 镜、只填必需字段"。改后 task 683 用 1m20s 跑通。
+  - **离线验证（`_t_onebeat4.py` 中文 / `_t_onebeat5.py` 英文）**：中文样例 s5「轿车滑入，神秘人持刀走向陈默」→ 裁成「黑色轿车无声滑入车厢」+ 新镜「神秘人手持染血匕首走向陈默（props=染血匕首）」；s1 保「钢笔+乘客名单」；s2/s3/s4 空；零误补。英文样例 `door bursts open` 不再补钢笔。
+  - **真机重拆（task 685→687，项目 6 ep1）**：task 685 暴露中文匹配全灭（props 被剃 5 条、s5 未拆）；修完后 task 686 出 14 镜英文版，s2/s6/s8/s9 的去留全部正确，唯一缺陷是 `door bursts open → 补钢笔`；修词边界后 task 687 复核。
+
 - **首帧全量迁 Qwen：SDXL 只留 refine + grid（#166，2026-12-09）**：用户口径「先备份 SDXL，然后保留 refine + grid 两条轻量用途，只把首帧全景彻底迁到 Qwen 试一轮」。
   - **备份先行**：`backups/sdxl_20261209/`（连同 `sdxl_20261209_0715.zip`）收齐 8 个 SDXL 工作流模板（`scene_sdxl / scene_ipadapter / _cn / _dual / _dual_cn / grid_storyboard / refine_img2img / prop_sdxl`）、`data/models.yaml`、`CHANGELOG.md`，以及 10 个含 sdxl 分支的 py（`shot_service / asset_service / design_board / api / model_vocab / aspect / settings / blocking_layout / pose_service / vram`）。
   - **引擎分流从"按景别挑"改成"首帧一律 Qwen"**：原来 `engine = qwen if _qwen_frame_ok(...) else sdxl`，全景/多人/空镜会落回 SDXL 家族；同一集里两套底模轮换，画风必然断裂（项目 7 s1 特写 vs s2 全景就是现场证据）。现在 `frame_engine="auto"` 直接返回 `qwen`，只有显式传 `frame_engine="sdxl"` 才回退；SDXL 只剩 `refine_img2img`（细化）与 `grid_storyboard`（九宫格）两条轻量用途。空镜/全景的空间一致性改由"场景资产图当 init + denoise 0.85"承担，不再依赖 SDXL ControlNet。
