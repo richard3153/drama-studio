@@ -21,6 +21,14 @@
       "end_image": ["111", 0]
     }
   },
+  "118": {
+    "class_type": "WanFlowVelocity",
+    "inputs": {
+      "model": ["101", 0],
+      "shift": 8.0,
+      "sampling": "flow"
+    }
+  },
   "113": {
     "class_type": "KSampler",
     "inputs": {
@@ -30,7 +38,7 @@
       "sampler_name": "euler",
       "scheduler": "simple",
       "denoise": 1.0,
-      "model": ["101", 0],
+      "model": ["118", 0],
       "positive": ["112", 0],
       "negative": ["112", 1],
       "latent_image": ["112", 2]

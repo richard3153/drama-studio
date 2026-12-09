@@ -3289,6 +3289,18 @@ function SettingsModal({ open, onClose }) {
                   <ModelSelect value={cfg.models?.default_video} options={opts.video}
                     onChange={v => set('models', 'default_video', v)} />
                 </CfgField>
+                <CfgField label="视频采样模式" hint="标准：latent 按 sigma 叠噪、从噪声起跑（当前唯一稳定档）；速度矢量：不叠噪、拿参考 latent 当起点 —— 但 Wan i2v 的参考 latent 是全零底，实测整片会塌成纯色，暂勿开启">
+                  <select className="cfg-select" value={cfg.models?.video_sampling || 'flow'}
+                    onChange={e => set('models', 'video_sampling', e.target.value)}>
+                    <option value="flow">标准 flow（噪声起跑）</option>
+                    <option value="img_to_img_velocity">速度矢量（试验档，i2v 会崩）</option>
+                  </select>
+                </CfgField>
+                <CfgField label="采样位移" hint="flow matching 的时间步位移。Wan2.1 内置就是 8，不动它即可">
+                  <input className="cfg-input" type="number" step="0.1"
+                    value={cfg.models?.video_shift ?? 8}
+                    onChange={e => set('models', 'video_shift', Number(e.target.value))} />
+                </CfgField>
                 <CfgField label="参考生图 · 写实/3D 族" hint="首帧 IPAdapter 锁脸底模，只能 SDXL 族">
                   <ModelSelect value={cfg.models?.ref_image_photo} options={opts.ref_image}
                     onChange={v => set('models', 'ref_image_photo', v)} />

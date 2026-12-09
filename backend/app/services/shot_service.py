@@ -55,6 +55,39 @@ def default_video_model() -> str:
     return (app_settings.get("models", "default_video") or "").strip() or DEFAULT_VIDEO_MODEL
 
 
+def video_sampling_overrides(wf: dict) -> dict:
+    """视频采样模式补丁（Wan 系模板里的 WanFlowVelocity 节点）。
+
+    模板里没有该节点（H3 音视频模板、旧模板）就原样返回空字典，链路不受影响。
+    sampling:
+      · flow                —— 标准 flow matching，latent 按 sigma 叠噪、从纯噪声起跑；
+                               shift 8.0 与 Wan2.1 内置默认一致，等于不改行为。
+      · img_to_img_velocity —— 图生图速度矢量采样，不叠噪，以参考 latent 为初值。
+
+    "velocity" 到底好不好必须看片：i2v 的参考 latent 是 WanFirstLastFrameToVideo
+    造的全零底，换成不叠噪后起点不再是标准噪声样本，要靠首帧 concat 条件自己推画面。
+    所以默认仍是 flow，配置项留给实拍对比用。
+    """
+    classes = {n.get("class_type") for n in wf.values() if isinstance(n, dict)}
+    if "WanFlowVelocity" not in classes:
+        return {}
+    ids = [nid for nid, n in wf.items()
+           if isinstance(n, dict) and n.get("class_type") == "WanFlowVelocity"]
+    sampling = (app_settings.get("models", "video_sampling") or "flow").strip()
+    if sampling not in ("flow", "img_to_img_velocity"):
+        sampling = "flow"
+    try:
+        shift = float(app_settings.get("models", "video_shift") or 8.0)
+    except (TypeError, ValueError):
+        shift = 8.0
+    out = {}
+    for i in range(len(ids)):
+        prefix = "WanFlowVelocity" if len(ids) == 1 else f"WanFlowVelocity@{i}"
+        out[f"{prefix}.sampling"] = sampling
+        out[f"{prefix}.shift"] = shift
+    return out
+
+
 def ref_video_model() -> str:
     """参考生视频（首尾帧/转场双帧）档位。"""
     return (app_settings.get("models", "ref_video") or "").strip() or "vid_h3_turbo"
@@ -4584,6 +4617,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         w, h = _res(project)
         overrides["WanFirstLastFrameToVideo.width"] = w
         overrides["WanFirstLastFrameToVideo.height"] = h
+        overrides.update(video_sampling_overrides(wf))
         wf = comfy.apply_overrides(wf, overrides)
     # 耗时提示按模型档动态：turbo LoRA 4 步热态 2-4min/条；但 ComfyUI 刚重启时 20GB 底模
     # 要从磁盘 staged + 8G 卡换页，首条实测能到 15-30min（2026-11-26 #365 现场），别写"2-4 分钟"骗人
@@ -4933,6 +4967,7 @@ async def generate_transition_clip(db, task, params: dict) -> dict:
             "WanFirstLastFrameToVideo.height": h,
             "WanFirstLastFrameToVideo.length": length,
         })
+    overrides.update(video_sampling_overrides(wf))
     wf = comfy.apply_overrides(wf, overrides)
     out = await comfy.run(wf, timeout=0, save_root=save_root,
                           filename_prefix=f"drama_studio/p{src.project_id}_trans_{src.idx}_{dst.idx}")
@@ -5034,6 +5069,7 @@ async def extend_shot_video(db, task, params: dict) -> dict:
             overrides["KSamplerAdvanced@0.noise_seed"] = seed
             overrides["KSamplerAdvanced@1.noise_seed"] = seed
         overrides["WanFirstLastFrameToVideo.end_image"] = None   # 单帧续写
+    overrides.update(video_sampling_overrides(wf))
     wf = comfy.apply_overrides(wf, overrides)
     update_progress(db, task, 0.4, f"{model_key} 续写推理（+{duration}s / {length} 帧）")
     try:

@@ -52,6 +52,15 @@ DEFAULTS: dict[str, Any] = {
         # 视频任务"多久没进度就判卡死"。只对"收到过 ws 进度事件"的任务生效，
         # 到点会主动中断 ComfyUI 并报错（可重试），不会无限占着显卡。
         "video_stall_minutes": 45,
+        # 视频采样模式（Wan 系模板里的 WanFlowVelocity 节点）：
+        #   flow                = 标准 flow matching，latent 按 sigma 叠噪、从纯噪声起跑（默认）
+        #   img_to_img_velocity = 图生图速度矢量采样，不再叠噪，直接以参考 latent 为初值
+        #                         ｜i2v 下这个 latent 是 WanFirstLastFrameToVideo 造的全零底，
+        #                           等于把起点从"纯噪声"换成"零场"，靠首帧条件自己推内容
+        # 换了要重跑对比：同一首帧同种子，两条各出一版再定。
+        "video_sampling": "flow",
+        # 采样 shift（flow matching 的时间步位移）。Wan2.1 内置就是 8.0，改这里等于覆盖它。
+        "video_shift": 8.0,
     },
     "lora": {
         "dir": r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\models\loras",
@@ -72,7 +81,7 @@ _ALLOWED = {
                "qc_model"},
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
                "default_video", "ref_video", "talk_video", "upscale_model",
-               "h3_long_side", "video_stall_minutes"},
+               "h3_long_side", "video_stall_minutes", "video_sampling", "video_shift"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
     "accel": {"attention", "video_steps"},
 }

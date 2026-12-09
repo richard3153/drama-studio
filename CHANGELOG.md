@@ -2,6 +2,17 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **视频采样接入速度矢量（velocity）模式：接口通了，但实拍证明 i2v 用不了（#170，2026-12-09）**：要求是"生成视频时加上 Velocity 速度矢量采样"。做完之后的结论是**功能保留、默认不开**，因为真机跑出来是废片。
+  - **新增 ComfyUI 自定义节点 `WanFlowVelocity`**（`custom_nodes/drama_flow_sampling/`，源码副本在 `backend/workflows/custom_nodes/`）。为什么不用内置的 `ModelSamplingAuraFlow`：它的 `patch_aura()` 把 `multiplier` 写死成 **1.0**（AuraFlow 的 timestep 是 0~1），而 Wan 的 `timestep = sigma * multiplier`、默认 1000。直接把 AuraFlow 节点接上 Wan，模型收到的时间步会被压到 0~1，conditioning 全废。新节点固定 `multiplier=1000`，只把 `sampling` 暴露成输入。
+  - **接进三个视频入口**：`i2v_wan21_480p.json` 加节点（`KSampler.model` 改指它），`generate_shot_video` / `generate_transition_video` / `extend_shot_video` 统一走 `video_sampling_overrides(wf)` —— 模板里没有该节点（H3 音视频模板、Wan2.2 首尾帧模板）就返回空字典，链路零影响。配置项 `models.video_sampling`（flow / img_to_img_velocity）+ `models.video_shift`（默认 8.0），前端「模型档位」页可改，非法值自动回落 flow。
+  - **实测（项目 6 / s2 首帧 / 33 帧 480x832 / 4 步 / seed 777001，每次 90 秒左右）**：
+    - `flow` shift 8.0：逐帧标准差 35.9 → 43.3 → 31.2，人物动作连贯，正常。
+    - `flow` shift 5.0：27.8 ~ 43.6，也正常，动作幅度略大。两档差异温和，8.0 保留。
+    - `img_to_img_velocity`：42.0（首帧）→ 18.1 → **5.5 → 4.x 一路到底**，第 3 帧起整片塌成纯色。
+  - **根因（要记住）**：`WanFirstLastFrameToVideo` 造的主 latent 是 `torch.zeros` —— 首尾帧走的是 `concat_latent_image` 通道，不在主 latent 里。`IMG_TO_IMG_VELOCITY.noise_scaling` 原样返回 latent（不叠噪），起点于是变成"零场"，不再是合法的 sigma=1 样本，模型当场失效。它真正适用的场景是"参考 latent 是真实图编码"（img2img，或将来换成用真实首帧 latent 起跑的 i2v 模板）。
+  - **顺手留下的东西**：`shift` 现在从配置读，不再焊死在模板里 —— 想调 flow matching 的时间重分配，改 `models.video_shift` 即可（8 → 5 的对比数据在上面）。
+  - **配置默认值**：`video_sampling = "flow"`、`video_shift = 8.0`，与改动前行为完全一致（Wan2.1 内置就是 8.0）。前端下拉里 velocity 那条标注了"试验档，i2v 会崩"，别误开。
+
 - **首帧自动视觉质检：出完图立刻用 VL 对照镜头卡，不合格标红重跑（#169，2026-12-09）**：承接上一轮模型测评的落地——提示词调到收益见底后，剩下的错（多一个人、道具没入画、纸上糊伪字、凭空多一块发光屏幕）只有"看图"才发现。分镜页现在每出一张首帧就自动体检一次。
   - **`app/services/frame_qc.py` 新增**，核心思路是**VL 只取证、程序做判定**：
     - 一开始让模型一次输出"六项检查 + 每项 ok"，实测走不通。qwen3-vl 的 ollama 模板是 thinking 模板，`think:false` 关不掉思考通道（日志 `renderer=qwen3-vl-thinking`），问题越复杂思考越长，500~1600 的 `num_predict` 会被思考整段吃光，JSON 一个字都出不来。
