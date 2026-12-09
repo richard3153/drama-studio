@@ -4729,16 +4729,25 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             impact = None
             if fx_cfg.get("impact_enabled", True):
                 impact = impact_plan(shot, fx_cfg)
-            if fx_layers or impact:
+            # 光影连续性（#175）：帧级去闪烁 + 色偏回正。i2v 每帧重新猜曝光，
+            # 提示词压不住，只能在成片这一层做。默认开，可在 settings.fx 关。
+            light = None
+            if fx_cfg.get("light_lock", True):
+                light = {"max_gain": float(fx_cfg.get("light_max_gain", 0.10)),
+                         "slew": float(fx_cfg.get("light_slew", 0.15)),
+                         "tint": float(fx_cfg.get("light_tint", 0.5))}
+            if fx_layers or impact or light:
                 fx_w, fx_h = _res(project)
                 dst = str(Path(out[0]).with_name(Path(out[0]).stem + "_fx.mp4"))
                 _tag = "/".join(x["kind"] for x in fx_layers) or ""
                 if impact:
                     _tag = (_tag + "+冲击顿帧").strip("+")
+                if light:
+                    _tag = (_tag + "+光影稳定").strip("+")
                 update_progress(db, task, 0.90, f"后期合成（{_tag}）")
                 fx_engine.composite_video(out[0], dst, fx_layers, w=fx_w, h=fx_h,
                                           fps=int(fps), ffmpeg=str(_ff_bin),
-                                          impact=impact)
+                                          impact=impact, light=light)
                 out = [dst]
                 logger.info("fx 合成 %s -> %s", shot.id, Path(dst).name)
         except Exception as e:      # 特效层是增强，失败不能毁掉刚跑出来的片

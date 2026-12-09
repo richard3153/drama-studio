@@ -1009,7 +1009,8 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
             <span className="shot-spec">{Number(s.duration) || 5}s · {s.shot_size}
               {s.framing_end && s.framing_end !== s.shot_size ? ` → ${s.framing_end}` : ''} · {s.camera_move || '固定'}/{s.camera_speed || 'normal'}
               {s.camera_motivation ? <span style={{ color: 'var(--dim)' }} title="运镜动机"> · 动机：{s.camera_motivation}</span> : null}
-              {s.axis_left ? <span style={{ color: 'var(--dim)' }} title="180 度轴线：本场固定的左右站位"> · 轴线：左{s.axis_left}{s.axis_right ? ` / 右${s.axis_right}` : ''}{s.axis_cross ? `（越轴：${s.axis_cross}）` : ''}</span> : null}</span>
+              {s.axis_left ? <span style={{ color: 'var(--dim)' }} title="180 度轴线：本场固定的左右站位"> · 轴线：左{s.axis_left}{s.axis_right ? ` / 右${s.axis_right}` : ''}{s.axis_cross ? `（越轴：${s.axis_cross}）` : ''}</span> : null}
+              {s.light_baseline ? <span style={{ color: 'var(--dim)' }} title="光影连续性：本场主光基线（整场不变）"> · 光：{s.light_baseline}</span> : null}</span>
             <span className="shot-scene">{s.scene_name}</span>
             <div className="name-row">
               {(s.characters || []).length
@@ -1211,6 +1212,14 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, axis_cross: e.target.value } : r))}
                     onBlur={e => onChange(s.id, { axis_cross: e.target.value })}
                     style={{ flex: 1, marginLeft: 6, fontSize: 12 }} />
+                </div>
+                <div className="row" style={{ margin: '6px 0' }}>
+                  <input value={s.light_baseline || ''}
+                    placeholder="本场主光基线（第 1 镜填 · 主光方向+色温+反差，如 冷蓝顶灯从上压下来、暗部压深）"
+                    title="光影连续性：同一场戏里主光方向/色温是场景级常量，整场不变。其余镜留空由程序继承"
+                    onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, light_baseline: e.target.value } : r))}
+                    onBlur={e => onChange(s.id, { light_baseline: e.target.value })}
+                    style={{ flex: 1, fontSize: 12 }} />
                 </div>
                 <label style={{ fontSize: 11 }}>首帧提示词（{s.shot_size} · {s.camera_angle || '平视'}）</label>
                 <textarea readOnly value={s.image_prompt} style={{ minHeight: 44, fontSize: 11, color: 'var(--dim)' }} />

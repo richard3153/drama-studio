@@ -315,12 +315,15 @@ def render_frame(base: np.ndarray, t: float, layers, rng, w: int, h: int, cache:
 
 def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=16,
                     ffmpeg: str | None = None, tmp: Path | None = None,
-                    impact: dict | None = None):
+                    impact: dict | None = None, light: dict | None = None):
     """解码 → 逐帧叠特效 → 重新编码。返回 dst 路径。
 
     impact（#173 冲击力设计）不为空时，额外做命中瞬间的顿帧/闪白/震屏/拉伸：
     命中帧之后的 hold 段直接复制命中帧、不再渲染——这正是"顿帧"的定义，
     靠重复帧把时间"顶住"，比让模型画出重量感可靠得多。
+
+    light（#175 光影连续性）不为空时，先扫全片统计曝光/色温再逐帧拉回，
+    压掉 i2v 的逐帧闪烁与色温漂移。参数见 settings.fx 的 light_* 五项。
     """
     ff = ffmpeg or FFMPEG
     if not ff:
@@ -338,6 +341,15 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
         frames = sorted(src_dir.glob("*.png"))
         rng = np.random.default_rng(20261209)
         cache: dict = {}
+        # #175 光影计划：必须在渲染前先扫一遍全片，因为目标值来自"这镜自己的中值"，
+        # 边渲染边统计就只能用前几帧当目标，开头几帧会被过度矫正
+        lplan = None
+        if light:
+            from .light_fx import apply_light, build_plan
+            lplan = build_plan(frames,
+                               max_gain=float(light.get("max_gain", 0.10)),
+                               slew=float(light.get("slew", 0.15)),
+                               tint=float(light.get("tint", 0.5)))
         hit_i = int(round(float(impact.get("at", 0)) * fps)) if impact else None
         hold_n = int(round(float(impact.get("hold", 0.10)) * fps)) if impact else 0
         held = None
@@ -349,11 +361,18 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
                 continue
             b = np.asarray(Image.open(fp).convert("RGB"), np.float32) / 255.0
             o = render_frame(b, i / fps, layers, rng, w, h, cache)
+            if impact and i == hit_i:
+                # 顿帧要复制的画面：在**闪白之前、光影矫正之后**取。
+                # #173 踩过复制已闪白帧的坑（连白三帧像闪屏故障）；取未矫正帧则会让
+                # 定格那几帧的曝光和前后不一致，正好抵消 #175 要的效果。
+                held = (apply_light(o, i, lplan) if lplan is not None else o).copy()
             if impact:
                 from .impact_fx import apply_impact
-                if i == hit_i:
-                    held = o.copy()          # 存干净的命中画面，供顿帧复制
                 o = apply_impact(o, i / fps, float(impact.get("at", 0)), impact, fps=fps)
+            # 光影矫正放在特效之后：雨/雾/闪电本身会改变亮度，先叠再稳才对得上，
+            # 否则闪电那一帧会被当成"闪烁"直接抹平
+            if lplan is not None:
+                o = apply_light(o, i, lplan)
             Image.fromarray((o * 255).astype(np.uint8)).save(out_dir / f"{i + 1:05d}.png")
 
         subprocess.run([ff, "-y", "-loglevel", "error", "-framerate", str(fps),

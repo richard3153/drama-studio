@@ -108,6 +108,11 @@ SHOT_SCHEMA = {
         "dialogue": "该镜头台词原文（无则空串）", "sfx": "【音效】内容（无则空串）",
         "subject_action": "谁在做什么，客观具体可视觉化（**中文**，禁止抽象形容词）",
         "light": "本镜头光影（中文，如 冷蓝月光从车窗斜切进来）",
+        # 【2026-12-09】光影连续性：和轴线同一个道理——主光方向与色温是**场景级常量**。
+        # 逐镜自由写光位，观众看到的就是"光从左边来，切一镜又从右边来"，空间立刻散架。
+        "light_baseline": "本场主光基线（中文，一句话写死 主光方向+色温+明暗反差，"
+                          "如 冷蓝光从左上方斜切、暗部压深；**只在该场第 1 镜填**，"
+                          "其余镜头留空字符串，程序会自动继承）",
         "composition": "构图与角度（**中文**，如 过肩、仰视、三分构图）",
         "beat": "叙事拍点：hook|pressure|escalation|turn|peak|cliffhanger|atmosphere（按留存波形分配，见拆解要求）",
         "task": "镜头叙事任务（一镜一事）：establish|reveal|action|reaction|insert|transition（必填）",
@@ -2005,6 +2010,16 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "真要越轴必须在 axis_cross 写具体由头（切进某人主观视角、两人关系在这一刻逆转、"
         "镜头进入另一个空间），写「为了更有张力」「换个角度」「避免单调」这类空话无效，"
         "程序会把你改回轴线位置\n"
+        "- **光影连续性（硬性要求，2026-12-09 用户口径）**：同一场戏里"
+        "**主光方向 + 色温 + 明暗反差是场景级常量**，整场不变。"
+        "观众看不出镜头编号，只看得出'这屋里光是怎么来的'——"
+        "上一镜光从左边斜切、下一镜光从右边来，等于告诉观众换了个地方。"
+        "具体做法：**每场第 1 镜**填 light_baseline（一句话写死主光方向、色温、反差），"
+        "其余镜头**留空**，程序继承本场基线；本镜自己的 light 只写这一镜特有的局部光源"
+        "（闪电扫过车窗、手机屏幕从下方照亮脸、警灯红蓝交替），"
+        "不要再自己重新指定主光方向。"
+        "唯一允许换光的是**剧情给出的光源变化**（灯被关掉、走进另一间屋子、闪回），"
+        "这种情况把新光源写进本镜 light，并在 atmosphere 里说明原因\n"
         "- 有特效的镜头必须填 vfx_type（none/slow_motion/time_freeze/glow/energy/"
         "explosion/lightning/rain/fog/petals/light_rays/wind/shatter/water/flashback）"
         "并在 vfx_note 写清楚：特效是什么+什么时机触发+环境如何反应"
@@ -2374,6 +2389,133 @@ def _staging_seg(shot: dict, en_of) -> str:
     if r in names:
         return f"{_r} on frame right, camera holds the 180-degree line"
     return ""
+
+
+# ---------- 光影连续性（#175） ----------
+# 主光方向分三对互斥轴：左右 / 顶底 / 逆正。只认这三对，因为它们决定阴影方向，
+# 也就是观众唯一能"看见"的空间线索；"柔光/硬光"这类质感词不算方向，不参与判定。
+_LIGHT_DIR_PAIRS = (
+    (("左上", "左侧", "左边", "左前方", "左"), ("右上", "右侧", "右边", "右前方", "右")),
+    (("顶光", "顶灯", "自上", "上方", "头顶"), ("底光", "自下", "下方", "地面反光")),
+    (("逆光", "背光"), ("正面光", "面光", "正打")),
+)
+# 局域光源：这些是"剧情里真的亮了一下"的光，允许与主光方向不同，
+# 硬把它归到基线方向反而会让闪电、手机屏光消失。
+_LIGHT_LOCAL = ("闪电", "车灯", "车顶灯", "屏", "手机", "烛", "火", "霓虹", "手电",
+                "警灯", "应急灯", "月光", "窗外", "台灯", "打火机", "血迹反光", "反光")
+
+
+def _light_dir_set(text: str) -> set[int]:
+    """这一句光描述命中了哪几条方向轴（返回轴序号集合，左/右都算命中同一条轴）。"""
+    t = text or ""
+    hit = set()
+    for i, (a, b) in enumerate(_LIGHT_DIR_PAIRS):
+        if any(k in t for k in a) or any(k in t for k in b):
+            hit.add(i)
+    return hit
+
+
+def _light_side(text: str) -> dict[int, int]:
+    """方向 → 具体是哪一侧（0=前者 左/顶/逆，1=后者 右/底/正）。冲突判定要用。"""
+    t = text or ""
+    out = {}
+    for i, (a, b) in enumerate(_LIGHT_DIR_PAIRS):
+        ha = any(k in t for k in a)
+        hb = any(k in t for k in b)
+        if ha != hb:
+            out[i] = 0 if ha else 1
+    return out
+
+
+def _light_conflict(a: str, b: str) -> bool:
+    """两条光描述的主光方向是否互斥（同一轴上指向相反两侧）。"""
+    sa, sb = _light_side(a), _light_side(b)
+    return any(k in sa and k in sb and sa[k] != sb[k] for k in sa)
+
+
+def _light_accent(text: str) -> str:
+    """取一段光描述里的局域光源短句（逗号段级），用于基线冲突时保留"剧情光源"。"""
+    segs = [s.strip() for s in re.split(r"[，,；;]", text or "") if s.strip()]
+    keep = [s for s in segs if any(k in s for k in _LIGHT_LOCAL)]
+    return "，".join(keep[:2])
+
+
+def _enforce_light(shots: list[dict]) -> dict:
+    """把光影从"每镜各写一套"变成"每场一条基线，全镜服从"。
+
+    为什么必须执法：拆镜模型每镜独立生成，同一场里光位每镜都可能换边。
+    观众看不出镜号，只看得出"这屋里的光是从哪来的"——光从左边斜切，切一镜又从
+    右边来，就等于告诉观众换了地方。i2v 还会把这个错误放大：首帧光位一变，
+    整镜的阴影方向、色温、氛围全部换一套。
+
+    规则：本镜 light 为空 → 直接继承基线；本镜只写了局部光源（闪电/手机屏/警灯）
+但没提主光 → 基线打底 + 本镜局部光补在后面（**这一条最容易漏**：不补底的话
+这一镜就只剩一团闪电，背景的主光整个丢了，Qwen 会把车厢重画一遍）；
+与基线主光方向互斥 → 用基线替换，同样保留本镜的局域光源。
+方向一致的镜头原样保留，不做多余改写。
+
+    返回 {"inherited": n, "fixed": n, "ok": n, "no_base": 几场没基线}
+    """
+    stats = {"inherited": 0, "fixed": 0, "ok": 0, "no_base": 0}
+    by_scene: dict = {}
+    for s in shots:
+        by_scene.setdefault(s.get("scene_no") or s.get("scene_name"), []).append(s)
+
+    for _no, group in by_scene.items():
+        base = ""
+        for s in group:                                  # 1) LLM 写的场景基线
+            b = (s.get("light_baseline") or "").strip()
+            if b:
+                base = b
+                break
+        if not base:                                     # 2) 退回本场首镜的 light
+            for s in group:
+                l = (s.get("light") or "").strip()
+                if l:
+                    base = l
+                    break
+        if not base:
+            stats["no_base"] += 1
+            continue
+
+        for s in group:
+            cur = (s.get("light") or "").strip()
+            if not cur:
+                s["light"] = base
+                stats["inherited"] += 1
+            elif _light_conflict(base, cur):
+                accent = _light_accent(cur)
+                s["light"] = f"{base}，{accent}" if accent and accent not in base else base
+                stats["fixed"] += 1
+            elif not (_light_dir_set(base) & _light_dir_set(cur)):
+                # 本镜没提主光（只写了局部光源或纯质感词）：基线打底，本镜补在后面。
+                # 不补底的话这一镜的 light 就只剩"闪电扫过"，主光整个丢掉，
+                # Qwen 会把场景按自己的理解重画一遍——这正是光影断裂的来源。
+                if cur not in base:
+                    s["light"] = f"{base}，{cur}"
+                    stats["topped"] = stats.get("topped", 0) + 1
+                else:
+                    stats["ok"] += 1
+            else:
+                stats["ok"] += 1
+            s["light_baseline"] = base                   # 全镜回填，前端/重组装都看得到
+            # image_slots 是在拆解流程更早的地方快照出来的，不回写的话执法结果
+            # 进不了组装的 light 槽（落库读的也是 slot），等于白改
+            if isinstance(s.get("image_slots"), dict):
+                s["image_slots"]["light"] = s["light"]
+    return stats
+
+
+def _light_video_seg() -> str:
+    """喂 i2v 的光影保持句（**只写"保持"，不描述光**）。
+
+    这里有个容易踩反的地方：`light_grades.py` 早就确认过，视频提示词里塞调色词
+    会让 H3 每帧重新"想"颜色，反而更闪。所以视频侧不能写"冷蓝月光从左上方来"
+    这种**内容**，只能写"保持首帧的光"这种**约束**——约束不会触发重新设计，
+    内容会。
+    """
+    return ("keep the exact lighting, exposure and color temperature of the first frame, "
+            "no relight, no brightness flicker, shadows stay in the same direction")
 
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -3235,6 +3377,8 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 "axis_left": _s(shot.get("axis_left"))[:40],
                 "axis_right": _s(shot.get("axis_right"))[:40],
                 "axis_cross": _s(shot.get("axis_cross"))[:120],
+                # #175 光影基线：LLM 只在场次首镜给，`_enforce_light` 之后全镜回填
+                "light_baseline": _s(shot.get("light_baseline"))[:200],
                 "character_path": path,
                 "end_action": _s(shot.get("end_action")),
                 "action": _s(shot.get("subject_action")),
@@ -3276,6 +3420,13 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     if _ax["fixed"] or _ax["crossed"]:
         update_progress(db, task, 0.94,
                         f"轴线执法：纠正 {_ax['fixed']} 镜跳轴 / 放行 {_ax['crossed']} 镜有由头的越轴")
+
+    # #175 光影连续性执法：与轴线同位置、同理由（要跨场看，且必须在翻译之前）
+    _lt = _enforce_light(all_shots)
+    if _lt["fixed"]:
+        update_progress(db, task, 0.945,
+                        f"光影执法：{_lt['fixed']} 镜主光跑偏已拉回本场基线 / "
+                        f"{_lt['inherited']} 镜继承基线")
 
     # 【2026-12-09 #167】一镜一事硬闸：道具必须真在本镜动作里（否则纸被凭空摆进画面），
     # 同镜最多一个入场事件（黑车滑入 + 司机持刀入场挤一镜 → 模型各画一半）。
@@ -3392,7 +3543,7 @@ def _has_cn(s: str) -> bool:
 # 镜头卡上"内容描述"字段：前端/数据库一律中文，组装英文提示词时读 `_en` 副本。
 _EN_SLOT_FIELDS = ("action", "blocking", "light", "composition", "end_action",
                    "state", "atmosphere", "vfx_note", "character_path",
-                   "camera_motivation", "axis_left", "axis_right", "axis_cross")
+                   "camera_motivation", "axis_left", "axis_right", "axis_cross", "light_baseline")
 
 
 _EN_CACHE_PATH = Path(__file__).resolve().parents[2] / "data" / "zh2en_cache.json"
@@ -3462,6 +3613,9 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
              "键名为 axis_cross 的项译成「because / as + 具体原因」的从句"
              "（如 because we cut into his point of view），只写越轴的理由，"
              "不要复述谁在左谁在右。"
+             "键名为 light_baseline 的项是**本场主光基线**，译成一句可执行的英文光位描述："
+             "光源方向 + 色温 + 明暗反差（如 cool blue key light raking in from upper left, "
+             "deep crushed shadows），不要写成 lighting: 前缀、不要写成调色预设名。"
              "只输出一个 JSON 对象，键与输入完全一致，值为英文字符串。")
     prompt = json.dumps(items, ensure_ascii=False)
     try:
@@ -3546,6 +3700,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
     # #174 轴线执法也在这里跑一遍：rebuild-prompts 不经过拆解流程，从库里读出来的
     # 轴线可能是历史数据（没有 axis 字段的旧镜头全空），这里能顺手补齐+纠偏。
     _enforce_axis(shots)
+    # #175 光影连续性：与轴线同一位置、同一理由（跨场取基线，且要赶在提示词组装之前）
+    _enforce_light(shots)
     apply_continuity(shots)
     _fix_empty_blocking(shots)     # "characters 有人、blocking 写空镜" 的自相矛盾数据
     # 跨镜承接锚：上一镜 (结束状态, 站位, 人数)。必须在 inherit_states 之后建，
@@ -3825,14 +3981,21 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         _t_extra = ", ".join(x for x in (_t_head, _t_tail) if x)
         if _t_extra:
             shot["video_prompt"] = f"{shot['video_prompt']}, {_t_extra}"
-        # 轴线站位也进视频层：i2v 会自己"重新构图"，不写它就可能把人挪到另一边
-        _stg_v = _staging_seg(shot, _en_of)
-        if _stg_v:
-            shot["video_prompt"] = f"{shot['video_prompt']}, {_stg_v}"
         # 2026-12-05：style_lock 与 vocab 的 style 组是同一套词（cinematic film still /
         # shallow depth of field / teal-orange color grading 各出现两遍），
         # 落库前统一去重，避免每镜都带着重复 token 去采样。
         shot["video_prompt"] = clean_video_prompt(shot["video_prompt"])
+        # 两条硬约束必须在 clean 之后追加：clean 里的 blocking 正则非贪婪吃到结尾，
+        # 会把追加在末尾的站位/光影句当 blocking 残余一并剥掉（#174 实测一次）。
+        _tail_segs = []
+        _stg_v = _staging_seg(shot, _en_of)   # 轴线站位：i2v 会自己"重新构图"
+        if _stg_v:
+            _tail_segs.append(_stg_v)
+        if (shot.get("light_baseline") or "").strip():
+            # 光影只写"保持首帧"，不描述光本身——描述会触发每帧重新设计光照
+            _tail_segs.append(_light_video_seg())
+        if _tail_segs:
+            shot["video_prompt"] = f"{shot['video_prompt']}, {', '.join(_tail_segs)}"
         shot["video_template_id"] = tid_vd
 
 
@@ -3860,6 +4023,7 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             blocking=sh.get("blocking", ""), character_path=sh.get("character_path", ""),
             axis_left=sh.get("axis_left", ""), axis_right=sh.get("axis_right", ""),
             axis_cross=sh.get("axis_cross", ""),
+            light_baseline=sh.get("light_baseline", ""),
             char_looks_json=json.dumps(sh.get("_char_looks") or [], ensure_ascii=False),
             solo_prompts_json=json.dumps(sh.get("_solo_prompts") or [], ensure_ascii=False),
             posture_json=json.dumps(_norm_posture(
@@ -3960,6 +4124,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "axis_left": (getattr(r, "axis_left", "") or "").strip(),
             "axis_right": (getattr(r, "axis_right", "") or "").strip(),
             "axis_cross": (getattr(r, "axis_cross", "") or "").strip(),
+            # 光影连续性（#175）：本镜光 + 本场基线，都要带进来，否则重组装看不到库里已定的基线
+            "light": (getattr(r, "light", "") or "").strip(),
+            "light_baseline": (getattr(r, "light_baseline", "") or "").strip(),
             "posture": json.loads(getattr(r, "posture_json", "") or "{}"),
             "dialogue": r.dialogue or "", "sfx": r.sfx or "",
             "atmosphere": getattr(r, "atmosphere", "") or "",
@@ -3975,6 +4142,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
     # 翻译时 axis_* 还是空、拿不到译文，提示词里就会出现「陈默 on frame left」（2026-12-09 实测）
     golden.inherit_states(dicts)   # 跨镜持久状态账本
     _enforce_axis(dicts)           # #174 轴线执法（rebuild 路径）
+    _enforce_light(dicts)          # #175 光影执法（同一位置、同一理由：要赶在翻译之前）
     _translate_shot_slots_sync(dicts)
     for d in dicts:
         d["action_beats"] = split_beats(_en_of(d, "action", d["action"]))
@@ -4186,6 +4354,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _stg_v2 = _staging_seg(d, _en_of)
         if _stg_v2:
             r.video_prompt = f"{r.video_prompt}, {_stg_v2}"
+        if (d.get("light_baseline") or "").strip():
+            r.video_prompt = f"{r.video_prompt}, {_light_video_seg()}"
 
         r.action_beats_json = json.dumps(d["action_beats"], ensure_ascii=False)
         r.screen_direction = d.get("screen_direction", "")
@@ -4194,6 +4364,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         r.axis_left = d.get("axis_left", "")
         r.axis_right = d.get("axis_right", "")
         r.axis_cross = d.get("axis_cross", "")
+        # 光影同理：#175 执法可能改写本镜 light（拉回本场基线），不写回就等于下次
+        # 重组装又从库里读回跑偏的光位，再改一遍、再翻译一遍
+        r.light = d.get("light") or r.light
+        r.light_baseline = d.get("light_baseline", "")
         r.composition_anchor = d.get("composition_anchor", "")
         r.prev_summary = d.get("prev_summary", "")
         r.next_goal = d.get("next_goal", "")

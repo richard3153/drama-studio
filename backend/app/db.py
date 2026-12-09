@@ -198,6 +198,9 @@ class Shot(Base):
     ref_overrides_json: Mapped[str] = mapped_column(Text, default="{}")  # 手动指定参考：{"角色名": path, "__scene__": path}
     motion_json: Mapped[str] = mapped_column(Text, default="{}")  # 运动动作控制：{posture,gesture,expression,gaze,intensity,secondary}
     light_grade: Mapped[str] = mapped_column(String(40), default="")  # 单镜光影/色彩覆盖（空=跟随项目）
+    # #175 光影连续性：本场主光基线（只第 1 镜写，其余由程序继承）。
+    # 存在镜头上而非场景上，理由同 #174 轴线：拆解逐场出 JSON，场景表没有稳定归属。
+    light_baseline: Mapped[str] = mapped_column(Text, default="")
     first_frame_path: Mapped[str] = mapped_column(Text, default="")
     end_frame_path: Mapped[str] = mapped_column(Text, default="")
     video_path: Mapped[str] = mapped_column(Text, default="")
@@ -385,6 +388,7 @@ def _migrate():
             ("axis_left", "VARCHAR(40) DEFAULT ''"),
             ("axis_right", "VARCHAR(40) DEFAULT ''"),
             ("axis_cross", "TEXT DEFAULT ''"),
+            ("light_baseline", "TEXT DEFAULT ''"),
         ],
     }
     with engine.connect() as conn:

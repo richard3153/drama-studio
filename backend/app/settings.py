@@ -93,6 +93,12 @@ DEFAULTS: dict[str, Any] = {
         "impact_flash": 0.78,     # 冲击闪强度（0~1，只作用在命中第一帧）
         "impact_shake": 1.0,      # 震屏幅度倍数（峰值约 16px）
         "impact_smear": 0.35,     # 径向拉伸强度（0.7 会把画面糊成一片）
+        # 光影连续性（#175，light_fx）：逐帧去闪烁 + 色偏回正。
+        # i2v 每帧重新猜曝光，提示词写"exposure consistent"对它无效，只能成片层做。
+        "light_lock": True,
+        "light_max_gain": 0.10,   # 单帧曝光最大矫正幅度（±10%，再大就洗画面）
+        "light_slew": 0.15,       # 相邻帧增益变化限幅（0.04 太小追不上 i2v 的抖动，实测压不住）
+        "light_tint": 0.5,        # 色偏回正强度（1.0 会把闪电/霓虹的偏色也抹掉）
     },
 }
 
@@ -106,7 +112,8 @@ _ALLOWED = {
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
     "accel": {"attention", "video_steps"},
     "fx": {"enabled", "allow_fire", "rain_density", "fog_density", "strip_video_prompt",
-           "impact_enabled", "impact_hold", "impact_flash", "impact_shake", "impact_smear"},
+           "impact_enabled", "impact_hold", "impact_flash", "impact_shake", "impact_smear",
+           "light_lock", "light_max_gain", "light_slew", "light_tint"},
 }
 
 

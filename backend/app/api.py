@@ -2272,6 +2272,7 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "axis_left": getattr(s, "axis_left", ""),
         "axis_right": getattr(s, "axis_right", ""),
         "axis_cross": getattr(s, "axis_cross", ""),
+        "light_baseline": getattr(s, "light_baseline", ""),
         "composition_anchor": s.composition_anchor,
         "prev_summary": s.prev_summary, "next_goal": s.next_goal,
         "continuity_guidance": s.continuity_guidance,
@@ -2331,6 +2332,7 @@ class ShotUpdate(BaseModel):
     axis_left: str | None = None      # 180度轴线：画面左侧固定站谁
     axis_right: str | None = None
     axis_cross: str | None = None     # 越轴由头（空=守轴线）
+    light_baseline: str | None = None  # 本场主光基线（空=程序按本场首镜自动推）
     continuity_guidance: str | None = None
     transition_in: str | None = None   # 与上镜的转场方式：''/hard_cut/match_cut/whip_pan/object_pass/light_flash/dissolve
 
@@ -2474,7 +2476,8 @@ _DIRECTOR_FIELDS = {"shot_size", "camera_angle", "camera_move", "camera_speed",
                     "camera_dir", "framing_start", "framing_end", "focal_length",
                     "focus_transition", "transition_in", "character_path",
                     "atmosphere", "needs_end_frame", "light_grade",
-                    "camera_motivation", "impact_at", "axis_left", "axis_right", "axis_cross"}
+                    "camera_motivation", "impact_at", "axis_left", "axis_right", "axis_cross",
+                    "light_baseline"}
 
 
 class DirectorApply(BaseModel):
