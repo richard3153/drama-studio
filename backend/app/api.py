@@ -2279,6 +2279,7 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "contact_at": float(getattr(s, "contact_at", 0) or 0),
         # #177 镜头光晕
         "flare": getattr(s, "flare", "") or "",
+        "fx_off": getattr(s, "fx_off", "") or "",
         "composition_anchor": s.composition_anchor,
         "prev_summary": s.prev_summary, "next_goal": s.next_goal,
         "continuity_guidance": s.continuity_guidance,
@@ -2343,6 +2344,7 @@ class ShotUpdate(BaseModel):
     contact: str | None = None        # 接触描述（力的链条，中文）
     contact_at: float | None = None   # 接触发生时刻（秒），0=程序按 duration*0.4 自动
     flare: str | None = None          # 镜头光晕：强光源在哪+什么色（空=本镜不加）
+    fx_off: str | None = None         # 逐镜关闭的特效层（逗号分隔：all/vfx/rain/fog/lightning/flare/light/impact/contact）
     continuity_guidance: str | None = None
     transition_in: str | None = None   # 与上镜的转场方式：''/hard_cut/match_cut/whip_pan/object_pass/light_flash/dissolve
 
@@ -2488,7 +2490,7 @@ _DIRECTOR_FIELDS = {"shot_size", "camera_angle", "camera_move", "camera_speed",
                     "atmosphere", "needs_end_frame", "light_grade",
                     "camera_motivation", "impact_at", "axis_left", "axis_right", "axis_cross",
                     "light_baseline",
-        "contact_kind", "contact", "contact_at", "flare"}
+        "contact_kind", "contact", "contact_at", "flare", "fx_off"}
 
 
 class DirectorApply(BaseModel):
@@ -2624,6 +2626,10 @@ class ShotGenBody(BaseModel):
     # 不合格换种子重跑；结果写回 shots.qc_status/qc_note（分镜页标红依据）。
     qc: bool | None = None            # False = 本次不出质检
     qc_retry: int | None = None       # 不合格自动重跑次数，默认 1，上限 3
+    # 首帧引擎强制切换（2026-12-09）：auto 已默认 qwen；显式传 sdxl 可切回 SDXL
+    # 通道（双 IPA + ControlNet 精确站位）。留口子是为了同一镜同 seed 做 A/B 对比，
+    # 也是多人/全景镜在 Qwen 上站不住时的回退路径。
+    frame_engine: str | None = None   # qwen | sdxl | auto
 
 
 @router.post("/shots/{sid}/frame")
@@ -2650,7 +2656,8 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "seed": b.seed,
                                                "fixed_seed": b.fixed_seed,
                                                "qc": True if b.qc is None else b.qc,
-                                               "qc_retry": 1 if b.qc_retry is None else b.qc_retry},
+                                               "qc_retry": 1 if b.qc_retry is None else b.qc_retry,
+                                               "frame_engine": b.frame_engine},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()

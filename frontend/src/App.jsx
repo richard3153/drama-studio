@@ -766,6 +766,11 @@ function ExportPage({ project, setStage, wizardStage = 'export' }) {
 }
 
 function ShotsBoard({ episodeId, projectId, styleLock }) {
+  // 特效层逐镜开关的层表：key 与后端 shot.fx_off 的取值一一对应
+  const FX_TOGGLES = [
+    ['rain', '雨'], ['fog', '雾'], ['lightning', '闪电'], ['flare', '光晕'],
+    ['light', '光影'], ['impact', '冲击'], ['contact', '接触'],
+  ]
   const [shots, setShots] = useState([])
   const [openId, setOpenId] = useState(null)
   const [genMsg, setGenMsg] = useState('')
@@ -970,6 +975,14 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   const onChange = async (id, body) => {
     try { await patch(`/shots/${id}`, body) } catch (e) { alert('保存失败：' + e.message) }
     load()
+  }
+  // 切换某镜的某一层特效：只改 fx_off，不碰生成参数。点"all"那种总开关没做——
+  // 需要全关时把七层都点掉即可，省一个容易误触的按钮
+  const toggleFx = (s, key) => {
+    const cur = String(s.fx_off || '').split(',').filter(Boolean).filter(x => x !== 'all')
+    const next = cur.includes(key) ? cur.filter(x => x !== key) : [...cur, key]
+    setShots(rows => rows.map(r => r.id === s.id ? { ...r, fx_off: next.join(',') } : r))
+    onChange(s.id, { fx_off: next.join(',') })
   }
   if (!shots.length) return null
   const endCount = shots.filter(s => s.needs_end_frame).length
@@ -1250,6 +1263,26 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, flare: e.target.value } : r))}
                     onBlur={e => onChange(s.id, { flare: e.target.value })}
                     style={{ flex: 1, marginLeft: 6, fontSize: 12 }} />
+                </div>
+                {/* 特效层逐镜开关：默认全开，点一下关掉这一层。
+                    「安静的对视镜」硬加震屏、「静态空镜」硬加光影抖动，都是帮倒忙 */}
+                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', marginTop: 4 }}>
+                  <span style={{ fontSize: 11, color: 'var(--dim)' }}>特效</span>
+                  {FX_TOGGLES.map(([k, lab]) => {
+                    const off = String(s.fx_off || '').split(',').filter(Boolean);
+                    const on = !off.includes('all') && !off.includes(k);
+                    return (
+                      <button key={k} onClick={() => toggleFx(s, k)}
+                        title={on ? `关闭本镜的${lab}` : `开启本镜的${lab}`}
+                        style={{
+                          fontSize: 11, padding: '1px 7px', cursor: 'pointer',
+                          borderRadius: 9, lineHeight: '16px',
+                          border: `1px solid ${on ? 'var(--accent,#4a8cff)' : 'var(--line,#3a3a3f)'}`,
+                          background: on ? 'rgba(74,140,255,.16)' : 'transparent',
+                          color: on ? 'var(--fg,#eee)' : 'var(--dim,#888)',
+                        }}>{on ? lab : `✕${lab}`}</button>
+                    );
+                  })}
                 </div>
                 <label style={{ fontSize: 11 }}>首帧提示词（{s.shot_size} · {s.camera_angle || '平视'}）</label>
                 <textarea readOnly value={s.image_prompt} style={{ minHeight: 44, fontSize: 11, color: 'var(--dim)' }} />

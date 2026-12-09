@@ -99,14 +99,17 @@ DEFAULTS: dict[str, Any] = {
         "light_max_gain": 0.10,   # 单帧曝光最大矫正幅度（±10%，再大就洗画面）
         "light_slew": 0.15,       # 相邻帧增益变化限幅（0.04 太小追不上 i2v 的抖动，实测压不住）
         "light_tint": 0.5,        # 色偏回正强度（1.0 会把闪电/霓虹的偏色也抹掉）
+        "light_segment": True,     # 分段取基准：开灯/出阴影这类真实明暗变化不被压平
         # 接触动力学（#176，contact_fx）：受力的重量感与"卡感"。
         # 与 impact 互斥（冲击镜让位），幅度故意很小——再大就像信号不稳
         "contact_enabled": True,
-        "contact_sag": 2.6,        # weight：接触后整幅下沉峰值（px @480 短边）
-        "contact_rebound": 0.9,    # weight：回弹过冲
-        "contact_settle": 0.45,    # weight：从沉到底到归位的时间（秒）
-        "contact_grip_hold": 0.06, # grip：抓住那一下卡住的时长（秒）
-        "contact_push": 1.4,       # grip：被拽的横向位移（px @480 短边）
+        "contact_sag": 4.6,        # weight：接触后整幅下沉峰值（px @480 短边）
+        # 第一版 2.6 真机量测得到但"看得出、不敢说有重量"。4.6 是按"短边 0.96%"
+        # 取的——真人坐下/落地时，画面里人物的下降幅度大概就是这个量级
+        "contact_rebound": 1.5,    # weight：回弹过冲（跟着 sag 一起放大，否则回弹看起来是"卡住"）
+        "contact_settle": 0.60,    # weight：从沉到底到归位的时间（秒）
+        "contact_grip_hold": 0.10, # grip：抓住那一下卡住的时长（秒，约 2.4 帧@24fps）
+        "contact_push": 2.4,       # grip：被拽的横向位移（px @480 短边）
         # 镜头光晕（#177，lens_flare）：强光直射镜头时的 ghost/拉丝/雾化。
         # 幅度同样克制——gain 0.42 是"看得出有强光"，再往上就成糊了一层白
         "flare_enabled": True,
@@ -128,7 +131,7 @@ _ALLOWED = {
     "accel": {"attention", "video_steps"},
     "fx": {"enabled", "allow_fire", "rain_density", "fog_density", "strip_video_prompt",
            "impact_enabled", "impact_hold", "impact_flash", "impact_shake", "impact_smear",
-           "light_lock", "light_max_gain", "light_slew", "light_tint",
+           "light_lock", "light_max_gain", "light_slew", "light_tint", "light_segment",
            "contact_enabled", "contact_sag", "contact_rebound", "contact_settle",
            "contact_grip_hold", "contact_push",
            "flare_enabled", "flare_gain", "flare_ghosts", "flare_streak", "flare_veil"},

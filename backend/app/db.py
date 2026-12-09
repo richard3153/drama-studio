@@ -211,6 +211,10 @@ class Shot(Base):
     # 光晕是镜头对强光的反应（ghost/拉丝/雾化），不是场景内容——位置由镜头几何
     # 决定，模型画不了，只能程序叠。空串 = 本镜不加。
     flare: Mapped[str] = mapped_column(Text, default="")
+    # 逐镜关闭特效层（逗号分隔）：all / vfx / rain / fog / lightning / flare /
+    # light / impact / contact。程序层的增强默认全开，但有些镜头就是不该有——
+    # 硬给"安静的对视镜"加震屏、给"静态空镜"加光影抖动，是帮倒忙。
+    fx_off: Mapped[str] = mapped_column(Text, default="")
     first_frame_path: Mapped[str] = mapped_column(Text, default="")
     end_frame_path: Mapped[str] = mapped_column(Text, default="")
     video_path: Mapped[str] = mapped_column(Text, default="")
@@ -403,6 +407,7 @@ def _migrate():
             ("contact", "TEXT DEFAULT ''"),
             ("contact_at", "FLOAT DEFAULT 0"),
         ("flare", "TEXT DEFAULT ''"),
+        ("fx_off", "TEXT DEFAULT ''"),
         ],
     }
     with engine.connect() as conn:

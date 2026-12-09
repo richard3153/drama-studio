@@ -4727,11 +4727,19 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                                  getattr(shot, "sfx", "") or "")
             fx_w, fx_h = _res(project)
             fx_layers = fx_engine.layers_for_keys(fx_keys, fx_cfg)
+            # 逐镜开关（分镜页勾掉的特效层）。"all" 一刀全关，其余按层名过滤。
+            # 必须在每种特效各自判之前算好，否则关了雨雾光晕还是照叠
+            _foff = {x.strip() for x in (getattr(shot, "fx_off", "") or "").split(",") if x.strip()}
+            _alloff = "all" in _foff
+            if _alloff:
+                fx_layers = []
+            elif _foff:
+                fx_layers = [x for x in fx_layers if x.get("kind") not in _foff]
             # 镜头光晕（#177）：强光直射镜头才有。位置/颜色从这一镜的文字里认
             # （拆解写的 flare 描述优先，其次 light / atmosphere / vfx_note）。
             # 光晕本身是镜片组对强光的反应，模型画不出来，只能程序叠。
             flare_plan = None
-            if fx_cfg.get("flare_enabled", True):
+            if fx_cfg.get("flare_enabled", True) and not _alloff and "flare" not in _foff:
                 from .lens_flare import plan_flare
                 _fl_txt = " ".join(str(getattr(shot, k, "") or "") for k in
                                    ("flare", "light", "atmosphere", "vfx_note", "vfx_type"))
@@ -4743,19 +4751,20 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             # 全是帧间节奏处理，扩散模型逐帧独立生成根本做不出来，写提示词只会乱抖，
             # 所以动作编排留在提示词里，冲击的"表达"在这里做。
             impact = None
-            if fx_cfg.get("impact_enabled", True):
+            if fx_cfg.get("impact_enabled", True) and not _alloff and "impact" not in _foff:
                 impact = impact_plan(shot, fx_cfg)
             # 光影连续性（#175）：帧级去闪烁 + 色偏回正。i2v 每帧重新猜曝光，
             # 提示词压不住，只能在成片这一层做。默认开，可在 settings.fx 关。
             light = None
-            if fx_cfg.get("light_lock", True):
+            if fx_cfg.get("light_lock", True) and not _alloff and "light" not in _foff:
                 light = {"max_gain": float(fx_cfg.get("light_max_gain", 0.10)),
                          "slew": float(fx_cfg.get("light_slew", 0.15)),
-                         "tint": float(fx_cfg.get("light_tint", 0.5))}
+                         "tint": float(fx_cfg.get("light_tint", 0.5)),
+                         "segment": bool(fx_cfg.get("light_segment", True))}
             # 接触动力学（#176）：抓握/落地/推门的受力。plan_contact 内部会让位于冲击镜
             # （一镜里既闪白又下沉又震屏，只会糊成一团什么都看不出）
             contact = None
-            if fx_cfg.get("contact_enabled", True):
+            if fx_cfg.get("contact_enabled", True) and not _alloff and "contact" not in _foff:
                 from .contact_fx import plan_contact
                 contact = plan_contact(shot, fx_cfg, impact=impact,
                                        w=int(fx_w), h=int(fx_h))
