@@ -395,7 +395,8 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
             lplan = build_plan(frames,
                                max_gain=float(light.get("max_gain", 0.10)),
                                slew=float(light.get("slew", 0.15)),
-                               tint=float(light.get("tint", 0.5)))
+                               tint=float(light.get("tint", 0.5)),
+                               segment=bool(light.get("segment", True)))
         hit_i = int(round(float(impact.get("at", 0)) * fps)) if impact else None
         hold_n = int(round(float(impact.get("hold", 0.10)) * fps)) if impact else 0
         held = None

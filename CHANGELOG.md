@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **清掉 SDXL 首帧的死代码尾巴（#180，2026-12-09）**：接 #179，用户一句"一起清"。
+  - **删了 7 个函数，260 行**：`_img2img`(21) / `_cn_plan`(100) / `_pose_preflight`(30) / `_pose_ratio`(12) / `_trim_hint_cache`(15) / `_cn_hint_fit`(44) / `_face_crop_path`(38)。后四个是"连带死"：`_cn_hint_fit` 调 `_trim_hint_cache`、`_pose_preflight` 调 `_pose_ratio`。删前用 AST + `backend/app` 全目录逐文件扫过，**除定义处外零引用**。
+  - **删法用 ast，不数行号**：`tree.body` 里按名字取 `lineno..end_lineno`，从后往前删（否则前面删完后面行号全错），顺带往上吞掉紧贴函数的那段注释块（那段注释讲的就是这个函数，留着会变成孤儿）。删完把 3 个以上连续空行压回 2 个。
+  - **常量一起清**：`CN_POSE_MIN_RATIO`、`CN_MODE_DEFAULT`（只被 `_cn_plan` 用）、`IPA_WEIGHT=0.5`、`IPA_WEIGHT_LEGACY=0.75`（首帧通道退役后零引用）、`QWEN_FRAME_SIZES`（引擎分流时代的景别白名单）、`FRAME_WF="scene_sdxl.json"`（首帧模板，随 `_gen_frame` 的 SDXL 段落一起失效）。
+  - **有四个常量刻意留着**：`CN_DEPTH_W` / `CN_POSE_W` / `CN_POSE_END` / `CN_DEPTH_END` 与两条 `IPA_WF*_CN` 模板 —— 它们被 `_ipa_gen` 内部引用，而 `_ipa_gen` **还活着**（九宫格拼版用它）。`_ipa_gen` 的 `cn` 参数现在恒为 None（规划器没了），但分支保留成通用能力，删了将来要给宫格加 depth 就得整段重写。docstring 已改写说明这一点。
+  - **`ref_image_key` 的注释也改了**：原文写"参考生图（首帧锁脸通道）底模"，容易让人以为首帧还在用它；实际只剩九宫格。
+  - **验证**：`ast.parse` 通过；全目录扫描"已删函数名 + `(`"残留 = 0；`import app.services.shot_service` 成功；起后端跑镜 44 首帧（任务 711，Qwen 正常出图）；**跑了一次九宫格**（镜 45，任务 712，`宫格与 9 格候选写入资产库`）确认 `_ipa_gen` 与那批 CN 常量没被删坏——这是本轮唯一有真实回归风险的地方。
+  - **顺手补一个漏提交**：`fx_engine.py` 里 `build_plan(..., segment=bool(light.get("segment", True)))` 这行是 #178 的改动但当时没进 commit（当时只 add 了六个文件）。它控制"光影分段"能否从 `shot_service` 一路传到 `build_plan`，漏了就等于 #178 的④只生效一半（`build_plan` 默认 `segment=True`，所以行为恰好一致，属于侥幸）。本次一并提交。
+
 - **SDXL 退出首帧链路（#179，2026-12-09）**：用户看完 #178 的 A/B 对比后拍板"退掉 SDXL 首帧通道，保留 refine 和 grid 两条轻量用途"。执行的是**删代码**，不是加开关。
   - **删了什么**：`_gen_frame` 里 171 行 SDXL 首帧实现——双路/单路 IPAdapter 锁脸、槽位分配（脸/场景锚/道具主体）、ControlNet depth+openpose 规划、骨架预检、尾帧 img2img 续接、纯文生图兜底。现在函数从提示词组装直接 `return await _qwen_frame(...)`，中间没有第二次判断。
   - **顺带作废的还有一段"假选型"**：`_gen_frame` 开头原本按风格族从 SDXL 池点名底模（3d/photo→RealVisXL、anime/paint→AnimagineXL）并写进 `task.model_key`，但真正通道是 Qwen —— 于是任务列表里显示的是 SDXL 底模名，实际出图是 Qwen。这段一起删了，`task.model_key` 现在由 `_qwen_frame` 的 `pick_model(..., model_key="img_qwen_image")` 写，实测任务 709/710 落库都是 `img_qwen_image`。

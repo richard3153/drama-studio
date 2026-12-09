@@ -32,7 +32,8 @@ logger = logging.getLogger(__name__)
 
 ASSETS_ROOT = BASE_DIR / "data" / "projects"
 
-FRAME_WF = "scene_sdxl.json"     # 单图文生图（构图由提示词承载，SDXL 最省显存）
+# 2026-12-09：`FRAME_WF = "scene_sdxl.json"` 已删除 —— 首帧退出 SDXL 后没有任何调用点
+# （`_gen_frame` 现在直接走 `_qwen_frame`）。模板文件本身留着，别的链路没引用它。
 # 视频模板：低显存档默认 Wan2.1 480P fp8 + 4 步蒸馏（单模型，8G 实测 480x832x33 ≈108s）；
 # Wan2.2 Q4 GGUF 双模型画质更好但 GGUF 权重在显存不足时要 CPU 反量化，实测 18 分钟/33 帧，只作高质离线档。
 # 2026-11-24 全局拍板：视频一律 MiniMax H3（本地 Q2_K gguf，ImageToVideo 节点，24fps 音视频 latent）
@@ -102,7 +103,11 @@ def talk_video_model() -> str:
 
 
 def ref_image_key(style_fam: str) -> str:
-    """参考生图（首帧锁脸通道）底模：动漫/手绘族与写实/3D 族分开配。"""
+    """九宫格拼版（SDXL）底模：动漫/手绘族与写实/3D 族分开配。
+
+    原注释写的是"参考生图（首帧锁脸通道）"——首帧自 2026-12-09 起全量走 Qwen-Image，
+    这条 SDXL 选型只剩九宫格拼版还在用（见 `generate_grid_storyboard`）。
+    """
     if style_fam in ("anime", "paint"):
         return (app_settings.get("models", "ref_image_anime") or "").strip() \
             or "img_animaginexl"
@@ -117,11 +122,8 @@ def ref_image_key(style_fam: str) -> str:
 GRID_WF = "grid_storyboard.json"
 IPA_WF = "scene_ipadapter.json"      # SDXL IPAdapter 锁脸（easy ipadapterApply，PLUS 预设）
 IPA_WF_DUAL = "scene_ipadapter_dual.json"  # 双人镜链式双 IPA（两张单人参考串接）
-IPA_WEIGHT = 0.5                     # 2026-11-27 三组对照后下调：0.75 + 头肩参考图会把参考图的
-                                     # 旧服装/纯白底一起抄回（一集换 4 套衣服的直接原因），
-                                     # 配合 _face_crop_path 只喂脸后 0.5 足以锁住身份，
-                                     # 服装与背景交回提示词/场景锚图。
-IPA_WEIGHT_LEGACY = 0.75             # 2026-11-22 调优：0.7 身份偏弱（参考图治理后可承受更高权重）；>0.85 会开始重复主体
+# 2026-12-09：`IPA_WEIGHT`(0.5) 与 `IPA_WEIGHT_LEGACY`(0.75) 随首帧 SDXL 通道一起删了 ——
+# 现在唯一还在用 IPA 的是九宫格拼版，它自己显式传 `ipa_weight`（默认 0.65）。
 # 双人/多人镜的 IPA 预设（2026-12-05）：FACEID PLUS V2 只迁移"这张脸是谁"，
 # 不迁移参考图的构图/背景。PLUS (high strength) 会把"脸占满画面"的版式一起搬过来，
 # 无论提示词怎么写都出贴脸特写。
@@ -129,7 +131,10 @@ IPA_PRESET_MULTI = "FACEID PLUS V2"
 IPA_PRESET_LAYOUT = "PLUS (high strength)"
 # ControlNet 构图通道（2026-12-06）：SDXL IPA 只能锁"人是谁"，锁不住"站哪、多大、什么景别"。
 # openpose 只给肢体位置、depth 给空间与景别，两者叠在 conditioning 上（不动 model 链，IPA 的
-# model patch 照旧生效）。默认两路都开，可单开关（cn_mode=depth|pose|off）。
+# model patch 照旧生效）。
+# 【2026-12-09】规划器 `_cn_plan` 已随首帧 SDXL 通道删除，`_ipa_gen` 的 `cn` 参数现在没有
+# 任何调用方会传（恒 None）。这两条带 CN 的模板与四个权重常量**留着**：`_ipa_gen` 里的 cn 分支
+# 仍是可用的通用能力（比如将来给九宫格加 depth 钉版式），删了就得整段重写。
 IPA_WF_CN = "scene_ipadapter_cn.json"            # 单 IPA + depth + openpose
 IPA_WF_DUAL_CN = "scene_ipadapter_dual_cn.json"  # 链式双 IPA + depth + openpose
 CN_DEPTH_W = 0.68      # depth：构图/景别/空间钉死。A/B 实测：0.55 太弱（构图被 IPA 版式抢走，
@@ -138,22 +143,18 @@ CN_POSE_W = 0.4        # openpose：肢体位置。单独使用时会把人物�
                        # 所以只在 cn_mode=both 时作为辅助层，且提前收手
 CN_POSE_END = 0.45     # openpose 提前收手：后半程让提示词决定姿态微调
 CN_DEPTH_END = 0.75
-CN_POSE_MIN_RATIO = 0.0025   # 骨架像素占比低于此值（≈空画面）就不开 openpose 通道
-CN_MODE_DEFAULT = "depth"    # 默认只开 depth。openpose 实测副作用大（见 #141 记录）
 # 尾帧续接首帧的重绘强度（2026-12-05）：0.42 时脸/服装/站位/光线基本不动，
 # 只有姿态与表情能小幅推进；再高就会换脸换景（等于又变成两次独立生成）。
 END_FRAME_DENOISE = 0.42
 
 # 首帧引擎（2026-12-09 定稿）：**只有 Qwen-Image 一条**。资产板 100% 是 Qwen 出的，
 # 首帧必须同族，整集画风才可能一致。SDXL 已从首帧链路退出，只保留两条轻量用途：
-# `refine_img2img`（细化）与 `grid_storyboard`（九宫格）；`frame_engine=sdxl`
+# `refine_img2img`（3D 白模细化）与 `grid_storyboard`（九宫格）；`frame_engine=sdxl`
 # 现在会**降级为 qwen 并在进度里说明**，不再真的切过去（对比实测见 CHANGELOG #178：
 # 同镜同 seed 下 SDXL 版结构崩坏——腿劈叉、碎玻璃当图层贴脸前、比例错位）。
-# 遗留：文件里还留着原 SDXL 首帧专用、**现在没有任何调用点**的四个函数 ——
-# `_img2img`、`_cn_plan`、`_pose_preflight`、`_cn_hint_fit`（外加 `_face_crop_path`）。
-# 它们没删是因为删了要连带清 `CN_*` 常量和 hint 缓存目录，属于独立清理；但**别再往里加东西**，
+# 原 SDXL 首帧专用的 7 个函数（_img2img / _cn_plan / _pose_preflight / _cn_hint_fit /
+# _trim_hint_cache / _pose_ratio / _face_crop_path）已在 #180 一并删除，
 # 首帧相关的任何新逻辑都写在 `_qwen_frame` 里。`_ipa_gen` 例外：九宫格拼版还在用它。
-QWEN_FRAME_SIZES = ("特写", "近景", "中景")
 # 以同场景上一镜为 init 时的重绘强度：构图承接，姿态小幅推进
 QWEN_CHAIN_DENOISE = 0.55
 
@@ -330,46 +331,6 @@ def _char_ref_path(db, shot: Shot) -> str | None:
     return refs[0] if refs else None
 
 
-def _face_crop_path(ref: str, save_root: Path, size: int = 512) -> str:
-    """把角色参考图裁成「只剩脸」的方形图再喂 IPAdapter。
-
-    2026-11-27 实测（RealVisXL + easy ipadapterApply PLUS high strength）：
-    - 头肩定妆照当参考（weight 0.75）→ 底模把参考图里的旧衣服、刺绣领、纯白背景
-      一起搬回画面，提示词里的服装词基本失效（=用户投诉的"一集换好几件衣服"）；
-    - 只喂脸（裁到上 53% 再居中成方，因为 CLIPImageProcessor 会把非方图中心裁方）
-      + weight 0.5 → 脸仍是本人，服装完全服从提示词，背景交回场景锚图。
-    裁好的图按源文件 mtime+size 缓存在 tmp_ref，避免每次生成重裁。
-    """
-    from PIL import Image as PImage
-    from PIL import ImageFilter
-    try:
-        src = Path(ref)
-        st = src.stat()
-        _h = abs(hash((str(src).lower(), st.st_mtime_ns, st.st_size)))
-        # 2026-11-29 修复：原写法 abs(hash(..))[:12] 对 int 取切片 → TypeError，
-        # 被下面的 except 吞掉后**每次都直接返回未裁剪的整张图**，
-        # 于是首帧一直吃的是带羊皮纸/手写标注的定妆板裁图（用户看到的"旁边乱码文字"）。
-        key = "face3_" + str(_h % (10 ** 12))   # face3 = 收紧裁框+去羽化，旧缓存不复用
-        out = save_root.parent / "tmp_ref" / f"{key}.png"
-        if out.exists():
-            return str(out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        im = PImage.open(src).convert("RGB")
-        w, h = im.size
-        # 2026-11-29：参考图是从设计图版面上裁出的单人图（asset_service 按"中心列上部"裁），
-        # 四周还留着羊皮纸与手写标注的碎片，整张喂 IPA 会把版式/手写箭头一起学回来。
-        # 2026-12-05：右侧仍会漏进手写残字（实测林越那张在 0.66~0.74 之间还有标注），
-        # 收紧到 0.64 宽 / 0.64 高，再沿边缘做 reflect 延展补回方形——
-        # 延展只复制脸周围的像素，比"糊一圈"更干净（糊一圈会让 IPA 学成贴纸版式）。
-        box = (int(w * 0.14), int(h * 0.02), int(w * 0.64), int(h * 0.64))
-        im = im.crop(box).resize((size, size), PImage.LANCZOS)
-        im = im.filter(ImageFilter.GaussianBlur(1.2))
-        im.save(out)
-        return str(out)
-    except Exception:
-        return ref
-
-
 # 2026-12-05 移除 `_dual_ref_composite`：
 # 它把两张单人脸左右拼成一张"双人格参考"喂给槽0，但 IPA_WF_DUAL 本身已是链式双 IPA，
 # 拼版图的版式会被 IPAdapter 一起学走（s10 出成两张脸并排的肖像拼版）。
@@ -382,114 +343,6 @@ def _face_crop_path(ref: str, save_root: Path, size: int = 512) -> str:
 # 证据（#139 期间 12 次 A/B）：PLUS 预设锁得住脸但把版式一起搬（贴脸特写），
 # FACEID PLUS V2 版式对了但脸不对。构图必须由 ControlNet 单独给。
 # ============================================================
-
-def _cn_hint_fit(hint: str, w: int, h: int, save_root: Path) -> str:
-    """把构图 hint 裁成与出图同比例再喂 ControlNet。
-
-    2026-12-06 实测：ControlNet 会把 hint 直接 resize 到 latent 尺寸（不保比例），
-    拿 16:9 的首帧当 hint 去出 3:5 竖图，三个人被纵向压扁叠在一起（脸糊成一团）。
-    只做中心裁切、不缩放，按源文件 mtime+size+目标尺寸缓存。
-    """
-    try:
-        from PIL import Image as PImage
-        src = Path(hint)
-        st = src.stat()
-        want = w / h
-        with PImage.open(src) as probe:
-            sw, sh = probe.size
-        if abs(sw / sh - want) < 0.01:      # 比例本来就对，原图直接用
-            return str(src)
-        # 2026-12-06 修正：原来用内置 hash() 做 key，字符串 hash 每个进程带随机种子，
-        # 后端一重启就换名 → tmp_ref 里堆一堆内容相同的 hint 副本（一次生成一张）。
-        # 改 md5，跨进程稳定，可复现。
-        import hashlib
-        key = hashlib.md5(f"{src.resolve()}|{st.st_mtime_ns}|{st.st_size}|{w}x{h}"
-                          .encode("utf-8")).hexdigest()[:16]
-        out = save_root.parent / "tmp_ref" / f"hint_{key}.png"
-        if out.exists():
-            return str(out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        im = PImage.open(src).convert("RGB")
-        if sw / sh > want:                  # 太宽 → 左右各裁掉多余
-            nw = max(1, int(round(sh * want)))
-            left = (sw - nw) // 2
-            im = im.crop((left, 0, left + nw, sh))
-        else:                               # 太高 → 上下各裁掉多余
-            nh = max(1, int(round(sw / want)))
-            top = (sh - nh) // 2
-            im = im.crop((0, top, sw, top + nh))
-        im.save(out)
-        _trim_hint_cache(out.parent, keep=24)
-        return str(out)
-    except Exception as e:
-        # 2026-12-06 修：原来 fail-open 返回未裁的原始 hint —— 而本函数存在的理由
-        # 就是"比例不对会毁图"（16:9 hint 出 3:5 竖图 → 三个人被压扁叠成一团）。
-        # 裁不出来就返回空串，让上游关掉 ControlNet，宁可不控构图也不出废图。
-        print(f"[cn] hint 比例裁切失败，关闭 ControlNet：{e}")
-        return ""
-
-
-def _trim_hint_cache(folder: Path, *, keep: int = 24) -> None:
-    """hint_*.png 只保留最近 keep 张。
-
-    缓存 key 含源文件 mtime/size，换一张 hint 就多一个文件，长期跑下来
-    tmp_ref 会一直涨（每张 0.4~0.5MB）。超出上限按 mtime 从旧到新删。
-    """
-    try:
-        files = sorted(folder.glob("hint_*.png"), key=lambda p: p.stat().st_mtime)
-    except OSError:
-        return
-    for p in files[:-keep] if len(files) > keep else []:
-        try:
-            p.unlink()
-        except OSError:
-            pass
-
-
-def _pose_ratio(png_path: str | Path) -> float:
-    """骨架图里"有骨架"的像素占比。OpenposePreprocessor 检测不到人时出全黑图。"""
-    try:
-        from PIL import Image as PImage
-        im = PImage.open(png_path).convert("L")
-        im.thumbnail((256, 256))
-        px = list(im.getdata())
-        if not px:
-            return 0.0
-        return sum(1 for v in px if v > 32) / len(px)
-    except Exception:
-        return 0.0
-
-
-async def _pose_preflight(comfy, hint_path: str, save_root: Path) -> float:
-    """先单独跑一次骨架提取，拿到骨架占比再决定要不要开 openpose 通道。
-
-    为什么要预检：hint 图可能不含人（空镜/纯场景图/白模 clay 人形未被检测到），
-    这时 OpenposePreprocessor 出全黑图，ControlNet 会把它当"画面里没有人"强推，
-    直接把人物抹掉——比不开 openpose 更糟。花 4-6 秒换一次不废图。
-    """
-    wf = {
-        "1": {"class_type": "LoadImage", "inputs": {"image": "{{HINT}}", "upload": "image"}},
-        "2": {"class_type": "OpenposePreprocessor",
-              "inputs": {"image": ["1", 0], "detect_hand": "enable",
-                         "detect_body": "enable", "detect_face": "enable",
-                         "resolution": 1024}},
-        "3": {"class_type": "SaveImage",
-              "inputs": {"images": ["2", 0], "filename_prefix": "drama_studio/cn_probe"}},
-    }
-    name = await comfy.upload_image(hint_path)
-    wf["1"]["inputs"]["image"] = name
-    out = await comfy.run(wf, filename_prefix="drama_studio/cn_probe",
-                          save_root=save_root, timeout=180)
-    if not out:
-        return 0.0
-    ratio = _pose_ratio(out[0])
-    # 2026-12-06：预检图是纯中间产物（占位只为了拿到骨架像素比例），
-    # 原来每跑一次就在 output/drama_studio 里留一张 cn_probe_*.png，永不清理。
-    try:
-        Path(out[0]).unlink(missing_ok=True)
-    except OSError:
-        pass
-    return ratio
 
 
 def _fnum(params: dict, key: str, default: float) -> float:
@@ -583,131 +436,6 @@ def _char_looks(db, project_id: int, names: list[str]) -> dict[str, str]:
     return out
 
 
-def _cn_plan(db, shot: Shot, params: dict, *, has_chars: bool,
-             save_root: Path | None = None, w: int = 0, h: int = 0) -> dict:
-    """决定本镜要不要开 ControlNet、用哪张图当构图 hint。
-
-    优先级：显式指定 cn_hint > 本镜已定妆的首帧（重刷时保构图换脸）
-            > 3D 白模渲染图（最中性的构图载体）> 场景主视图（仅全景/远景）。
-    没有 hint 就不开——凭空开 ControlNet 等于给模型一张随机地图。
-    """
-    mode = str(params.get("cn_mode") or CN_MODE_DEFAULT).lower()
-    if mode not in ("both", "depth", "pose", "off"):
-        mode = CN_MODE_DEFAULT
-    if mode == "off" or params.get("use_cn") is False:
-        return {"mode": "off", "hint": None}
-    # 空镜/无人镜：openpose 没有骨架可提取，只可能吃 depth
-    if not has_chars and mode == "both":
-        mode = "depth"
-
-    hint, src = None, ""
-    explicit = params.get("cn_hint")
-    if explicit and Path(str(explicit)).exists():
-        hint, src = str(explicit), "指定 hint 图"
-    if not hint and has_chars:
-        # 【2026-12-07】多人镜的「站位 → 深度引导」（对齐 T8 的 Qwen 多人控制流程）。
-        # 双人镜原来没有结构通道：两张脸参考各 0.72 往画面里抢，模型干脆画成一张
-        # 米色底大头立绘（`p6_s3_first_00006`）。现在把 `Shot.blocking` 解析成人物框，
-        # 程序画一张深度图（近亮远暗）当 depth hint：**结构归 ControlNet、身份归 IPAdapter**。
-        #
-        # 必须排在「本镜上一版首帧」**之前**：上一版多半就是崩掉的那张，拿它当 hint
-        # 等于把崩坏构图原地锁死（s3 实测：00006 的大头像一直继承到 00007）。
-        # 站位图是程序画的、永远符合 blocking，才是多人镜该有的稳定构图源。
-        try:
-            from .blocking_layout import build_depth_map, parse_blocking
-            _chars = json.loads(shot.characters_json or "[]") \
-                if isinstance(shot.characters_json, str) else (shot.characters_json or [])
-            _chars = [str(c).strip() for c in _chars if str(c).strip()]
-            if len(_chars) >= 2 and save_root is not None:
-                lay = parse_blocking(getattr(shot, "blocking", "") or "", _chars,
-                                     getattr(shot, "shot_size", "") or "",
-                                     aliases=_project_aliases(db, shot.project_id))
-                dw, dh = (w, h) if (w and h) else (768, 1280)
-                p = Path(save_root) / "layout" / f"p{shot.project_id}_s{shot.idx}_blocking.png"
-                # 场景主视图当**结构底图**：环境纵深（座椅/窗户/过道）和人物站位
-                # 合并进同一张 hint，结构就只有一个来源了 —— 不用再拿场景图去挤 IPA 槽位。
-                _bg = None
-                try:
-                    _bg = _scene_anchor(db, shot, save_root)
-                except Exception:
-                    _bg = None
-                build_depth_map(lay, dw, dh, p, bg_image=_bg)
-                hint, src, mode = str(p), "站位布局深度", "depth"
-        except Exception as e:  # 布局图是增强项，失败就退回原逻辑，不能挡住出图
-            print(f"[cn-plan] 站位布局图失败 s{shot.idx}: {e}", flush=True)
-    if not hint and params.get("cn_from_first") is not False:
-        ff = shot.first_frame_path
-        if ff and Path(ff).exists():
-            hint, src = str(ff), "本镜上一版首帧"
-    if not hint:
-        try:
-            wm = latest_white_model(db, shot.id)
-            if wm and Path(wm.file_path).exists():
-                hint, src = wm.file_path, "3D 白模"
-        except Exception:
-            pass
-    if not hint and save_root is not None and not has_chars:
-        # 2026-12-06：**无人镜 / 全景空镜**补一条「场景主视图」结构通道。
-        # 2026-12-07：`_scene_main_crop()` 已删（新版场景板版式变了，固定坐标裁歪）；
-        # 现在 `_scene_anchor` 直接拿拼版时另存的 `plain_view` 主视角单图 ——
-        # 它本身就是单幅纯净画面，不带版面结构。
-        # 只给无人镜：实测双人全景镜（s3）挂上这条 depth 之后，结构完全被空车厢占满，
-        # 两张脸被压没、出成纯空景（00004 版），人物镜要的是"人在景里"，
-        # 空景结构只能给无人镜用。人物镜的景靠双路 IPA 场景槽 + 提示词环境词。
-        try:
-            ref = _scene_anchor(db, shot, save_root)
-        except Exception:
-            ref = None
-        if ref and Path(ref).exists():
-            hint, src = str(ref), "场景主视图（单幅）"
-            mode = "depth"
-    if not hint:
-        # 2026-12-06 去掉「整张场景设计图」兜底：设计图是**多格拼版**（主 establishing view +
-        # 左下第二角度 + 中部材质特写 + 右上手绘平面草图）。拿它当 depth hint，
-        # 等于把"多格拼版"的版面结构直接灌进镜头首帧 —— 实测 s1/s2/s3 首帧全部变成
-        # "上下两格漫画分镜"（同一张脸画两遍、白边框），换 seed、加 comic panel 负面都压不住，
-        # 因为结构是 ControlNet 给的，不是提示词给的。
-        # 场景一致性由双路 IPA 的「角色 + 场景参考」负责；需要结构的全景镜走上面那条单幅裁切。
-        return {"mode": "off", "hint": None, "reason": "没有可用的构图 hint 图（多格设计图不作结构 hint）"}
-
-    return {
-        "mode": mode,
-        "hint": hint,
-        "hint_from": src,
-        # 站位深度图是"多人镜唯一的结构来源"，强度必须给足：
-        # 0.68（单人镜调出来的值）压不住两路 IPAdapter 的脸部先验，实测照样出大头。
-        "depth_strength": (0.72 if src == "站位布局深度"
-                           else _fnum(params, "cn_depth", CN_DEPTH_W)),
-        "depth_end": (0.55 if src == "站位布局深度"
-                      else _fnum(params, "cn_depth_end", CN_DEPTH_END)),
-        "pose_strength": _fnum(params, "cn_pose", CN_POSE_W),
-        "pose_end": _fnum(params, "cn_pose_end", CN_POSE_END),
-    }
-
-
-async def _img2img(comfy, model, prompt: str, negative: str, ref_path: str,
-                   w: int, h: int, denoise: float, steps: int, cfg: float,
-                   seed: int, save_root: Path, prefix: str, timeout: float = 900):
-    wf = comfy.load_template("refine_img2img.json")
-    ref_name = await comfy.upload_image(ref_path)
-    overrides = {
-        "positive_text": prompt,
-        "negative_text": negative,
-        "LoadImage.image": ref_name,
-        "ImageScale.width": w,
-        "ImageScale.height": h,
-        "ImageScale.crop": "center",
-        "KSampler.seed": seed,
-        "KSampler.denoise": denoise,
-        "KSampler.steps": steps,
-        "KSampler.cfg": cfg,
-    }
-    if model.get("family") == "sdxl":
-        overrides["CheckpointLoaderSimple.ckpt_name"] = model["weight"]
-    wf = comfy.apply_overrides(wf, overrides)
-    return await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=timeout)
-
-
 async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
                    w: int, h: int, seed: int, steps: int, cfg: float,
                    weight: float, save_root: Path, prefix: str, timeout: float = 900,
@@ -721,7 +449,9 @@ async def _ipa_gen(comfy, model, prompt: str, negative: str, ref_path: str,
     - 画布别用 1216x832 宽幅，IPA 会把一个角色复制成三个人；短片统一 480x832 竖版。
 
     2026-12-06 新增 cn：构图通道（depth + openpose 双 ControlNet，挂在 conditioning 上，
-    不碰 IPA 的 model 链）。cn 由 `_cn_plan` 产出；mode=off 或没有 hint 时不启用。
+    不碰 IPA 的 model 链）。mode=off 或没有 hint 时不启用。
+    【2026-12-09】产出 cn 的规划器 `_cn_plan` 已随首帧 SDXL 通道删除，现在**没有任何调用方
+    会传 cn**（九宫格调用时恒为 None）。这条分支保留成通用能力，别再指望它自动有 hint。
     """
     from .prompt_clean import dedupe_prompt
 
@@ -4341,7 +4071,6 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
             "layer_count": meta.get("layer_count")}
 
 
-
 def impact_plan(shot, fx_cfg: dict) -> dict | None:
     """给这一镜算冲击参数（#173）。返回 None = 这镜不该有冲击。
 
@@ -5214,6 +4943,5 @@ async def generate_shot_talk(db, task, params: dict) -> dict:
     update_progress(db, task, 1.0, "说话镜头成片写入镜头卡")
     return {"shot_id": shot.id, "video_path": str(out[0]), "frames": frames,
             "audio_sec": round(audio_sec, 2)}
-
 
 
