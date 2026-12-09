@@ -185,6 +185,12 @@ class Shot(Base):
     key_frame_prompt: Mapped[str] = mapped_column(Text, default="")      # 关键帧（峰值）提示词
     prompt_template_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     screen_direction: Mapped[str] = mapped_column(String(24), default="")
+    # 180 度轴线（#174）：同一场里两个对位主体分居画面左右，**全场景不变**。
+    # 存在镜头上而不是场景上，是因为拆解是逐场出 JSON、场景表没有稳定的"轴线"归属；
+    # 程序按 scene_no 分组取本场基线再回填到每镜，等于每镜都自带一份答案。
+    axis_left: Mapped[str] = mapped_column(String(40), default="")   # 固定占画面左侧的主体（中文名）
+    axis_right: Mapped[str] = mapped_column(String(40), default="")  # 固定占画面右侧的主体
+    axis_cross: Mapped[str] = mapped_column(Text, default="")        # 越轴由头（中文，空=守轴线）
     composition_anchor: Mapped[str] = mapped_column(Text, default="")
     prev_summary: Mapped[str] = mapped_column(Text, default="")
     next_goal: Mapped[str] = mapped_column(Text, default="")
@@ -376,6 +382,9 @@ def _migrate():
             ("qc_json", "TEXT DEFAULT '{}'"),
             ("camera_motivation", "TEXT DEFAULT ''"),
             ("impact_at", "FLOAT DEFAULT 0"),
+            ("axis_left", "VARCHAR(40) DEFAULT ''"),
+            ("axis_right", "VARCHAR(40) DEFAULT ''"),
+            ("axis_cross", "TEXT DEFAULT ''"),
         ],
     }
     with engine.connect() as conn:

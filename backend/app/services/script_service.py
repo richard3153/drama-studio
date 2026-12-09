@@ -90,6 +90,13 @@ SHOT_SCHEMA = {
         "focal_length": "24mm/35mm/50mm/85mm（可空）",
         "focus_transition": "none|rack-focus|pull-focus|follow-focus",
         "blocking": "人物在画面中的位置关系（中文，如 左侧男人、右侧女人、中间茶几）",
+        # 【2026-12-09】180 度轴线：一场戏里"谁在左谁在右"是**场景级常量**，
+        # 每镜都写会互相打架（正是跳轴的来源），所以只让每场第一镜填，程序继承。
+        "axis_left": "本场画面左侧固定站谁（**中文角色名**；只在该场第 1 镜填，"
+                     "其余镜头留空字符串，程序会自动继承）",
+        "axis_right": "同 axis_left，画面右侧固定站谁（只在该场第 1 镜填，其余留空）",
+        "axis_cross": "越轴由头（中文。只有本镜**故意**让两人左右互换时才填，"
+                      "如 切进陈默主观视角/两人关系在这一刻逆转；守轴线一律留空）",
         # 【2026-12-08】体位硬字段：Qwen 在 wide 镜里对"坐着"这类体位几乎不服从
         # （项目 7 s2 该坐着被门声惊到，反复重跑都是站姿/扭身）。文字描述进 action
         # 会被动作从句淹没，必须单独占一个字段，组装时前置到动作之前当构图约束。
@@ -1988,6 +1995,16 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "（如 1.8），顿帧和冲击闪要对齐这一帧；非打斗镜填空串。"
         "不要在 subject_action 里写'画面剧烈震动''闪白''有冲击力'——"
         "这些帧间效果由后期程序做，写进提示词只会让模型每帧乱抖\n"
+        "- **180 度轴线（硬性要求，2026-12-09 用户口径）**：一场戏里两个对位的人"
+        "分居画面左右，**整场不变**——A 一直在左、B 一直在右，摄影机不跨过两人连线。"
+        "越轴（同一个人从左边跳到右边）观众会瞬间迷失方位，是短剧里最伤观感的错误之一。"
+        "具体做法：**每场第 1 镜**填 axis_left / axis_right（写角色名），"
+        "其余镜头**留空**，程序会继承本场基线；正反打不是越轴——"
+        "A 的过肩镜里 A 在左前景、B 在右，B 的过肩镜里 B 在右前景、A 在左，"
+        "「谁在左」始终没变，变的只是谁在前景。"
+        "真要越轴必须在 axis_cross 写具体由头（切进某人主观视角、两人关系在这一刻逆转、"
+        "镜头进入另一个空间），写「为了更有张力」「换个角度」「避免单调」这类空话无效，"
+        "程序会把你改回轴线位置\n"
         "- 有特效的镜头必须填 vfx_type（none/slow_motion/time_freeze/glow/energy/"
         "explosion/lightning/rain/fog/petals/light_rays/wind/shatter/water/flashback）"
         "并在 vfx_note 写清楚：特效是什么+什么时机触发+环境如何反应"
@@ -2165,6 +2182,198 @@ def _validate_scene_result(data: dict, assets: dict) -> list[str]:
         if not shot.get("subject_action"):
             problems.append(f"镜头{i + 1}缺 subject_action")
     return problems
+
+
+# ---------- 180 度轴线（#174） ----------
+
+# 越轴理由里的空话：剥完之后不剩具体信息，就判定"没由头"，强制归位轴线。
+_AXIS_FLUFF = (
+    "为了更有张力", "更有张力", "为了张力", "营造氛围", "营造紧张", "电影感",
+    "节奏感", "冲击力", "更有冲击", "换個角度", "换个角度", "避免单调", "不单调",
+    "更丰富", "更动感", "更有层次", "视觉上", "感觉",
+)
+
+
+def _axis_cross_valid(text: str) -> bool:
+    """越轴是不是有具体由头。判据同 #172 的动机校验：剥掉空话后还剩多少东西。"""
+    t = (text or "").strip()
+    if len(t) < 4:
+        return False
+    rest = t
+    for w in _AXIS_FLUFF:
+        rest = rest.replace(w, "")
+    rest = re.sub(r"[，,。.、；;：:\s的得地了是]", "", rest)
+    return len(rest) >= 4
+
+
+_SIDE_HINTS = [("左", "left"), ("右", "right")]
+
+
+def _side_of(name: str, text: str) -> str:
+    """在 blocking 这类自由文本里判断某个名字被放在哪一侧（左/右/''）。
+
+    做法是"就近匹配"：找出所有方位词与名字的位置，取最近且在同一短句内的那个。
+    "左侧男人、右侧女人"能分出谁在左谁在右；"陈默在过道中，神秘人在靠窗位置"
+    （没有方位词）返回空——**不猜**。
+
+    两个必须排除的假阳性（实测踩到）：
+    - "陈默缓缓抬头看向右前方"里的"右"是**视线方向**不是位置，判据是方位词前一个字
+      是"向/朝/往"就跳过；
+    - 英文 "Chen on the left" 距离 12 个字符，中文阈值 10 会漏掉，所以按 token
+      是否 ASCII 分开给阈值。
+    """
+    if not name or not text:
+        return ""
+    low = text.lower()
+    _facing = "向朝往"
+    for i in range(len(low)):
+        if not low.startswith(name.lower(), i):
+            continue
+        best, best_d = "", 999
+        for cn, en in _SIDE_HINTS:
+            for token in (cn, en):
+                limit = 18 if token.isascii() else 10
+                start = 0
+                while True:
+                    j = low.find(token, start)
+                    if j < 0:
+                        break
+                    start = j + len(token)
+                    if not token.isascii() and j > 0 and low[j - 1] in _facing:
+                        continue          # "看向右前方" = 视线方向，不是站位
+                    d = abs(j - i)
+                    if d < best_d and d <= limit:
+                        best, best_d = cn, d
+        if best:
+            return best
+    return ""
+
+
+def _guess_axis(shots: list[dict]) -> tuple[str, str]:
+    """在没有 LLM 给的 axis 时，给本场定一条轴线。
+
+    两级：
+    1. **优先读 blocking**：谁的旁边写着"左侧/right"，就用谁。这是最可靠的。
+    2. blocking 里一个方位词都没有时（实测项目 6 ep1 的 15 镜全是这种情况），
+       退回"出场最多的两个人"：次数最多的站左、次多的站右。
+
+    第 2 级听起来很粗暴，但 180 度法则的要害**不是**"谁必须在左"，而是
+    "谁必须一直在同一边"——观众靠跨镜的一致性建立方位，不靠某个方向的含义。
+    所以只要全片统一，从哪边起都成立。
+
+    红线：**纯单人场不造轴**（没有对位关系，造出来的"左"没有意义）；
+    一镜只有一个人的场次里也不会凭空出现第二个名字。
+    """
+    for s in shots:
+        bk = s.get("blocking") or ""
+        names = s.get("characters") or []
+        if len(names) < 2 or not bk:
+            continue
+        left = [n for n in names if _side_of(n, bk) == "左"]
+        right = [n for n in names if _side_of(n, bk) == "右"]
+        if len(left) == 1 and len(right) == 1 and left[0] != right[0]:
+            return left[0], right[0]
+
+    # 全场是否真的有过"同框"——没有同框就没有轴线可言
+    if not any(len(s.get("characters") or []) >= 2 for s in shots):
+        return "", ""
+    count: dict[str, int] = {}
+    first: dict[str, int] = {}
+    for s in shots:
+        for n in (s.get("characters") or []):
+            count[n] = count.get(n, 0) + 1
+            first.setdefault(n, s.get("idx") or 0)
+    ranked = sorted(count, key=lambda n: (-count[n], first[n]))
+    if len(ranked) < 2:
+        return "", ""
+    return ranked[0], ranked[1]
+
+
+def _enforce_axis(shots: list[dict]) -> dict:
+    """把 180 度轴线从"每镜各写一句"变成"每场一条基线，全镜服从"。
+
+    这是本功能的执法环节。为什么要执法：拆镜模型每一镜独立生成，同一场里
+    「谁在左」它每镜都可能写反，而这恰恰是观众唯一会立刻察觉的错误——
+    人从画面左边跳到右边，方位感就崩了。程序这边按 scene_no 分组取本场基线，
+    与之冲突的镜头一律改回基线；只有 axis_cross 写了具体由头才放行。
+
+    返回 {"inherited": 继承了几镜, "fixed": 纠正了几镜, "crossed": 越轴放行几镜,
+          "undecided": 几场没推出来（留空）}
+    """
+    stats = {"inherited": 0, "fixed": 0, "crossed": 0, "undecided": 0}
+    by_scene: dict = {}
+    for s in shots:
+        # scene_no 缺失的路径（rebuild 从库里重建的字典）退回 scene_name 分组，
+        # 用 None 当键会把整集塞成一场，轴线基线就全乱了。
+        by_scene.setdefault(s.get("scene_no") or s.get("scene_name"), []).append(s)
+
+    for _no, group in by_scene.items():
+        base_l, base_r = "", ""
+        for s in group:                       # 1) LLM 自己写的基线（通常在场次首镜）
+            l, r = (s.get("axis_left") or "").strip(), (s.get("axis_right") or "").strip()
+            if l and r and l != r:
+                base_l, base_r = l, r
+                break
+        if not (base_l and base_r):           # 2) 退回 blocking 推断
+            base_l, base_r = _guess_axis(group)
+
+        for s in group:
+            l = (s.get("axis_left") or "").strip()
+            r = (s.get("axis_right") or "").strip()
+            cross = (s.get("axis_cross") or "").strip()
+            if not (base_l and base_r):
+                # 本场轴线定不下来：不硬填，清掉空的越轴理由免得后面误用
+                if not (l and r):
+                    s["axis_left"] = s["axis_right"] = ""
+                if not _axis_cross_valid(cross):
+                    s["axis_cross"] = ""
+                continue
+            if l and r and l != r and (l, r) != (base_l, base_r):
+                if _axis_cross_valid(cross):
+                    s["_axis_crossed"] = True     # 有由头的越轴，放行
+                    stats["crossed"] += 1
+                    continue
+                s["axis_left"], s["axis_right"] = base_l, base_r
+                s["axis_cross"] = ""
+                stats["fixed"] += 1
+                continue
+            # 守轴线（或本镜根本没写）：一律写成本场基线
+            if (l, r) != (base_l, base_r):
+                stats["inherited"] += 1
+            s["axis_left"], s["axis_right"] = base_l, base_r
+            if not _axis_cross_valid(cross):
+                s["axis_cross"] = ""
+        if not (base_l and base_r):
+            stats["undecided"] += 1
+    return stats
+
+
+def _staging_seg(shot: dict, en_of) -> str:
+    """轴线 → 一句英文站位约束，喂给首帧和 i2v。
+
+    为什么必须写"who is on which side"这种笨话：Qwen/H3 都只吃一句英文，
+    它不知道上一镜谁在左。把左右写成硬约束，是唯一能让跨镜方位对齐的办法。
+    单人镜只写这个人自己占哪侧，不硬凑第二个人。
+    """
+    l = (shot.get("axis_left") or "").strip()
+    r = (shot.get("axis_right") or "").strip()
+    names = shot.get("characters") or []
+    if not (l and r):
+        return ""
+    _l = en_of(shot, "axis_left", l) or l
+    _r = en_of(shot, "axis_right", r) or r
+    if _axis_cross_valid(shot.get("axis_cross") or ""):
+        # 越轴只在这一镜成立，下镜必须回到基线，所以这里要显式写出"回到另一侧"
+        return (f"deliberate axis break for this shot only: {_l} on frame right, "
+                f"{_r} on frame left, the next shot returns to the opposite side")
+    if l in names and r in names:
+        return (f"{_l} stays on frame left, {_r} stays on frame right, "
+                f"camera holds one side of the 180-degree line")
+    if l in names:
+        return f"{_l} on frame left, camera holds the 180-degree line"
+    if r in names:
+        return f"{_r} on frame right, camera holds the 180-degree line"
+    return ""
 
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -3023,6 +3232,9 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 "focal_length": _s(shot.get("focal_length")),
                 "focus_transition": _s(shot.get("focus_transition")) or "none",
                 "blocking": _s(shot.get("blocking")),
+                "axis_left": _s(shot.get("axis_left"))[:40],
+                "axis_right": _s(shot.get("axis_right"))[:40],
+                "axis_cross": _s(shot.get("axis_cross"))[:120],
                 "character_path": path,
                 "end_action": _s(shot.get("end_action")),
                 "action": _s(shot.get("subject_action")),
@@ -3056,6 +3268,14 @@ async def breakdown_episode(db, task, params: dict) -> dict:
 
     update_progress(db, task, 0.93, "道具口径收尾：全片引用计数 → 晋升核心道具 / 剔除幽灵道具")
     _finalize_props(all_shots, assets, new_props, prop_refs, prop_notes)
+
+    # #174 180 度轴线执法：全片跑完再统一按场取基线。放在这里是因为要跨场次看，
+    # 且必须在提示词组装（_translate_shot_slots / _assemble_shot_prompts）之前，
+    # 否则翻译过的是"每镜自己写的左右"，翻译完再改就白翻了。
+    _ax = _enforce_axis(all_shots)
+    if _ax["fixed"] or _ax["crossed"]:
+        update_progress(db, task, 0.94,
+                        f"轴线执法：纠正 {_ax['fixed']} 镜跳轴 / 放行 {_ax['crossed']} 镜有由头的越轴")
 
     # 【2026-12-09 #167】一镜一事硬闸：道具必须真在本镜动作里（否则纸被凭空摆进画面），
     # 同镜最多一个入场事件（黑车滑入 + 司机持刀入场挤一镜 → 模型各画一半）。
@@ -3172,7 +3392,7 @@ def _has_cn(s: str) -> bool:
 # 镜头卡上"内容描述"字段：前端/数据库一律中文，组装英文提示词时读 `_en` 副本。
 _EN_SLOT_FIELDS = ("action", "blocking", "light", "composition", "end_action",
                    "state", "atmosphere", "vfx_note", "character_path",
-                   "camera_motivation")
+                   "camera_motivation", "axis_left", "axis_right", "axis_cross")
 
 
 _EN_CACHE_PATH = Path(__file__).resolve().parents[2] / "data" / "zh2en_cache.json"
@@ -3237,6 +3457,11 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
              "键名为 camera_motivation 的项要译成「as / when / after + 具体动作事件」的从句，"
              "只描述是什么事件带动了镜头（如 as he looks down at the list），"
              "不要写成 shot type、不要写成运镜指令、不要出现 camera 这个词。"
+             "键名为 axis_left / axis_right 的项**只输出人名拼音**，不加任何描述词、"
+             "不加 on the left 之类的方位短语（方位由程序拼）。"
+             "键名为 axis_cross 的项译成「because / as + 具体原因」的从句"
+             "（如 because we cut into his point of view），只写越轴的理由，"
+             "不要复述谁在左谁在右。"
              "只输出一个 JSON 对象，键与输入完全一致，值为英文字符串。")
     prompt = json.dumps(items, ensure_ascii=False)
     try:
@@ -3318,6 +3543,9 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         shot["action_beats"] = split_beats(_en_of(shot, "action", shot.get("action", "")))
         shot.setdefault("atmosphere", "")
     golden.inherit_states(shots)   # 跨镜持久状态账本（伤/湿/手持物）→ carried_state
+    # #174 轴线执法也在这里跑一遍：rebuild-prompts 不经过拆解流程，从库里读出来的
+    # 轴线可能是历史数据（没有 axis 字段的旧镜头全空），这里能顺手补齐+纠偏。
+    _enforce_axis(shots)
     apply_continuity(shots)
     _fix_empty_blocking(shots)     # "characters 有人、blocking 写空镜" 的自相矛盾数据
     # 跨镜承接锚：上一镜 (结束状态, 站位, 人数)。必须在 inherit_states 之后建，
@@ -3500,6 +3728,13 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             shot["_solo_prompts"] = [x for x in _solo if len(x) > 20]
         shot["prompt_template_id"] = tid_ff
 
+        # 180 度轴线（#174）：站位约束追加到首帧提示词尾部。首帧决定这一镜的左右，
+        # 后面 i2v 只是承接它，所以**先管住首帧**才是治本。模板没有 staging 槽，
+        # 用追加而不是改模板，保证用户自定义模板不受影响。
+        _stg = _staging_seg(shot, _en_of)
+        if _stg:
+            shot["image_prompt"] = f"{shot['image_prompt']}, {_stg}"
+
         # 2) 尾帧：动作收束（aftermath）
         if shot.get("needs_end_frame"):
             _fr_end = _en_size(slots_en.get("framing_end", "")) or _fr
@@ -3590,6 +3825,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         _t_extra = ", ".join(x for x in (_t_head, _t_tail) if x)
         if _t_extra:
             shot["video_prompt"] = f"{shot['video_prompt']}, {_t_extra}"
+        # 轴线站位也进视频层：i2v 会自己"重新构图"，不写它就可能把人挪到另一边
+        _stg_v = _staging_seg(shot, _en_of)
+        if _stg_v:
+            shot["video_prompt"] = f"{shot['video_prompt']}, {_stg_v}"
         # 2026-12-05：style_lock 与 vocab 的 style 组是同一套词（cinematic film still /
         # shallow depth of field / teal-orange color grading 各出现两遍），
         # 落库前统一去重，避免每镜都带着重复 token 去采样。
@@ -3619,6 +3858,8 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             camera_angle=sh.get("camera_angle", ""), focal_length=sh.get("focal_length", ""),
             focus_transition=sh.get("focus_transition", "none"),
             blocking=sh.get("blocking", ""), character_path=sh.get("character_path", ""),
+            axis_left=sh.get("axis_left", ""), axis_right=sh.get("axis_right", ""),
+            axis_cross=sh.get("axis_cross", ""),
             char_looks_json=json.dumps(sh.get("_char_looks") or [], ensure_ascii=False),
             solo_prompts_json=json.dumps(sh.get("_solo_prompts") or [], ensure_ascii=False),
             posture_json=json.dumps(_norm_posture(
@@ -3703,6 +3944,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
     for r in rows:
         dicts.append({
             "row": r, "idx": r.idx, "scene_name": r.scene_name,
+            "scene_no": getattr(r, "scene_no", None),
             "action": r.subject_action, "blocking": r.blocking,
             "character_path": r.character_path, "duration": r.duration,
             "characters": json.loads(r.characters_json or "[]"),
@@ -3714,6 +3956,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "state": (getattr(r, "state", "") or "").strip(),
             # 运镜动机也要进翻译层：英文提示词里 "triggered by ..." 那段要用它
             "camera_motivation": (getattr(r, "camera_motivation", "") or "").strip(),
+            # 180 度轴线（#174）：rebuild 必须带上，否则 enforce 看不到库里已有的轴线
+            "axis_left": (getattr(r, "axis_left", "") or "").strip(),
+            "axis_right": (getattr(r, "axis_right", "") or "").strip(),
+            "axis_cross": (getattr(r, "axis_cross", "") or "").strip(),
             "posture": json.loads(getattr(r, "posture_json", "") or "{}"),
             "dialogue": r.dialogue or "", "sfx": r.sfx or "",
             "atmosphere": getattr(r, "atmosphere", "") or "",
@@ -3725,10 +3971,13 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                             "framing_end": r.framing_end},
         })
     # 中文内容字段 → 英文副本（缓存优先；缓存全命中时仍是零 LLM）
+    # 轴线执法必须在翻译之前：#174 的 staging 段要用英文名，若先翻译再执法，
+    # 翻译时 axis_* 还是空、拿不到译文，提示词里就会出现「陈默 on frame left」（2026-12-09 实测）
+    golden.inherit_states(dicts)   # 跨镜持久状态账本
+    _enforce_axis(dicts)           # #174 轴线执法（rebuild 路径）
     _translate_shot_slots_sync(dicts)
     for d in dicts:
         d["action_beats"] = split_beats(_en_of(d, "action", d["action"]))
-    golden.inherit_states(dicts)   # 跨镜持久状态账本
     apply_continuity(dicts)
     # 承接锚查表：idx → (该镜结束状态, 站位描述, 人数)，供下一镜 state_short 使用
     _state_by_idx = {d0["idx"]: (_en_of(d0, "state", d0.get("state") or ""),
@@ -3842,6 +4091,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 d.get("composition_anchor", "")] if x)), _fr2),
         })
         r.image_prompt = render(tpl_ff_shot, v)
+        # 180 度轴线（#174）：与拆解组装同一处追加，保证「重组装」也能把站位打进去
+        _stg_r = _staging_seg(d, _en_of)
+        if _stg_r:
+            r.image_prompt = f"{r.image_prompt}, {_stg_r}"
         r.prompt_template_id = tid_x
         # 重组装同样回写每人外观短句（顺序同 characters_json）
         r.char_looks_json = json.dumps(char_looks or [], ensure_ascii=False)
@@ -3926,11 +4179,21 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _t_extra = ", ".join(x for x in (_t_head, _t_tail) if x)
         if _t_extra:
             r.video_prompt = f"{r.video_prompt}, {_t_extra}"
-        # 2026-12-05：与拆解组装同一套去重（style_lock 与 vocab style 组同词）
+        # 轴线站位也进视频层（与拆解组装同一处追加）
+        # 必须放在 clean_video_prompt 之后：clean 里的 blocking 正则非贪婪吃到结尾，
+        # 会把追加在末尾的站位段当 blocking 残余一并剥掉（2026-12-09 实测）
         r.video_prompt = clean_video_prompt(r.video_prompt)
+        _stg_v2 = _staging_seg(d, _en_of)
+        if _stg_v2:
+            r.video_prompt = f"{r.video_prompt}, {_stg_v2}"
 
         r.action_beats_json = json.dumps(d["action_beats"], ensure_ascii=False)
         r.screen_direction = d.get("screen_direction", "")
+        # 轴线也要写回：否则每次重组装都从库里读回空白、重新猜一遍，
+        # 前端也看不到「左：陈默 / 右：神秘人」这个已经定下来的结果
+        r.axis_left = d.get("axis_left", "")
+        r.axis_right = d.get("axis_right", "")
+        r.axis_cross = d.get("axis_cross", "")
         r.composition_anchor = d.get("composition_anchor", "")
         r.prev_summary = d.get("prev_summary", "")
         r.next_goal = d.get("next_goal", "")

@@ -145,8 +145,12 @@ _CLIP_TAIL_STOP = {"with", "and", "of", "in", "on", "at", "under", "over", "for"
 
 def apply_continuity(shots: list[dict]) -> None:
     """就地补全 continuity_guidance / prev_summary / next_goal / screen_direction。
-    规则：同场景相邻镜头，若朝向相反则显式提示「保持同一侧站位，勿翻轴」；
-    跨场景不约束。文案用英文（i2v 模型只认英文，中文会变成噪声 token）。"""
+
+    轴线这部分（#174）只输出"保持同一侧"的正向站位句，**不在这里判定越轴**——
+    越轴的判定与纠正交给 script_service._enforce_axis（按场取基线、越轴要有由头）。
+    这里原来那句 `pd != cd → axis warning` 已删：正反打本来就方向相反，那是正确
+    结果，不是跳轴。文案用英文（i2v 模型只认英文，中文会变成噪声 token）。
+    """
     prev = None
     for i, sh in enumerate(shots):
         sh["screen_direction"] = sh.get("screen_direction") or infer_screen_direction(
@@ -167,10 +171,18 @@ def apply_continuity(shots: list[dict]) -> None:
                               "lighting and character appearance"
                             + state_tail)
             pd, cd = prev.get("screen_direction", ""), sh.get("screen_direction", "")
-            if pd and cd and pd != cd:
+            # 2026-12-09 修：原来这里是 `pd != cd → 警告越轴`，判据是反的。
+            # 正反打里 A 看右、B 看左本来就是对的（两人对视），方向相反是**正确结果**，
+            # 反而被当成跳轴警告，而那些真正写反了左右的镜头因为压根没写方向词，
+            # 一个都没被逮到。现在轴线的判定交给 script_service._enforce_axis 做
+            # （按场取基线 + 越轴要有由头），这里只输出正向站位，不再自己判轴。
+            _al = (sh.get("axis_left") or "").strip()
+            _axis_en = ((sh.get("_en") or {}).get("axis_left") or "").strip() if _al else ""
+            if _axis_en:
                 # 正向表述（H3 cfg=1 无负面通道，"do not cross" 这类否定句不生效）
-                guidance = ("axis warning: keep each subject on its own side of the frame, "
-                            f"hold the 180-degree line; subject {DIR_EN.get(cd, '')}")
+                guidance = ("same staging as the previous shot; "
+                            f"keep {_axis_en} on frame left and the other subject on frame right, "
+                            "camera stays on one side of the 180-degree line")
             elif cd:
                 guidance = (f"same staging and lighting as previous shot; "
                             f"subject {DIR_EN.get(cd, '')}")
