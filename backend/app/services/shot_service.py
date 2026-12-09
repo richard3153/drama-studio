@@ -1035,14 +1035,30 @@ def _action_tokens(shot, kind: str) -> str:
 
 def _vfx_tokens(shot, kind: str) -> str:
     """特效词库 token（#81，kind: image/video）：vfx_type/vfx_note 显式优先，
-    正文关键词兜底；非特效镜返回空串。"""
+    正文关键词兜底；非特效镜返回空串。
+
+    #171 起：视频侧要剔除"程序层已经接管"的特效词（雨/雾/雷电/火光）。
+    这些效果改由 fx_engine 出片后逐帧叠，如果提示词里再写一遍 heavy rain，
+    模型会自己画一场雨，和程序层叠成两套雨——一个歪、一个直，很难看。
+    首帧提示词不动：首帧得有雨的氛围，i2v 承接才自然。
+    """
     from .vfx_vocab import detect_vfx, vfx_tokens
-    return vfx_tokens(detect_vfx(getattr(shot, "vfx_type", "") or "",
-                                 getattr(shot, "vfx_note", "") or "",
-                                 getattr(shot, "subject_action", "") or "",
-                                 getattr(shot, "blocking", "") or "",
-                                 getattr(shot, "atmosphere", "") or "",
-                                 getattr(shot, "sfx", "") or ""), kind)
+    keys = detect_vfx(getattr(shot, "vfx_type", "") or "",
+                      getattr(shot, "vfx_note", "") or "",
+                      getattr(shot, "subject_action", "") or "",
+                      getattr(shot, "blocking", "") or "",
+                      getattr(shot, "atmosphere", "") or "",
+                      getattr(shot, "sfx", "") or "")
+    if kind == "video" and keys:
+        try:
+            fx_cfg = app_settings.load().get("fx") or {}
+            if fx_cfg.get("enabled", True) and fx_cfg.get("strip_video_prompt", True):
+                from . import fx_engine
+                taken = fx_engine.covered_keys(keys, fx_cfg)
+                keys = [k for k in keys if k not in taken]
+        except Exception:
+            pass
+    return vfx_tokens(keys, kind)
 
 
 def _shot_neg(stage: str, preset: str, extra: str = "", genre: str = "") -> str:
@@ -4658,6 +4674,40 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         raise ComfyUIError("视频生成没有返回文件，检查 SaveVideo 节点")
 
     shot.video_path = str(out[0])
+
+    # ── 程序化元素特效（fx_engine）──────────────────────────────────
+    # 为什么不在提示词里"让模型画雨"：Wan/Qwen 画的雨丝每帧形状都在变，
+    # 连起来就是闪烁糊片。这里改成出片后逐帧合成确定性图层，雨丝/闪电按
+    # 物理量演化，帧间只平移不下抖动。只叠"不需要锚点"的环境层（雨雾雷电、
+    # 火光烘光），局部火焰/爆炸要主体位置，本工程没有分割深度链路，不接。
+    try:
+        fx_cfg = app_settings.load().get("fx") or {}
+    except Exception:
+        fx_cfg = {}
+    if fx_cfg.get("enabled", True):
+        try:
+            from . import fx_engine
+            from .vfx_vocab import detect_vfx
+            from ..config import FFMPEG as _ff_bin
+            fx_keys = detect_vfx(getattr(shot, "vfx_type", "") or "",
+                                 getattr(shot, "vfx_note", "") or "",
+                                 getattr(shot, "subject_action", "") or "",
+                                 getattr(shot, "blocking", "") or "",
+                                 getattr(shot, "atmosphere", "") or "",
+                                 getattr(shot, "sfx", "") or "")
+            fx_layers = fx_engine.layers_for_keys(fx_keys, fx_cfg)
+            if fx_layers:
+                fx_w, fx_h = _res(project)
+                dst = str(Path(out[0]).with_name(Path(out[0]).stem + "_fx.mp4"))
+                update_progress(db, task, 0.90,
+                                "叠加元素特效层（" + "/".join(x["kind"] for x in fx_layers) + "）")
+                fx_engine.composite_video(out[0], dst, fx_layers, w=fx_w, h=fx_h,
+                                          fps=int(fps), ffmpeg=str(_ff_bin))
+                out = [dst]
+                logger.info("fx 合成 %s -> %s", shot.id, Path(dst).name)
+        except Exception as e:      # 特效层是增强，失败不能毁掉刚跑出来的片
+            logger.warning("fx 合成失败（保留原片）：%s", e)
+
     shot.status = "video_ready"
     db.add(AssetImage(project_id=shot.project_id, kind="shot_video",
                       file_path=str(out[0]), prompt=prompt,

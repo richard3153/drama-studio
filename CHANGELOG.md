@@ -2,6 +2,34 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **元素特效改由程序逐帧渲染，不再让模型"画"（#171，2026-12-09）**：要求是"生成视频时加 Niagara 实时粒子 / Element Effects"。**先说结论：Niagara 接不进来**——它是 UE 渲染器的一部分，实测本机 ComfyUI 的 5989 个节点里 `niagara/particle/emitter/vfx/unreal` 关键字全部零命中，`C:\Program Files\Epic Games`、`D:\Epic Games` 也不存在。真要用得装 UE5（~100GB）+ 建工程与粒子资产 + Movie Render Queue 渲序列，"一镜 90 秒"会变成"几分钟 + 一套 UE 资产维护"。Element Effects 的素材包（Video Copilot Element 3D、FX Elements 等）本地也没有。于是改走**程序化生成元素层**——和 Niagara 是同一个思路（粒子模拟 + 逐帧合成），只是渲染器换成 numpy。
+  - **`app/services/fx_engine.py` 新增（约 380 行）**，四类图层 + `composite_video()` 合成入口（ffmpeg 解码成 PNG 序列 → 逐帧叠层 → 重新编码）。
+  - **核心设计：特效必须区分有没有锚点**。这是这轮最重要的判断，写进了模块 docstring：
+    - **环境层（无锚点、全屏）**：雨 / 雾 / 雪 / 浮尘 / 灰烬 —— 不需要知道主体在哪，铺满画面，永不穿帮。
+    - **元素层（全屏氛围）**：闪电频闪 / 火光热浪 —— 靠"整场照明变化 + 热扰动"表达，同样不需要锚点。
+    - **刻意不做**：局部火焰、局部爆炸、角色手上的特效。这些必须先知道"在哪、多大"，本工程没有人物分割/深度链路，硬放必然穿帮。这类只能走素材叠加，或仍让模型自己画。
+  - **各图层实现要点**：
+    - `layer_rain`：340 条，速度 760~1500 px/s 分层，斜向 `vx=0.20*v`，位置按 `(初值+v*t) % (画幅+溢出)` 循环重生，拉丝长度按 `ln/|v|` 近似快门运动模糊，`sigma = 0.55+1.15*depth`（近处更粗更虚）。
+    - `layer_fog`：两层 `value_noise`（scale 64/24）反向滚动，`clip((a-0.52)*2.4)` 只保留高值区，做成"飘过的薄雾团"。第一版用 `(a-0.35)*1.6`、band 0.55 起，实测整幅发灰像脏玻璃，已改。
+    - `layer_lightning`：`_midpoint` 递归中点置换（depth 6, rough 0.20）出主雷 + 2~4 条分叉（depth 4, rough 0.26），`at` 是放电时刻列表，窗口 0.30s，`decay=exp(-dt*9)`，另返"全场补光"（rgb 150,178,230，`fill_a=0.30*decay`）。
+    - `layer_fire`：噪声平流火焰（有状态）——每帧在上一帧结果上向上平流 2 行、底部注热、按行冷却（`0.990 - 0.135*行位置`，越靠顶冷得越快，火才长得出尖），最后色带映射成黑→暗红→橙→黄白。
+    - `layer_fire_glow`：底部橙红烘光（`clip((y-0.55)/0.45)^2.0`，系数 0.20）+ 逐行亚像素热扰动 `_apply_heat_warp`。
+  - **踩到的坑：闪电逐帧抖**。第一版用 `key = id(at)` 做缓存键，而 `at` 每帧都是新建 tuple，`id` 每次都变 → 每帧重新采样 → 闪电形状帧帧不同，正是要消灭的闪烁。改成按放电序号索引 `shots[hit]` + 独立确定性随机源 `np.random.default_rng(seed + hit)`（seed=913），一次定型、后续复用。
+  - **火焰的坑：roll 是循环的**。buffer 一开始只开"火焰区高度"（54 行），每帧上移 2 行，27 帧就绕回去从底部重新长出来。改成 buffer 用整幅高度（208 行），`height` 只控制最后裁切的渲染区。
+  - **接进 `generate_shot_video`**：出片后按 `vfx_type/vfx_note/正文` 走 `detect_vfx()` → `layers_for_keys()` → 有层就合成到 `*_fx.mp4` 并写回 `shot.video_path`。**特效层是增强，整段包在 try 里，合成失败只 warn、保留原片**，不能毁掉刚跑出来的几分钟成果。
+  - **"两套雨打架"的处理**：程序层叠了雨，视频提示词里再写 `heavy rain`，模型会自己画一场，一个歪一个直。`_vfx_tokens(shot, "video")` 现在会用 `fx_engine.covered_keys()` 把已被程序层接管的特效词**从视频提示词里剔除**（`fx.strip_video_prompt`，默认开）。**首帧提示词不动**——首帧得有雨的氛围，i2v 承接才自然。
+  - **配置项 `fx`**：`enabled`（默认 true）、`allow_fire`（**默认 false**，见下）、`rain_density 0.90`、`fog_density 0.35`、`strip_video_prompt`。
+  - **实测（项目 6 / s2 首帧出的 33 帧 480x832 16fps 片，三版逐轮调参）**：
+    - 雨 density 0.85 + 雾 0.45：雨丝清晰、帧间连续，可用。
+    - 雷暴 雨 1.0 + 雾 0.35 + 闪电 at `[0.55,1.35,1.95]`：闪电形态漂亮，出现在 f9/f21/f25 附近，形状帧间固定。**最成功的一层。**
+    - 火光 `warm 0.6 / flicker 0.10`：第一版 0.34/0.9 会把纸和人物下半身拉歪、整幅染黄，已降到 0.20 系数 / 0.42px 位移。
+    - 整段 33 帧渲染 + 编码约 2 秒，比扩散出图快两个数量级。
+  - **质量分级（别夸大）**：
+    - **可用**：雨、雷暴（闪电）、火光烘光。
+    - **凑合**：雾（偏"发灰薄雾团"，做烟尘可以，做浓雾不够）。
+    - **不够**：`fire` 图层只到"贴地火 / 熔岩光"的质感，做不出火舌腾起——因为 buffer 分辨率是 1/4 画幅、又经过上采样，细节被抹平。所以 `allow_fire` 默认 **false**，要火光烘光请用 `fire_glow`。
+  - **仍待办**：分镜页 UI 开关（现在只能改 `settings.yaml` 的 `fx` 段或走 `/api/settings`）；雪 / 灰烬 / 水幕 等图层没做。
+
 - **视频采样接入速度矢量（velocity）模式：接口通了，但实拍证明 i2v 用不了（#170，2026-12-09）**：要求是"生成视频时加上 Velocity 速度矢量采样"。做完之后的结论是**功能保留、默认不开**，因为真机跑出来是废片。
   - **新增 ComfyUI 自定义节点 `WanFlowVelocity`**（`custom_nodes/drama_flow_sampling/`，源码副本在 `backend/workflows/custom_nodes/`）。为什么不用内置的 `ModelSamplingAuraFlow`：它的 `patch_aura()` 把 `multiplier` 写死成 **1.0**（AuraFlow 的 timestep 是 0~1），而 Wan 的 `timestep = sigma * multiplier`、默认 1000。直接把 AuraFlow 节点接上 Wan，模型收到的时间步会被压到 0~1，conditioning 全废。新节点固定 `multiplier=1000`，只把 `sampling` 暴露成输入。
   - **接进三个视频入口**：`i2v_wan21_480p.json` 加节点（`KSampler.model` 改指它），`generate_shot_video` / `generate_transition_video` / `extend_shot_video` 统一走 `video_sampling_overrides(wf)` —— 模板里没有该节点（H3 音视频模板、Wan2.2 首尾帧模板）就返回空字典，链路零影响。配置项 `models.video_sampling`（flow / img_to_img_velocity）+ `models.video_shift`（默认 8.0），前端「模型档位」页可改，非法值自动回落 flow。

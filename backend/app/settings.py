@@ -73,6 +73,20 @@ DEFAULTS: dict[str, Any] = {
         # 抬到 20 步（16-24 区间实测可用）。开着蒸馏时工作流自带 4 步，这个值不参与。
         "video_steps": 20,
     },
+    # 程序化元素特效（fx_engine）：出片后逐帧合成，不靠扩散模型"画"雨雪雷电。
+    # 为什么走这条路：让 Wan/Qwen 自己画雨，雨丝逐帧变形闪烁，糊成一片；
+    # 程序层是确定性渲染，帧间只随物理量演化，不会抖。
+    "fx": {
+        "enabled": True,
+        # 火焰层实测只到"贴地火/熔岩光"的质感，够用在烧穿地面的镜头，
+        # 不够用在火舌腾起的特写，所以默认关，需要时手动开。
+        "allow_fire": False,
+        "rain_density": 0.90,
+        "fog_density": 0.35,
+        # 叠了程序层之后，视频提示词里同类的环境词要剥掉，否则"两套雨打架"。
+        # 首帧提示词不动（首帧要有氛围，承接才自然）。
+        "strip_video_prompt": True,
+    },
 }
 
 # 允许写入的键（白名单；避免前端误传把 yaml 写坏）
@@ -84,6 +98,7 @@ _ALLOWED = {
                "h3_long_side", "video_stall_minutes", "video_sampling", "video_shift"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
     "accel": {"attention", "video_steps"},
+    "fx": {"enabled", "allow_fire", "rain_density", "fog_density", "strip_video_prompt"},
 }
 
 
