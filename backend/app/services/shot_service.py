@@ -4514,6 +4514,33 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
 
 
 
+def impact_plan(shot, fx_cfg: dict) -> dict | None:
+    """给这一镜算冲击参数（#173）。返回 None = 这镜不该有冲击。
+
+    判据是"画面里有没有物理接触的那一下"（急刹/撞座椅/刀锋抵喉都算），不限定
+    打斗镜——否则像 ep1 这种一个 strike 都没有的集，冲击层永远不触发，等于没接。
+    只看动作/走位，不看 sfx（音效里的"车门撞击声"画面里并没有那一下）。
+    两档：hard = 闪白+震屏+拉伸；soft = 只有轻震（"指尖抵住镜面"上闪白会把
+    恐怖感闪没）。
+    """
+    from .action_vocab import detect_impact
+    lvl = detect_impact(getattr(shot, "subject_action", "") or "",
+                        getattr(shot, "blocking", "") or "")
+    if not lvl:
+        return None
+    dur = float(getattr(shot, "duration", 0) or 0) or 4.0
+    at = float(getattr(shot, "impact_at", 0) or 0) or dur * 0.55
+    at = min(max(at, 0.3), max(dur - 0.25, 0.3))
+    hard = lvl == "hard"
+    return {
+        "at": at,
+        "hold": float(fx_cfg.get("impact_hold", 0.10)),
+        "flash": float(fx_cfg.get("impact_flash", 0.78)) if hard else 0.0,
+        "shake": float(fx_cfg.get("impact_shake", 1.0)) * (1.0 if hard else 0.7),
+        "smear": float(fx_cfg.get("impact_smear", 0.35)) if hard else 0.0,
+    }
+
+
 async def generate_shot_video(db, task, params: dict) -> dict:
     """双帧 i2v：首帧必给，尾帧按 needs_end_frame。params: shot_id, duration?"""
     shot = db.get(Shot, params["shot_id"])
@@ -4696,13 +4723,22 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                                  getattr(shot, "atmosphere", "") or "",
                                  getattr(shot, "sfx", "") or "")
             fx_layers = fx_engine.layers_for_keys(fx_keys, fx_cfg)
-            if fx_layers:
+            # 冲击力设计（#173）：只有打斗镜才对齐命中时刻。顿帧/闪白/震屏/拉伸
+            # 全是帧间节奏处理，扩散模型逐帧独立生成根本做不出来，写提示词只会乱抖，
+            # 所以动作编排留在提示词里，冲击的"表达"在这里做。
+            impact = None
+            if fx_cfg.get("impact_enabled", True):
+                impact = impact_plan(shot, fx_cfg)
+            if fx_layers or impact:
                 fx_w, fx_h = _res(project)
                 dst = str(Path(out[0]).with_name(Path(out[0]).stem + "_fx.mp4"))
-                update_progress(db, task, 0.90,
-                                "叠加元素特效层（" + "/".join(x["kind"] for x in fx_layers) + "）")
+                _tag = "/".join(x["kind"] for x in fx_layers) or ""
+                if impact:
+                    _tag = (_tag + "+冲击顿帧").strip("+")
+                update_progress(db, task, 0.90, f"后期合成（{_tag}）")
                 fx_engine.composite_video(out[0], dst, fx_layers, w=fx_w, h=fx_h,
-                                          fps=int(fps), ffmpeg=str(_ff_bin))
+                                          fps=int(fps), ffmpeg=str(_ff_bin),
+                                          impact=impact)
                 out = [dst]
                 logger.info("fx 合成 %s -> %s", shot.id, Path(dst).name)
         except Exception as e:      # 特效层是增强，失败不能毁掉刚跑出来的片
@@ -5305,5 +5341,6 @@ async def generate_shot_talk(db, task, params: dict) -> dict:
     update_progress(db, task, 1.0, "说话镜头成片写入镜头卡")
     return {"shot_id": shot.id, "video_path": str(out[0]), "frames": frames,
             "audio_sec": round(audio_sec, 2)}
+
 
 

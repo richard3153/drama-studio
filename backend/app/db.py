@@ -145,6 +145,9 @@ class Shot(Base):
     # 动机性运镜（#172）：这一镜"为什么动、往哪动、什么时候动"。
     # 空 = 无由头，运镜会被降级成固定——宁可不动，也不要为了"电影感"乱推乱摇。
     camera_motivation: Mapped[str] = mapped_column(Text, default="")
+    # 冲击力设计（#173）：命中发生在这一镜的第几秒。0=自动（按 duration*0.55）。
+    # 只对打斗/碰撞镜有意义，顿帧/闪白/震屏都要对齐这个时刻。
+    impact_at: Mapped[float] = mapped_column(Float, default=0.0)
     framing_start: Mapped[str] = mapped_column(String(40), default="")  # 起幅景别
     framing_end: Mapped[str] = mapped_column(String(40), default="")    # 落幅景别
     camera_angle: Mapped[str] = mapped_column(String(40), default="")   # 平视/俯拍/仰拍/过肩/POV/航拍
@@ -372,6 +375,7 @@ def _migrate():
             ("qc_note", "TEXT DEFAULT ''"),
             ("qc_json", "TEXT DEFAULT '{}'"),
             ("camera_motivation", "TEXT DEFAULT ''"),
+            ("impact_at", "FLOAT DEFAULT 0"),
         ],
     }
     with engine.connect() as conn:

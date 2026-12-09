@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import math
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -313,30 +314,55 @@ def render_frame(base: np.ndarray, t: float, layers, rng, w: int, h: int, cache:
 
 
 def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=16,
-                    ffmpeg: str | None = None, tmp: Path | None = None):
-    """解码 → 逐帧叠特效 → 重新编码。返回 dst 路径。"""
+                    ffmpeg: str | None = None, tmp: Path | None = None,
+                    impact: dict | None = None):
+    """解码 → 逐帧叠特效 → 重新编码。返回 dst 路径。
+
+    impact（#173 冲击力设计）不为空时，额外做命中瞬间的顿帧/闪白/震屏/拉伸：
+    命中帧之后的 hold 段直接复制命中帧、不再渲染——这正是"顿帧"的定义，
+    靠重复帧把时间"顶住"，比让模型画出重量感可靠得多。
+    """
     ff = ffmpeg or FFMPEG
     if not ff:
         raise RuntimeError("没有指定 ffmpeg 路径")
     src, dst = Path(src), Path(dst)
+    own_tmp = tmp is None          # 只清理自己建的目录，别删调用方传进来的
     tmp = Path(tmp or dst.with_name(dst.stem + "_fx"))
     src_dir, out_dir = tmp / "in", tmp / "out"
     src_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(src),
-                    str(src_dir / "%05d.png")], check=True)
-    frames = sorted(src_dir.glob("*.png"))
-    rng = np.random.default_rng(20261209)
-    cache: dict = {}
-    for i, fp in enumerate(frames):
-        b = np.asarray(Image.open(fp).convert("RGB"), np.float32) / 255.0
-        o = render_frame(b, i / fps, layers, rng, w, h, cache)
-        Image.fromarray((o * 255).astype(np.uint8)).save(out_dir / f"{i + 1:05d}.png")
+    try:
+        subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(src),
+                        str(src_dir / "%05d.png")], check=True)
+        frames = sorted(src_dir.glob("*.png"))
+        rng = np.random.default_rng(20261209)
+        cache: dict = {}
+        hit_i = int(round(float(impact.get("at", 0)) * fps)) if impact else None
+        hold_n = int(round(float(impact.get("hold", 0.10)) * fps)) if impact else 0
+        held = None
+        for i, fp in enumerate(frames):
+            if held is not None and hit_i is not None and hit_i < i <= hit_i + hold_n:
+                # 顿帧：复制"未闪白"的命中画面。不能复制已经闪白的帧——那样会连白
+                # 三帧，看起来像闪屏故障而不是"力量顶住"。闪白只属于命中那 1 帧。
+                Image.fromarray((held * 255).astype(np.uint8)).save(out_dir / f"{i + 1:05d}.png")
+                continue
+            b = np.asarray(Image.open(fp).convert("RGB"), np.float32) / 255.0
+            o = render_frame(b, i / fps, layers, rng, w, h, cache)
+            if impact:
+                from .impact_fx import apply_impact
+                if i == hit_i:
+                    held = o.copy()          # 存干净的命中画面，供顿帧复制
+                o = apply_impact(o, i / fps, float(impact.get("at", 0)), impact, fps=fps)
+            Image.fromarray((o * 255).astype(np.uint8)).save(out_dir / f"{i + 1:05d}.png")
 
-    subprocess.run([ff, "-y", "-loglevel", "error", "-framerate", str(fps),
-                    "-i", str(out_dir / "%05d.png"), "-c:v", "libopenh264",
-                    "-pix_fmt", "yuv420p", "-b:v", "8M", str(dst)], check=True)
+        subprocess.run([ff, "-y", "-loglevel", "error", "-framerate", str(fps),
+                        "-i", str(out_dir / "%05d.png"), "-c:v", "libopenh264",
+                        "-pix_fmt", "yuv420p", "-b:v", "8M", str(dst)], check=True)
+    finally:
+        # 一镜两套 PNG 序列约 20MB，不清理的话批量跑 15 镜就积下几百兆
+        if own_tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
     return dst
 # ---------- vfx key → 程序层映射（接入生成链路用） ----------
 # 只有"不需要锚点"的特效才在这里有映射：雨/雾/闪电是环境层，火光靠整场补光。

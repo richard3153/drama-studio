@@ -83,6 +83,10 @@ SHOT_SCHEMA = {
         "camera_motivation": "这一镜镜头为什么动（**中文**，只能写画面内的由头，如 "
                              "他抬手时镜头跟着抬起/她转头看向门口，镜头随之摇过去/"
                              "信封被抽出的瞬间推近；镜头固定则空串）",
+        # 【2026-12-09】冲击力设计：命中时刻。顿帧/闪白/震屏要精确对齐这一帧，
+        # 靠提示词说"很有冲击力"没用，模型逐帧生成没有帧间节奏的概念。
+        "impact_at": "命中的那一瞬在第几秒（数字，仅打斗/碰撞/打击镜填，如 1.8；"
+                     "其他镜填空串。这是顿帧和闪白对齐的时间点）",
         "focal_length": "24mm/35mm/50mm/85mm（可空）",
         "focus_transition": "none|rack-focus|pull-focus|follow-focus",
         "blocking": "人物在画面中的位置关系（中文，如 左侧男人、右侧女人、中间茶几）",
@@ -272,6 +276,26 @@ def _s(v) -> str:
     if isinstance(v, dict):
         return "，".join(_s(x) for x in v.values() if x is not None)
     return str(v)
+
+
+def _to_impact_at(v, duration: int) -> float:
+    """命中时刻归一：LLM 可能给 "1.8" / "1.8s" / "第2秒" / ""。
+
+    解析不出来、或者落在镜头时长之外，一律返回 0 —— 0 的意思是"交给程序按
+    duration*0.55 自动取"。宁可自动，也不要拿一个错的时间点去做顿帧，
+    那会让顿帧卡在完全没有冲突发生的画面上。
+    """
+    m = re.search(r"\d+(?:\.\d+)?", _s(v))
+    if not m:
+        return 0.0
+    try:
+        t = float(m.group())
+    except (TypeError, ValueError):
+        return 0.0
+    dur = max(1, int(duration))
+    if t <= 0 or t >= dur:
+        return 0.0
+    return round(t, 2)
 
 
 def _balance_json(raw: str) -> str | None:
@@ -1960,6 +1984,10 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "谁用什么部位/武器打向谁哪里、对方如何格挡或受击（如 '他挥右拳砸向对方面门，"
         "对方抬起前臂格挡'）；"
         "禁止只写'激烈打斗/扭打在一起'这类不可执行的概括；每镜一个完整动作回合\n"
+        "- **冲击点（打斗/碰撞镜必填）**：impact_at 写命中的那一瞬在本镜的第几秒"
+        "（如 1.8），顿帧和冲击闪要对齐这一帧；非打斗镜填空串。"
+        "不要在 subject_action 里写'画面剧烈震动''闪白''有冲击力'——"
+        "这些帧间效果由后期程序做，写进提示词只会让模型每帧乱抖\n"
         "- 有特效的镜头必须填 vfx_type（none/slow_motion/time_freeze/glow/energy/"
         "explosion/lightning/rain/fog/petals/light_rays/wind/shatter/water/flashback）"
         "并在 vfx_note 写清楚：特效是什么+什么时机触发+环境如何反应"
@@ -2988,6 +3016,7 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 "camera_speed": _s(shot.get("camera_speed")) or "normal",
                 "camera_dir": _s(shot.get("camera_dir")),
                 "camera_motivation": _s(shot.get("camera_motivation"))[:120],
+                "impact_at": _to_impact_at(shot.get("impact_at"), dur),
                 "framing_start": _s(shot.get("framing_start")) or _s(shot.get("shot_size")),
                 "framing_end": _s(shot.get("framing_end")) or _s(shot.get("shot_size")),
                 "camera_angle": _s(shot.get("camera_angle")),
@@ -3585,6 +3614,7 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             camera_speed=sh.get("camera_speed", "normal"),
             camera_dir=sh.get("camera_dir", ""),
             camera_motivation=sh.get("camera_motivation", ""),
+            impact_at=float(sh.get("impact_at") or 0.0),
             framing_start=sh.get("framing_start", ""), framing_end=sh.get("framing_end", ""),
             camera_angle=sh.get("camera_angle", ""), focal_length=sh.get("focal_length", ""),
             focus_transition=sh.get("focus_transition", "none"),

@@ -1187,6 +1187,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, camera_motivation: e.target.value } : r))}
                     onBlur={e => onChange(s.id, { camera_motivation: e.target.value })}
                     style={{ flex: 1, fontSize: 12 }} />
+                  <input type="number" step="0.1" min="0" value={s.impact_at || 0}
+                    title="冲击点：打斗/碰撞镜的命中时刻（秒）。0 = 自动取时长 55%"
+                    onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, impact_at: Number(e.target.value) || 0 } : r))}
+                    onBlur={e => onChange(s.id, { impact_at: Number(e.target.value) || 0 })}
+                    style={{ width: 74, marginLeft: 6, fontSize: 12 }} placeholder="冲击点s" />
                 </div>
                 <label style={{ fontSize: 11 }}>首帧提示词（{s.shot_size} · {s.camera_angle || '平视'}）</label>
                 <textarea readOnly value={s.image_prompt} style={{ minHeight: 44, fontSize: 11, color: 'var(--dim)' }} />

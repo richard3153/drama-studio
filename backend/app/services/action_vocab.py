@@ -60,6 +60,40 @@ def _as_text(v) -> str:
     return str(v)
 
 
+# 冲击瞬间词（#173 Impact Design 的触发判据）：只认"有物理接触的那一下"，
+# 与打斗编排（strike）分开——急刹、撞座椅、刀锋抵喉都不是打斗，但都有冲击帧。
+# 刻意避开泛词（"刹车"会中所有公交镜、"刀"会中"一刀纸"），一律用动作短语。
+# 分两档：「撞/砸/刺」是硬冲击（闪白+震屏+拉伸）；「抵住/掐住」是持续压迫，
+# 只有震屏——给"指尖抵住镜面"上闪白会把恐怖感闪没了。
+_IMPACT_HARD = (
+    "撞击", "撞上", "撞在", "撞到", "撞向", "猛地撞", "撞飞", "急刹", "踩下刹车",
+    "一脚刹车", "颠簸", "摔在", "摔向", "砸向", "砸在", "重重砸",
+    "刺向", "捅向", "重击", "击打", "击中", "命中", "一拳", "耳光", "掌掴",
+    "扇向", "肘击", "膝撞", "撞破", "撞开", "拍在", "拍向",
+    "匕首", "刀锋", "刀刃", "刀尖", "刀口", "尖刀", "挥刀",
+    "crash", "crashes", "collide", "collision", "jolt", "jolts", "slam", "slams",
+    "smash", "thud", "impact", "shudders", "buckles", "sparks fly",
+)
+_IMPACT_SOFT = (
+    "抵住", "顶住", "抵着", "掐住", "勒住", "扼住", "按住", "抓住衣领",
+)
+
+
+def detect_impact(*texts) -> str:
+    """这一镜有没有"物理冲击的那一下"。
+    返回 '' / 'hard'（硬接触：闪白+震屏+拉伸）/ 'soft'（持续压迫：只震屏）。
+    判据只吃画面描述（动作、走位），**不吃 sfx**——音效里的"车门撞击声"
+    是环境声，画面里并没有那一下，实测会把普通说话镜误判成冲击镜。"""
+    blob = " ".join(_as_text(t) for t in texts).lower()
+    if not blob.strip():
+        return ""
+    if any(w in blob for w in _IMPACT_HARD):
+        return "hard"
+    if any(w in blob for w in _IMPACT_SOFT):
+        return "soft"
+    return ""
+
+
 def detect_action(*texts) -> str:
     """动作镜识别：命中打击词返回 'strike'，命中追逐词返回 'chase'，否则 ''。
     打击优先（一个镜里既有打又有追，按打击编排更安全）。"""
@@ -85,9 +119,9 @@ ACTION_VOCAB = {
         # 节奏：快交换 + micro pauses + 1 个慢放重击节拍（不全程慢动作）
         "video": ("fast-paced fight choreography with clear cause and effect, "
                   "wind-up then strike path then contact, the strike lands with visible "
-                  "impact and recoil, the opponent staggers back with weight shifting "
+                  "compression at the point of contact and the opponent's body folding "
+                  "around it, the opponent staggers back with weight shifting "
                   "to the trailing foot, dust and debris kick up around the feet, "
-                  "brief impact shake and a flicker of brightness on the hit, "
                   "cloth and hair react a beat behind the body, "
                   "one short slow-motion beat on the heaviest blow, "
                   "follow-through after each strike"),

@@ -86,6 +86,13 @@ DEFAULTS: dict[str, Any] = {
         # 叠了程序层之后，视频提示词里同类的环境词要剥掉，否则"两套雨打架"。
         # 首帧提示词不动（首帧要有氛围，承接才自然）。
         "strip_video_prompt": True,
+        # 冲击力设计（#173，impact_fx）：只对打斗/碰撞镜生效（detect_action=="strike"）。
+        # 这四样都是"帧间节奏"处理，扩散模型逐帧独立生成做不出来，写提示词只会乱抖。
+        "impact_enabled": True,
+        "impact_hold": 0.10,      # 顿帧时长（秒）：命中后同一画面冻结这么久
+        "impact_flash": 0.78,     # 冲击闪强度（0~1，只作用在命中第一帧）
+        "impact_shake": 1.0,      # 震屏幅度倍数（峰值约 16px）
+        "impact_smear": 0.35,     # 径向拉伸强度（0.7 会把画面糊成一片）
     },
 }
 
@@ -98,7 +105,8 @@ _ALLOWED = {
                "h3_long_side", "video_stall_minutes", "video_sampling", "video_shift"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
     "accel": {"attention", "video_steps"},
-    "fx": {"enabled", "allow_fire", "rain_density", "fog_density", "strip_video_prompt"},
+    "fx": {"enabled", "allow_fire", "rain_density", "fog_density", "strip_video_prompt",
+           "impact_enabled", "impact_hold", "impact_flash", "impact_shake", "impact_smear"},
 }
 
 

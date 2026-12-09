@@ -2240,6 +2240,7 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "shot_size": s.shot_size, "camera_move": s.camera_move,
         "camera_speed": s.camera_speed, "camera_dir": s.camera_dir,
         "camera_motivation": getattr(s, "camera_motivation", ""),
+        "impact_at": float(getattr(s, "impact_at", 0) or 0),
         "framing_start": s.framing_start, "framing_end": s.framing_end,
         "camera_angle": s.camera_angle, "focal_length": s.focal_length,
         "focus_transition": s.focus_transition, "blocking": s.blocking,
@@ -2304,6 +2305,7 @@ class ShotUpdate(BaseModel):
     camera_speed: str | None = None
     camera_dir: str | None = None
     camera_motivation: str | None = None   # 运镜动机（中文）：镜头为什么动
+    impact_at: float | None = None         # 冲击点（秒）：打斗/碰撞镜的命中时刻，0=自动
     framing_start: str | None = None
     framing_end: str | None = None
     camera_angle: str | None = None
@@ -2466,7 +2468,7 @@ _DIRECTOR_FIELDS = {"shot_size", "camera_angle", "camera_move", "camera_speed",
                     "camera_dir", "framing_start", "framing_end", "focal_length",
                     "focus_transition", "transition_in", "character_path",
                     "atmosphere", "needs_end_frame", "light_grade",
-                    "camera_motivation"}
+                    "camera_motivation", "impact_at"}
 
 
 class DirectorApply(BaseModel):
