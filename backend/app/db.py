@@ -189,6 +189,10 @@ class Shot(Base):
     first_frame_path: Mapped[str] = mapped_column(Text, default="")
     end_frame_path: Mapped[str] = mapped_column(Text, default="")
     video_path: Mapped[str] = mapped_column(Text, default="")
+    # —— 首帧视觉质检（qwen3-vl:8b 看图对照镜头卡）——
+    qc_status: Mapped[str] = mapped_column(String(12), default="")   # ""=未检 / pass / fail / error
+    qc_note: Mapped[str] = mapped_column(Text, default="")           # 一句话中文结论（前端徽标直接用）
+    qc_json: Mapped[str] = mapped_column(Text, default="{}")         # 完整判定：items/issues/score/elapsed/model
     status: Mapped[str] = mapped_column(String(24), default="planned")   # planned/first_ready/end_ready/video_ready
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
@@ -361,6 +365,9 @@ def _migrate():
             ("ref_overrides_json", "TEXT DEFAULT '{}'"),
             ("motion_json", "TEXT DEFAULT '{}'"),
             ("light_grade", "VARCHAR(40) DEFAULT ''"),
+            ("qc_status", "VARCHAR(12) DEFAULT ''"),
+            ("qc_note", "TEXT DEFAULT ''"),
+            ("qc_json", "TEXT DEFAULT '{}'"),
         ],
     }
     with engine.connect() as conn:

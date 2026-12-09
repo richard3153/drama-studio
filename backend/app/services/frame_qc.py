@@ -1,0 +1,461 @@
+"""首帧视觉质检（VL-QC）：用本地视觉模型看已生成的首帧，对照镜头卡判断"是不是这一镜"。
+
+为什么需要它
+-----------
+提示词写到收益见底之后，剩下的错只有"看图"才发现：人数多一个、道具没入画、纸上糊伪字、
+凭空多一块发光屏幕。串行调提示词的边际收益已经很低，把判断权交给一个看图的模型反而便宜。
+
+设计取舍：VL 只取证，程序做判定
+------------------------------
+一开始让模型一次输出"六项检查 + 每项 ok"，实测走不通：qwen3-vl 的 ollama 模板是
+thinking 模板，`think:false` 关不掉思考通道（日志里 renderer=qwen3-vl-thinking），
+问题越复杂思考越长，500~1600 的 num_predict 会被思考整段吃光，JSON 一个字都出不来
+（8b 和 2b 都是这个现象，只是 2b 更明显）。
+
+所以拆成三个极短的问题，每个只要一个很小的 JSON：
+  ① 几个人 + 什么景别        ② 有哪些物件 + 纸上字是否规范中文      ③ 在做什么 + 有没有多余物
+问题短 → 思考短（实测每次 0.5~2 秒）→ 结论稳定。判定规则（人数对不对、景别对不对、
+道具缺没缺）全部放到 Python 里：确定、可解释、可以随现场调，不受模型心情影响。
+
+显存与模型选择（2026-12-09 实测，RTX 4070 Laptop 8GB）
+----------------------------------------------------
+ollama 启动参数写死 `--image-min-tokens 1024`，任何一张图至少 1024 视觉 token，缩图也躲不掉。
+- qwen3-vl:8b：6.2GB 权重 + 1.5GB 视觉塔塞不进 8GB 卡（ComfyUI 即使释放仍占 1.8GB），
+  只能 34/37 层上 GPU → prefill 0.56 t/s、生成 1.6 t/s，一张图 10 分钟以上，不可用。
+- qwen3-vl:2b：1.9GB，全上 GPU，单问 0.5~2 秒，一镜三项约 4~6 秒，可用。
+"""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+import time
+from pathlib import Path
+
+import httpx
+
+from .. import settings as app_settings
+from ..config import OLLAMA_URL
+
+QC_MODEL_DEFAULT = "qwen3-vl:2b"
+
+# 送进模型前的长边。ollama 强制 ≥1024 视觉 token，缩到 560 只是省传输与编码时间，
+# 不改变 token 下限；人数/景别/物件/多余元素这些判断 560 足够。纸面小字本来也不指望
+# VL 读（那是程序贴字的活），这里只看"有没有字、是不是规范中文"。
+QC_MAX_SIDE = 560
+QC_TIMEOUT = 180.0
+QC_NUM_PREDICT = 500
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+
+
+def qc_model() -> str:
+    return (app_settings.get("server", "qc_model") or "").strip() or QC_MODEL_DEFAULT
+
+
+# ---------------------------------------------------------------- 图像预处理
+
+def _img_b64(path: str | Path) -> str:
+    p = Path(path)
+    try:
+        from PIL import Image
+
+        im = Image.open(p).convert("RGB")
+        w, h = im.size
+        m = max(w, h)
+        if m > QC_MAX_SIDE:
+            k = QC_MAX_SIDE / float(m)
+            im = im.resize((max(1, int(w * k)), max(1, int(h * k))), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=88, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return base64.b64encode(p.read_bytes()).decode("ascii")
+
+
+# ---------------------------------------------------------------- JSON 兜底解析
+
+def _pick_json(text: str) -> dict | None:
+    """从模型输出里挖第一个完整 JSON 对象（容忍 ``` 围栏、think 标签与前后废话）。"""
+    if not text:
+        return None
+    t = _TAG_RE.sub("", text).strip()
+    t = re.sub(r"^\s*```(?:json)?\s*", "", t)
+    t = re.sub(r"\s*```\s*$", "", t)
+    try:
+        return json.loads(t)
+    except Exception:
+        pass
+    start = t.find("{")
+    while start >= 0:
+        depth = 0
+        in_str = False
+        esc = False
+        for i in range(start, len(t)):
+            ch = t[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(t[start:i + 1])
+                    except Exception:
+                        break
+        start = t.find("{", start + 1)
+    return None
+
+
+# ---------------------------------------------------------------- 三次极简取证
+
+async def _ask(client: httpx.AsyncClient, model: str, b64: str, question: str,
+               retries: int = 1) -> dict | None:
+    """问一个极短问题，只要一个小 JSON。content 空则回读 thinking 兜底。
+
+    2b 级模型偶尔会把小 JSON 写崩（少个括号/多塞一句），实测失败率约 20%，
+    所以默认重发一次：重发成本 1~2 秒，比整条质检判成 error 便宜得多。
+    """
+    payload = {
+        "model": model,
+        "stream": False,
+        "think": False,
+        "format": "json",
+        "messages": [{"role": "user", "content": question, "images": [b64]}],
+        "options": {"temperature": 0, "num_ctx": 4096, "num_predict": QC_NUM_PREDICT},
+    }
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            r = await client.post(f"{OLLAMA_URL.rstrip('/')}/api/chat", json=payload)
+            r.raise_for_status()
+            msg = (r.json() or {}).get("message") or {}
+            data = _pick_json((msg.get("content") or "").strip())
+            if data is None:
+                data = _pick_json((msg.get("thinking") or "").strip())
+            if data is not None:
+                return data
+        except Exception as e:
+            last_err = e
+            if attempt < retries:
+                await __import__("asyncio").sleep(1.0)
+    if last_err:
+        raise last_err
+    return None
+
+
+Q1 = (
+    "看这张图，只输出一个 JSON，不要任何分析过程：\n"
+    '{"people": 画面里清晰可辨的人物数量(整数，只数看得清的人，模糊背景群众不算),'
+    ' "size": "人物在画面中的大小，从 大特写/特写/近景/中景/全景/远景 里选一个；'
+    '画面里没有人物时选 空镜"}'
+)
+
+Q2_TMPL = (
+    "看这张图，只输出一个 JSON，不要任何分析过程：\n"
+    '{"seen": [下面这几样东西里、确实出现在画面中的，用原词照抄，没有就空数组]}\n'
+    "候选：__PROPS__"
+)
+
+Q3 = (
+    "看这张图，只输出一个 JSON，不要任何分析过程：\n"
+    '{"has_text": 画面里有没有带字的纸、标牌或屏幕(true/false),'
+    ' "carrier": "带字的东西是什么，从 纸张/单据/标牌/屏幕/手机平板/其他 里选一个；没有字填 无",'
+    ' "text_ok": 那些字是不是清晰规范的汉字(true/false，没有字填 false)}'
+)
+
+Q4 = (
+    "看这张图，只输出一个 JSON，不要任何分析过程：\n"
+    '{"action": "画面里主要人物在做什么，一句中文20字内",'
+    ' "extra": [画面里明显突兀、像多余出现的东西，中文；没有就空数组]}'
+)
+
+
+# ---------------------------------------------------------------- 判定
+
+_SIZE_ORDER = ["大特写", "特写", "近景", "中景", "全景", "远景"]
+
+
+def _size_idx(s: str) -> int:
+    s = (s or "").strip()
+    for i, k in enumerate(_SIZE_ORDER):
+        if k and k in s:
+            return i
+    return -1
+
+
+def _norm_props(items) -> list[str]:
+    out = []
+    for x in items or []:
+        if isinstance(x, dict):
+            x = x.get("name") or x.get("value") or ""
+        x = str(x).strip()
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+def _prop_hit(expected: str, seen: list[str]) -> bool:
+    """道具是否入画：期望名或被看见的物件名，任一方含对方的关键片段即算命中。"""
+    e = expected.strip()
+    if not e:
+        return True
+    for s in seen:
+        if not s:
+            continue
+        if e in s or s in e:
+            return True
+        # 至少 2 个连续汉字重合（"乘客名单" vs "名单"、"公交票" vs "车票"）
+        for i in range(len(e) - 1):
+            if e[i:i + 2] in s:
+                return True
+    # 纸类宽容：期望是"名单/票/信/文件"，模型只要认出"纸/纸张/文件"就算它在画面里
+    # （2b 级模型读不出纸上的具体名目，硬要求它会一律判缺件——实测"乘客名单"被
+    # 认成"纸"就丢掉，整条质检因此误判 fail）。
+    if _PAPER_RE.search(e):
+        for s in seen:
+            if _PAPER_HIT_RE.search(str(s)):
+                return True
+    return False
+
+
+_PAPER_RE = re.compile(r"名单|车票|公交票|信|文件|协议|合同|证件|卡|纸|照片|单据|报表|清单|档案")
+_PAPER_HIT_RE = re.compile(r"纸|纸张|文件|信件|信|单据|清单|名单|票|卡|照片|表格|笔记本|证件")
+
+
+def _char_names(shot) -> list[str]:
+    try:
+        raw = json.loads(shot.characters_json or "[]")
+    except Exception:
+        raw = []
+    out = []
+    for c in raw:
+        n = c.get("name") if isinstance(c, dict) else c
+        n = str(n or "").strip()
+        if n and n != "{}":
+            out.append(n)
+    return out
+
+
+def _prop_names(shot) -> list[str]:
+    try:
+        raw = json.loads(shot.props_json or "[]")
+    except Exception:
+        raw = []
+    out = []
+    for p in raw:
+        n = p.get("name") if isinstance(p, dict) else p
+        n = str(n or "").strip()
+        if n and n != "{}":
+            out.append(n)
+    return out
+
+
+def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
+          q4: dict | None = None, free_comfy: bool = True) -> dict:
+    """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
+    items: list[dict] = []
+    issues: list[str] = []
+
+    names = _char_names(shot)
+    expect_people = len(names)
+    shot_size = (shot.shot_size or "").strip() or "中景"
+    size_is_closeup = any(k in shot_size for k in ("特写", "近景"))
+    is_empty_shot = expect_people == 0
+
+    # ① 人数
+    seen_people = q1.get("people") if isinstance(q1, dict) else None
+    try:
+        seen_people = int(seen_people)
+    except Exception:
+        seen_people = None
+    if seen_people is None:
+        items.append({"k": "people", "ok": True, "why": "模型未给出人数，跳过"})
+    elif is_empty_shot:
+        ok = seen_people == 0
+        items.append({"k": "people", "ok": ok,
+                      "why": "空镜应无人" if ok else f"空镜里出现了 {seen_people} 人"})
+        if not ok:
+            issues.append(f"本镜是空镜，画面却有 {seen_people} 人")
+    elif size_is_closeup and expect_people == 1 and seen_people == 0:
+        # 特写/近景可能只拍到局部（手、半张脸），VL 数不到人属正常，不判错
+        items.append({"k": "people", "ok": True, "why": "特写只拍局部，未识别人物可接受"})
+    else:
+        ok = seen_people == expect_people
+        items.append({"k": "people", "ok": ok,
+                      "why": f"期望 {expect_people} 人，实际 {seen_people} 人"})
+        if not ok:
+            more = seen_people > expect_people
+            issues.append(f"人数不对：期望 {expect_people} 人，画面有 {seen_people} 人"
+                          + ("（多出来的可能是背景路人或模型自加）" if more else "（主角没入画或被遮挡）"))
+
+    # ② 景别
+    seen_size = str((q1 or {}).get("size") or "").strip()
+    a, b = _size_idx(shot_size), _size_idx(seen_size)
+    if b < 0 or a < 0:
+        items.append({"k": "size", "ok": True, "why": f"景别无法比对（懂{seen_size or '?'}／要{shot_size}）"})
+    else:
+        ok = abs(a - b) <= 1
+        items.append({"k": "size", "ok": ok, "why": f"要 {shot_size}，画面是 {seen_size}"})
+        if not ok:
+            issues.append(f"景别偏了：要 {shot_size}，画面接近 {seen_size}")
+
+    # ③ 道具
+    expect_props = _prop_names(shot)
+    seen_props = _norm_props((q2 or {}).get("seen") or (q2 or {}).get("props"))
+    if expect_props:
+        missing = [p for p in expect_props if not _prop_hit(p, seen_props)]
+        ok = not missing
+        items.append({"k": "props", "ok": ok,
+                      "why": "道具齐" if ok else f"缺 {('、'.join(missing))}"})
+        if not ok:
+            issues.append(f"道具没入画：{('、'.join(missing))}")
+    else:
+        items.append({"k": "props", "ok": True, "why": "本镜无指定道具"})
+
+    # ④ 伪字 / 载体错误
+    # 判定口径（2026-12-09 现场校准，两条都必须保留）：
+    # a) 本镜有纸类道具时，纸面上的字由程序贴（见 shot_service.apply_paper_text），
+    #    VL 在 560 分辨率下看不清小字、几乎必然报"不规范"——直接采信会全片误杀。
+    #    s1 实测就是这种情况：纸上真字被判乱码，而它其实还错在另一个地方（见 b）。
+    # b) 真正致命的是"载体错了"：要的是纸质名单，模型给了发光屏幕/平板（s1 现场图就是
+    #    一块带乱码的发光玻璃）。这种必须判 fail —— 它同时解释了伪字的来源。
+    has_text = bool((q3 or {}).get("has_text"))
+    text_ok = bool((q3 or {}).get("text_ok"))
+    carrier = str((q3 or {}).get("carrier") or "").strip()
+    expect_props_all = _prop_names(shot)
+    want_paper = any(_PAPER_RE.search(p) for p in expect_props_all)
+    screen_like = bool(re.search(r"屏幕|手机|平板|显示器|电子|玻璃", carrier))
+    if want_paper and screen_like:
+        paper_names = [p for p in expect_props_all if _PAPER_RE.search(p)]
+        items.append({"k": "text", "ok": False,
+                      "why": f"载体错：该是纸质道具，画面是「{carrier}」"})
+        issues.append(f"道具载体错了：本镜要纸质的{'、'.join(paper_names) or '道具'}，"
+                      f"画面里却是「{carrier}」（带着模型自造的伪字）")
+    elif has_text and not text_ok and not want_paper:
+        items.append({"k": "text", "ok": False, "why": "有字但不规范（乱码/伪字/非中文）"})
+        issues.append("画面里有带字物体，但字不规范（乱码或伪字）")
+    elif want_paper and has_text:
+        items.append({"k": "text", "ok": True,
+                      "why": f"纸上文字由程序贴合（VL 在缩略分辨率下读不清属正常）"})
+    elif has_text:
+        items.append({"k": "text", "ok": True, "why": f"有字：{carrier or '规范中文'}"})
+    else:
+        items.append({"k": "text", "ok": True, "why": "画面无明显带字物体"})
+
+    # ⑤ 多余元素（模型只报"突兀"的，命中期望清单的不算）
+    extras = _norm_props((q4 or {}).get("extra"))
+    extras = [e for e in extras if not any(_prop_hit(p, [e]) for p in expect_props)]
+    if extras:
+        items.append({"k": "extra", "ok": False, "why": "多出：" + "、".join(extras[:3])})
+        issues.append("画面里多出镜头卡没写的东西：" + "、".join(extras[:3]))
+    else:
+        items.append({"k": "extra", "ok": True, "why": "没有明显多余物"})
+
+    # ⑥ 动作（只做"有没有说到"的粗匹配，不苛求措辞）
+    seen_action = str((q4 or {}).get("action") or "").strip()
+    want = (shot.subject_action or "").strip()
+    if want and seen_action:
+        hit = any(want[i:i + 2] in seen_action for i in range(max(0, len(want) - 1)))
+        items.append({"k": "action", "ok": True, "why": f"画面：{seen_action[:24]}"} if hit
+                     else {"k": "action", "ok": True, "why": f"画面：{seen_action[:24]}（措辞不同，仅供参考）"})
+    else:
+        items.append({"k": "action", "ok": True, "why": seen_action or "未取证"})
+
+    fails = [it for it in items if not it["ok"]]
+    verdict = "fail" if fails else ("pass" if len(items) >= 5 else "error")
+    # 评分：每项 100/6，fail 项按严重度扣（人数/道具扣满，其它扣 8 分）
+    score = 100 - sum(18 if it["k"] in ("people", "props", "extra") else 10 for it in fails)
+    score = max(30, min(100, score))
+    return {"verdict": verdict, "items": items, "issues": issues, "score": score,
+            "note": "；".join(issues[:3]) or "六项全部通过",
+            "evidence": {"people": seen_people, "size": seen_size,
+                         "props": seen_props, "has_text": has_text, "text_ok": text_ok,
+                         "carrier": carrier, "action": seen_action, "extra": extras}}
+
+
+# ---------------------------------------------------------------- 主入口
+
+async def _free_comfy() -> None:
+    """让 ComfyUI 卸模型腾显存（2b 也抢，能腾就腾）。失败无所谓。"""
+    try:
+        async with httpx.AsyncClient(timeout=20) as c:
+            await c.post("http://127.0.0.1:8188/free",
+                         json={"unload_models": True, "free_memory": True})
+    except Exception:
+        pass
+
+
+async def _unload_model(model: str) -> None:
+    """质检完把模型从显存卸载（keep_alive=0）。
+
+    必须做：2b 质检模型常驻也占 ~3GB，而 Qwen Image 出图要 7GB+，
+    留着它下一次出图就会 OOM。代价是下一轮质检要重新加载 3~5 秒，
+    比出图失败便宜得多。
+    """
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            await c.post(f"{OLLAMA_URL.rstrip('/')}/api/generate",
+                         json={"model": model, "keep_alive": 0})
+    except Exception:
+        pass
+
+
+async def qc_frame(db, shot, image_path: str, *, model: str = "",
+                   free_comfy: bool = True) -> dict:
+    """对一张首帧做质检。永不抛异常——出错也返回 verdict=error 的结果字典。"""
+    image_path = (image_path or "").strip()
+    if not image_path or not Path(image_path).exists():
+        return {"verdict": "error", "note": "找不到图片文件", "issues": [], "items": [],
+                "score": 0, "model": "", "elapsed": 0.0}
+    model = (model or "").strip() or qc_model()
+    t0 = time.time()
+    if free_comfy:
+        await _free_comfy()
+    try:
+        b64 = _img_b64(image_path)
+        cand = "、".join(_prop_names(shot)) or "（本镜没有指定道具）"
+        async with httpx.AsyncClient(timeout=QC_TIMEOUT) as c:
+            q1 = await _ask(c, model, b64, Q1)
+            q2 = await _ask(c, model, b64, Q2_TMPL.replace("__PROPS__", cand))
+            q3 = await _ask(c, model, b64, Q3)
+            q4 = await _ask(c, model, b64, Q4)
+    except Exception as e:
+        return {"verdict": "error", "note": f"质检模型调用失败：{type(e).__name__} {e}",
+                "issues": [], "items": [], "score": 0, "model": model,
+                "elapsed": round(time.time() - t0, 1)}
+    finally:
+        await _unload_model(model)   # 用完即卸，别占着 ComfyUI 要用的显存
+
+    if not any((q1, q2, q3, q4)):
+        return {"verdict": "error",
+                "note": "质检模型四个问题都没给出可解析的 JSON（思考通道吃掉了输出预算）",
+                "issues": [], "items": [], "score": 0, "model": model,
+                "elapsed": round(time.time() - t0, 1)}
+
+    res = judge(shot, q1, q2, q3, q4)
+    res.update({"model": model, "elapsed": round(time.time() - t0, 1), "image": str(image_path),
+                "people_expected": len(_char_names(shot)), "props_expected": _prop_names(shot)})
+    res["evidence"].update({"raw_q1": q1, "raw_q2": q2, "raw_q3": q3, "raw_q4": q4})
+    return res
+
+
+def qc_summary(res: dict) -> str:
+    """给 UI 用的一句话中文结论（分镜卡直接显示，前面不用再加"不合格："）。"""
+    v = res.get("verdict")
+    if v == "pass":
+        return f"六项通过（{res.get('score', 0)} 分）"
+    if v == "fail":
+        return res.get("note") or "不合格"
+    return f"未完成：{res.get('note', '')}"

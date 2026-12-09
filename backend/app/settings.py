@@ -28,6 +28,11 @@ DEFAULTS: dict[str, Any] = {
         "extra_model_paths": r"D:\Comfy-Desktop\extra_paths.yaml",
         "ollama_url": "http://127.0.0.1:11434",
         "ollama_model": "qwen3.5:4b",
+        # 首帧视觉质检模型（看图对照镜头卡）。必须用 2b 级：
+        # 实测 qwen3-vl:8b 在 8G 卡 + ComfyUI 常驻下只能部分上 GPU，
+        # prefill 0.56 t/s、生成 1.6 t/s，一张图要 10 分钟以上（ollama 强制
+        # --image-min-tokens 1024，每张图至少 1024 个视觉 token，躲不掉）。
+        "qc_model": "qwen3-vl:2b",
     },
     "models": {
         "default_image": "img_qwen_image",
@@ -63,7 +68,8 @@ DEFAULTS: dict[str, Any] = {
 
 # 允许写入的键（白名单；避免前端误传把 yaml 写坏）
 _ALLOWED = {
-    "server": {"comfyui_url", "comfyui_dir", "extra_model_paths", "ollama_url", "ollama_model"},
+    "server": {"comfyui_url", "comfyui_dir", "extra_model_paths", "ollama_url", "ollama_model",
+               "qc_model"},
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
                "default_video", "ref_video", "talk_video", "upscale_model",
                "h3_long_side", "video_stall_minutes"},

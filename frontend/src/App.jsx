@@ -880,6 +880,38 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
     try { await post(`/shots/${id}/pick-grid-cell`, { cell_path }); load(); setGenMsg('已设为首帧') }
     catch (e) { setGenMsg('选格失败：' + e.message) }
   }
+  // 首帧视觉质检（qwen3-vl:8b 看图对照镜头卡）：单独复查一镜，结果写回镜头卡后刷新徽标
+  const qcOne = async (s, retry = 0) => {
+    if (!s.first_frame_path) { setGenMsg('本镜还没有首帧：先出首帧再质检'); return }
+    setBusy(b => ({ ...b, [s.id]: 'qc' }))
+    setGenMsg(`第 ${s.idx} 镜质检中：视觉模型正在对照镜头卡核人数/景别/道具/伪字/多余元素/动作（首次含模型加载，约 20~60 秒）`)
+    try {
+      const r = await post(`/shots/${s.id}/qc`, { retry })
+      for (let i = 0; i < 150; i++) {
+        await new Promise(res => setTimeout(res, 2000))
+        let t
+        try { t = await getTask(r.task_id) } catch (e) { continue }
+        if (t.stage) setGenMsg(`第 ${s.idx} 镜质检：${t.stage}`)
+        if (t.status === 'done') {
+          const q = (t.result || {}).qc || {}
+          const st = (t.result || {}).qc_status
+          setGenMsg(`第 ${s.idx} 镜：${q.note || (st === 'pass' ? '质检通过' : '质检未完成')}${retry ? '（已含重跑）' : ''}`)
+          load(); return
+        }
+        if (TASK_FINAL.includes(t.status)) { setGenMsg(`质检失败：${t.error || t.status}`); load(); return }
+      }
+      setGenMsg('质检等待超时：任务可能仍在跑，稍后点「刷新」看结果')
+    } catch (e) { setGenMsg('质检提交失败：' + e.message) }
+    finally { setBusy(b => { const n = { ...b }; delete n[s.id]; return n }) }
+  }
+  // 整集体检：一次把本集所有已出首帧的镜头过一遍，回来后一次标红
+  const qcAll = async () => {
+    if (!confirm('整集体检：把本集所有已出首帧的镜头依次送视觉模型复查（每镜 10~40 秒，首次含模型加载 20 秒）。结果会写回镜头卡，不合格的标红。开始？')) return
+    try {
+      const r = await post(`/episodes/${episodeId}/qc`, { only_missing: false })
+      setGenMsg(`整集体检任务 #${r.task_id} 已入队，进度见底部任务栏；完成后点「刷新」看标红结果`)
+    } catch (e) { setGenMsg('提交失败：' + e.message) }
+  }
   // 参考溯源窗口：本镜生成实际用了哪些资产图 + 一键换
   const openRefs = async (id) => {
     setRefsFor(id)
@@ -949,6 +981,8 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
       <h3>镜头时间轴<em>（{shots.length} 镜 · 需出尾帧 {endCount} 镜）</em></h3>
       <span className="section-hint">逐镜制作：参考图、视频、操作都在本卡内，哪镜有问题单独重跑哪镜</span>
       <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+        <button className="small ghost" onClick={qcAll}
+          title="整集体检：本集所有已出首帧的镜头送 qwen3-vl 对照镜头卡复查，不合格标红">🔍 整集体检</button>
         <button className="small ghost"
           onClick={async () => { await post(`/episodes/${episodeId}/rebuild-prompts`, {}); load() }}>重组装提示词</button>
         <button className="small ghost" onClick={load}>刷新</button>
@@ -967,7 +1001,8 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
     </div>
 
       {shots.map(s => { const st = s.video_path ? 'done' : s.first_frame_path ? 'half' : 'none'; return (
-        <div key={s.id} id={`shot-card-${s.idx}`} className="shot-card">
+        <div key={s.id} id={`shot-card-${s.idx}`} className="shot-card"
+          style={s.qc_status === 'fail' ? { borderLeft: '3px solid var(--err)' } : undefined}>
           {/* 卡片头 */}
           <div className="shot-head">
             <span className={`shot-idx ${st}`}>#{s.idx}</span>
@@ -980,11 +1015,24 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                 : <span className="tag">空镜</span>}
               {(s.props || []).map(p => <span key={p} className="tag chip-prop">{p}</span>)}
             </div>
-            <span className={`badge ${st === 'done' ? 'done' : st === 'half' ? 'paused' : 'pending'}`} style={{ marginLeft: 'auto' }}
+            {s.qc_status && s.qc_status !== 'pass' &&
+              <span className={`badge ${s.qc_status === 'fail' ? 'failed' : 'paused'}`} style={{ marginLeft: 'auto' }}
+                title={s.qc_note || ''}>
+                {s.qc_status === 'fail' ? '质检不通过' : '质检异常'}
+              </span>}
+            {s.qc_status === 'pass' &&
+              <span className="badge done" style={{ marginLeft: 'auto' }} title={s.qc_note || '六项全部通过'}>质检通过</span>}
+            <span className={`badge ${st === 'done' ? 'done' : st === 'half' ? 'paused' : 'pending'}`}
+              style={{ marginLeft: s.qc_status ? 6 : 'auto' }}
               title={`内部状态 ${s.status || 'planned'}`}>
               {st === 'done' ? '已出片' : st === 'half' ? '仅首帧' : '待生成'}
             </span>
           </div>
+          {s.qc_status === 'fail' &&
+            <div className="shot-dialogue" style={{ color: 'var(--err)' }}
+              title={(s.qc || {}).issues ? (s.qc.issues || []).join('；') : s.qc_note}>
+              质检：{s.qc_note}
+            </div>}
           {s.dialogue ? <div className="shot-dialogue">台词：{s.dialogue}{s.sfx ? <span style={{ color: '#8e97a6' }}>　音效：{s.sfx}</span> : ''}</div> : null}
 
           {/* 主体：参考图清单 | 视频 | 操作 */}
@@ -1081,6 +1129,15 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                   onClick={() => genTalk(s.id, s.idx)}>🗣 说话镜</button>
                 {isAnime && <button className="small ghost" disabled={!!busy[s.id]}
                   onClick={() => genGrid(s.id)}>九宫格</button>}
+                <button className="small" disabled={!!busy[s.id] || !s.first_frame_path}
+                  title={s.first_frame_path ? '视觉质检：qwen3-vl 对照镜头卡核人数/景别/道具/伪字/多余元素/动作' : '需先生成首帧'}
+                  onClick={() => qcOne(s, 0)}>
+                  {busy[s.id] === 'qc' ? '质检中…' : '🔍 质检'}
+                </button>
+                {s.qc_status === 'fail' &&
+                  <button className="small" disabled={!!busy[s.id] || !s.first_frame_path}
+                    title="质检不合格：换种子重跑首帧并自动再检一次（首帧与贴字/调色会一起重做）"
+                    onClick={() => qcOne(s, 1)}>♻ 重跑</button>}
               </div>
               <div className="ops-row ops-sub">
                 <button className="small ghost" onClick={() => openRefs(s.id)}

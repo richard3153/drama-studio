@@ -3554,13 +3554,13 @@ def apply_paper_text(db, shot, path) -> bool:
     return False
 
 
-async def generate_shot_frame(db, task, params: dict) -> dict:
-    """params: shot_id, frame_type=first|end"""
-    shot = db.get(Shot, params["shot_id"])
-    if not shot:
-        raise RuntimeError("镜头不存在")
-    project = db.get(Project, shot.project_id)
-    frame_type = params.get("frame_type", "first")
+async def _produce_frame(db, task, shot: Shot, project: Project, frame_type: str,
+                         params: dict) -> Path:
+    """出图 + 场景调色 + 纸面贴字，三步走完返回成品路径。
+
+    抽成独立函数是为了首帧质检不合格时能整条重跑（重跑必须重走调色与贴字，
+    否则新图是空白纸、亮度也没对齐）。
+    """
     path = await _gen_frame(db, task, shot, project, frame_type=frame_type, params=params)
     # 场景调色：把本帧明暗/色温对齐到场景锚图（解决全片 19~76 的亮度乱跳）
     if params.get("grade", True):
@@ -3569,7 +3569,6 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                 update_progress(db, task, 0.88, "场景调色（对齐场景锚图）")
         except Exception:
             pass
-    update_progress(db, task, 0.9, "写入镜头卡")
     # 纸面内容：本镜的纸（名单/车票/协议）由程序贴中文，模型那边始终是空白纸
     if params.get("paper_text", True):
         try:
@@ -3577,6 +3576,10 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                 update_progress(db, task, 0.92, "纸面文字：程序贴合")
         except Exception as e:
             print(f"[paper text] skip: {e}")
+    return path
+
+
+def _record_frame(db, shot: Shot, frame_type: str, path: Path) -> None:
     if frame_type == "end":
         shot.end_frame_path = str(path)
     else:
@@ -3589,7 +3592,126 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                       meta_json=json.dumps({"shot_id": shot.id, "shot_idx": shot.idx},
                                            ensure_ascii=False)))
     db.commit()
-    return {"shot_id": shot.id, "frame_type": frame_type, "path": str(path)}
+
+
+async def generate_shot_qc(db, task, params: dict) -> dict:
+    """单独质检：对已有首帧让 VL 看一遍，不合格可换种子重跑。
+
+    与 generate_shot_frame 内置的自动质检分开，是因为两种诉求不同：
+    出图时是"顺手体检"，这里是人点按钮"专门复查"（改过提示词、换过资产后重看）。
+    params: shot_id, retry（默认 0，不重跑；给 1 表示不合格再来一次）
+    """
+    from .frame_qc import qc_frame, qc_summary
+
+    shot = db.get(Shot, params["shot_id"])
+    if not shot:
+        raise RuntimeError("镜头不存在")
+    if not (shot.first_frame_path or "").strip() or not Path(shot.first_frame_path).is_file():
+        raise RuntimeError("本镜还没有首帧：先出首帧再质检")
+    try:
+        retry = max(0, min(3, int(params.get("retry", 0) or 0)))
+    except Exception:
+        retry = 0
+    project = db.get(Project, shot.project_id)
+    path = Path(shot.first_frame_path)
+    res = {}
+    for attempt in range(retry + 1):
+        update_progress(db, task, 0.3 if not attempt else 0.6, "视觉质检（对照镜头卡）")
+        res = await qc_frame(db, shot, str(path), free_comfy=(attempt == 0))
+        shot.qc_status = (res.get("verdict") or "error")[:12]
+        shot.qc_note = qc_summary(res)
+        shot.qc_json = json.dumps(res, ensure_ascii=False)
+        db.commit()
+        if res.get("verdict") != "fail" or attempt >= retry:
+            break
+        update_progress(db, task, 0.75, f"不合格，重跑（{attempt + 1}/{retry}）：{(res.get('note') or '')[:40]}")
+        p2 = {"grade": True, "paper_text": True}   # 不传 seed = 换种子重掷
+        path = await _produce_frame(db, task, shot, project, "first", p2)
+        _record_frame(db, shot, "first", path)
+    return {"shot_id": shot.id, "path": str(path), "qc": res,
+            "qc_status": shot.qc_status, "qc_note": shot.qc_note}
+
+
+async def qc_episode_frames(db, task, params: dict) -> dict:
+    """整集体检：把本集所有已出首帧的镜头过一遍 VL，供分镜页一次性标红。
+
+    params: episode_id, only_missing（默认 True，只查从未质检过的；False=全部重查）
+    """
+    from .frame_qc import qc_frame, qc_summary
+
+    eid = int(params["episode_id"])
+    only_missing = params.get("only_missing", True)
+    rows = db.scalars(select(Shot).where(Shot.episode_id == eid).order_by(Shot.idx)).all()
+    todo = [s for s in rows if (s.first_frame_path or "").strip()
+            and Path(s.first_frame_path).is_file()
+            and (not only_missing or not (s.qc_status or "").strip())]
+    stat = {"total": len(todo), "pass": 0, "fail": 0, "error": 0, "skipped": len(rows) - len(todo)}
+    if not todo:
+        return stat
+    for i, s in enumerate(todo):
+        update_progress(db, task, 0.05 + 0.9 * i / len(todo), f"第 {s.idx} 镜质检（{i + 1}/{len(todo)}）")
+        res = await qc_frame(db, s, s.first_frame_path, free_comfy=(i == 0))
+        s.qc_status = (res.get("verdict") or "error")[:12]
+        s.qc_note = qc_summary(res)
+        s.qc_json = json.dumps(res, ensure_ascii=False)
+        db.commit()
+        stat[res.get("verdict") if res.get("verdict") in stat else "error"] += 1
+    return stat
+
+
+async def generate_shot_frame(db, task, params: dict) -> dict:
+    """params: shot_id, frame_type=first|end
+
+    params 里新增两个质检开关（都可省略）：
+      qc       默认 True。首帧出完自动用 qwen3-vl:8b 对照镜头卡看一遍（人数/景别/道具/
+               伪字/多余元素/动作），结果写回 shots.qc_status/qc_note/qc_json。
+      qc_retry 默认 1。不合格自动换种子重跑几次（上限 3）。仍不合格就停下、标红给人。
+    """
+    shot = db.get(Shot, params["shot_id"])
+    if not shot:
+        raise RuntimeError("镜头不存在")
+    project = db.get(Project, shot.project_id)
+    frame_type = params.get("frame_type", "first")
+    path = await _produce_frame(db, task, shot, project, frame_type, params)
+    update_progress(db, task, 0.9, "写入镜头卡")
+    _record_frame(db, shot, frame_type, path)
+    result = {"shot_id": shot.id, "frame_type": frame_type, "path": str(path)}
+
+    # —— 首帧视觉质检（2026-12-09 新增）——
+    # 提示词调到收益见底后，剩下的错只有"看图"才发现：多一个人、道具没入画、纸上糊伪字、
+    # 凭空多一块发光屏幕。交给本地 VL 判，不合格就换种子重跑。
+    # 全程不抛异常：质检失败只把 qc_status 记成 error，绝不让出图本身失败。
+    if frame_type == "first" and params.get("qc", True):
+        try:
+            from .frame_qc import qc_frame, qc_summary
+            tries = params.get("qc_retry", 1)
+            try:
+                tries = max(0, min(3, int(tries)))
+            except Exception:
+                tries = 1
+            for attempt in range(tries + 1):
+                update_progress(db, task, 0.94, "首帧质检（视觉模型对照镜头卡）")
+                res = await qc_frame(db, shot, str(path))
+                shot.qc_status = (res.get("verdict") or "error")[:12]
+                shot.qc_note = qc_summary(res)
+                shot.qc_json = json.dumps(res, ensure_ascii=False)
+                db.commit()
+                result["qc"] = res
+                if res.get("verdict") != "fail" or attempt >= tries:
+                    break
+                update_progress(db, task, 0.95,
+                                f"首帧不合格，重跑（{attempt + 1}/{tries}）：{(res.get('note') or '')[:40]}")
+                p2 = dict(params)
+                p2.pop("seed", None)          # 换一颗种子重掷，别再掷出同一张
+                p2["fixed_seed"] = False
+                path = await _produce_frame(db, task, shot, project, frame_type, p2)
+                _record_frame(db, shot, frame_type, path)
+                result["path"] = str(path)
+                result["qc_retry"] = attempt + 1
+        except Exception as e:
+            print(f"[qc] skip: {e}")
+            result["qc"] = {"verdict": "error", "note": f"质检异常：{e}"}
+    return result
 
 
 # ============================================================

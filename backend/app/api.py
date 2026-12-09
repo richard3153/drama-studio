@@ -673,6 +673,8 @@ async def _run_task(task_id: int):
             "breakdown": lambda: script_service.breakdown_episode(db, t, params),
             "refine": lambda: script_service.refine_text(db, t, params),
             "shot_frame": lambda: shot_service.generate_shot_frame(db, t, params),
+            "shot_qc": lambda: shot_service.generate_shot_qc(db, t, params),
+            "episode_qc": lambda: shot_service.qc_episode_frames(db, t, params),
             "white_model": lambda: shot_service.generate_white_model(db, t, params),
             "white_mesh": lambda: shot_service.generate_white_mesh(db, t, params),
             "character_white_mesh": lambda: shot_service.generate_character_white_mesh(db, t, params),
@@ -2269,6 +2271,10 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "prev_summary": s.prev_summary, "next_goal": s.next_goal,
         "continuity_guidance": s.continuity_guidance,
         "ref_overrides": json.loads(getattr(s, "ref_overrides_json", "") or "{}"),
+        # 首帧视觉质检：分镜页按 qc_status 标绿/标红，qc_note 直接显示不合格原因
+        "qc_status": getattr(s, "qc_status", "") or "",
+        "qc_note": getattr(s, "qc_note", "") or "",
+        "qc": json.loads(getattr(s, "qc_json", "") or "{}"),
     }
 
 
@@ -2581,6 +2587,10 @@ class ShotGenBody(BaseModel):
     # （同一镜重跑一致，贴字/调光才有意义）。
     seed: int | None = None
     fixed_seed: bool | None = None
+    # 首帧视觉质检（2026-12-09）：出完图自动用 qwen3-vl:8b 对照镜头卡看一遍，
+    # 不合格换种子重跑；结果写回 shots.qc_status/qc_note（分镜页标红依据）。
+    qc: bool | None = None            # False = 本次不出质检
+    qc_retry: int | None = None       # 不合格自动重跑次数，默认 1，上限 3
 
 
 @router.post("/shots/{sid}/frame")
@@ -2605,7 +2615,9 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "prop_init": b.prop_init,
                                                "prop_denoise": b.prop_denoise,
                                                "seed": b.seed,
-                                               "fixed_seed": b.fixed_seed},
+                                               "fixed_seed": b.fixed_seed,
+                                               "qc": True if b.qc is None else b.qc,
+                                               "qc_retry": 1 if b.qc_retry is None else b.qc_retry},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()
@@ -2613,6 +2625,54 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
         tid = t.id
     task_queue.spawn_bg(_run_bg(tid))
     return {"task_id": tid, "task_type": "shot_frame"}
+
+
+class QcBody(BaseModel):
+    """视觉质检参数。"""
+    retry: int = 0                        # 单镜：不合格自动重跑次数（0=只判不改）
+    only_missing: bool | None = None      # 整集：True=只查从未质检的镜头
+
+
+@router.post("/shots/{sid}/qc")
+async def qc_shot(sid: int, body: QcBody | None = None):
+    """对已有首帧单独跑一次视觉质检。retry>0 时不合格会换种子重跑。"""
+    b = body or QcBody()
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        if not (s.first_frame_path or "").strip():
+            raise HTTPException(400, "本镜还没有首帧：先出首帧再质检")
+        t = TaskRecord(type="shot_qc", status="pending",
+                       params_json=json.dumps({"shot_id": sid, "shot_idx": s.idx,
+                                               "episode_id": s.episode_id,
+                                               "retry": b.retry}, ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "shot_qc"}
+
+
+@router.post("/episodes/{eid}/qc")
+async def qc_episode(eid: int, body: QcBody | None = None):
+    """整集首帧体检：一次把本集所有已出首帧的镜头过一遍 VL，结果供分镜页标红。"""
+    b = body or QcBody()
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        t = TaskRecord(type="episode_qc", status="pending", project_id=ep.project_id,
+                       params_json=json.dumps({"episode_id": eid, "episode_idx": ep.idx,
+                                               "only_missing": b.only_missing if b.only_missing is not None else True},
+                                              ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "episode_qc"}
 
 
 @router.post("/shots/{sid}/white-model")
