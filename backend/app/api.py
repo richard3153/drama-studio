@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_
 
 from .adapters.comfyui_adapter import ComfyUIAdapter
 from .adapters.ollama_adapter import OllamaAdapter
@@ -803,9 +803,24 @@ def asset_file_by_path(path: str, p: int | None = None):
 # ---------- 任务 ----------
 
 @router.get("/tasks")
-def list_tasks(limit: int = 50):
+def list_tasks(limit: int = 50, p: int | None = None):
+    """任务列表。带 `p` 时只返回本项目的（外加两类豁免）。
+
+    #189：任务表原先不分项目，队列页会把 A 项目的任务列到 B 项目里，还能对着它点
+    「取消 / 继续」——项目隔离在任务层一直是漏的。
+    两类豁免：
+      - `project_id IS NULL` 的老任务：归属判不出来，按 #188 的规矩放行，
+        宁可多显示也不要让用户找不到自己刚跑的任务。
+      - `running / pending`：GPU 是单机共享、任务全局串行。若按项目藏起来，
+        切到别的项目就是"GPU 明明在跑却看不到任务、也不知道为什么排队"。
+    """
     with SessionLocal() as db:
-        rows = db.scalars(select(TaskRecord).order_by(TaskRecord.id.desc()).limit(limit)).all()
+        q = select(TaskRecord)
+        if p is not None:
+            q = q.where(or_(TaskRecord.project_id == p,
+                            TaskRecord.project_id.is_(None),
+                            TaskRecord.status.in_(("running", "pending"))))
+        rows = db.scalars(q.order_by(TaskRecord.id.desc()).limit(limit)).all()
         return [task_to_dict(t) for t in rows]
 
 

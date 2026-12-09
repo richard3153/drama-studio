@@ -2,6 +2,19 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **全程序体检 + 任务归属治理：72/82 条任务的 `project_id` 是空的（#189，2026-12-10）**：用户要求"检查整个程序，发现 bug 直接修复，需确认的列出来"。这轮是全覆盖扫描，修掉两处真 bug，其余进确认清单。
+  - **怎么扫的**：① `pyflakes` 全量静态检查（0 处未定义名，只有 42 条 unused，说明没有 NameError 类地雷）；② 把 openapi 里 63 条 GET 全打一遍真实 HTTP（44 个 2xx、16 个 4xx 全是缺参数、**0 个 5xx**）；③ 全库数据体检（镜头/资产/脸锁/场景锚/override 的文件是否存在、孤儿实体、时长越界、僵尸任务）；④ 前后端接口契约比对（151 个前端调用点 vs 128 条后端路径，动态拼接的 5 处逐个核对 kind 取值，全部对得上）。
+  - **真 bug 一：任务表 `project_id` 大面积为空**。实测 82 条任务里 72 条 `project_id = NULL`。根因是创建任务有两个入口——`scheduler/queue.py:create_task()` 会 `infer_project_id()` 并补 `episode_idx/shot_idx` 快照，而 `api.py` 里 **12 处是直接 `TaskRecord(type=..., params_json=...)` 构造**的（`gen_shot_frame` / `shot_video` / `grid9` / `white_model` / `shot_talk` / `chain_next` / `extend_video` …），什么都不填。这批把这四件事一起漏了：
+    - 删项目时清不掉残留任务 → 任务被点「继续」就往已删项目（id 复用后的新项目）写产物；
+    - `/tasks` 没法按项目过滤，队列页把 A 项目的任务列到 B 项目里；
+    - 前端任务标题的"第N集 / 第N镜"全靠快照，没快照就退回按主键猜（历史现场：标题写第 21 集，实跑 id=21 的第 1 集）；
+    - #188 的请求级边界对 `/tasks/{tid}` 形同失效（`owner is None` 一律放行）。
+    - **修法不是补 12 个构造点**（以后新加的还会漏），在 ORM 层兜一次：`@event.listens_for(TaskRecord, "before_insert")`，插入前若 `project_id` 为空，按 `params` 里的 `shot_id / episode_id / character_id / scene_id / prop_id / asset_id` 反查归属，顺手补齐 `shot_idx` / `episode_idx` 快照。用 mapper 级钩子 + `connection` 直发 SQL（不走 session），所以不会触发 autoflush 递归；显式给了 `project_id` 的不覆盖，引用 id 不存在时保持 NULL 不抛错。
+    - **存量回填**：`_t_189_backfill.py`（默认 dry-run，`--apply` 写库并自动备份）把能反推的 13 条写回，剩 59 条反推不出——它们引用的镜头/集在项目清理时已经删了，是纯孤儿（点「继续」会被告知"引用的镜头已不存在"），不擅自删，列入待确认。
+  - **真 bug 二：切项目后首屏 404 空白**。`setCurrentProject()` 原先写在 `App` 的 `useEffect` 里。React 的 effect **由内向外**执行——子页面（分镜/资产/画布）的 fetch 比父组件的 effect 先跑，所以切项目的第一屏请求带的是**旧项目号**，正好撞上 #188 的边界判定，被判成跨项目访问直接 404。改成在**渲染期**赋值（只是给模块级变量赋值，幂等，严格模式双渲染也无害），任何子组件的 effect 之前就已生效。
+  - **`/tasks` 加项目过滤，但留两类豁免**：`project_id = p` 之外，还返回 `project_id IS NULL`（判不出归属，按 #188 老规矩放行）与 `running / pending`（GPU 单机共享、任务全局串行，若按项目藏起来，切到别的项目就变成"GPU 明明在跑却看不到任务、也不知道为什么排队"）。
+  - **体检结论（没修的，写清楚为什么）**：数据层只有"9 个镜头 `needs_end_frame=1` 但还没出尾帧"，这是正常未完成状态不是脏数据；`prompt-bank/harvest` 会全库扫提示词提炼词库——词库本身是跨项目的共享机制，是否要按项目分池需要产品决策，进确认清单；`asset_service` / `continuity` / `script_service` 里几处 unused 局部变量是删代码后的残留，不影响行为，没动。
+  - **单测**：新增 `_t_189.py` 8 项（补齐归属 / 按 episode 反推 / 不覆盖显式值 / 空 params 不炸 / id 不存在不炸 / 清理）；回归 `_t_188.py` 25、`_t_188b.py` 9、`_t_187_scan.py`（0 处跨项目引用）全绿；前端 `npm run build` 通过。
 - **双重边界校验：请求级查 id 归属 + 文件级查路径归属（#188，2026-12-10）**：用户原话——"增加双重边界校验，确保跨项目不会串用"。#187 解决的是"数据层怎么串、存量怎么清"，这一版补的是**运行时的两道闸**：谁也不许拿自己的 id 去读别人的东西。
   - **第一重（请求级，新增 `app/scope_middleware.py`）**：`ProjectScopeMiddleware` 是一个 ASGI 中间件，在任何路由之前解析"当前项目号"，取值优先级 **路径 `/api/projects/<n>/` > 查询串 `?p=` > 请求头 `X-Project-Id`**。拿到 pid 后看 URL 形状：`/api/<资源>/<id>` 用正则 `_ID_PATH` 映射到表（`shots→Shot`、`characters→Character`、`scenes→Scene`、`props→Prop`、`assets/asset-images→AssetImage`、`episodes→Episode`、`tasks→TaskRecord`），`/api/entities/<类型>/<id>` 走 `_ENTITY_TYPE_TABLE`。查出该行的 `project_id` 与 pid 不等就 **404「该资源不属于当前项目」** 并打印 `[#188] 拦下跨项目请求`。同步查库用 `asyncio.to_thread` 包住，不阻塞事件循环。
     - 刻意的取舍：**实体不存在时放行**，交端点自己 404。中间件不该把"你查了个不存在的 id"和"你越界了"混成一件事，否则排查时看不出区别。

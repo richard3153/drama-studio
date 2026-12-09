@@ -5291,8 +5291,12 @@ export default function App() {
   }, [])
 
   const project = projects.find(p => p.id === projectId)
-  // #188：把当前项目同步给 api()，让每个请求都带上归属，后端才能拦住跨项目 id
-  useEffect(() => { setCurrentProject(projectId) }, [projectId])
+  // #188：把当前项目同步给 api()，让每个请求都带上归属，后端才能拦住跨项目 id。
+  // 必须在**渲染期**赋值，不能放 useEffect：React 的 effect 由内向外执行，
+  // 子页面（分镜/资产/画布）的 fetch 比父组件的 effect 先跑 —— 切项目后的第一屏请求
+  // 会带着旧项目号，被后端 #188 边界判成跨项目访问直接 404，页面空白。
+  // 这里只是给模块级变量赋值，幂等，严格模式重复渲染也无害。
+  setCurrentProject(projectId)
   const refreshTasks = () => api('/tasks?limit=10').then(setTasks)
   // 页面加载/重开时先 REST 拉一次任务列表：SSE 只推增量事件，
   // 不回放正在跑的任务，缺这次拉取会导致重开页面任务栏一直"空闲"（#79）

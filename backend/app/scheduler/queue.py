@@ -5,7 +5,7 @@ import time
 import traceback
 from typing import Awaitable, Callable
 
-from sqlalchemy import select
+from sqlalchemy import event, select, text
 
 from ..db import SessionLocal, TaskRecord, task_to_dict, now
 
@@ -152,6 +152,62 @@ def task_target_error(db, params: dict, project_id: int | None) -> str:
     except Exception:
         return ""
     return ""
+
+
+# ---------- 任务落库兜底：自动补 project_id 与 idx 快照（#189） ----------
+# 现场：库里 82 条任务有 72 条 `project_id` 为 NULL。原因是创建任务有两个入口——
+# `create_task()`（会 infer project_id + 补 episode_idx/shot_idx 快照）和
+# `api.py` 里 12 处直接 `TaskRecord(type=..., params_json=...)` 构造（什么都不填）。
+# 直接构造那批把三件事一起漏了：
+#   1) 删项目时清不掉残留任务，任务被点「继续」就往已删项目（id 复用后的新项目）写产物；
+#   2) `/tasks` 列表没法按项目过滤，项目隔离在任务层是漏的；
+#   3) 前端任务标题的"第N集 / 第N镜"全靠快照，没快照就退回按主键猜（出现过标题第21集
+#      实跑 id=21 的第1集）。
+# 与其逐个补 12 个构造点（以后新加的还会漏），在 ORM 层兜一次：插入前若 project_id 为空，
+# 按 params 里的实体 id 反查归属，顺手补齐 idx 快照。用 mapper 级 before_insert +
+# connection 直发 SQL，不走 session，因此不会触发 autoflush 递归。
+# (params 里的键, 表名, 要补的快照键, 快照取值用的列)
+_TASK_LOOKUPS = (
+    ("shot_id", "shots", "shot_idx", "idx"),
+    ("episode_id", "episodes", "episode_idx", "idx"),
+    ("character_id", "characters", None, None),
+    ("scene_id", "scenes", None, None),
+    ("prop_id", "props", None, None),
+    ("asset_id", "asset_images", None, None),
+)
+
+
+@event.listens_for(TaskRecord, "before_insert")
+def _fill_task_scope(mapper, connection, target):
+    try:
+        params = json.loads(target.params_json or "{}")
+        if not isinstance(params, dict):
+            return
+    except Exception:
+        return
+    dirty = False
+    for key, table, snap, srccol in _TASK_LOOKUPS:
+        raw = params.get(key)
+        if not raw:
+            continue
+        try:
+            oid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        row = connection.execute(
+            text(f"SELECT project_id, {srccol or 'project_id'} FROM {table} WHERE id = :i"),
+            {"i": oid}).first()
+        if row is None:
+            continue
+        if target.project_id is None and row[0]:
+            target.project_id = int(row[0])
+        if snap and params.get(snap) is None and row[1] is not None:
+            params[snap] = row[1]
+            dirty = True
+        if target.project_id is not None and (snap is None or params.get(snap) is not None):
+            break                           # 归属已定、快照也不用补，不必再看后面
+    if dirty:
+        target.params_json = json.dumps(params, ensure_ascii=False)
 
 
 def create_task(db, type_: str, params: dict, model_key: str = "", vram_gb: float = 0.0) -> TaskRecord:
