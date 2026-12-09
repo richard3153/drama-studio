@@ -3381,6 +3381,244 @@ def apply_paper_text(db, shot, path) -> bool:
     return False
 
 
+def _still_prop_spec(shot: Shot) -> dict | None:
+    """本镜是不是"道具定格镜"（#185）：`motion_json` 里带 `still_prop` 就是。
+
+    【为什么要这种镜】中景手持纸只有 ~160px 宽，程序贴上去的中文只剩 6~8px，
+    模型自己"画字"又必然是伪字。镜头一旦推近纸面，字就彻底糊成乱码——
+    项目 8 镜 1 的视频尾段就是这样（模型自己把镜头推到纸上）。
+    解法不是让模型画得更清楚，而是**这类文字看一眼就要能读**的镜，单独拆一镜：
+    首帧直接是道具静态图（程序画的真中文），视频用 ffmpeg 定格/极轻推镜，
+    整条链路一次模型都不碰，字永远清晰、永远不伪。
+
+    标记形如：
+        {"still_prop": "纸质名单", "fill": 0.94, "zoom": 0.03, "hold": True}
+    """
+    try:
+        d = json.loads(getattr(shot, "motion_json", "") or "{}")
+    except Exception:
+        return None
+    if not isinstance(d, dict) or not str(d.get("still_prop") or "").strip():
+        return None
+    return d
+
+
+def _prop_plate_image(db, shot: Shot, prop_name: str) -> str | None:
+    """取道具的**纯净主视单图**（带真实中文内容的那张），供定格镜直接当画面。
+
+    只认 `plain_view` 的 prop_main：整张设计板是拼版，塞进画幅会带上格线与中文
+    信息栏，而且板上的样张是多张纸，不是"一张纸的特写"。
+    """
+    from ..db import Prop, AssetImage
+    try:
+        p = db.scalars(select(Prop).where(Prop.project_id == shot.project_id,
+                                          Prop.name == prop_name)).first()
+    except Exception:
+        p = None
+    if p is None:
+        return None
+    rows = db.scalars(select(AssetImage).where(
+        AssetImage.project_id == shot.project_id,
+        AssetImage.kind == "prop").order_by(AssetImage.id.desc())).all()
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        if int(meta.get("entity_id") or 0) != int(p.id):
+            continue
+        if not meta.get("plain_view"):
+            continue
+        if _in_project(shot.project_id, r.file_path):
+            return str(r.file_path)
+    return None
+
+
+def _paper_bbox(im) -> tuple[int, int, int, int]:
+    """找出"纸"在道具图里的包围盒，用来**裁掉纸外的底色/黄边**。
+
+    道具主图是"一张纸摆在中性底上"，纸占 84%~88%；不裁掉这圈底色，
+    纸在 9:16 画幅里只能占到 80% 宽，字白白小一圈。
+    判据用饱和度：纸接近中性白（S 很低），拍摄底色通常带一点暖黄（S 偏高）。
+    逐行/逐列投影取占比 > 45% 的第一段，取不到就返回整图。
+    """
+    W, H = im.size
+    small = im.resize((min(240, W), min(240, int(240 * H / W)) or 1))
+    w, h = small.size
+    px = small.load()
+    rows, cols = [], []
+    for y in range(h):
+        c = 0
+        for x in range(w):
+            r, g, b = px[x, y]
+            mx, mn = max(r, g, b), min(r, g, b)
+            s = (mx - mn) / mx if mx else 0
+            if s < 0.075 and mx > 150:
+                c += 1
+        rows.append(c / w)
+    for x in range(w):
+        c = 0
+        for y in range(h):
+            r, g, b = px[x, y]
+            mx, mn = max(r, g, b), min(r, g, b)
+            s = (mx - mn) / mx if mx else 0
+            if s < 0.075 and mx > 150:
+                c += 1
+        cols.append(c / h)
+    def _span(v):
+        idx = [i for i, f in enumerate(v) if f > 0.45]
+        return (idx[0], idx[-1]) if idx else None
+    ry, rx = _span(rows), _span(cols)
+    if not ry or not rx:
+        return (0, 0, W, H)
+    y0, y1 = int(ry[0] * H / h), int((ry[1] + 1) * H / h)
+    x0, x1 = int(rx[0] * W / w), int((rx[1] + 1) * W / w)
+    if (x1 - x0) < W * 0.3 or (y1 - y0) < H * 0.3:
+        return (0, 0, W, H)
+    return (max(0, x0), max(0, y0), min(W, x1), min(H, y1))
+
+
+def _compose_still_frame(db, shot: Shot, project: Project, src: str,
+                         spec: dict) -> Path:
+    """把道具图摆进项目画幅：**纸面完整不裁字**，四周用场景/纸色虚化延展填满。
+
+    不用 cover 裁切：9:16 画幅套一张近方形的纸，cover 会切掉左右各 1/4，
+    「序号」列和「备注」列会直接出画——那这镜就白拆了。
+    【宽度优先】先裁掉纸外底色（`_paper_bbox`），再让纸占画幅宽度 96%，
+    高度超出 92% 才按高度收。背景用本镜场景图虚化压暗（像"纸放在车厢里"），
+    没有场景图才用纸色延展，否则灰底 + 黄纸色块像没渲染完的合成图。
+    """
+    from PIL import Image, ImageDraw, ImageFilter
+    W, H = _res(project)
+    im = Image.open(src).convert("RGB")
+    im = im.crop(_paper_bbox(im))
+    fill = float(spec.get("fill") or 0.96)
+
+    tw = int(W * fill)
+    th = int(im.height * tw / im.width)
+    if th > H * 0.92:
+        th = int(H * 0.92)
+        tw = int(im.width * th / im.height)
+    paper = im.resize((max(1, tw), max(1, th)), Image.LANCZOS)
+
+    # 背景默认用**纸色延展**（柔和的米色桌面，看起来就是"俯拍桌上的一张纸"）；
+    # 场景图模糊后基本是一团暗色，上下 20% 会变成纯黑边，反而像图没铺满。
+    # 需要"纸放在车厢里"的实景感时，在 motion_json 里写 {"bg": "scene"}。
+    bg_img = None
+    if str(spec.get("bg") or "").lower() == "scene":
+        try:
+            cand = _scene_anchor(db, shot, ASSETS_ROOT / str(shot.project_id) / "tmp_ref")
+            if cand and _in_project(shot.project_id, cand):
+                bg_img = Image.open(cand).convert("RGB")
+        except Exception:
+            bg_img = None
+    if bg_img is None:
+        bg_img = im
+    sc = max(W / bg_img.width, H / bg_img.height) * 1.18
+    bg = bg_img.resize((int(bg_img.width * sc) + 2, int(bg_img.height * sc) + 2),
+                       Image.LANCZOS)
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=max(16, W / 14)))
+    bx, by = max(0, (bg.width - W) // 2), max(0, (bg.height - H) // 2)
+    canvas = bg.crop((bx, by, bx + W, by + H))
+    dim = float(spec.get("bg_dim") or 0.88)
+    canvas = canvas.point(lambda v: int(v * dim))
+
+    x, y = (W - paper.width) // 2, (H - paper.height) // 2
+    # 纸张投影：模糊黑块，压住"纸浮在背景上"的假
+    sh = Image.new("L", (W, H), 0)
+    d = ImageDraw.Draw(sh)
+    d.rounded_rectangle((x - 10, y - 2, x + paper.width + 10, y + paper.height + 16),
+                        radius=12, fill=120)
+    sh = sh.filter(ImageFilter.GaussianBlur(radius=max(10, W / 30)))
+    black = Image.new("RGB", (W, H), (0, 0, 0))
+    canvas = Image.composite(black, canvas, sh)
+    canvas.paste(paper, (x, y))
+
+    out_dir = ASSETS_ROOT / str(shot.project_id) / "shots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = 1
+    while True:
+        p = out_dir / f"p{shot.project_id}_s{shot.idx}_first_{n:05d}_.png"
+        if not p.exists():
+            break
+        n += 1
+    canvas.save(p)
+    return p
+
+
+async def _still_prop_frame(db, task, shot: Shot, project: Project, spec: dict) -> Path:
+    """定格镜的首帧：直接落道具图，不走模型、不调色、不贴字（纸上本来就是真中文）。"""
+    name = str(spec.get("still_prop") or "").strip()
+    update_progress(db, task, 0.2, f"定格镜：取道具「{name}」静态图（不过模型）")
+    src = _prop_plate_image(db, shot, name)
+    if not src:
+        raise RuntimeError(f"道具「{name}」没有纯净主视图，无法做定格镜（先出一次道具图）")
+    out = _compose_still_frame(db, shot, project, src, spec)
+    update_progress(db, task, 0.9, f"定格首帧就绪（{Path(out).name}）")
+    return out
+
+
+def _still_prop_video(db, task, shot: Shot, project: Project, spec: dict,
+                      duration: int) -> dict:
+    """定格镜的视频：ffmpeg 由首帧生成，极轻推镜（默认 3%），字不可能糊。
+
+    不走 i2v 的理由：任何视频模型都会**重新画**纸面文字，5 秒里有 4 秒是伪字，
+    而且每帧字形都在变，比一张静态图糟得多。观众要看的是"名单上写着谁"，
+    不是"纸在抖"。
+    """
+    import subprocess
+    from ..config import FFMPEG as _ff
+    W, H = _res(project)
+    fps = 24
+    dur = max(2, min(8, int(duration or 4)))
+    z = float(spec.get("zoom") if spec.get("zoom") is not None else 0.03)
+    z = max(0.0, min(0.12, z))
+    src = Path(shot.first_frame_path)
+    if not src.exists():
+        raise RuntimeError("先出首帧再生成视频")
+    out_dir = src.parent
+    n = 1
+    while True:
+        dst = out_dir / f"p{shot.project_id}_s{shot.idx}_video_{n:05d}__fx.mp4"
+        if not dst.exists():
+            break
+        n += 1
+    update_progress(db, task, 0.3,
+                    f"定格镜：ffmpeg 生成 {dur}s（推镜 {int(z * 100)}%，不过模型）")
+    if z <= 0.001:
+        vf = f"scale={W}:{H},fps={fps},format=yuv420p"
+    else:
+        frames = max(1, dur * fps)
+        vf = (f"scale={W * 2}:{H * 2},"
+              f"zoompan=z='min(1+{z}*on/{frames},{1 + z})':"
+              f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+              f"d=1:s={W}x{H}:fps={fps},format=yuv420p")
+    cmd = [str(_ff), "-y", "-loglevel", "error", "-loop", "1", "-framerate", str(fps),
+           "-i", str(src), "-t", str(dur), "-vf", vf,
+           # 这台机的 ffmpeg 是 ComfyUI 自带版（编译时 --disable-libx264），
+           # 只能走 libopenh264，和 fx_engine 的成片编码保持一致。
+           "-c:v", "libopenh264", "-b:v", "8M",
+           "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dst)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0 or not dst.exists():
+        raise RuntimeError(f"定格视频生成失败：{(r.stderr or '')[-400:]}")
+    shot.video_path = str(dst)
+    shot.status = "video_ready"
+    db.add(AssetImage(project_id=shot.project_id, kind="shot_video",
+                      file_path=str(dst),
+                      prompt=f"still prop closeup: {spec.get('still_prop')}",
+                      meta_json=json.dumps({"shot_id": shot.id, "fps": fps,
+                                            "frames": dur * fps,
+                                            "model_key": "still_plate",
+                                            "still_prop": spec.get("still_prop"),
+                                            "zoom": z, "end_frame": False},
+                                           ensure_ascii=False)))
+    db.commit()
+    update_progress(db, task, 1.0, "定格视频写入镜头卡")
+    return {"shot_id": shot.id, "video_path": str(dst), "frames": dur * fps,
+            "still": True}
+
+
 async def _produce_frame(db, task, shot: Shot, project: Project, frame_type: str,
                          params: dict) -> Path:
     """出图 + 场景调色 + 纸面贴字，三步走完返回成品路径。
@@ -3499,10 +3737,21 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
         raise RuntimeError("镜头不存在")
     project = db.get(Project, shot.project_id)
     frame_type = params.get("frame_type", "first")
-    path = await _produce_frame(db, task, shot, project, frame_type, params)
+    # 【#185】道具定格镜：首帧就是道具静态图（程序画的真中文），不过模型。
+    _still = _still_prop_spec(shot) if frame_type == "first" else None
+    if _still:
+        path = await _still_prop_frame(db, task, shot, project, _still)
+    else:
+        path = await _produce_frame(db, task, shot, project, frame_type, params)
     update_progress(db, task, 0.9, "写入镜头卡")
     _record_frame(db, shot, frame_type, path)
     result = {"shot_id": shot.id, "frame_type": frame_type, "path": str(path)}
+    if _still:
+        # 固定版没有"生成误差"，质检没有意义；直接记 pass 并在页面说明原因
+        shot.qc_status = "pass"
+        shot.qc_note = "定格镜：道具静态图程序合成（文字由程序绘制），跳过视觉质检"
+        db.commit()
+        return result
 
     # —— 首帧视觉质检（2026-12-09 新增）——
     # 提示词调到收益见底后，剩下的错只有"看图"才发现：多一个人、道具没入画、纸上糊伪字、
@@ -4325,6 +4574,13 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         raise RuntimeError("镜头不存在")
     if not shot.first_frame_path or not Path(shot.first_frame_path).exists():
         raise RuntimeError("先出首帧再生成视频")
+
+    # 【#185】道具定格镜：ffmpeg 由首帧出片（极轻推镜），一次模型都不碰。
+    # 任何 i2v 都会重新画纸面文字 → 5 秒里 4 秒是伪字，比静态图糟得多。
+    _still = _still_prop_spec(shot)
+    if _still:
+        return _still_prop_video(db, task, shot, db.get(Project, shot.project_id),
+                                 _still, params.get("duration") or shot.duration or 4)
 
     project = db.get(Project, shot.project_id)
     model_key, model = await pick_model("video", params.get("prefer_tier"),
