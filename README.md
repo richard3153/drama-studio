@@ -4,11 +4,11 @@
 > 为 **8GB 显存笔记本 GPU（RTX 4070 Laptop）** 量身调优：显存感知选档 + 串行调度 + 显存卸载，高端模型也能跑。
 > 所有底模档位、参考链路模型、LoRA 目录、加速方法与服务地址都能在界面左侧 **「⚙️ 配置」后台面板**里改，不用动代码。
 
-![Drama Studio](docs/screenshots/e2e/04_剧本页.png)
+![Drama Studio](docs/screenshots/04_storyboard.png)
 
 ## 标签 / Tags
 
-`local-first` `ai-video` `short-drama` `comfyui` `ollama` `fastapi` `sdxl` `wan21` `infinitetalk` `ipadapter` `image-to-video` `storyboard` `film-production` `low-vram` `rtx-4070` `prompt-engineering` `vertical-drama` `face-consistency` `scene-anchoring` `motion-control`
+`local-first` `ai-video` `short-drama` `comfyui` `ollama` `fastapi` `qwen-image` `wan21` `minimax-h3` `infinitetalk` `image-to-video` `storyboard` `film-production` `low-vram` `rtx-4070` `prompt-engineering` `vertical-drama` `face-consistency` `scene-anchoring` `motion-control` `sdxl-refine`
 
 ---
 
@@ -198,7 +198,7 @@ Register-ScheduledTask -TaskName "ComfyUI-Watchdog" -Action $a -Trigger $t2 -Set
    - **ComfyUI 安装目录 / extra_model_paths / 注意力后端**——重启 ComfyUI 生效（守护进程每次拉起都现读配置，面板底部「重启 ComfyUI」即按新参数拉起，队列忙时会拒绝）；
    - **服务地址（ComfyUI / Ollama URL）**——重启后端生效（进程启动时写入环境变量）。
    
-   保存时会做值校验，写错当场拒绝、不会等任务跑到一半才报错：参考生图只接受 SDXL 族档位（首帧/九宫格模板绑死 SDXL；AnythingXL 这类实为 SD1.5 的档标了 `ref_image: false`，会被挡）；视频位必须真有工作流模板（`vid_wan_i2v_aio` 没有模板，不出现在下拉里）；参考生视频只接受真带首尾帧约束的两档（`vid_h3_turbo` 24fps 带原生音频、`vid_wan22_flf_q4` 16fps 双模型 4 步更省显存；单帧 i2v 模板没有 end_image，选了会 400）；蒸馏 LoRA 必须能在 LoRA 目录里找到；服务地址必须是 `http://主机:端口`；安装目录 / extra_model_paths / LoRA 目录必须真实存在；采样步数必须是整数，注意力只接受 pytorch / sage。请求体结构不对（如 `"models": "abc"`）同样返回 400 而不是 500。
+   保存时会做值校验，写错当场拒绝、不会等任务跑到一半才报错：参考生图只接受 SDXL 族档位（首帧已全量迁到 Qwen-Image，SDXL 只剩**九宫格拼版**与 **3D 白模 refine** 两条轻量用途；AnythingXL 这类实为 SD1.5 的档标了 `ref_image: false`，会被挡）；视频位必须真有工作流模板（`vid_wan_i2v_aio` 没有模板，不出现在下拉里）；参考生视频只接受真带首尾帧约束的两档（`vid_h3_turbo` 24fps 带原生音频、`vid_wan22_flf_q4` 16fps 双模型 4 步更省显存；单帧 i2v 模板没有 end_image，选了会 400）；蒸馏 LoRA 必须能在 LoRA 目录里找到；服务地址必须是 `http://主机:端口`；安装目录 / extra_model_paths / LoRA 目录必须真实存在；采样步数必须是整数，注意力只接受 pytorch / sage。请求体结构不对（如 `"models": "abc"`）同样返回 400 而不是 500。
    
    加速项还可关闭 WAN 的 4 步蒸馏 LoRA 并把采样步数抬到 16-24（默认 20），画质更实、耗时更久。
 
@@ -323,7 +323,9 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 
 | 任务 | 配置 | 耗时 |
 |---|---|---|
-| SDXL 出图 | RealVisXL V5 fp16, 480x832 | ~30s |
+| **Qwen-Image 2.1 分镜首帧** | int8 + 2 路参考（角色脸锁 + 立绘），544×960 | **~40-50s** |
+| **MiniMax H3 turbo 单镜 i2v** | 4 步，含 rain/fog 后期与光影稳定 | **~90s** |
+| SDXL 出图（仅 refine / 九宫格） | RealVisXL V5 fp16, 480x832 | ~30s |
 | **Qwen-Image 2.1 三视图整张版式** | int8 convrot + offload, 1344x768（左特写+正/侧/背+信息栏一次成型） | ~8 min |
 | **Qwen-Image 2.1 人物设计图** | int8 convrot + offload, 768x1024 + 67 词短 prompt（中心立绘+服装分层+表情头+材质格+手写标注一次成型） | **~40s** |
 | RealVisXL 人物设计图 | fp16, 768x1024 + 67 词短 prompt（同为设计稿版式，无中文标注） | ~25-78s |
@@ -380,6 +382,26 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 选中节点后，邻居与相关连线加粗、其余淡到 30%：
 
 ![选中聚焦](docs/screenshots/e2e/18_画布_选中聚焦.png)
+
+## 最新一轮冒烟（#181，清库后从零建项目跑通全链路）
+
+> SDXL 首帧通道退役（#179/#180）之后的回归验证：清掉历史项目与历史产物，新建 `冒烟测试 P8`（9:16 / `anime_2d`），全程只走 HTTP API 驱动，不点界面。除配音与合成外每一环都真跑，截图同机抓取（1680×1050）。
+
+| 步 | 界面 | 实际结果 | 截图 |
+|---|---|---|---|
+| 1 | 项目中心 | 清库后新建「冒烟测试 P8」，一句话设定「全链路冒烟：验证首帧全量迁 Qwen 后的完整链路」 | ![项目中心](docs/screenshots/01_projects.png) |
+| 2 | 剧本页 | 大纲（task 713）→ 剧本（714）→ 结构化拆解（715），产出 9 镜（特写偏多、单镜 3-5 秒），候选自动收集 2 角色 1 场景 | ![剧本页](docs/screenshots/02_script.png) |
+| 3 | 资产页 | 陈默 / 林晚 / 末班公交车三张设计板（任务 716/717/718，角色 5 步 + 场景 4 步，合计约 6 分钟），文字全中文渲染 | ![资产页](docs/screenshots/03_assets.png) |
+| 4 | 分镜页 | 镜 1 特写（带 VL 质检：**六项通过 100 分**）与镜 2 中景（不跑质检）各一次出图，**40-50 秒/镜**；手写名单在首帧里就有表格与字迹，不是白纸 | ![分镜页](docs/screenshots/04_storyboard.png) |
+| 5 | 无限画布 | 资产 / 首帧 / 视频节点自动铺开，语义连线 | ![画布页](docs/screenshots/05_canvas.png) |
+| 6 | 配音页 | 角色音色已自动分配（本次未跑合成） | ![配音页](docs/screenshots/06_voice.png) |
+| 7 | 成片页 | 时间线显示「已出视频 0 个 / 有台词 5」，轨道与导出入口就位 | ![成片页](docs/screenshots/07_export.png) |
+| 8 | 后台配置 · 模型档位 | 生图 Qwen-Image / 生视频 H3 turbo / 参考生图两条 SDXL 档的 hint 已改为「九宫格拼版 + 3D 白模用（首帧已迁 Qwen）」 | ![配置模型档](docs/screenshots/08_cfg_models.png) |
+| 9 | 后台配置 · LoRA 与加速 | 蒸馏 LoRA 开关与注意力后端 | ![配置LoRA](docs/screenshots/09_cfg_lora.png) |
+| 10 | 后台配置 · 服务与路径 | ComfyUI / Ollama 地址、安装目录、extra_model_paths | ![配置服务](docs/screenshots/10_cfg_server.png) |
+| 11 | 后台配置 · 音色源 | edge / 本地服务切换 + 本地音色库检索 | ![配置音色](docs/screenshots/11_cfg_tts.png) |
+
+镜 1 视频（H3 turbo + rain/fog 后期 + 光影稳定，**90 秒**出片）实测画面：人物与资产板同脸、纸面表格保留、雨丝叠加正常。两条待办记在这次冒烟里：① 拆解把「纸质名单」判进 `prop_notes.skipped`，于是本项目道具库为空——与"纸上必须有内容"的口径冲突，需要在拆解条里把"带字的纸"列为道具候选；② 雨层是全局叠加，**车内镜也在下雨**，属于"背景凭空加元素"，需要按 `int_ext` 关掉室内雨。
 
 ## 端到端走查（真实跑一遍，逐步截图）
 
