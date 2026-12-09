@@ -34,7 +34,12 @@ _RESOURCE_TABLES = {
     "assets": "AssetImage",
     "asset-images": "AssetImage",
     "episodes": "Episode",
-    "tasks": "TaskRecord",
+    # tasks 故意不在这里：#189 之后任务都有 project_id 了，但任务**不是项目私产，是全局队列**——
+    # GPU 单机共享、任务全局串行，`/tasks` 列表本身就故意放行跨项目的 running/pending
+    # （不显示的话，切到别的项目就成了"GPU 明明在跑却看不到任务"）。
+    # 列表能看见、点「取消」却被 404 拦掉，是自相矛盾的。任务 id 全局唯一，
+    # 端点只吐状态/进度/产物路径，不含别的项目的资产内容，放行即可。
+    # 项目隔离靠的是 list_tasks 的过滤，不是这层。
 }
 
 # /api/<prefix>/<数字>
