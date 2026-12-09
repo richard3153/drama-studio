@@ -575,6 +575,16 @@ def delete_project(pid: int):
         for model in (Character, Scene, Prop):
             for row in db.scalars(select(model).where(model.project_id == pid)).all():
                 db.delete(row)
+        # #187：先把"别的项目里指着本项目的引用"清掉，再删项目。
+        # 不清的话，项目 id 被 SQLite 复用后这些路径会指向新项目同名文件——
+        # 就是"删了旧项目、新建项目，新项目里冒出旧画面"的来源之一。
+        try:
+            from .services.project_scope import purge_foreign_references
+            purged = purge_foreign_references(db, pid)
+            if purged:
+                print(f"[#187] 删除项目 {pid} 前清掉 {purged} 条别项目引用")
+        except Exception as e:
+            print(f"[#187] 清理跨项目引用失败（不阻断删除）：{e}")
         db.delete(p)
         db.commit()
 
@@ -1505,6 +1515,7 @@ async def stash_confirm(pid: int, body: StashConfirmIn):
 
 @router.get("/projects/{pid}/assets")
 def project_assets(pid: int):
+    from .services import project_scope
     with SessionLocal() as db:
         chars = db.scalars(select(Character).where(Character.project_id == pid)).all()
         scenes = db.scalars(select(Scene).where(Scene.project_id == pid)).all()
@@ -1553,7 +1564,9 @@ def project_assets(pid: int):
                         "base_prompt": s.base_prompt,
                         "slots": json.loads(s.prompt_json or "{}"),
                         "has_prompt": bool((s.base_prompt or "").strip()) or bool(json.loads(s.prompt_json or "{}")),
-                        "anchor_path": getattr(s, "anchor_path", "") or "",
+                        # #187：锚图若指向别的项目目录，出口就置空（不给前端一个别人的地址）
+                        "anchor_path": ("" if project_scope.owns_path(pid, getattr(s, "anchor_path", "") or "") is False
+                                        else (getattr(s, "anchor_path", "") or "")),
                         "anchor_image_id": next((i.id for i in img_by_entity.get(("scene", s.id, "scene"), [])
                                                  if i.file_path == getattr(s, "anchor_path", "")), None),
                         "image_ids": [i.id for i in img_by_entity.get(("scene", s.id, "scene"), [])],
@@ -1606,6 +1619,12 @@ def get_canvas(pid: int):
     doc.setdefault("edges", [])
     doc.setdefault("view", {"x": 0, "y": 0, "z": 1})
     doc["project_id"] = pid
+    # #187：画布里的节点若引用了别的项目目录下的文件，只报告不删（排版态是用户手排的，
+    # 删节点不可逆）。前端可据此提示"本项目画布里有 N 个节点指向别的项目"。
+    from .services import project_scope
+    foreign = project_scope.canvas_foreign_nodes(pid)
+    if foreign:
+        doc["_foreign"] = foreign
     return doc
 
 
@@ -2312,7 +2331,12 @@ def list_shots(eid: int):
         for sc in db.scalars(select(Scene).where(Scene.project_id == ep.project_id)).all():
             if getattr(sc, "anchor_path", ""):
                 anchors[sc.name] = sc.anchor_path
-        return [_shot_dict(r, anchors.get((r.scene_name or "").strip())) for r in rows]
+        # #187 读时净化：库里若残留指向别的项目目录的路径（手动指定/历史 overrides/
+        # 删项目没清引用），在这个出口就置空，前端不会去请求、也就不会把别人的画面
+        # 渲染到本项目里。
+        from .services import project_scope
+        return [project_scope.scrub_row(ep.project_id, _shot_dict(r, anchors.get((r.scene_name or "").strip())))
+                for r in rows]
 
 
 class ShotUpdate(BaseModel):
@@ -2404,12 +2428,16 @@ def shot_refs(sid: int):
     - 道具：仅提示词级引用（不挂图），如实标注。
     """
     from .db import Character
+    from .services import project_scope
     from .services.shot_service import _ref_overrides, _face_candidates, _scene_anchor
     with SessionLocal() as db:
         s = db.get(Shot, sid)
         if not s:
             raise HTTPException(404, "镜头不存在")
-        ov = _ref_overrides(s)
+        # #187：手动指定的参考图若指向别的项目目录，这里直接丢弃（生成链路 #184 已拦，
+        # 但"参考溯源"面板会把它当成本镜在用的图显示出来，等于把别人的画面展示给用户）。
+        ov = {k: v for k, v in _ref_overrides(s).items()
+              if v and project_scope.owns_path(s.project_id, v) is not False}
         names = json.loads(s.characters_json or "[]")
         chars = {c.name: c for c in db.scalars(select(Character).where(
             Character.project_id == s.project_id)).all()}

@@ -2,6 +2,21 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **跨项目隔离闸门：资产/分镜/画布的引用一律不许指向别的项目（#187，2026-12-10）**：用户原话——"各项目之间的资产、分镜、画布应该是独立分开的，不应该存在 A 项目的内容出现在 B 项目里这种情况"。
+  - **先摸清"到底哪一层会串"**：数据层是干净的，`characters/scenes/props/asset_images/shots/episodes` 全部有 `project_id`，列表接口也都带过滤；画布更是按文件存的（`data/projects/<pid>/canvas.json`，删项目整目录一起走）。真正会串的是**引用**：`shots.first_frame_path / scenes.anchor_path / characters.face_lock_path / asset_images.file_path` 存的是绝对路径，路径里带着项目目录名，一旦被"手动指定参考图""历史 ref_overrides""删库不删目录"带进别的项目，就再也回不来了。
+  - **绕不开的根因是 id 复用**：`asset_images.id` 在 SQLite 上会复用（`#116` 现场：旧项目 17 号图 = 新项目另一张图）。所以"按 id 取图"和"按 kind 全库扫"这两类写法，在删过项目之后就有概率取到别人家的图——实测库里的 `asset_images.id` 已经涨到 507，正是反复建删项目留下的。
+  - **新增 `services/project_scope.py`**，三层防御：
+    - `foreign_pid / owns_path`：判一个路径属于哪个项目。只认 `data/projects/<n>/` 下的路径，**外部路径（风格样图、音色库、素材库）一律"不判"**——那些本来就该跨项目共享，不能一刀切。
+    - `scrub_row`：**读时净化**。记录里指向别项目的路径在出口就置空（顶层字段 + 嵌套 list/dict + `*_json` 字符串列都递归扫）。前端拿不到别人的地址，也就不会把别人的画面渲染到自己项目里。
+    - `audit / fix / purge_foreign_references`：全库体检、批量修复、删项目前清引用。
+  - **接在四处**：① `GET /episodes/{eid}/shots`（分镜列表）、② `GET /projects/{pid}/assets`（资产总览的 `anchor_path`）、③ `GET /shots/{sid}/refs`（参考溯源面板——生成链路 #184 早就拦了，但面板会把手动 override 里的别项目图当成本镜在用的图显示出来）、④ `GET /projects/{pid}/canvas`（节点里引用了别项目文件只报不删：排版态是用户手排的，删节点不可逆，回一个 `_foreign` 让前端提示）。
+  - **删项目前先清引用**：`DELETE /projects/{pid}` 在 `db.delete(p)` 之前跑 `purge_foreign_references(db, pid)`，把别项目里指着这个目录的引用清掉。不清的话，项目 id 被复用后这些路径正好指向新项目的同名文件——就是"删了旧项目、新建项目，新项目里冒出旧画面"的来源之一。
+  - **成片编排也收口**：`pipeline_service._ok(p, pid)` 加项目校验并接到全部 13 个调用点。这一环最要命——成片拼接不看资产表、只按路径读文件，`video_path` 里残留一条别家镜头就会被直接拼进成片。
+  - **顺手修了 5 处"按 kind 全库扫"**：`_shot_white_assets` / `_white_mesh_assets` / `latest_character_white_mesh / _body_base / _layered_mesh` / `_face_candidates` 全部加 `project_id` 收口。它们靠 `meta.shot_id` / `meta.entity_id` 匹配，id 一复用就串到别人家的白模、网格、脸。
+  - **真机端到端验证**：临时造一个「项目 99」+ 一张图，把项目 8 的镜 1 的 `ref_overrides` 同时指向它（角色 + 场景两个槽），再打真实 API — `GET /episodes/5/shots` 里 0 处泄漏、`GET /shots/56/refs` 里 0 次出现该图名（陈默回落本项目脸锁 `p8_portrait7_face_811269121.png`、场景回落本项目锚图 `p8_scene4_main_1964136923.png`）、脸候选里没有它、`GET /projects/8/assets` 里 0 次。验证后 `shots.ref_overrides_json` 与临时项目/图片全部回滚，复查库内仍只有项目 8、`data/projects` 下只有 `8`。
+  - **存量体检**：`_t_187_scan.py`（`--fix` 可写库）跑当前库 = 干净 0 处。之前的脏数据已在 #184 的生成侧拦截 + 项目清理中消化掉；这套闸门保证以后不再进得来。
+  - **单测**：`_t_187.py` 43 项全绿（路径归属 10 / 顶层净化 6 / 嵌套 6 / JSON 列 3 / 体检+修复 7 / 删项目清引用 5 / 画布 3 / 成片 `_ok` 4）；`_t_186.py` 35、`_t_184.py` 25、`_t_183.py` 30 仍全绿。
+  - **边界（明确不做）**：`/asset-file-by-path` 仍只校验"在 data/projects 之内"、不校验项目号——画布节点是按路径存的，加项目号会破坏现有画布；`/shots/{sid}/*` 这类按单 id 操作的端点不做强制项目校验，交给前端与上面的读时净化兜住。这两处若出现实际串台，再按具体路径收紧。
 - **真实场景逻辑闸门：给拆解层加一套"常识体检"，并清了一遍存量镜头卡（#186，2026-12-10）**：用户原话——"拆解层里增加一个真实场景逻辑判断机制，避免不符合认知的状态出现，作为脏数据清理修复"。
   - **为什么不能只靠提示词**：#183 已经在 system prompt 里写了"室内不许下雨"，但库里照样躺着 10 个镜头卡写着 `blurred city lights through rain-streaked windows`（那是 #183 之前拆的）。**提示词只管得住"下一次拆解"，管不住"已经落库的脏数据"**，所以这一版做成可复用的纯函数闸门：新拆解落库前跑一次，存量读出来也能再跑一次。
   - **新增 `services/scene_logic.py`**，9 条规则，刻意分两级——**只自动改有唯一正确答案的，判不出的一律只报不改**：

@@ -24,8 +24,20 @@ def _collect(db, eid: int):
                       .order_by(Shot.idx)).all()
 
 
-def _ok(p: str | None) -> bool:
-    return bool(p) and Path(p).exists()
+def _ok(p: str | None, pid: int | None = None) -> bool:
+    """产物可用？#187 起同时校验归属：别项目目录里的文件不参与本项目编排。
+
+    成片拼接是最要命的一环——它不看资产表、只按路径读文件，`video_path` 里若残留
+    指向旧项目的视频（删项目没清引用 + id 复用），这条别家镜头就会被拼进成片。
+    """
+    if not p or not Path(p).exists():
+        return False
+    if pid is not None:
+        from .project_scope import owns_path
+        if owns_path(pid, p) is False:
+            print(f"[#187] 跳过跨项目产物：{Path(p).name}")
+            return False
+    return True
 
 
 async def _scoped(t: TaskRecord, base: float, span: float, label: str, coro):
@@ -56,7 +68,7 @@ async def _run_step(db, t: TaskRecord, label: str, done: int, total: int, coro):
 
 def _has_chainable_src(s: Shot) -> bool:
     """该镜可作为接力源：有视频（可抽真实末帧）或已有显式尾帧。"""
-    return _ok(s.video_path) or (s.needs_end_frame and _ok(s.end_frame_path))
+    return _ok(s.video_path, s.project_id) or (s.needs_end_frame and _ok(s.end_frame_path, s.project_id))
 
 
 def _same_scene(a: Shot, b: Shot) -> bool:
@@ -98,7 +110,7 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
     eid = params["episode_id"]
     shots = _collect(db, eid)
     use_chain = params.get("chain", True)
-    todo = [s for s in shots if not _ok(s.first_frame_path)]
+    todo = [s for s in shots if not _ok(s.first_frame_path, s.project_id)]
     update_progress(db, t, 0.02, f"批量首帧：待生成 {len(todo)}/{len(shots)} 镜")
     failed, chained, standalone = [], 0, 0
     prev_by_idx = {s.idx: s for s in shots}
@@ -140,7 +152,7 @@ async def batch_end_frames(db, t: TaskRecord, params: dict) -> dict:
     eid = params["episode_id"]
     shots = _collect(db, eid)
     todo = [s for s in shots
-            if s.needs_end_frame and not _ok(s.end_frame_path)]
+            if s.needs_end_frame and not _ok(s.end_frame_path, s.project_id)]
     update_progress(db, t, 0.02, f"批量尾帧：待生成 {len(todo)} 镜")
     failed = []
     for i, sh in enumerate(todo):
@@ -168,9 +180,9 @@ async def batch_videos(db, t: TaskRecord, params: dict) -> dict:
     todo = []
     end_todo = []
     for s in shots:
-        if _ok(s.video_path) or not _ok(s.first_frame_path):
+        if _ok(s.video_path, s.project_id) or not _ok(s.first_frame_path, s.project_id):
             continue
-        if with_end and s.needs_end_frame and not _ok(s.end_frame_path):
+        if with_end and s.needs_end_frame and not _ok(s.end_frame_path, s.project_id):
             end_todo.append(s)
         todo.append(s)
     total_steps = len(end_todo) + len(todo)
@@ -186,7 +198,7 @@ async def batch_videos(db, t: TaskRecord, params: dict) -> dict:
         if err:
             failed.append({"shot_idx": sh.idx, "error": err})
     for sh in todo:
-        if not _ok(sh.first_frame_path):   # 补尾帧失败不影响视频（单帧 i2v 也能跑）
+        if not _ok(sh.first_frame_path, sh.project_id):   # 补尾帧失败不影响视频（单帧 i2v 也能跑）
             continue
         err = await _run_step(db, t, f"视频 s{sh.idx}", step, total_steps,
                               shot_service.generate_shot_video(
@@ -237,7 +249,7 @@ async def batch_transitions(db, t: TaskRecord, params: dict) -> dict:
             skipped.append({"from": a.idx, "to": b.idx, "reason": "已有转场镜"})
         elif not _has_chainable_src(a):
             skipped.append({"from": a.idx, "to": b.idx, "reason": "上镜缺视频/尾帧"})
-        elif not _ok(b.first_frame_path):
+        elif not _ok(b.first_frame_path, b.project_id):
             skipped.append({"from": a.idx, "to": b.idx, "reason": "下镜缺首帧"})
         else:
             todo.append((a, b))
@@ -298,7 +310,7 @@ async def rechain_from(db, t: TaskRecord, params: dict) -> dict:
             failed.append({"shot_idx": sh.idx, "stage": "first_frame", "error": err})
             break
         # 2) 视频（needs_end_frame 缺尾帧先补）
-        if sh.needs_end_frame and not _ok(sh.end_frame_path):
+        if sh.needs_end_frame and not _ok(sh.end_frame_path, sh.project_id):
             err2 = await _run_step(db, t, f"[重链] 尾帧 s{sh.idx}", step, total_steps,
                                    shot_service.generate_shot_frame(
                                        db, t, {"shot_id": sh.id, "frame_type": "end",
@@ -331,7 +343,7 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
     """一键全流程：缺的首帧 → 缺的视频 → TTS → 拼接混音烧字幕成片。"""
     eid = params["episode_id"]
     shots = _collect(db, eid)
-    no_first = [s for s in shots if not _ok(s.first_frame_path)]
+    no_first = [s for s in shots if not _ok(s.first_frame_path, s.project_id)]
     # 【2026-11-29 修复】待出视频的镜必须在本轮首帧补完之后**重新统计**：
     # 之前在全流程开头一次性算好，那时这些镜的首帧还不存在 → 被判定"没首帧故不出视频"，
     # 首帧补完却没进视频队列，白跑一场只出一堆首帧（用户投诉的"一键全流程没有视频"）。
@@ -340,7 +352,7 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
     # 【#121】步数按**实际待办**算：以前用 len(shots)，一集 12 镜只差 1 条视频时，
     # 那条视频只占 1/14 ≈ 7% 的进度条（跑 7 分钟几乎不动），补完又跳。
     # 现在按"缺首帧 + 缺视频 + 转场 + TTS + 合成"计，视频段能吃掉它该有的那一大块。
-    no_video_est = [s for s in shots if not _ok(s.video_path)]
+    no_video_est = [s for s in shots if not _ok(s.video_path, s.project_id)]
     steps_total = (len(no_first) + len(no_video_est)
                    + (1 if want_bridge else 0) + 2)
     step = 0
@@ -369,7 +381,7 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
     # 首帧全部就位后再统计视频待办（新补出来的首帧必须立刻进入视频环节）
     db.expire_all()
     no_video = [s for s in _collect(db, eid)
-                if _ok(s.first_frame_path) and not _ok(s.video_path)]
+                if _ok(s.first_frame_path, s.project_id) and not _ok(s.video_path, s.project_id)]
     if len(no_video) != len(no_video_est):
         # 首帧失败的镜会被排出视频队列，分母跟着实际待办收（只会变小，进度不会倒退）
         steps_total = (len(no_first) + len(no_video)
@@ -378,7 +390,7 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
         update_progress(db, t, step / max(steps_total, 1),
                         f"[全流程] 开始出视频：{len(no_video)} 镜（低显存单条可能 30-60 分钟，无总时长上限）")
     for sh in no_video:
-        if sh.needs_end_frame and not _ok(sh.end_frame_path):
+        if sh.needs_end_frame and not _ok(sh.end_frame_path, sh.project_id):
             # 补尾帧失败不中断全流程（与 batch_videos 一致：单帧 i2v 也能跑）
             err_ef = await _run_step(db, t, f"[全流程] 尾帧 s{sh.idx}", step, steps_total,
                                      shot_service.generate_shot_frame(
@@ -439,7 +451,7 @@ def export_jianying(db, t: TaskRecord, params: dict) -> dict:
     """剪映草稿（draft_content.json 最小可用版）：视频轨按镜序 + 台词文本轨。"""
     eid = params["episode_id"]
     shots = _collect(db, eid)
-    segs = [s for s in shots if _ok(s.video_path)]
+    segs = [s for s in shots if _ok(s.video_path, s.project_id)]
     if not segs:
         raise RuntimeError("没有可用镜头视频，先去分镜页生成")
 
@@ -493,7 +505,7 @@ def export_fcpxml(db, t: TaskRecord, params: dict) -> dict:
     """FCPXML 1.8 资源库版：Premiere / DaVinci / FCPX 可导入。"""
     eid = params["episode_id"]
     shots = _collect(db, eid)
-    segs = [s for s in shots if _ok(s.video_path)]
+    segs = [s for s in shots if _ok(s.video_path, s.project_id)]
     if not segs:
         raise RuntimeError("没有可用镜头视频，先去分镜页生成")
 

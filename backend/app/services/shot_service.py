@@ -252,9 +252,13 @@ def _face_candidates(db, cid: int) -> list[str]:
     """一个角色的可用单人参考图，按「特写优先→分辨率大优先→版本新优先」排序。
 
     分辨率即身份信号强度：672px 裁脸图远胜 253px 拼版小图（放大后糊成色块）。
+    #187：按角色所属项目收口（`character_id` 全局唯一，但 id 复用后会撞到别人家的图）。
     """
-    rows = db.scalars(select(AssetImage).where(
-        AssetImage.character_id == cid).order_by(AssetImage.id.desc())).all()
+    q = select(AssetImage).where(AssetImage.character_id == cid)
+    ch = db.get(Character, cid)
+    if ch is not None:
+        q = q.where(AssetImage.project_id == ch.project_id)
+    rows = db.scalars(q.order_by(AssetImage.id.desc())).all()
     out: list[tuple[str, tuple]] = []
     for r in rows:
         if r.kind not in ("face_ref", "base_look"):
@@ -3867,10 +3871,16 @@ def _whitewash(path: str | Path) -> Path:
     return p
 
 
-def _shot_white_assets(db, shot_id: int) -> list[AssetImage]:
-    """本镜所有白模（按新→旧）。"""
-    rows = db.scalars(select(AssetImage).where(
-        AssetImage.kind == "white_model").order_by(AssetImage.id.desc())).all()
+def _shot_white_assets(db, shot_id: int, project_id: int | None = None) -> list[AssetImage]:
+    """本镜所有白模（按新→旧）。
+
+    #187：`asset_images.id` 在 SQLite 上会复用，只按 `meta.shot_id` 匹配会在删项目后
+    取到新项目同号镜头的白模。SQL 里先按 project_id 收口。
+    """
+    q = select(AssetImage).where(AssetImage.kind == "white_model")
+    if project_id is not None:
+        q = q.where(AssetImage.project_id == project_id)
+    rows = db.scalars(q.order_by(AssetImage.id.desc())).all()
     out = []
     for r in rows:
         try:
@@ -3883,7 +3893,8 @@ def _shot_white_assets(db, shot_id: int) -> list[AssetImage]:
 
 
 def latest_white_model(db, shot_id: int) -> AssetImage | None:
-    rows = _shot_white_assets(db, shot_id)
+    shot = db.get(Shot, shot_id)
+    rows = _shot_white_assets(db, shot_id, getattr(shot, "project_id", None))
     for r in rows:
         if Path(r.file_path).is_file():
             return r
@@ -3984,9 +3995,11 @@ async def generate_white_model(db, task, params: dict) -> dict:
     return {"asset_id": img.id, "shot_id": shot.id, "path": str(path), "denoise": strength}
 
 
-def _white_mesh_assets(db, shot_id: int) -> list[AssetImage]:
-    rows = db.scalars(select(AssetImage).where(
-        AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
+def _white_mesh_assets(db, shot_id: int, project_id: int | None = None) -> list[AssetImage]:
+    q = select(AssetImage).where(AssetImage.kind == "white_mesh")
+    if project_id is not None:
+        q = q.where(AssetImage.project_id == project_id)
+    rows = db.scalars(q.order_by(AssetImage.id.desc())).all()
     out = []
     for r in rows:
         try:
@@ -3999,7 +4012,8 @@ def _white_mesh_assets(db, shot_id: int) -> list[AssetImage]:
 
 
 def latest_white_mesh(db, shot_id: int) -> AssetImage | None:
-    for r in _white_mesh_assets(db, shot_id):
+    shot = db.get(Shot, shot_id)
+    for r in _white_mesh_assets(db, shot_id, getattr(shot, "project_id", None)):
         if Path(r.file_path).is_file():
             return r
     return None
@@ -4334,9 +4348,17 @@ async def generate_character_white_mesh(db, task, params: dict) -> dict:
             "faces": stats.get("faces"), "vertices": stats.get("vertices")}
 
 
+def _char_mesh_rows(db, cid: int):
+    """角色白模候选：#187 按角色所属项目收口，避免 id 复用后取到别项目同号角色的网格。"""
+    q = select(AssetImage).where(AssetImage.kind == "white_mesh")
+    ch = db.get(Character, cid)
+    if ch is not None:
+        q = q.where(AssetImage.project_id == ch.project_id)
+    return db.scalars(q.order_by(AssetImage.id.desc())).all()
+
+
 def latest_character_white_mesh(db, cid: int) -> AssetImage | None:
-    rows = db.scalars(select(AssetImage).where(
-        AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
+    rows = _char_mesh_rows(db, cid)
     for r in rows:
         meta = json.loads(r.meta_json or "{}")
         if (meta.get("entity_type") == "character" and meta.get("entity_id") == cid
@@ -4346,8 +4368,7 @@ def latest_character_white_mesh(db, cid: int) -> AssetImage | None:
 
 
 def latest_character_body_base(db, cid: int) -> AssetImage | None:
-    rows = db.scalars(select(AssetImage).where(
-        AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
+    rows = _char_mesh_rows(db, cid)
     for r in rows:
         meta = json.loads(r.meta_json or "{}")
         if (meta.get("entity_type") == "character" and meta.get("entity_id") == cid
@@ -4357,8 +4378,7 @@ def latest_character_body_base(db, cid: int) -> AssetImage | None:
 
 
 def latest_character_layered_mesh(db, cid: int) -> AssetImage | None:
-    rows = db.scalars(select(AssetImage).where(
-        AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
+    rows = _char_mesh_rows(db, cid)
     for r in rows:
         meta = json.loads(r.meta_json or "{}")
         if (meta.get("entity_type") == "character" and meta.get("entity_id") == cid
