@@ -1926,14 +1926,13 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "开场定场镜用缓推或拉（交代空间）；角色有位移时优先跟/移/手持；对话正反打用固定或缓推+过肩；"
         "情绪强调用慢速推近（camera_speed=slow, camera_dir=in）；紧张/动作段落用 fast 或 whip\n"
         "- camera_speed 按情绪分配，不要全部 slow：日常对话 normal、氛围铺垫 slow、冲突/追逐 fast\n"
-        "- **输出预算硬约束（2026-12-09 #167）**：单个场景出 **8~10 镜**，超过 12 镜必定被截断作废"
-        "（实测 14 镜 = 6000+ token 撞死 6144 上限，整次拆解白跑）；"
-        "但**不许为了省 token 把戏压扁**——单镜 8~12 秒，全场总时长要撑得住本集戏量，"
-        "只出 6 镜 × 4 秒（27 秒）那种属于漏戏，必须重写；"
+        "- **单镜时长 3~6 秒（2026-12-09 用户口径）**：镜数**不设上限也不设下限**，"
+        "该拆几镜就拆几镜——戏多就多拆，戏少就少拆，不许为了凑数注水、也不许把两件事压进一镜省镜头。"
+        "一个 90 秒的场正常就是 15~25 镜，别只出 6 镜。"
         "subject_action / composition / light 各 ≤ 12 个英文词；"
         "focal_length / vfx_note / state / posture / notes 没有把握就留空字符串，"
         "**不要为了填满字段写解释**；dialogue 只写台词行、不加注释。"
-        "宁可少写一镜，也绝不能把 JSON 写断（写断=整次拆解作废，实测一次要跑 9 分钟）\n"
+        "宁可某镜少写一个可选字段，也绝不能把 JSON 写断（写断=整次拆解作废，实测一次要跑 9 分钟）\n"
         "- **一镜一件事（2026-12-09 硬规则）**：一个镜头里只允许**一个**人物动作回合 + "
         "**一个**入场事件。不要把「车滑进站」和「司机持刀上车」写进同一句 subject_action。"
         "本镜动作里真的出现（拿着/摊开/指着/看着/被用上）的道具，**必须**写进 props，"
@@ -1945,13 +1944,13 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
     # 分镜 JSON 一镜二十来个字段，12~18 镜很容易把输出预算写满被切断
     # （现场 #430：`Unterminated string starting …`，10% 直接失败）。
     # 给足输出预算 + 截断时压短字段重试，而不是整集拆解作废。
-    # 2026-12-09 实测：qwen3.5:4b 在 4.7 t/s 下，6144 输出预算跑满 8 分钟仍被截断
-    # （input 2255 + output 6144 = 8399，正好撞上限）→ 单场降到 8~10 镜，
-    # 可选字段允许留空，把 token 花在 subject_action 上。
+    # 2026-12-09 用户口径：**不限制分镜数量，单镜 3~6 秒** → 一个 90 秒的场
+    # 正常 15~25 镜。原来的 num_ctx=11264 / num_predict=6144 在 14 镜就撞墙，
+    # 现在放到 16384 / 12288（约能装 25 镜），超出仍靠 recover 兜一次。
     data = await _chat_json(
-        prompt, system, model=model, num_ctx=11264, num_predict=6144,
+        prompt, system, model=model, num_ctx=16384, num_predict=12288,
         recover_hint=("上次输出在 JSON 中途被截断。请重新输出**完整闭合**的 JSON："
-                      "本场只出 6~8 镜，每镜的 subject_action/composition/light 各压到 10 词以内，"
+                      "每镜的 subject_action/composition/light 各压到 10 词以内，"
                       "只填必需字段（no/shot_size/camera/subject_action/characters/props/beat/dialogue），"
                       "其余字段一律留空字符串，务必写完最后的 }。"))
     for k, default in (("shots", []), ("new_characters", []),
@@ -2485,6 +2484,12 @@ def _enforce_one_beat(all_shots: list[dict], assets: dict,
         if kept:
             _set_act(sh, "，".join(kept))
         if spill:
+            # 清掉"and / then"这类连接词开头，否则新镜头动作句是 "and a figure steps out…"
+            spill = [re.sub(r"^(and|then|but|随后|然后|接着)\s+", "", s, flags=re.I)
+                     for s in spill]
+            spill = [s for s in spill if s]
+            if not spill:
+                continue
             spill_act = "，".join(spill)
             trimmed.append(f"{tag}·{spill_act}")
             sh["_beat_cut"] = True
