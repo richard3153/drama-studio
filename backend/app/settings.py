@@ -110,7 +110,7 @@ DEFAULTS: dict[str, Any] = {
         # 镜头光晕（#177，lens_flare）：强光直射镜头时的 ghost/拉丝/雾化。
         # 幅度同样克制——gain 0.42 是"看得出有强光"，再往上就成糊了一层白
         "flare_enabled": True,
-        "flare_gain": 0.42,      # 光晕总强度（0~1.2，超过 0.7 开始糊画）
+        "flare_gain": 0.55,      # 光晕总强度（0~1.2，超过 0.7 开始糊画）
         "flare_ghosts": 5,       # 鬼影个数（真实变焦镜头常见 4~8 个）
         "flare_streak": 0.55,    # 横向拉丝强度（anamorphic，0=不拉丝）
         "flare_veil": 0.035,     # 整幅雾化提亮（镜头内散射）

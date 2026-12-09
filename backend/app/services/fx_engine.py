@@ -384,6 +384,9 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
             fps = int(round(real_fps))
         rng = np.random.default_rng(20261209)
         cache: dict = {}
+        # #177 光晕单独拎出来，在曝光矫正之后再叠（理由见循环内注释）
+        flare_layers = [x for x in layers if x.get("kind") == "flare"]
+        content_layers = [x for x in layers if x.get("kind") != "flare"]
         # #175 光影计划：必须在渲染前先扫一遍全片，因为目标值来自"这镜自己的中值"，
         # 边渲染边统计就只能用前几帧当目标，开头几帧会被过度矫正
         lplan = None
@@ -419,12 +422,19 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
                 Image.fromarray((o * 255).astype(np.uint8)).save(out_dir / f"{i + 1:05d}.png")
                 prev_o = o
                 continue
-            o = render_frame(b, i / fps, layers, rng, w, h, cache)
+            o = render_frame(b, i / fps, content_layers, rng, w, h, cache)
+            # #177 光晕不进内容层：它要叠在**曝光矫正之后**。实测过压在内容层的
+            # 后果——flare 先把画面提亮，light 再把整幅拉回全片中值，正好把光晕
+            # 抹掉（量测差异只剩 6% 的全局匀色，肉眼完全看不出）。物理上也对：
+            # 光晕是镜片在成像前发生的光学现象，属于最后一道。
             if impact and i == hit_i:
-                # 顿帧要复制的画面：在**闪白之前、光影矫正之后**取。
+                # 顿帧要复制的画面：在**闪白之前**，但要在光影矫正与光晕之后。
                 # #173 踩过复制已闪白帧的坑（连白三帧像闪屏故障）；取未矫正帧则会让
                 # 定格那几帧的曝光和前后不一致，正好抵消 #175 要的效果。
-                held = (apply_light(o, i, lplan) if lplan is not None else o).copy()
+                hsrc = apply_light(o, i, lplan) if lplan is not None else o
+                if flare_layers:
+                    hsrc = render_frame(hsrc, i / fps, flare_layers, rng, w, h, cache)
+                held = hsrc.copy()
             if impact:
                 from .impact_fx import apply_impact
                 o = apply_impact(o, i / fps, float(impact.get("at", 0)), impact, fps=fps)
@@ -437,6 +447,8 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
             # 否则闪电那一帧会被当成"闪烁"直接抹平
             if lplan is not None:
                 o = apply_light(o, i, lplan)
+            if flare_layers:
+                o = render_frame(o, i / fps, flare_layers, rng, w, h, cache)
             Image.fromarray((o * 255).astype(np.uint8)).save(out_dir / f"{i + 1:05d}.png")
             prev_o = o
 

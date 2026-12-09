@@ -4775,6 +4775,10 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                                           fps=int(fps), ffmpeg=str(_ff_bin),
                                           impact=impact, light=light, contact=contact)
                 out = [dst]
+                # 【必须写回】不写回的话镜头卡指的永远是**没特效的原片**，
+                # 磁盘上多一个 _fx.mp4 没人看——#173/#175/#176/#177 全部白做，
+                # 而且不报错。这是和 fps 错位同级的"静默失效"。
+                shot.video_path = str(dst)
                 logger.info("fx 合成 %s -> %s", shot.id, Path(dst).name)
         except Exception as e:      # 特效层是增强，失败不能毁掉刚跑出来的片
             logger.warning("fx 合成失败（保留原片）：%s", e)
