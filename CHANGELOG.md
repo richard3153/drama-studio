@@ -2,6 +2,18 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **双重边界校验：请求级查 id 归属 + 文件级查路径归属（#188，2026-12-10）**：用户原话——"增加双重边界校验，确保跨项目不会串用"。#187 解决的是"数据层怎么串、存量怎么清"，这一版补的是**运行时的两道闸**：谁也不许拿自己的 id 去读别人的东西。
+  - **第一重（请求级，新增 `app/scope_middleware.py`）**：`ProjectScopeMiddleware` 是一个 ASGI 中间件，在任何路由之前解析"当前项目号"，取值优先级 **路径 `/api/projects/<n>/` > 查询串 `?p=` > 请求头 `X-Project-Id`**。拿到 pid 后看 URL 形状：`/api/<资源>/<id>` 用正则 `_ID_PATH` 映射到表（`shots→Shot`、`characters→Character`、`scenes→Scene`、`props→Prop`、`assets/asset-images→AssetImage`、`episodes→Episode`、`tasks→TaskRecord`），`/api/entities/<类型>/<id>` 走 `_ENTITY_TYPE_TABLE`。查出该行的 `project_id` 与 pid 不等就 **404「该资源不属于当前项目」** 并打印 `[#188] 拦下跨项目请求`。同步查库用 `asyncio.to_thread` 包住，不阻塞事件循环。
+    - 刻意的取舍：**实体不存在时放行**，交端点自己 404。中间件不该把"你查了个不存在的 id"和"你越界了"混成一件事，否则排查时看不出区别。
+    - `main.py` 里**先 add 这个中间件、后 add CORS**。Starlette 的中间件是后加的先执行，这样 CORS 在最外层，404 也带跨域头，前端 `fetch` 才拿得到状态码而不是 network error。
+  - **第二重（文件级，`path_allowed(pid, path)`）**：中间件只管 id 对不对，管不了"id 是对的、但行里存的路径指向别项目"。这层判路径：落在 `data/projects/<n>/` 下则 `n` 必须等于 pid；**不在 projects 根下的一律放行**（风格样图、音效库、ComfyUI 输出本来就跨项目共享，与 #187 的 `owns_path` 同一口径）；pid 为 None 时放行，兼容旧链接。
+  - **接入的出口（8 处）**：
+    - `/assets/{aid}/file`、`/asset-file-by-path`——后者新增可选参数 `p`，失败打 `[#188] 拦下跨项目文件`。
+    - `/shots/{sid}/frame-file`、`/shots/{sid}/video-file`——**这俩是最险的**：`first_frame_path` / `video_path` 是绝对路径，id 校验完全看不出来，一旦脏了前端就会把别项目的画面直接渲染到本镜卡片上（`_t_188b.py` 用真实 API 验证：把镜 56 的首帧路径指向临时项目 99，请求照样 404）。
+    - `/shots/{sid}/grid`、`/shots/{sid}/cell-file`——顺手修掉两处**按 `kind=="grid9"` 全库扫**的写法（与 #187 修的那 5 处同类问题），全部加 `AssetImage.project_id == shot.project_id`；格子文件再叠一层 `path_allowed`。原来靠 `meta.shot_id` 匹配，`asset_images.id` 一复用就会把别人家的九宫格当成本镜的历史宫格。
+  - **前端配套**：`App.jsx` 里加模块级 `CURRENT_PID` + `setCurrentProject()` + `withProject(path)`，`api()` 统一 `fetch(API + withProject(path))`——只给**没有** `p=` 且路径不匹配 `^/projects/\d+` 的请求补 `?p=`，已带的不重复加。`App` 里 `useEffect(() => setCurrentProject(projectId), [projectId])` 保持同步。另外 6 处直接拼 `asset-file-by-path` 的 `<img src>`（参考缩略图、场景锚缩略图两处、画布三处）手工补了 `&p=`——这些不走 `api()`，是纯 img 请求，最容易漏。
+  - **单测**：`_t_188.py` 25 项全绿（`path_allowed` 7 / 路径解析 7 / 真实 HTTP 9 / 兼容性 2）；`_t_188b.py` 9 项全绿（污染首帧、污染视频、回滚、库与目录还原）。回归 `_t_187.py` 43、`_t_186.py` 35、`_t_184.py` 25、`_t_183.py` 30 全绿。
+  - **与 #187 的边界措辞修正**：#187 里写的"`/asset-file-by-path` 不校验项目号、`/shots/{sid}/*` 不做项目校验"两条，**本版已全部补上**，作废。
 - **跨项目隔离闸门：资产/分镜/画布的引用一律不许指向别的项目（#187，2026-12-10）**：用户原话——"各项目之间的资产、分镜、画布应该是独立分开的，不应该存在 A 项目的内容出现在 B 项目里这种情况"。
   - **先摸清"到底哪一层会串"**：数据层是干净的，`characters/scenes/props/asset_images/shots/episodes` 全部有 `project_id`，列表接口也都带过滤；画布更是按文件存的（`data/projects/<pid>/canvas.json`，删项目整目录一起走）。真正会串的是**引用**：`shots.first_frame_path / scenes.anchor_path / characters.face_lock_path / asset_images.file_path` 存的是绝对路径，路径里带着项目目录名，一旦被"手动指定参考图""历史 ref_overrides""删库不删目录"带进别的项目，就再也回不来了。
   - **绕不开的根因是 id 复用**：`asset_images.id` 在 SQLite 上会复用（`#116` 现场：旧项目 17 号图 = 新项目另一张图）。所以"按 id 取图"和"按 kind 全库扫"这两类写法，在删过项目之后就有概率取到别人家的图——实测库里的 `asset_images.id` 已经涨到 507，正是反复建删项目留下的。

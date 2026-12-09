@@ -54,6 +54,10 @@ with SessionLocal() as _s:
 _had_stale = bool(_stale)
 
 app = FastAPI(title="Drama Studio", version="0.2.0")
+# #188 第一重边界：按 ?p= 校验单资源请求的归属（详见 scope_middleware 模块头）。
+# 先注册它、后注册 CORS，CORS 才能在最外层给 404 也补上跨域头。
+from .scope_middleware import ProjectScopeMiddleware  # noqa: E402
+app.add_middleware(ProjectScopeMiddleware)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
                    allow_headers=["*"])
 app.include_router(router)

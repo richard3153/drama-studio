@@ -763,6 +763,7 @@ _NO_STORE = {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"}
 @router.get("/assets/{aid}/file")
 def asset_file(aid: int, p: int | None = None):
     """取资产图。p=项目号：带上则校验归属（图片地址按项目唯一，换项目再也不会撞到旧缓存）。"""
+    from .scope_middleware import path_allowed
     with SessionLocal() as db:
         img = db.get(AssetImage, aid)
         if not img:
@@ -770,20 +771,33 @@ def asset_file(aid: int, p: int | None = None):
         if p is not None and img.project_id != p:
             raise HTTPException(404, "该图不属于此项目")
     fp = Path(img.file_path)
+    # #188 第二重边界：即使 id 对上了，文件也得落在本项目目录里
+    ok, why = path_allowed(p, str(fp))
+    if not ok:
+        print(f"[#188] 拦下跨项目文件：assets#{aid} {fp.name} — {why}")
+        raise HTTPException(404, "该文件不属于此项目")
     if not fp.exists():
         raise HTTPException(404, "文件不存在")
     return FileResponse(fp, headers=_NO_STORE)
 
 
 @router.get("/asset-file-by-path")
-def asset_file_by_path(path: str):
-    """按绝对路径取项目资产图（场景锚点缩略图用；仅限 data/projects 目录内，防路径穿越）。"""
-    p = Path(path).resolve()
-    if ASSETS_ROOT.resolve() not in p.parents:
+def asset_file_by_path(path: str, p: int | None = None):
+    """按绝对路径取项目资产图（场景锚点缩略图/画布节点用）。
+
+    仅限 data/projects 目录内，防路径穿越；#188 起带 p 时再校验路径归属本项目。
+    """
+    from .scope_middleware import path_allowed
+    ok, why = path_allowed(p, path)
+    if not ok:
+        print(f"[#188] 拦下跨项目文件：{Path(path).name} — {why}")
+        raise HTTPException(404, "该文件不属于此项目")
+    pth = Path(path).resolve()
+    if ASSETS_ROOT.resolve() not in pth.parents:
         raise HTTPException(400, "路径越界")
-    if not p.exists():
+    if not pth.exists():
         raise HTTPException(404, "文件不存在")
-    return FileResponse(p, headers=_NO_STORE)
+    return FileResponse(pth, headers=_NO_STORE)
 
 
 # ---------- 任务 ----------
@@ -3296,6 +3310,7 @@ async def pick_grid_cell(sid: int, body: GridPickBody):
 
 @router.get("/shots/{sid}/frame-file")
 def shot_frame_file(sid: int, which: str = "first"):
+    from .scope_middleware import path_allowed
     with SessionLocal() as db:
         s = db.get(Shot, sid)
         if not s:
@@ -3305,11 +3320,17 @@ def shot_frame_file(sid: int, which: str = "first"):
     raw = (s.end_frame_path or "") if which == "end" else (s.first_frame_path or "")
     if not raw.strip() or not Path(raw).is_file():
         raise HTTPException(404, "帧图尚未生成")
+    # #188 第二重边界：id 对上还不够，文件也得落在本项目目录里
+    ok, why = path_allowed(s.project_id, raw)
+    if not ok:
+        print(f"[#188] 拦下跨项目帧图：s{s.idx} {Path(raw).name} — {why}")
+        raise HTTPException(404, "该文件不属于本项目")
     return FileResponse(Path(raw), headers=_NO_STORE)
 
 
 @router.get("/shots/{sid}/video-file")
 def shot_video_file(sid: int):
+    from .scope_middleware import path_allowed
     with SessionLocal() as db:
         s = db.get(Shot, sid)
         if not s:
@@ -3318,6 +3339,10 @@ def shot_video_file(sid: int):
     raw = (s.video_path or "").strip()
     if not raw or not Path(raw).is_file():
         raise HTTPException(404, "视频尚未生成")
+    ok, why = path_allowed(s.project_id, raw)
+    if not ok:
+        print(f"[#188] 拦下跨项目视频：s{s.idx} {Path(raw).name} — {why}")
+        raise HTTPException(404, "该文件不属于本项目")
     return FileResponse(Path(raw), media_type="video/mp4", headers=_NO_STORE)
 
 
@@ -3337,7 +3362,9 @@ def shot_grid_meta(sid: int):
             (db.get(Project, shot.project_id).style_preset if db.get(Project, shot.project_id) else "") or "")
         if fam not in ("anime", "paint", "3d"):
             return {"grid_path": "", "cells": []}
+        # #188：按项目收口——宫格靠 meta.shot_id 匹配，id 复用后会拿到别项目的九宫格
         rows = db.scalars(select(AssetImage).where(
+            AssetImage.project_id == shot.project_id,
             AssetImage.kind == "grid9").order_by(AssetImage.id.desc())).all()
         for r in rows:
             meta = json.loads(r.meta_json or "{}")
@@ -3358,12 +3385,18 @@ def shot_cell_file(sid: int, i: int = 0):
         if fam not in ("anime", "paint", "3d"):
             raise HTTPException(404, "当前风格不支持宫格")
         rows = db.scalars(select(AssetImage).where(
+            AssetImage.project_id == shot.project_id,
             AssetImage.kind == "grid9").order_by(AssetImage.id.desc())).all()
         for r in rows:
             meta = json.loads(r.meta_json or "{}")
             if meta.get("shot_id") == sid:
                 cells = meta.get("cells", [])
                 if 0 <= i < len(cells) and Path(cells[i]).exists():
+                    from .scope_middleware import path_allowed
+                    ok, why = path_allowed(shot.project_id, cells[i])
+                    if not ok:
+                        print(f"[#188] 拦下跨项目宫格：s{shot.idx} — {why}")
+                        raise HTTPException(404, "该文件不属于本项目")
                     return FileResponse(cells[i])
     raise HTTPException(404, "宫格尚未生成")
 

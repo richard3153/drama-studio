@@ -24,8 +24,20 @@ const SLOT_ZH = {
   shape: '形状结构', text: '文字/标识', text_content: '牌面文字（要写的中文）', lighting: '光线氛围', layout: '空间布局',
 }
 
+// #188 请求级项目边界：App 选好项目后写进这个模块级变量，
+// api() 给所有请求补上 ?p=<当前项目>，后端据此校验"这个 id 是不是本项目的"。
+let CURRENT_PID = null
+export function setCurrentProject(id) { CURRENT_PID = id || null }
+
+function withProject(path) {
+  if (!CURRENT_PID) return path
+  if (/[?&]p=/.test(path)) return path
+  if (/^\/projects\/\d+/.test(path)) return path      // 路径里已带项目号
+  return path + (path.includes('?') ? '&' : '?') + 'p=' + CURRENT_PID
+}
+
 async function api(path, opts) {
-  const r = await fetch(API + path, opts)
+  const r = await fetch(API + withProject(path), opts)
   if (!r.ok) {
     const t = await r.text()
     // 后端错误是 {"detail":"..."}，直接抛原文会把 JSON 甩到用户脸上；
@@ -934,7 +946,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
     } catch (e) { alert('保存失败：' + e.message) }
   }
   const refImg = (p, size, style) => p
-    ? <img src={`/api/asset-file-by-path?path=${encodeURIComponent(p)}`} style={{ width: size, height: size * 1.25, objectFit: 'cover', borderRadius: 4, ...(style || {}) }} />
+    ? <img src={`/api/asset-file-by-path?path=${encodeURIComponent(p)}&p=${projectId}`} style={{ width: size, height: size * 1.25, objectFit: 'cover', borderRadius: 4, ...(style || {}) }} />
     : <div style={{ width: size, height: size * 1.25, border: '1px dashed var(--border-strong)', borderRadius: 4, fontSize: 10, color: 'var(--dim)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>无</div>
 
   const load = async () => {
@@ -1071,9 +1083,9 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
               {s.scene_anchor_path &&
                 <div className="shot-thumb-wrap">
                   <div style={{ color: '#e0b34a' }}>场景锚 ⚓</div>
-                  <img src={`/api/asset-file-by-path?path=${encodeURIComponent(s.scene_anchor_path)}`}
+                  <img src={`/api/asset-file-by-path?path=${encodeURIComponent(s.scene_anchor_path)}&p=${projectId}`}
                     className="shot-thumb" style={{ width: 86, height: 72, objectFit: 'cover', borderColor: 'rgba(224,179,74,.45)' }}
-                    onClick={() => window.open(`/api/asset-file-by-path?path=${encodeURIComponent(s.scene_anchor_path)}`)} />
+                    onClick={() => window.open(`/api/asset-file-by-path?path=${encodeURIComponent(s.scene_anchor_path)}&p=${projectId}`)} />
                 </div>}
               {grids[s.id] ? (
                 <div className="shot-thumb-wrap">
@@ -4804,7 +4816,7 @@ function CanvasPage({ project }) {
                         <button key={cd.path} className={`cv-ref-thumb ${cd.path === c.used_path ? 'on' : ''}`}
                           title={cd.path.split(/[\\/]/).pop()}
                           onClick={() => applyRef(refPanel.shotId, c.name, cd.path)}>
-                          <img src={`${API}/asset-file-by-path?path=${encodeURIComponent(cd.path)}`} alt="" />
+                          <img src={`${API}/asset-file-by-path?path=${encodeURIComponent(cd.path)}&p=${project.id}`} alt="" />
                         </button>
                       ))}
                       {!(c.candidates || []).length && <span className="cv-ref-none">该角色还没有可用单人图</span>}
@@ -4820,7 +4832,7 @@ function CanvasPage({ project }) {
                         <button key={cd.path} className={`cv-ref-thumb ${cd.path === refsData.scene.used_path ? 'on' : ''}`}
                           title={cd.path.split(/[\\/]/).pop()}
                           onClick={() => applyRef(refPanel.shotId, '__scene__', cd.path)}>
-                          <img src={`${API}/asset-file-by-path?path=${encodeURIComponent(cd.path)}`} alt="" />
+                          <img src={`${API}/asset-file-by-path?path=${encodeURIComponent(cd.path)}&p=${project.id}`} alt="" />
                         </button>
                       ))}
                     </div>
@@ -4846,7 +4858,7 @@ function CanvasPage({ project }) {
                       <button className="cv-chip" onClick={() => applyRef(refPanel.shotId, '__scene__', upPath)}>挂给场景</button>
                       {upPath && (
                         <button className="cv-ref-thumb on" onClick={() => setUpPath('')} title="取消这张上传图">
-                          <img src={`${API}/asset-file-by-path?path=${encodeURIComponent(upPath)}`} alt="" />
+                          <img src={`${API}/asset-file-by-path?path=${encodeURIComponent(upPath)}&p=${project.id}`} alt="" />
                         </button>
                       )}
                     </div>
@@ -5279,6 +5291,8 @@ export default function App() {
   }, [])
 
   const project = projects.find(p => p.id === projectId)
+  // #188：把当前项目同步给 api()，让每个请求都带上归属，后端才能拦住跨项目 id
+  useEffect(() => { setCurrentProject(projectId) }, [projectId])
   const refreshTasks = () => api('/tasks?limit=10').then(setTasks)
   // 页面加载/重开时先 REST 拉一次任务列表：SSE 只推增量事件，
   // 不回放正在跑的任务，缺这次拉取会导致重开页面任务栏一直"空闲"（#79）
