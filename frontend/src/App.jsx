@@ -1011,7 +1011,8 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
               {s.camera_motivation ? <span style={{ color: 'var(--dim)' }} title="运镜动机"> · 动机：{s.camera_motivation}</span> : null}
               {s.axis_left ? <span style={{ color: 'var(--dim)' }} title="180 度轴线：本场固定的左右站位"> · 轴线：左{s.axis_left}{s.axis_right ? ` / 右${s.axis_right}` : ''}{s.axis_cross ? `（越轴：${s.axis_cross}）` : ''}</span> : null}
               {s.light_baseline ? <span style={{ color: 'var(--dim)' }} title="光影连续性：本场主光基线（整场不变）"> · 光：{s.light_baseline}</span> : null}
-              {s.contact_kind ? <span style={{ color: 'var(--dim)' }} title="接触动力学：抓握卡帧/承重下沉/开合回弹（与冲击互斥）"> · 接触：{{ grip: '抓握', weight: '承重', open: '开合' }[s.contact_kind] || s.contact_kind}{s.contact_at ? ` @${s.contact_at}s` : ''}</span> : null}</span>
+              {s.contact_kind ? <span style={{ color: 'var(--dim)' }} title="接触动力学：抓握卡帧/承重下沉/开合回弹（与冲击互斥）"> · 接触：{{ grip: '抓握', weight: '承重', open: '开合' }[s.contact_kind] || s.contact_kind}{s.contact_at ? ` @${s.contact_at}s` : ''}</span> : null}
+              {s.flare ? <span style={{ color: 'var(--dim)' }} title="镜头光晕：强光直射镜头的 ghost/拉丝/雾化，程序叠"> · 光晕：{s.flare}</span> : null}</span>
             <span className="shot-scene">{s.scene_name}</span>
             <div className="name-row">
               {(s.characters || []).length
@@ -1242,6 +1243,12 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     title="别写「有重量感」这类空话。要写力链条，如 他右手攥住她左腕，指节陷进皮肤，她小臂被拽向车窗、肩膀跟着转"
                     onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, contact: e.target.value } : r))}
                     onBlur={e => onChange(s.id, { contact: e.target.value })}
+                    style={{ flex: 1, marginLeft: 6, fontSize: 12 }} />
+                  <input value={s.flare || ''}
+                    placeholder="镜头光晕：强光源在哪、什么色（如 车灯从画面左上直射镜头，冷白）"
+                    title="只写光源本身，别写「加光晕」。光晕是镜片对强光的反应，位置形态由后期按你给的光源方位叠；留空=本镜不加"
+                    onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, flare: e.target.value } : r))}
+                    onBlur={e => onChange(s.id, { flare: e.target.value })}
                     style={{ flex: 1, marginLeft: 6, fontSize: 12 }} />
                 </div>
                 <label style={{ fontSize: 11 }}>首帧提示词（{s.shot_size} · {s.camera_angle || '平视'}）</label>

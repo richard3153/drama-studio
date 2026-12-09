@@ -207,6 +207,10 @@ class Shot(Base):
     contact_kind: Mapped[str] = mapped_column(String(12), default="")
     contact: Mapped[str] = mapped_column(Text, default="")
     contact_at: Mapped[float] = mapped_column(Float, default=0.0)
+    # #177 镜头光晕：本镜有没有强光源直射镜头、在画面哪一侧、什么色。
+    # 光晕是镜头对强光的反应（ghost/拉丝/雾化），不是场景内容——位置由镜头几何
+    # 决定，模型画不了，只能程序叠。空串 = 本镜不加。
+    flare: Mapped[str] = mapped_column(Text, default="")
     first_frame_path: Mapped[str] = mapped_column(Text, default="")
     end_frame_path: Mapped[str] = mapped_column(Text, default="")
     video_path: Mapped[str] = mapped_column(Text, default="")
@@ -398,6 +402,7 @@ def _migrate():
             ("contact_kind", "VARCHAR(12) DEFAULT ''"),
             ("contact", "TEXT DEFAULT ''"),
             ("contact_at", "FLOAT DEFAULT 0"),
+        ("flare", "TEXT DEFAULT ''"),
         ],
     }
     with engine.connect() as conn:

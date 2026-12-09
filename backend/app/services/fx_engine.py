@@ -310,6 +310,16 @@ def render_frame(base: np.ndarray, t: float, layers, rng, w: int, h: int, cache:
                 out = out * (1 - fill_a[..., None]) + fill * fill_a[..., None]
                 out = out * (1 - a[..., None]) + rgb * a[..., None]
 
+        elif kind == "flare":
+            # 镜头光晕（#177）：位置由 spec["plan"] 定，mask 在 cache 里缓存。
+            # **走加法而不是 over**：光晕是光在镜片组里的叠加，加法在暗部得到
+            # "发光"，over 会把暗部洗成灰雾（over 是"用这个颜色覆盖掉"，雨雾才用它）。
+            from .lens_flare import layer_flare
+            res = layer_flare(t, w, h, rng, spec, cache=cache)
+            if res:
+                rgb, a = res
+                out = np.clip(out + rgb * a[..., None], 0.0, 1.0)
+
         elif kind == "fire_glow":
             rgb, a, warp = layer_fire_glow(t, w, h, rng,
                                            warm=float(spec.get("warm", 0.8)),
@@ -459,6 +469,8 @@ _FX_MAP = {
         + [{"kind": "fire_glow", "warm": 0.75, "flicker": 0.12}]
     ),
 }
+# 镜头光晕（#177）不走 key 通道：它需要"这一镜的光源在哪"这个信息，而 vfx key 只
+# 说明"有没有这类效果"。由 shot_service 显式追加 {"kind": "flare", "plan": ...}。
 
 
 def layers_for_keys(keys, cfg: dict | None = None) -> list[dict]:

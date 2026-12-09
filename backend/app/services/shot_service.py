@@ -4725,7 +4725,20 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                                  getattr(shot, "blocking", "") or "",
                                  getattr(shot, "atmosphere", "") or "",
                                  getattr(shot, "sfx", "") or "")
+            fx_w, fx_h = _res(project)
             fx_layers = fx_engine.layers_for_keys(fx_keys, fx_cfg)
+            # 镜头光晕（#177）：强光直射镜头才有。位置/颜色从这一镜的文字里认
+            # （拆解写的 flare 描述优先，其次 light / atmosphere / vfx_note）。
+            # 光晕本身是镜片组对强光的反应，模型画不出来，只能程序叠。
+            flare_plan = None
+            if fx_cfg.get("flare_enabled", True):
+                from .lens_flare import plan_flare
+                _fl_txt = " ".join(str(getattr(shot, k, "") or "") for k in
+                                   ("flare", "light", "atmosphere", "vfx_note", "vfx_type"))
+                flare_plan = plan_flare(_fl_txt, fx_cfg,
+                                        w=int(fx_w), h=int(fx_h)) if fx_w else None
+                if flare_plan:
+                    fx_layers = list(fx_layers) + [{"kind": "flare", "plan": flare_plan}]
             # 冲击力设计（#173）：只有打斗镜才对齐命中时刻。顿帧/闪白/震屏/拉伸
             # 全是帧间节奏处理，扩散模型逐帧独立生成根本做不出来，写提示词只会乱抖，
             # 所以动作编排留在提示词里，冲击的"表达"在这里做。
@@ -4741,7 +4754,6 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                          "tint": float(fx_cfg.get("light_tint", 0.5))}
             # 接触动力学（#176）：抓握/落地/推门的受力。plan_contact 内部会让位于冲击镜
             # （一镜里既闪白又下沉又震屏，只会糊成一团什么都看不出）
-            fx_w, fx_h = _res(project)
             contact = None
             if fx_cfg.get("contact_enabled", True):
                 from .contact_fx import plan_contact
@@ -4756,6 +4768,8 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                     _tag = (_tag + "+光影稳定").strip("+")
                 if contact:
                     _tag = (_tag + f"+接触{contact['kind']}").strip("+")
+                if flare_plan:
+                    _tag = (_tag + f"+光晕{flare_plan['kind']}").strip("+")
                 update_progress(db, task, 0.90, f"后期合成（{_tag}）")
                 fx_engine.composite_video(out[0], dst, fx_layers, w=fx_w, h=fx_h,
                                           fps=int(fps), ffmpeg=str(_ff_bin),

@@ -130,6 +130,11 @@ SHOT_SCHEMA = {
         "atmosphere": "本镜头氛围描述（**中文**，如 阴冷黎明的办公室、蓝色冷影；无则空串）",
         "vfx_type": "none|slow_motion|time_freeze|glow|energy|explosion|lightning|rain|fog|petals|light_rays|wind|shatter|water|flashback（无特效填 none；每镜最多 2 种）",
         "vfx_note": "特效描述（**中文**：特效是什么+触发时机+环境反应，如 金光在反击瞬间炸开，照亮地面；无特效空串）",
+        # 【2026-12-09】镜头光晕：只写"强光源在哪、什么色"，不写"加个光晕"。
+        # 光晕是镜片组对强光的反应，位置由镜头几何决定——模型画不出来，程序叠。
+        "flare": "镜头光晕（中文）：本镜有没有强光源直射镜头、在画面哪一侧、什么颜色"
+                 "（如 公交车前车灯从画面左上直射镜头，冷白蓝；无强光直射填空串）。"
+                 "**不要写「加光晕/加flare」这类指令**，只写光源本身",
     }],
     "new_characters": [], "new_scenes": [], "new_props": [],
 }
@@ -2038,6 +2043,10 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "同时不准写「有重量感」「很有力」这类空话——那是结果不是描述。"
         "注意区分：**打击/撞击**（拳头、撞击、刀锋入体、急刹）走 impact_at，"
         "不写 contact；contact 只管抓握、承重、开合这三类接触\n"
+        "- **镜头光晕（flare，不要写进 vfx_note）**：只写「强光源在哪、什么色」，"
+        "如「车灯从画面左上直射镜头，冷白」；没有强光直射镜头就填空串。"
+        "**禁止写「加光晕」「加 flare」「镜头里有光斑」**——光晕是镜片对强光的反应，"
+        "由后期按你给的光源方位叠上去；写指令只会让模型把光斑画在物体表面，一眼假\n"
         "- 有特效的镜头必须填 vfx_type（none/slow_motion/time_freeze/glow/energy/"
         "explosion/lightning/rain/fog/petals/light_rays/wind/shatter/water/flashback）"
         "并在 vfx_note 写清楚：特效是什么+什么时机触发+环境如何反应"
@@ -3437,6 +3446,8 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 "contact": _s(shot.get("contact"))[:200],
                 "contact_at": _to_impact_at(shot.get("contact_at"),
                                             float(shot.get("duration") or 4) or 4.0),
+                # #177 镜头光晕：显式描述优先，没有就让 shot_service 从 light/atmosphere 兜底
+                "flare": _s(shot.get("flare"))[:160],
                 "character_path": path,
                 "end_action": _s(shot.get("end_action")),
                 "action": _s(shot.get("subject_action")),
@@ -4094,6 +4105,7 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             contact_kind=sh.get("contact_kind", "") or "",
             contact=sh.get("contact", "") or "",
             contact_at=float(sh.get("contact_at") or 0) or None,
+            flare=sh.get("flare", "") or "",
             char_looks_json=json.dumps(sh.get("_char_looks") or [], ensure_ascii=False),
             solo_prompts_json=json.dumps(sh.get("_solo_prompts") or [], ensure_ascii=False),
             posture_json=json.dumps(_norm_posture(
@@ -4201,6 +4213,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "contact_kind": (getattr(r, "contact_kind", "") or "").strip(),
             "contact": (getattr(r, "contact", "") or "").strip(),
             "contact_at": float(getattr(r, "contact_at", 0) or 0),
+            # 镜头光晕（#177）：不给下游，每次重组装就丢一次光晕来源
+            "flare": (getattr(r, "flare", "") or "").strip(),
             "posture": json.loads(getattr(r, "posture_json", "") or "{}"),
             "dialogue": r.dialogue or "", "sfx": r.sfx or "",
             "atmosphere": getattr(r, "atmosphere", "") or "",
@@ -4452,6 +4466,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         r.contact_kind = d.get("contact_kind", "") or ""
         r.contact = d.get("contact", "") or ""
         r.contact_at = float(d.get("contact_at") or 0) or None
+        r.flare = d.get("flare", "") or ""
         r.composition_anchor = d.get("composition_anchor", "")
         r.prev_summary = d.get("prev_summary", "")
         r.next_goal = d.get("next_goal", "")

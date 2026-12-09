@@ -2277,6 +2277,8 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "contact_kind": getattr(s, "contact_kind", "") or "",
         "contact": getattr(s, "contact", "") or "",
         "contact_at": float(getattr(s, "contact_at", 0) or 0),
+        # #177 镜头光晕
+        "flare": getattr(s, "flare", "") or "",
         "composition_anchor": s.composition_anchor,
         "prev_summary": s.prev_summary, "next_goal": s.next_goal,
         "continuity_guidance": s.continuity_guidance,
@@ -2340,6 +2342,7 @@ class ShotUpdate(BaseModel):
     contact_kind: str | None = None   # 接触类型 grip/weight/open（空/none=本镜不跑接触层）
     contact: str | None = None        # 接触描述（力的链条，中文）
     contact_at: float | None = None   # 接触发生时刻（秒），0=程序按 duration*0.4 自动
+    flare: str | None = None          # 镜头光晕：强光源在哪+什么色（空=本镜不加）
     continuity_guidance: str | None = None
     transition_in: str | None = None   # 与上镜的转场方式：''/hard_cut/match_cut/whip_pan/object_pass/light_flash/dissolve
 
@@ -2485,7 +2488,7 @@ _DIRECTOR_FIELDS = {"shot_size", "camera_angle", "camera_move", "camera_speed",
                     "atmosphere", "needs_end_frame", "light_grade",
                     "camera_motivation", "impact_at", "axis_left", "axis_right", "axis_cross",
                     "light_baseline",
-        "contact_kind", "contact", "contact_at"}
+        "contact_kind", "contact", "contact_at", "flare"}
 
 
 class DirectorApply(BaseModel):

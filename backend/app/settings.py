@@ -107,6 +107,13 @@ DEFAULTS: dict[str, Any] = {
         "contact_settle": 0.45,    # weight：从沉到底到归位的时间（秒）
         "contact_grip_hold": 0.06, # grip：抓住那一下卡住的时长（秒）
         "contact_push": 1.4,       # grip：被拽的横向位移（px @480 短边）
+        # 镜头光晕（#177，lens_flare）：强光直射镜头时的 ghost/拉丝/雾化。
+        # 幅度同样克制——gain 0.42 是"看得出有强光"，再往上就成糊了一层白
+        "flare_enabled": True,
+        "flare_gain": 0.42,      # 光晕总强度（0~1.2，超过 0.7 开始糊画）
+        "flare_ghosts": 5,       # 鬼影个数（真实变焦镜头常见 4~8 个）
+        "flare_streak": 0.55,    # 横向拉丝强度（anamorphic，0=不拉丝）
+        "flare_veil": 0.035,     # 整幅雾化提亮（镜头内散射）
     },
 }
 
@@ -123,7 +130,8 @@ _ALLOWED = {
            "impact_enabled", "impact_hold", "impact_flash", "impact_shake", "impact_smear",
            "light_lock", "light_max_gain", "light_slew", "light_tint",
            "contact_enabled", "contact_sag", "contact_rebound", "contact_settle",
-           "contact_grip_hold", "contact_push"},
+           "contact_grip_hold", "contact_push",
+           "flare_enabled", "flare_gain", "flare_ghosts", "flare_streak", "flare_veil"},
 }
 
 
