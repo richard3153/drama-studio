@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import random
 import re
@@ -26,6 +27,8 @@ from ..scheduler.vram import pick_model, registry
 from ..style_presets import ANTI_OVER_RENDER_NEG, anti_over_render_neg, style_family
 from .dialects import clamp_duration, negative_for as dialect_negative, wrap_video_prompt
 from .prompt_templates import neg_for
+
+logger = logging.getLogger(__name__)
 
 ASSETS_ROOT = BASE_DIR / "data" / "projects"
 
@@ -4736,18 +4739,27 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                 light = {"max_gain": float(fx_cfg.get("light_max_gain", 0.10)),
                          "slew": float(fx_cfg.get("light_slew", 0.15)),
                          "tint": float(fx_cfg.get("light_tint", 0.5))}
-            if fx_layers or impact or light:
-                fx_w, fx_h = _res(project)
+            # 接触动力学（#176）：抓握/落地/推门的受力。plan_contact 内部会让位于冲击镜
+            # （一镜里既闪白又下沉又震屏，只会糊成一团什么都看不出）
+            fx_w, fx_h = _res(project)
+            contact = None
+            if fx_cfg.get("contact_enabled", True):
+                from .contact_fx import plan_contact
+                contact = plan_contact(shot, fx_cfg, impact=impact,
+                                       w=int(fx_w), h=int(fx_h))
+            if fx_layers or impact or light or contact:
                 dst = str(Path(out[0]).with_name(Path(out[0]).stem + "_fx.mp4"))
                 _tag = "/".join(x["kind"] for x in fx_layers) or ""
                 if impact:
                     _tag = (_tag + "+冲击顿帧").strip("+")
                 if light:
                     _tag = (_tag + "+光影稳定").strip("+")
+                if contact:
+                    _tag = (_tag + f"+接触{contact['kind']}").strip("+")
                 update_progress(db, task, 0.90, f"后期合成（{_tag}）")
                 fx_engine.composite_video(out[0], dst, fx_layers, w=fx_w, h=fx_h,
                                           fps=int(fps), ffmpeg=str(_ff_bin),
-                                          impact=impact, light=light)
+                                          impact=impact, light=light, contact=contact)
                 out = [dst]
                 logger.info("fx 合成 %s -> %s", shot.id, Path(dst).name)
         except Exception as e:      # 特效层是增强，失败不能毁掉刚跑出来的片

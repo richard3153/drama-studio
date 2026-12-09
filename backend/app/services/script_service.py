@@ -89,6 +89,15 @@ SHOT_SCHEMA = {
                      "其他镜填空串。这是顿帧和闪白对齐的时间点）",
         "focal_length": "24mm/35mm/50mm/85mm（可空）",
         "focus_transition": "none|rack-focus|pull-focus|follow-focus",
+        # 【2026-12-09】接触动力学：这一镜的"受力"是什么。和 impact_at（打击命中）
+        # 分开：那个配闪白震屏，这个配下沉/回弹/卡顿，两者不同时启用。
+        "contact_kind": "none|grip|weight|open（本镜核心接触的力学类型："
+                        "grip=抓/攥/掐/拽/按住；weight=落地/坐下/跪下/摔倒/砸下/踩实；"
+                        "open=推门/掀盖/拔刀/拉抽屉；无接触填 none）",
+        "contact": "接触动力学（中文）：谁碰谁、碰哪个部位、力往哪个方向去、"
+                   "受力方身体怎么跟着动（如 陈默右手攥住司机左腕，指节陷进皮肤，"
+                   "司机小臂被拽向车窗、肩膀跟着转）。无接触填空串",
+        "contact_at": "接触发生在第几秒（数字；无接触填空串）",
         "blocking": "人物在画面中的位置关系（中文，如 左侧男人、右侧女人、中间茶几）",
         # 【2026-12-09】180 度轴线：一场戏里"谁在左谁在右"是**场景级常量**，
         # 每镜都写会互相打架（正是跳轴的来源），所以只让每场第一镜填，程序继承。
@@ -2020,6 +2029,15 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "不要再自己重新指定主光方向。"
         "唯一允许换光的是**剧情给出的光源变化**（灯被关掉、走进另一间屋子、闪回），"
         "这种情况把新光源写进本镜 light，并在 atmosphere 里说明原因\n"
+        "- **接触动力学（硬性要求，2026-12-09 用户口径）**：凡是画面里"
+        "**有物体碰到物体**的镜（抓手腕、按住肩、坐下、跪地、落地、砸下、推门、拔刀），"
+        "都要在 contact_kind 标类型、在 contact 写清**力的链条**："
+        "谁施力 → 碰到哪个部位 → 力往哪去 → 受力方身体怎么跟着动。"
+        "只写「他抓住她」不算写清，要写「他右手攥住她左腕，指节陷进皮肤，"
+        "她小臂被拽向车窗、肩膀跟着转」。"
+        "同时不准写「有重量感」「很有力」这类空话——那是结果不是描述。"
+        "注意区分：**打击/撞击**（拳头、撞击、刀锋入体、急刹）走 impact_at，"
+        "不写 contact；contact 只管抓握、承重、开合这三类接触\n"
         "- 有特效的镜头必须填 vfx_type（none/slow_motion/time_freeze/glow/energy/"
         "explosion/lightning/rain/fog/petals/light_rays/wind/shatter/water/flashback）"
         "并在 vfx_note 写清楚：特效是什么+什么时机触发+环境如何反应"
@@ -2516,6 +2534,37 @@ def _light_video_seg() -> str:
     """
     return ("keep the exact lighting, exposure and color temperature of the first frame, "
             "no relight, no brightness flicker, shadows stay in the same direction")
+
+
+# ---------- 接触动力学（#176） ----------
+# 每种接触给一句"物理后果"的英文，接在接触描述后面。
+# 为什么要加这一句：光写"他抓住她的手腕"，模型会画成"两只手贴在一起"——
+# 没有力的痕迹。补一句后果（皮肤凹陷/身体被带走/重量压下去），
+# 才是"接触动力学"和"接触"的区别。
+_CONTACT_CONSEQ = {
+    "grip": ("the grip deforms skin and cloth, the pulled body follows the force "
+             "and its shoulders turn with it"),
+    "weight": ("the body's weight lands on the surface, the support compresses and "
+               "the whole posture sinks before settling"),
+    "open": ("the pushed object swings on its hinge with momentum, then settles back"),
+}
+
+
+def _contact_seg(shot: dict, en_of) -> str:
+    """接触 → 一句英文"力的链条"，喂首帧和 i2v。
+
+    首帧尤其需要：i2v 只能从首帧里已经存在的接触关系往下演，
+    首帧画成"两只手悬在一起"，后面 3 秒也补不回来。
+    """
+    kind = (shot.get("contact_kind") or "").strip().lower()
+    desc = (shot.get("contact") or "").strip()
+    if kind not in _CONTACT_CONSEQ:
+        return ""
+    en = (en_of(shot, "contact", desc) or desc) if desc else ""
+    tail = _CONTACT_CONSEQ[kind]
+    if en:
+        return f"contact physics: {en}, {tail}"
+    return f"contact physics: {tail}"
 
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -3352,6 +3401,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 dur = max(1, int(float(_s(shot.get("duration")) or 4)))
             except (TypeError, ValueError):
                 dur = 4
+            # #176 接触动力学：LLM 可能给 "Grip"/"抓握"/"weight(下沉)" 之类，
+            # 只认三个干净值，其余当无接触（宁可漏渲，不要拿错档去位移画面）
+            _ck_raw = (_s(shot.get("contact_kind")) or "").strip().lower()
+            _ck = next((k for k in ("grip", "weight", "open") if k in _ck_raw), "")
             all_shots.append({
                 "idx": len(all_shots) + 1,
                 "scene_no": scene["no"], "scene_name": scene["name"],
@@ -3379,6 +3432,11 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 "axis_cross": _s(shot.get("axis_cross"))[:120],
                 # #175 光影基线：LLM 只在场次首镜给，`_enforce_light` 之后全镜回填
                 "light_baseline": _s(shot.get("light_baseline"))[:200],
+                # #176 接触动力学
+                "contact_kind": _ck,
+                "contact": _s(shot.get("contact"))[:200],
+                "contact_at": _to_impact_at(shot.get("contact_at"),
+                                            float(shot.get("duration") or 4) or 4.0),
                 "character_path": path,
                 "end_action": _s(shot.get("end_action")),
                 "action": _s(shot.get("subject_action")),
@@ -3543,7 +3601,8 @@ def _has_cn(s: str) -> bool:
 # 镜头卡上"内容描述"字段：前端/数据库一律中文，组装英文提示词时读 `_en` 副本。
 _EN_SLOT_FIELDS = ("action", "blocking", "light", "composition", "end_action",
                    "state", "atmosphere", "vfx_note", "character_path",
-                   "camera_motivation", "axis_left", "axis_right", "axis_cross", "light_baseline")
+                   "camera_motivation", "axis_left", "axis_right", "axis_cross", "light_baseline",
+                   "contact")
 
 
 _EN_CACHE_PATH = Path(__file__).resolve().parents[2] / "data" / "zh2en_cache.json"
@@ -3890,6 +3949,11 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         _stg = _staging_seg(shot, _en_of)
         if _stg:
             shot["image_prompt"] = f"{shot['image_prompt']}, {_stg}"
+        # 接触动力学（#176）：首帧尤其要有——i2v 只能从首帧已有的接触关系往下演，
+        # 首帧画成"两只手悬在一起"，后面几秒也补不回来
+        _ct = _contact_seg(shot, _en_of)
+        if _ct:
+            shot["image_prompt"] = f"{shot['image_prompt']}, {_ct}"
 
         # 2) 尾帧：动作收束（aftermath）
         if shot.get("needs_end_frame"):
@@ -3994,6 +4058,9 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         if (shot.get("light_baseline") or "").strip():
             # 光影只写"保持首帧"，不描述光本身——描述会触发每帧重新设计光照
             _tail_segs.append(_light_video_seg())
+        _ct_v = _contact_seg(shot, _en_of)
+        if _ct_v:
+            _tail_segs.append(_ct_v)
         if _tail_segs:
             shot["video_prompt"] = f"{shot['video_prompt']}, {', '.join(_tail_segs)}"
         shot["video_template_id"] = tid_vd
@@ -4024,6 +4091,9 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             axis_left=sh.get("axis_left", ""), axis_right=sh.get("axis_right", ""),
             axis_cross=sh.get("axis_cross", ""),
             light_baseline=sh.get("light_baseline", ""),
+            contact_kind=sh.get("contact_kind", "") or "",
+            contact=sh.get("contact", "") or "",
+            contact_at=float(sh.get("contact_at") or 0) or None,
             char_looks_json=json.dumps(sh.get("_char_looks") or [], ensure_ascii=False),
             solo_prompts_json=json.dumps(sh.get("_solo_prompts") or [], ensure_ascii=False),
             posture_json=json.dumps(_norm_posture(
@@ -4127,6 +4197,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 光影连续性（#175）：本镜光 + 本场基线，都要带进来，否则重组装看不到库里已定的基线
             "light": (getattr(r, "light", "") or "").strip(),
             "light_baseline": (getattr(r, "light_baseline", "") or "").strip(),
+            # 接触动力学（#176）：同上，不带给下游就每次重组装都丢一次接触
+            "contact_kind": (getattr(r, "contact_kind", "") or "").strip(),
+            "contact": (getattr(r, "contact", "") or "").strip(),
+            "contact_at": float(getattr(r, "contact_at", 0) or 0),
             "posture": json.loads(getattr(r, "posture_json", "") or "{}"),
             "dialogue": r.dialogue or "", "sfx": r.sfx or "",
             "atmosphere": getattr(r, "atmosphere", "") or "",
@@ -4263,6 +4337,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _stg_r = _staging_seg(d, _en_of)
         if _stg_r:
             r.image_prompt = f"{r.image_prompt}, {_stg_r}"
+        _ct_r = _contact_seg(d, _en_of)
+        if _ct_r:
+            r.image_prompt = f"{r.image_prompt}, {_ct_r}"
         r.prompt_template_id = tid_x
         # 重组装同样回写每人外观短句（顺序同 characters_json）
         r.char_looks_json = json.dumps(char_looks or [], ensure_ascii=False)
@@ -4356,6 +4433,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             r.video_prompt = f"{r.video_prompt}, {_stg_v2}"
         if (d.get("light_baseline") or "").strip():
             r.video_prompt = f"{r.video_prompt}, {_light_video_seg()}"
+        _ct_v2 = _contact_seg(d, _en_of)
+        if _ct_v2:
+            r.video_prompt = f"{r.video_prompt}, {_ct_v2}"
 
         r.action_beats_json = json.dumps(d["action_beats"], ensure_ascii=False)
         r.screen_direction = d.get("screen_direction", "")
@@ -4368,6 +4448,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         # 重组装又从库里读回跑偏的光位，再改一遍、再翻译一遍
         r.light = d.get("light") or r.light
         r.light_baseline = d.get("light_baseline", "")
+        # #176 接触动力学同理：写回，否则重组装读回空白，等于每跑一次就丢一次接触
+        r.contact_kind = d.get("contact_kind", "") or ""
+        r.contact = d.get("contact", "") or ""
+        r.contact_at = float(d.get("contact_at") or 0) or None
         r.composition_anchor = d.get("composition_anchor", "")
         r.prev_summary = d.get("prev_summary", "")
         r.next_goal = d.get("next_goal", "")

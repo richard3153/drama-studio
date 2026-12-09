@@ -201,6 +201,12 @@ class Shot(Base):
     # #175 光影连续性：本场主光基线（只第 1 镜写，其余由程序继承）。
     # 存在镜头上而非场景上，理由同 #174 轴线：拆解逐场出 JSON，场景表没有稳定归属。
     light_baseline: Mapped[str] = mapped_column(Text, default="")
+    # #176 接触动力学：本镜核心接触的力学类型（grip/weight/open）+ 描述 + 时刻。
+    # 与 #173 的 impact_at 分开：那个是"打击/撞击"的命中点（配闪白震屏），
+    # 这个是"抓握/落地/推门"的受力点（配下沉回弹/微顿），两者不同时启用。
+    contact_kind: Mapped[str] = mapped_column(String(12), default="")
+    contact: Mapped[str] = mapped_column(Text, default="")
+    contact_at: Mapped[float] = mapped_column(Float, default=0.0)
     first_frame_path: Mapped[str] = mapped_column(Text, default="")
     end_frame_path: Mapped[str] = mapped_column(Text, default="")
     video_path: Mapped[str] = mapped_column(Text, default="")
@@ -389,6 +395,9 @@ def _migrate():
             ("axis_right", "VARCHAR(40) DEFAULT ''"),
             ("axis_cross", "TEXT DEFAULT ''"),
             ("light_baseline", "TEXT DEFAULT ''"),
+            ("contact_kind", "VARCHAR(12) DEFAULT ''"),
+            ("contact", "TEXT DEFAULT ''"),
+            ("contact_at", "FLOAT DEFAULT 0"),
         ],
     }
     with engine.connect() as conn:

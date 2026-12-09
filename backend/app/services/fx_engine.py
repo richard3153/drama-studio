@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import math
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -253,6 +254,20 @@ def layer_fire_glow(t: float, w: int, h: int, rng, warm: float = 0.8, flicker=0.
 
 # ---------------------------------------------------------------- 合成
 
+def _probe_fps(ff: str, src: Path) -> float | None:
+    """读源片真实 fps（从 ffmpeg 的 banner 里抓 '25 fps'）。拿不到就返回 None。"""
+    try:
+        p = subprocess.run([ff, "-hide_banner", "-i", str(src)],
+                           capture_output=True, text=True, timeout=30)
+        m = re.search(r"([\d.]+)\s+fps", p.stderr or "")
+        if m:
+            v = float(m.group(1))
+            return v if 1 <= v <= 120 else None
+    except Exception:
+        pass
+    return None
+
+
 def _apply_heat_warp(base: np.ndarray, warp_rows: np.ndarray, phase: float) -> np.ndarray:
     """按行做亚像素水平位移，模拟热空气折射。"""
     h, w, _ = base.shape
@@ -315,7 +330,8 @@ def render_frame(base: np.ndarray, t: float, layers, rng, w: int, h: int, cache:
 
 def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=16,
                     ffmpeg: str | None = None, tmp: Path | None = None,
-                    impact: dict | None = None, light: dict | None = None):
+                    impact: dict | None = None, light: dict | None = None,
+                    contact: dict | None = None):
     """解码 → 逐帧叠特效 → 重新编码。返回 dst 路径。
 
     impact（#173 冲击力设计）不为空时，额外做命中瞬间的顿帧/闪白/震屏/拉伸：
@@ -324,6 +340,9 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
 
     light（#175 光影连续性）不为空时，先扫全片统计曝光/色温再逐帧拉回，
     压掉 i2v 的逐帧闪烁与色温漂移。参数见 settings.fx 的 light_* 五项。
+
+    contact（#176 接触动力学）不为空时，在接触时刻做整幅微下沉+回弹（weight）
+    或抓握那一下的卡帧+轻推（grip）。与 impact 互斥，由 plan_contact 决定。
     """
     ff = ffmpeg or FFMPEG
     if not ff:
@@ -339,6 +358,20 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
         subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(src),
                         str(src_dir / "%05d.png")], check=True)
         frames = sorted(src_dir.glob("*.png"))
+        # 以实际帧尺寸为准：调用方是按项目画幅算的 w/h，但 ComfyUI 实际吐出来的
+        # 分辨率不一定一致（实测 960×544 的 16:9 片撞上 480×832 的参数，
+        # 图层和底片广播直接 ValueError，整条 shot_video 任务失败）
+        if frames:
+            try:
+                w, h = Image.open(frames[0]).size
+            except Exception:
+                pass
+        # fps 同样以源片为准。ComfyUI 出片常是 25fps，而调用方按项目设置的 16fps
+        # 传进来——时间轴一错，impact 的命中帧、contact 的接触帧、卡帧位置全部
+        # 错位（实测 1.6s 的接触被算到第 27 帧，真片里该在第 41 帧，等于不生效）
+        real_fps = _probe_fps(ff, src)
+        if real_fps:
+            fps = int(round(real_fps))
         rng = np.random.default_rng(20261209)
         cache: dict = {}
         # #175 光影计划：必须在渲染前先扫一遍全片，因为目标值来自"这镜自己的中值"，
@@ -353,6 +386,12 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
         hit_i = int(round(float(impact.get("at", 0)) * fps)) if impact else None
         hold_n = int(round(float(impact.get("hold", 0.10)) * fps)) if impact else 0
         held = None
+        # #176 grip：抓住那一下卡一帧（复制接触后第一帧位置的上一帧输出）
+        grip_i = None
+        if contact and contact.get("kind") == "grip":
+            # i 是 0-based 帧索引，帧号 = i+1；接触发生在 at 秒 → 卡在 at 之后那一帧
+            grip_i = int(round(float(contact.get("at", 0)) * fps))
+        prev_o = None
         for i, fp in enumerate(frames):
             if held is not None and hit_i is not None and hit_i < i <= hit_i + hold_n:
                 # 顿帧：复制"未闪白"的命中画面。不能复制已经闪白的帧——那样会连白
@@ -360,6 +399,16 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
                 Image.fromarray((held * 255).astype(np.uint8)).save(out_dir / f"{i + 1:05d}.png")
                 continue
             b = np.asarray(Image.open(fp).convert("RGB"), np.float32) / 255.0
+            # #176 grip：抓握那一下卡一帧——复制上一帧的输出（不再渲染），
+            # 让接触瞬间"顶住"一小下。weight 档走下面的位移曲线，不需要卡帧。
+            if (grip_i is not None and i == grip_i and prev_o is not None):
+                # 卡帧不能"干卡"：复制出来的这一帧要带上 contact 那一刻的位移，
+                # 否则抓握的"横向被带走"永远只发生在真被跳过的帧上，等于没做
+                from .contact_fx import apply_contact
+                o = apply_contact(prev_o, float(contact.get("at", 0)), contact, fps=fps)
+                Image.fromarray((o * 255).astype(np.uint8)).save(out_dir / f"{i + 1:05d}.png")
+                prev_o = o
+                continue
             o = render_frame(b, i / fps, layers, rng, w, h, cache)
             if impact and i == hit_i:
                 # 顿帧要复制的画面：在**闪白之前、光影矫正之后**取。
@@ -369,11 +418,17 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
             if impact:
                 from .impact_fx import apply_impact
                 o = apply_impact(o, i / fps, float(impact.get("at", 0)), impact, fps=fps)
+            # 接触动力学位移放在光影矫正之前：位移是"画面内容"，光影稳定是"曝光"，
+            # 先动画面再稳曝光，顺序反了会让下沉的几帧被当成亮度突变去纠
+            if contact:
+                from .contact_fx import apply_contact
+                o = apply_contact(o, i / fps, contact, fps=fps)
             # 光影矫正放在特效之后：雨/雾/闪电本身会改变亮度，先叠再稳才对得上，
             # 否则闪电那一帧会被当成"闪烁"直接抹平
             if lplan is not None:
                 o = apply_light(o, i, lplan)
             Image.fromarray((o * 255).astype(np.uint8)).save(out_dir / f"{i + 1:05d}.png")
+            prev_o = o
 
         subprocess.run([ff, "-y", "-loglevel", "error", "-framerate", str(fps),
                         "-i", str(out_dir / "%05d.png"), "-c:v", "libopenh264",

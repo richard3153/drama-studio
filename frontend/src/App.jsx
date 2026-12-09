@@ -1010,7 +1010,8 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
               {s.framing_end && s.framing_end !== s.shot_size ? ` → ${s.framing_end}` : ''} · {s.camera_move || '固定'}/{s.camera_speed || 'normal'}
               {s.camera_motivation ? <span style={{ color: 'var(--dim)' }} title="运镜动机"> · 动机：{s.camera_motivation}</span> : null}
               {s.axis_left ? <span style={{ color: 'var(--dim)' }} title="180 度轴线：本场固定的左右站位"> · 轴线：左{s.axis_left}{s.axis_right ? ` / 右${s.axis_right}` : ''}{s.axis_cross ? `（越轴：${s.axis_cross}）` : ''}</span> : null}
-              {s.light_baseline ? <span style={{ color: 'var(--dim)' }} title="光影连续性：本场主光基线（整场不变）"> · 光：{s.light_baseline}</span> : null}</span>
+              {s.light_baseline ? <span style={{ color: 'var(--dim)' }} title="光影连续性：本场主光基线（整场不变）"> · 光：{s.light_baseline}</span> : null}
+              {s.contact_kind ? <span style={{ color: 'var(--dim)' }} title="接触动力学：抓握卡帧/承重下沉/开合回弹（与冲击互斥）"> · 接触：{{ grip: '抓握', weight: '承重', open: '开合' }[s.contact_kind] || s.contact_kind}{s.contact_at ? ` @${s.contact_at}s` : ''}</span> : null}</span>
             <span className="shot-scene">{s.scene_name}</span>
             <div className="name-row">
               {(s.characters || []).length
@@ -1220,6 +1221,28 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, light_baseline: e.target.value } : r))}
                     onBlur={e => onChange(s.id, { light_baseline: e.target.value })}
                     style={{ flex: 1, fontSize: 12 }} />
+                </div>
+                <div className="row" style={{ margin: '6px 0' }}>
+                  <select value={s.contact_kind || ''}
+                    title="接触动力学：这一镜核心接触的力学类型。grip=抓握（卡一帧+被带走）；weight=承重（压下去再回弹）；open=开合（只走提示词）。与冲击（闪白震屏）互斥，冲击镜不跑接触层"
+                    onChange={e => { const v = e.target.value; setShots(rows => rows.map(r => r.id === s.id ? { ...r, contact_kind: v } : r)); onChange(s.id, { contact_kind: v }); }}
+                    style={{ width: 128, fontSize: 12 }}>
+                    <option value="">接触·无</option>
+                    <option value="grip">接触·抓握</option>
+                    <option value="weight">接触·承重</option>
+                    <option value="open">接触·开合</option>
+                  </select>
+                  <input type="number" step="0.1" min="0" value={s.contact_at || 0}
+                    title="接触时刻（秒）。0 = 自动取时长一半"
+                    onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, contact_at: Number(e.target.value) || 0 } : r))}
+                    onBlur={e => onChange(s.id, { contact_at: Number(e.target.value) || 0 })}
+                    style={{ width: 82, marginLeft: 6, fontSize: 12 }} placeholder="接触点s" />
+                  <input value={s.contact || ''}
+                    placeholder="接触动力学：谁施力→碰到哪个部位→力往哪去→受力方身体怎么跟着动"
+                    title="别写「有重量感」这类空话。要写力链条，如 他右手攥住她左腕，指节陷进皮肤，她小臂被拽向车窗、肩膀跟着转"
+                    onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, contact: e.target.value } : r))}
+                    onBlur={e => onChange(s.id, { contact: e.target.value })}
+                    style={{ flex: 1, marginLeft: 6, fontSize: 12 }} />
                 </div>
                 <label style={{ fontSize: 11 }}>首帧提示词（{s.shot_size} · {s.camera_angle || '平视'}）</label>
                 <textarea readOnly value={s.image_prompt} style={{ minHeight: 44, fontSize: 11, color: 'var(--dim)' }} />
