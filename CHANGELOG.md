@@ -2,6 +2,19 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **动机性运镜：镜头动必须有画面里的由头，没由头就固定（#172，2026-12-09）**：要求是"生成视频时加上动机性运镜"。这不是加一个运镜花样，而是**把原来那套"为了动而动"的机制拆掉**——查代码时发现两个系统性病灶，它们产出的正是无动机运镜。
+  - **病灶一：拆解指令里写着"每场至少 2 个移动镜头"**。这是硬指标，LLM 为了达标会随便给一镜配上"横摇"，画面里没有任何东西值得摇。
+  - **病灶二：`_diversify_cameras()` 的兜底逻辑是"固定镜按序轮换 推/横摇/竖摇"**。这条更直接——LLM 老实全填固定，程序反而硬塞一堆装饰性运镜。
+  - **四条改造**：
+    - **拆解层新增硬字段 `camera_motivation`（中文）**：写"这一镜镜头为什么动"，只接受画面内的由头（人物移动/视线转移/道具揭示/画外声光/空间交代）。同时把"每场至少 2 个移动镜"整条删掉，换成"写不出由头就填固定——固定不丢人，为了好看乱推乱摇才毁片"，并点名封杀「更有张力/营造氛围/电影感/节奏感/冲击力」这类空话。
+    - **`_enforce_motivated_camera()` 执法**：`_motivation_valid()` 不判"有没有出现空话词"，而是**剥掉空话词之后还剩多少**——「她被门响惊到，镜头跟着摇过去」里也有"惊"，但剥完还剩一串具体描述，算合格；「为了营造紧张氛围」剥完只剩空壳，判不合格。不合格的运镜**当场降级成固定**，连同 `camera_dir`/`framing_end` 一起清掉（否则固定镜还会写出 "framed as 近景" 的空运镜）。
+    - **`_diversify_cameras()` 重写**：删掉轮换逻辑，只补四种**真有由头**的——人物有位移→跟、开场→缓推（从空间进人物）、收场→拉、信息揭示/情绪转折→缓推。每一条都连动机一起写。其余一律留固定。**宁可整场安静，也不给无由头的运动。**
+    - **提示词层**：`_camera_motion_seg()` 多收一个 `motivation`，输出成 `..., the move is triggered by as she stands up and walks toward the door`。动机放在运镜段**最后**——先给"怎么动"、再给"为什么动"，动机成了这次运动的因果尾巴，不会被前面的速度词吃掉。中文动机照旧走 `_translate_shot_slots` 后台翻译（`camera_motivation` 已进 `_EN_SLOT_FIELDS`），前端与数据库里永远中文。
+  - **翻译 prompt 单独立了两条规矩**：`camera_motivation` 的项必须译成「as / when / after + 具体动作事件」的从句，不许译成 shot type、不许出现 camera 这个词。第一版没约束时，「他低头看清乘客名单的瞬间，镜头缓推过去」被译成 `Close up on passenger list as he looks down`——对了意思但混进了景别词；加约束后「她从座位站起来往车门走，镜头跟着她」→ `as she stands up from the seat and walks toward the car door`，干净。
+  - **落库与前端**：`shots.camera_motivation`（TEXT，`init_db()` 自动 ALTER）、`_shot_dict` 透出、`ShotUpdate`/`_DIRECTOR_FIELDS` 可写；分镜页参数区多一个「运镜动机」输入框，卡片头显示「· 动机：xxx」。
+  - **实测（项目 6 ep1，15 镜）**：`_motivation_valid` 七个用例全对（空串/为了营造紧张氛围/增强电影感/为了张力/情绪渲染判不合格；两条真实由头判合格）；三镜样本降级 2 镜、保留 1 镜；五镜全固定样本按"开场推 / 位移跟 / 揭示推"补出三条并自带动机，第 4、5 镜保持固定。真机链路：写入动机 → `rebuild-prompts`（5.5 秒，含翻译）→ 视频提示词出现 `the move is triggered by as she stands up...`。
+  - **能力边界**：程序只能保证"提示词里写清了由头"，管不了模型执行得多准。H3/Wan 对 `the move is triggered by ...` 的服从度还没做 A/B（要同一首帧出两条对比），这是下一步。
+
 - **元素特效改由程序逐帧渲染，不再让模型"画"（#171，2026-12-09）**：要求是"生成视频时加 Niagara 实时粒子 / Element Effects"。**先说结论：Niagara 接不进来**——它是 UE 渲染器的一部分，实测本机 ComfyUI 的 5989 个节点里 `niagara/particle/emitter/vfx/unreal` 关键字全部零命中，`C:\Program Files\Epic Games`、`D:\Epic Games` 也不存在。真要用得装 UE5（~100GB）+ 建工程与粒子资产 + Movie Render Queue 渲序列，"一镜 90 秒"会变成"几分钟 + 一套 UE 资产维护"。Element Effects 的素材包（Video Copilot Element 3D、FX Elements 等）本地也没有。于是改走**程序化生成元素层**——和 Niagara 是同一个思路（粒子模拟 + 逐帧合成），只是渲染器换成 numpy。
   - **`app/services/fx_engine.py` 新增（约 380 行）**，四类图层 + `composite_video()` 合成入口（ffmpeg 解码成 PNG 序列 → 逐帧叠层 → 重新编码）。
   - **核心设计：特效必须区分有没有锚点**。这是这轮最重要的判断，写进了模块 docstring：

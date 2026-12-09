@@ -1007,7 +1007,8 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
           <div className="shot-head">
             <span className={`shot-idx ${st}`}>#{s.idx}</span>
             <span className="shot-spec">{Number(s.duration) || 5}s · {s.shot_size}
-              {s.framing_end && s.framing_end !== s.shot_size ? ` → ${s.framing_end}` : ''} · {s.camera_move || '固定'}/{s.camera_speed || 'normal'}</span>
+              {s.framing_end && s.framing_end !== s.shot_size ? ` → ${s.framing_end}` : ''} · {s.camera_move || '固定'}/{s.camera_speed || 'normal'}
+              {s.camera_motivation ? <span style={{ color: 'var(--dim)' }} title="运镜动机"> · 动机：{s.camera_motivation}</span> : null}</span>
             <span className="shot-scene">{s.scene_name}</span>
             <div className="name-row">
               {(s.characters || []).length
@@ -1179,6 +1180,13 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     <input type="checkbox" checked={!!s.needs_end_frame}
                       onChange={e => onChange(s.id, { needs_end_frame: e.target.checked ? 1 : 0 })} /> 尾帧
                   </label>
+                </div>
+                <div className="row" style={{ margin: '6px 0' }}>
+                  <input value={s.camera_motivation || ''}
+                    placeholder="运镜动机：这一镜镜头为什么动（写画面内的由头，如 他抬手时镜头跟着抬起；留空=本该固定）"
+                    onChange={e => setShots(rows => rows.map(r => r.id === s.id ? { ...r, camera_motivation: e.target.value } : r))}
+                    onBlur={e => onChange(s.id, { camera_motivation: e.target.value })}
+                    style={{ flex: 1, fontSize: 12 }} />
                 </div>
                 <label style={{ fontSize: 11 }}>首帧提示词（{s.shot_size} · {s.camera_angle || '平视'}）</label>
                 <textarea readOnly value={s.image_prompt} style={{ minHeight: 44, fontSize: 11, color: 'var(--dim)' }} />

@@ -142,6 +142,9 @@ class Shot(Base):
     camera_move: Mapped[str] = mapped_column(String(40), default="固定")  # 固定/推/拉/横摇/移/跟/升降/环绕/手持
     camera_speed: Mapped[str] = mapped_column(String(20), default="normal")  # slow/normal/fast/whip
     camera_dir: Mapped[str] = mapped_column(String(24), default="")     # left/right/up/down/in/out
+    # 动机性运镜（#172）：这一镜"为什么动、往哪动、什么时候动"。
+    # 空 = 无由头，运镜会被降级成固定——宁可不动，也不要为了"电影感"乱推乱摇。
+    camera_motivation: Mapped[str] = mapped_column(Text, default="")
     framing_start: Mapped[str] = mapped_column(String(40), default="")  # 起幅景别
     framing_end: Mapped[str] = mapped_column(String(40), default="")    # 落幅景别
     camera_angle: Mapped[str] = mapped_column(String(40), default="")   # 平视/俯拍/仰拍/过肩/POV/航拍
@@ -368,6 +371,7 @@ def _migrate():
             ("qc_status", "VARCHAR(12) DEFAULT ''"),
             ("qc_note", "TEXT DEFAULT ''"),
             ("qc_json", "TEXT DEFAULT '{}'"),
+            ("camera_motivation", "TEXT DEFAULT ''"),
         ],
     }
     with engine.connect() as conn:

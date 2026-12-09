@@ -78,6 +78,11 @@ SHOT_SCHEMA = {
         "framing_start": "起幅景别（中文，如全景）",
         "framing_end": "落幅景别（中文，如近景；固定镜头可与起幅相同）",
         "camera_angle": "平视|俯拍|仰拍|过肩|POV|航拍|斜角",
+        # 【2026-12-09】动机性运镜：运镜不是装饰，是"被画面里的东西带动的"。
+        # 逼着 LLM 写这条，等于逼它先想清楚"为什么动"，写不出就是没动机、该固定。
+        "camera_motivation": "这一镜镜头为什么动（**中文**，只能写画面内的由头，如 "
+                             "他抬手时镜头跟着抬起/她转头看向门口，镜头随之摇过去/"
+                             "信封被抽出的瞬间推近；镜头固定则空串）",
         "focal_length": "24mm/35mm/50mm/85mm（可空）",
         "focus_transition": "none|rack-focus|pull-focus|follow-focus",
         "blocking": "人物在画面中的位置关系（中文，如 左侧男人、右侧女人、中间茶几）",
@@ -204,10 +209,14 @@ def _motion_video_tokens(motion: dict) -> str:
 
 
 def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
-                       framing_start: str = "", framing_end: str = "") -> str:
+                       framing_start: str = "", framing_end: str = "",
+                       motivation: str = "") -> str:
     """运镜向量 → 英文段（统一版，两处组装共用）。
 
     环绕默认限幅 <45°（全环绕必甩出参照系）、手持带 subtle drift（手持≠乱晃）。
+    #172 起多带一个"动机"：告诉模型**是什么在带动镜头**。扩散模型对
+    "dolly in" 这种纯参数指令只当装饰，给上由头（他的手抬起来 / 她转头看向门）
+    之后，运镜才会和画面里的动作咬合，而不是自顾自地推。
     """
     if not move or move == "固定":
         return ""
@@ -231,6 +240,10 @@ def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
         seg += (f", framed as {fs}" if fs == fe else f", from {fs} to {fe}")
     elif fs or fe:
         seg += f", framed as {fs or fe}"
+    # 动机放在最后：先给"怎么动"，再给"为什么动"，模型按顺序读，动机成了
+    # 这次运动的因果尾巴，不会被前面的速度词吃掉。
+    if motivation:
+        seg += f", the move is triggered by {motivation}"
     return seg
 
 
@@ -1957,11 +1970,16 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "- dialogue 用中文台词原文；多句台词每行一句，格式「角色名（语气）：台词」，"
         "语气从【平静/低语/紧张/急促/愤怒/悲伤/惊喜/温柔/迟疑/兴奋/冷峻】中按剧情选一个，"
         "如「小安（低语）：欢迎光临」；旁白行不用前缀直接写；shot_size/camera 用中文\n"
-        "- 运镜编排（硬性要求，禁止全片固定）：每场至少 2 个移动镜头（推/拉/横摇/移/跟/手持/升降/环绕）；"
-        "禁止连续 3 个镜头使用相同的 camera_move+camera_speed 组合。运镜要贴合叙事："
-        "开场定场镜用缓推或拉（交代空间）；角色有位移时优先跟/移/手持；对话正反打用固定或缓推+过肩；"
-        "情绪强调用慢速推近（camera_speed=slow, camera_dir=in）；紧张/动作段落用 fast 或 whip\n"
-        "- camera_speed 按情绪分配，不要全部 slow：日常对话 normal、氛围铺垫 slow、冲突/追逐 fast\n"
+        "- **动机性运镜（硬性要求，2026-12-09 用户口径）**：镜头动必须有画面里的由头——"
+        "人物在移动（跟）、人物视线转移（摇过去看他看的东西）、关键道具或信息被揭示（推近）、"
+        "巨响/喊声/光从画外来（甩或摇向声源）、开场交代空间（缓推或拉）。"
+        "**动因必须写进 camera_motivation**。写不出由头就填「固定」——"
+        "固定不丢人，为了好看乱推乱摇才毁片。"
+        "「为了更有张力」「营造氛围」「电影感」「节奏感」「更有冲击力」这类空话不算动机，"
+        "写了也会被降级成固定。禁止连续 3 个镜头使用相同的 camera_move+camera_speed 组合\n"
+        "- camera_speed 由动机的急迫度决定，不是由「想要多酷」决定："
+        "跟着人慢慢走=slow、被巨响惊动=fast 或 whip、信息揭示=slow、"
+        "日常对话通常固定、真要动也只是极缓推。不要全片 slow，也不要全片 fast\n"
         "- **单镜时长 3~6 秒（2026-12-09 用户口径）**：镜数**不设上限也不设下限**，"
         "该拆几镜就拆几镜——戏多就多拆，戏少就少拆，不许为了凑数注水、也不许把两件事压进一镜省镜头。"
         "一个 90 秒的场正常就是 15~25 镜，别只出 6 镜。"
@@ -2021,39 +2039,95 @@ def _normalize_camera_values(shots: list[dict]) -> None:
             s["camera_speed"] = "normal"
 
 
-def _diversify_cameras(shots: list[dict]) -> None:
-    """运镜多样性兜底：LLM 偷懒全填"固定/慢"时按叙事启发式重排。
+# 动机空话表：这些词堆在一起不构成"由头"。判据是"剥掉这些词之后还剩多少"，
+# 而不是"有没有出现这些词"——「她被门响惊到，镜头跟着摇过去」里也有"惊"，
+# 但那是有由头的，剥完还剩一串具体描述。
+_MOTIVE_FLUFF = ("为了", "营造", "增强", "提升", "渲染", "烘托", "强调", "突出",
+                 "张力", "氛围", "气氛", "电影感", "节奏感", "冲击力", "震撼",
+                 "高级感", "好看", "情绪", "沉浸", "代入", "压迫感", "史诗感")
 
-    规则（与拆解指令同源）：
-    - 首镜 = 缓推 in（定场交代空间）
-    - 有 character_path 的镜 = 跟（人物位移必须镜头跟走）
-    - 末镜 = 拉 out（收场）
-    - 其余固定镜按序轮换 推/横摇/竖摇（打连续重复）
-    - speed：角色位移镜 normal，固定镜 slow/normal 交替
-    仅当整场移动镜占比 < 1/3 时才介入（尊重 LLM 已有的合理编排）。
+
+def _motivation_valid(text: str) -> bool:
+    """动机是不是一个真正的"画面内由头"。"""
+    t = (text or "").strip()
+    if len(t) < 4:
+        return False
+    rest = t
+    for w in _MOTIVE_FLUFF:
+        rest = rest.replace(w, "")
+    rest = re.sub(r"[，,。.、；;：:\s的得地了]", "", rest)
+    return len(rest) >= 3
+
+
+def _enforce_motivated_camera(shots: list[dict]) -> int:
+    """把"没由头的运镜"降级成固定镜，返回降级了几镜。
+
+    这是动机性运镜的执法环节：拆解指令只是"要求"，LLM 照样会为了"电影感"
+    给一堆无动机推拉摇。程序这边不认动机就直接砍掉运动——固定镜最多是"平"，
+    无由头的运动会让观众出戏，孰轻孰重很清楚。
     """
-    moves = [s.get("camera_move") or "固定" for s in shots]
-    if sum(m != "固定" for m in moves) >= max(1, len(shots) // 3):
-        return
+    dropped = 0
+    for s in shots:
+        mv = (s.get("camera_move") or "固定").strip()
+        mot = (s.get("camera_motivation") or "").strip()
+        if mv == "固定":
+            s["camera_motivation"] = ""
+            continue
+        if _motivation_valid(mot):
+            continue
+        s["camera_move"] = "固定"
+        s["camera_dir"] = ""
+        s["camera_speed"] = "normal"
+        s["camera_motivation"] = ""
+        s["framing_end"] = ""       # 固定镜没有落幅景别，留着会写出 "framed as 近景" 的空运镜
+        dropped += 1
+    return dropped
+
+
+def _diversify_cameras(shots: list[dict]) -> None:
+    """运镜兜底：只给"画面本身就有运动钩子"的镜头补运镜，并且连动机一起写。
+
+    这一版把原来的"轮换 推/横摇/竖摇"删掉了。那套逻辑是为了满足"每场至少
+    2 个移动镜"的指标，纯装饰性运动——正是 #172 要治的病：镜头动起来，但
+    画面里没有任何东西在带动它，观众只会觉得"这机器在瞎晃"。
+
+    现在只补三种有真实由头的：
+    - 人物有位移 → 跟（跟着走）
+    - 开场定场 → 缓推（从空间推进入人物）
+    - 收场 → 拉（把人物留在环境里）
+    - 信息揭示/情绪转折 → 缓推（揭盖子的时候给压力）
+    其余一律留在固定。宁可整场安静，也不给无由头的运动。
+    """
     n = len(shots)
-    rot = ["推", "横摇", "固定", "竖摇"]
-    ri = 0
     for i, s in enumerate(shots):
+        mv = (s.get("camera_move") or "固定").strip()
+        if mv != "固定":
+            if _motivation_valid(s.get("camera_motivation") or ""):
+                continue
+            # 已经有运镜但没动机：交给 _enforce_motivated_camera 统一砍
+            continue
         path = (s.get("character_path") or "").strip()
-        if i == 0:
-            s["camera_move"], s["camera_dir"], s["camera_speed"] = "推", "in", "slow"
-        elif i == n - 1 and n >= 3:
-            s["camera_move"], s["camera_dir"], s["camera_speed"] = "拉", "out", "normal"
-        elif path:
-            s["camera_move"], s["camera_dir"], s["camera_speed"] = "跟", "", "normal"
-        else:
-            s["camera_move"] = rot[ri % len(rot)]
-            ri += 1
-            s["camera_dir"] = ""
-            s["camera_speed"] = "slow" if s["camera_move"] in ("推", "竖摇") else "normal"
-        if s["camera_move"] in ("推", "拉"):
+        if path:
+            s.update(camera_move="跟", camera_dir="", camera_speed="normal",
+                     camera_motivation=f"人物在画面里移动（{path[:16]}），镜头跟着走")
+            continue
+        if i == 0 and n >= 2:
+            s.update(camera_move="推", camera_dir="in", camera_speed="slow",
+                     camera_motivation="开场先交代空间，再从空间缓推进入人物")
             s["framing_start"] = s.get("framing_start") or s.get("shot_size", "")
-            s["framing_end"] = "近景" if s["camera_move"] == "推" else "全景"
+            s["framing_end"] = "近景"
+            continue
+        if i == n - 1 and n >= 3:
+            s.update(camera_move="拉", camera_dir="out", camera_speed="slow",
+                     camera_motivation="收尾把人物留在环境里，镜头拉远收场")
+            s["framing_start"] = s.get("framing_start") or s.get("shot_size", "")
+            s["framing_end"] = "全景"
+            continue
+        if (s.get("task") or "") == "reveal" or (s.get("beat") or "") in ("turn", "peak"):
+            s.update(camera_move="推", camera_dir="in", camera_speed="slow",
+                     camera_motivation="揭出关键信息的瞬间缓推，把注意力压到这处细节")
+            s["framing_start"] = s.get("framing_start") or s.get("shot_size", "")
+            s["framing_end"] = "近景"
 
 
 def _validate_scene_result(data: dict, assets: dict) -> list[str]:
@@ -2866,6 +2940,12 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                         shot["subject_action"] = "cinematic shot of the scene"
         _normalize_camera_values(data["shots"])
         _diversify_cameras(data["shots"])
+        # #172 动机性运镜执法：补完运镜之后立刻校验由头，没由头的直接降级成固定，
+        # 否则后面所有环节（尾帧决策/提示词/前端）都会把这段无由头的运动当真。
+        dropped = _enforce_motivated_camera(data["shots"])
+        if dropped:
+            update_progress(db, task, 0.62,
+                            f"运镜降级：{dropped} 镜无由头，改固定（{scene['name']}）")
         for shot in data["shots"]:
             # 这几个字段一律先归一成 str：LLM 会给出 list（如 camera_dir 给
             # ["左","前"]），直接 .strip()/in 判断就 TypeError。
@@ -2907,6 +2987,7 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 "camera_move": move,
                 "camera_speed": _s(shot.get("camera_speed")) or "normal",
                 "camera_dir": _s(shot.get("camera_dir")),
+                "camera_motivation": _s(shot.get("camera_motivation"))[:120],
                 "framing_start": _s(shot.get("framing_start")) or _s(shot.get("shot_size")),
                 "framing_end": _s(shot.get("framing_end")) or _s(shot.get("shot_size")),
                 "camera_angle": _s(shot.get("camera_angle")),
@@ -3061,7 +3142,8 @@ def _has_cn(s: str) -> bool:
 
 # 镜头卡上"内容描述"字段：前端/数据库一律中文，组装英文提示词时读 `_en` 副本。
 _EN_SLOT_FIELDS = ("action", "blocking", "light", "composition", "end_action",
-                   "state", "atmosphere", "vfx_note", "character_path")
+                   "state", "atmosphere", "vfx_note", "character_path",
+                   "camera_motivation")
 
 
 _EN_CACHE_PATH = Path(__file__).resolve().parents[2] / "data" / "zh2en_cache.json"
@@ -3123,6 +3205,9 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
         return
     sys_p = ("你是影视分镜的中文→英文译者。把中文镜头描述译成简洁、具体、可视觉化的英文短语："
              "保留人名/地名并用拼音，动词具体，不加评论、不加引号、不加句号。"
+             "键名为 camera_motivation 的项要译成「as / when / after + 具体动作事件」的从句，"
+             "只描述是什么事件带动了镜头（如 as he looks down at the list），"
+             "不要写成 shot type、不要写成运镜指令、不要出现 camera 这个词。"
              "只输出一个 JSON 对象，键与输入完全一致，值为英文字符串。")
     prompt = json.dumps(items, ensure_ascii=False)
     try:
@@ -3428,7 +3513,9 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         # 4) 视频：三拍时间轴 + 运镜向量 + 站位 + 连续性（I2V 公式：图定实体，文只管运动）
         cam_seg = _camera_motion_seg(shot.get("camera_move", ""), shot.get("camera_dir", ""),
                                      shot.get("camera_speed", ""), shot.get("framing_start", ""),
-                                     shot.get("framing_end", ""))
+                                     shot.get("framing_end", ""),
+                                     _en_of(shot, "camera_motivation",
+                                            shot.get("camera_motivation", "")))
         vars_vd = dict(common)
         vfamily = predict_video_family()
         vars_vd.update({
@@ -3497,6 +3584,7 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             shot_size=sh["shot_size"], camera_move=sh.get("camera_move", "固定"),
             camera_speed=sh.get("camera_speed", "normal"),
             camera_dir=sh.get("camera_dir", ""),
+            camera_motivation=sh.get("camera_motivation", ""),
             framing_start=sh.get("framing_start", ""), framing_end=sh.get("framing_end", ""),
             camera_angle=sh.get("camera_angle", ""), focal_length=sh.get("focal_length", ""),
             focus_transition=sh.get("focus_transition", "none"),
@@ -3594,6 +3682,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "beat": (getattr(r, "beat", "") or "").strip().lower(),
             "task": (getattr(r, "task", "") or "").strip().lower(),
             "state": (getattr(r, "state", "") or "").strip(),
+            # 运镜动机也要进翻译层：英文提示词里 "triggered by ..." 那段要用它
+            "camera_motivation": (getattr(r, "camera_motivation", "") or "").strip(),
             "posture": json.loads(getattr(r, "posture_json", "") or "{}"),
             "dialogue": r.dialogue or "", "sfx": r.sfx or "",
             "atmosphere": getattr(r, "atmosphere", "") or "",
@@ -3775,7 +3865,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
 
         cam_seg = _camera_motion_seg(r.camera_move or "", r.camera_dir or "",
                                      r.camera_speed or "", r.framing_start or "",
-                                     r.framing_end or "")
+                                     r.framing_end or "",
+                                     _en_of(d, "camera_motivation",
+                                            r.camera_motivation or ""))
         v4 = dict(common)
         vfamily = predict_video_family()
         v4.update({
