@@ -1720,6 +1720,35 @@ _EXT_VALUES = {"外", "外景", "ext", "exterior", "outdoor"}
 _OPEN_SIZES = {"全景", "远景", "大全景", "空镜", "wide", "extreme wide", "long shot"}
 
 
+def _dict_indoor(sh: dict) -> bool:
+    """这条镜头是不是室内（拆解 dict 版，供提示词闸门用）。判不出返回 False：
+    宁可放过一条判不出的镜，也不要把室外镜的雨删掉（室外下雨是剧情）。"""
+    v = str(sh.get("int_ext") or "").strip().upper()
+    if not v:
+        return False
+    if "INT/EXT" in v or "内/外" in v or "内外" in v:
+        return False
+    ind = any(m in v for m in ("内", "INT", "INTERIOR"))
+    ext = any(m in v for m in ("外", "EXT", "EXTERIOR"))
+    return ind and not ext
+
+
+def _gate_weather_on_save(text: str, sh: dict) -> str:
+    """#183 入库前就摘掉室内镜的降水/湿身词——存量镜头卡改不了历史，
+    但重拆出来的新镜头不该再从模板里继承一场室内暴雨。"""
+    if not text or not _dict_indoor(sh):
+        return text
+    try:
+        from .weather_gate import strip_indoor_weather
+        new, hits = strip_indoor_weather(text)
+        if hits:
+            print(f"[#183] s{sh.get('idx')} 室内镜提示词剔除天气词 {len(hits)} 段", flush=True)
+        return new
+    except Exception as e:
+        print(f"[#183] 天气闸门失败 s{sh.get('idx')}: {e}", flush=True)
+        return text
+
+
 def _shot_has_vfx(shot: dict) -> bool:
     vtype = str(shot.get("vfx_type") or "").strip().lower()
     return vtype not in ("", "none", "无")
@@ -2008,6 +2037,13 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "这是后面出图时程序直接画在纸上的那几行字，留空就会变成一张白纸或只写个标题；"
         "**不要**把它当成环境陈设省掉——省掉之后演员就成了空手做动作，画面里那张纸也会变成白纸\n"
         "- scene 字段填该镜头所在场景名；\n"
+        "- **室内镜不许写降水（硬性要求，2026-12-10 用户口径）**：int_ext=内 的镜头"
+        "（车厢内、房间、走廊、电梯、地下车库……），画面里**不能出现**雨丝 / 雨点 / 雨幕 / "
+        "积水 / puddles / wet ground / soaked clothes / rain streaks 这类描述——"
+        "模型会一丝不苟照着画，于是车厢里下起雨来。室外正在下雨、而本镜在室内时："
+        "室内写「玻璃上有水痕／窗外雨声」，**不要**写雨落在人物身上、地上，也别写湿透（state 里的"
+        "「湿透」指衣服状态，可以保留，但不要写「雨水顺着下巴滴」这类动态）；"
+        "下雪、雷电、狂风同理，只在室外镜才写\n"
         "- **一镜一事**：每一镜的 task 必须与其内容一致——只交代空间填 establish，只让观众看清证据/信物"
         "填 reveal 或 insert，关键台词后的听者脸填 reaction，一个完整动作回合填 action，换场专用镜填 transition；"
         "同一镜不允许同时承担两个以上叙事任务（多任务镜头是把构图、动作、情绪挤进一张图，是人物变脸与构图崩坏的第一来源）\n"
@@ -4182,9 +4218,9 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             characters_json=json.dumps(_uniq_names(sh.get("characters", [])), ensure_ascii=False),
             props_json=json.dumps(_uniq_names(sh.get("props", [])), ensure_ascii=False),
             dialogue=sh.get("dialogue", ""), sfx=sh.get("sfx", ""),
-            image_prompt=sh.get("image_prompt", ""),
-            end_frame_prompt=sh.get("end_frame_prompt", ""),
-            video_prompt=sh.get("video_prompt", ""),
+            image_prompt=_gate_weather_on_save(sh.get("image_prompt", ""), sh),
+            end_frame_prompt=_gate_weather_on_save(sh.get("end_frame_prompt", ""), sh),
+            video_prompt=_gate_weather_on_save(sh.get("video_prompt", ""), sh),
             key_frame_prompt=sh.get("key_frame_prompt", ""),
             action_beats_json=json.dumps(sh.get("action_beats", []), ensure_ascii=False),
             atmosphere=sh.get("atmosphere", ""),

@@ -2,6 +2,16 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **室内场景不许出现降水：把闸门从"图层"补到"提示词"（#183，2026-12-10）**：用户看片后的原话——"车内、室内这种场景有下雨特效不符合事实，需要把控住"。
+  - **上一轮 #182 只关了图层，雨其实还在**：镜 1 的 `vfx_type=none`，程序层确实没叠雨（室内判据已经摘掉了 `rain` 图层），但成片里雨丝、湿发、湿肩、地上雨点一样不少——因为 `video_prompt` 里本来就写着 `heavy rain streaks visible against the light, wet hair and soaked shoulders, raindrops bouncing on the ground, steady heavy rain falls through the whole shot`。模型一丝不苟照着画。**关图层却留着提示词，等于两套闸门互相抵消。**
+  - **新增 `services/weather_gate.py`**：纯文本闸门，`strip_indoor_weather(text) -> (新文本, 命中段)`。英文按多词短语整段删（`heavy rain` / `rain-streaked` / `raindrops` / `wet·soaked·damp` / `puddles` / `snow` / `lightning` / `thunder` / `splash on` / `bouncing off the ground` 等 22 条），刻意不写裸 `\brain\b`——那会误伤 `brain`、`rainbow`、`train`、`grain`、`drainpipe`，实测这五个都保住了。中文按词替换，`雨夜→夜` 保住夜景不把整句抹黑。段级判定：英文段删完实词不足原来的 40% 就整段丢，不留 `visible against the light` 这种碎片。
+  - **接进三个入口**：① `shot_service._gate_indoor_weather()` 在首帧提示词组装完之后、`_shot_neg` 之前过一遍；② 视频在 `wrap_video_prompt()` **之前**过一遍（先摘再包模板）；③ `script_service._gate_weather_on_save()` 在拆解落库前清洗 `image_prompt / end_frame_prompt / video_prompt`，新拆出来的镜头不再继承室内暴雨。
+  - **负面也挡一道**：室内镜首帧负面追加 `rain, raindrops, rain streaks, wet hair, wet clothes, puddles, wet ground, snow, snowfall, lightning`（模型很爱补"湿润氛围"）。
+  - **特效 key 收口**：`_INDOOR_BANNED_VFX = ("rain_storm", "lightning_storm")`，室内镜两个 key 一起剔（车厢里打闪比下雨更离谱）；fx 合成段补一条"室内去掉 lightning 层"。`fog_smoke` 刻意**不**禁——着火冒烟、干冰是室内真实事件，留给拆解自己判断。
+  - **拆解层加硬规则**：`int_ext=内` 的镜头不许写雨丝/雨点/雨幕/积水/puddles/wet ground/soaked clothes；室外正在下雨而本镜在室内时，只写「玻璃上有水痕／窗外雨声」，不写雨落在人物身上与地上。下雪、雷电、狂风同理只在室外镜写。
+  - **真机验证**：镜 56 重跑视频（task 727）。闸门日志 `[#183] 室内镜 56 视频提示词剔除天气词 7 段`，提示词 1983→1732 字符；成片抽帧 t=1.0s/2.6s 车厢内**雨丝、湿发、湿肩、地面雨点全部消失**，只剩地板金属反光与一颗汗珠。镜 57/58 各剔 1 段（`background:blurred city lights through rain-streaked windows`），首帧提示词本来干净（闸门返回原对象，零改动）。
+  - **单测**：`_t_183.py` 30 项全绿（真实 video_prompt / 干净首帧不动 / 中文 / 五个边界词 / 空输入 / 碎片清理 / 负面词），`_t_182.py` 44 项仍全绿。
+
 - **带字纸进道具库 + 室内镜不再下雨（#182，2026-12-09）**：接 #181 冒烟暴露的两个真问题。
   - **修 1 · 带字的纸被当环境陈设丢掉**：根因双份。① `script_service._finalize_props` 只让「全片引用 ≥2 次」的库外道具晋升，名单/票券往往只出现 1 次 → 直接丢；② `text_prop.TEXT_PROP_WORDS` 词表里**有「名录」却没有「名单」**，`surface_text("乘客名单")` 返回空串，纸面自然没字。改法：词表补齐现代都市题材全部带字纸（名单/清单/名册/登记表/签到表/座位表/排班表/价目表/表格/申请单/台账/病历/处方/车票/公交票/门票/机票/月票/乘车证/小票/收据/发票/账单/汇款单/通行证/工作证/学生证/出入证/工牌/名片/报纸/通知/启事…），`TEXT_PROP_EXCLUDE` 追加「表格软件/票据夹/名单夹」；`_finalize_props` 晋升条件改成 `cnt>=2 or _is_text_paper_prop(name)`（英文按整词去复数匹配，避免 `playlist` 命中 `list`），带字纸的 description 写死「牌面必须有真实内容，text_content 给出 3-5 行可读文字，禁止画成空白纸」；拆解 schema 新增 `text_content` 槽位，system prompt 加硬规则。
   - **补全阶段两处会反悔的地方也堵了**：`_PREFILL_RULES["prop"]` 原文有「纸上/屏幕上不许写可读文字或数字」，会把 LLM 吓到不敢填 `text_content` —— 已注明这是唯一例外、这串字不进底模提示词而由程序画，所以不会产生伪字；`api.py._slots_for` 加 category 保护，候选自带 `core/bond` 时不许被补全降级成 `ambient`（实测补全把「纸质名单」判成了环境陈设）。

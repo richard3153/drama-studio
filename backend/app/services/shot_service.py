@@ -782,6 +782,10 @@ _EXT_MARKS = ("外", "室外", "外景", "EXT", "EXTERIOR", "OUTSIDE")
 _WINDOW_WORDS = ("窗", "玻璃", "挡风", "雨刷", "车窗外", "窗外", "窗台", "落地窗",
                  "window", "glass", "windshield", "wiper", "pane")
 
+# 户外天气类特效 key：室内镜一律不许挂（雷雨比单纯下雨更荒谬——车厢里打闪）。
+# 烟雾/火光不在此列：着火冒烟、干冰是室内真实事件，留给拆解自己判断。
+_INDOOR_BANNED_VFX = ("rain_storm", "lightning_storm")
+
 
 def _indoor_shot(shot) -> bool | None:
     """True=室内 / False=室外 / None=判不出（int_ext 空或写成 INT/EXT 双值）。"""
@@ -827,9 +831,10 @@ def _vfx_tokens(shot, kind: str) -> str:
                       getattr(shot, "atmosphere", "") or "",
                       getattr(shot, "sfx", "") or "")
     if keys and _indoor_shot(shot) is True:
-        kept = [k for k in keys if k != "rain_storm"]
+        kept = [k for k in keys if k not in _INDOOR_BANNED_VFX]
         if len(kept) != len(keys):
-            logger.info("室内镜 %s 提示词剔除雨词（int_ext=内）", getattr(shot, "id", "?"))
+            logger.info("室内镜 %s 提示词剔除户外天气特效（int_ext=内）：%s",
+                        getattr(shot, "id", "?"), ",".join(set(keys) - set(kept)))
         keys = kept
     if kind == "video" and keys:
         try:
@@ -841,6 +846,32 @@ def _vfx_tokens(shot, kind: str) -> str:
         except Exception:
             pass
     return vfx_tokens(keys, kind)
+
+
+def _gate_indoor_weather(shot, text: str, *, where: str = "") -> str:
+    """室内镜的提示词天气闸门（#183）。
+
+    #182 只摘了程序层的雨**图层**，可镜 1 成片里雨丝仍在——因为 `video_prompt`
+    里本来就写着 "heavy rain streaks / raindrops splash on the wet ground"，
+    模型照着画。程序层关掉雨、提示词又让模型画雨，等于两套闸门互相抵消。
+    这里在**送模型之前**把降水/湿身词摘掉；判不出内外景时原样返回。
+    """
+    if not text:
+        return text
+    if _indoor_shot(shot) is not True:
+        return text
+    try:
+        from .weather_gate import strip_indoor_weather
+        new, hits = strip_indoor_weather(text)
+        if hits:
+            # 用 print 而不是 logger.info：本工程的 app logger 默认 WARNING，
+            # info 打不进 _server.out.log，事后没法确认闸门到底跑没跑（#182 踩过）
+            print(f"[#183] 室内镜 {getattr(shot, 'id', '?')} {where}提示词剔除天气词 "
+                  f"{len(hits)} 段: {' | '.join(hits[:3])}", flush=True)
+            return new
+    except Exception as e:
+        logger.warning("室内天气闸门失败 %s: %s", getattr(shot, "id", "?"), e)
+    return text
 
 
 def _shot_neg(stage: str, preset: str, extra: str = "", genre: str = "") -> str:
@@ -3020,6 +3051,9 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     except Exception as e:
         print(f"[blocking] 空间词注入失败 s{shot.idx}: {e}", flush=True)
 
+    # 【2026-12-10 #183】室内镜的降水/湿身词在这里摘掉：上面几段兜底注入完才是
+    # 最终提示词，再晚就被 77 token 截尾规则压坏顺序，再早则漏掉兜底词里的天气词。
+    prompt = _gate_indoor_weather(shot, prompt, where="首帧")
     # 【2026-12-08】这里不再写底模名。上面 `pick_model` 选的是 SDXL 池里的模型，
     # 但真正走哪条通道要到下面 `_qwen_frame_ok` 才定；原来把 {model_key} 写进进度，
     # 于是 Qwen 任务在任务列表里显示"生成首帧（img_animaginexl）"，
@@ -3042,6 +3076,13 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         neg += (", people, person, human, human figure, man, woman, child, girl, boy, "
                 "character, characters, face, portrait, portrait photography, "
                 "silhouette, back view, hands, arms, legs, body")
+    # #183 室内镜：正面摘干净了还得在负面挡一道（模型很爱补"湿润氛围"）
+    if _indoor_shot(shot) is True:
+        try:
+            from .weather_gate import indoor_weather_negative
+            neg += ", " + indoor_weather_negative()
+        except Exception:
+            pass
     # 2026-12-06 注：这里曾加过「close-up 且无 face 词 → 负面压 face」的规则，
     # 实测对 s1（"the hand grips the pen"）无效，且会误伤正常的人物特写镜
     # （prompt 写 "close-up, chen mo stares" 不含 face 词就会被压成空镜），已撤除。
@@ -4176,7 +4217,10 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                        and Path(shot.end_frame_path).exists())
         if not has_end:
             length = min(length, 49)
-    prompt = wrap_video_prompt(shot.video_prompt, family, duration,
+    # 【2026-12-10 #183】室内镜：视频提示词里的降水/湿身词先摘掉再包模板，
+    # 否则模型照着 "heavy rain falls through the whole shot" 在车厢里下一场雨。
+    _vp = _gate_indoor_weather(shot, shot.video_prompt or "", where="视频")
+    prompt = wrap_video_prompt(_vp, family, duration,
                                has_end_frame=bool(shot.needs_end_frame))
     # 运行时兜底：motion_json 动作控制 + 稳定性约束（编辑即时生效，旧提示词也补）
     preset = (project.style_preset if project else "") or "anime_2d"
@@ -4337,6 +4381,11 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                 _mode = str(fx_cfg.get("indoor_rain", "glass")).lower()
                 _kept, _changed = [], False
                 for _ly in fx_layers:
+                    if _ly.get("kind") == "lightning":
+                        # 室内打闪：闪电劈进车厢，比下雨更离谱。整层去掉。
+                        _changed = True
+                        logger.info("fx 室内镜 %s：去掉闪电层（int_ext=内）", shot.id)
+                        continue
                     if _ly.get("kind") != "rain":
                         _kept.append(_ly)
                         continue
