@@ -56,6 +56,60 @@ class ComfyUIError(RuntimeError):
     pass
 
 
+def _brief_prompt_error(text: str) -> str:
+    """把 ComfyUI 提交时的 400 校验失败翻成人话（#191，借鉴 Tela 的错误分层）。
+
+    ComfyUI 拒绝 prompt 时返回一大坨 JSON：节点号 / 错误类型 / 一长串候选模型名。
+    原实现直接 `f"/prompt 失败 {code}: {text[:500]}"` 甩给用户，看着像程序崩了；
+    实际九成以上是「模型名不对（改名/没装/子目录变了）」，用户只需要知道是哪个
+    字段、想要哪个文件、去哪装。这里按 node_errors 逐条抽出「节点类型 → 字段 → 值」，
+    能认出这种情况就给中文指引，其余情况保留原文前 200 字便于排查。
+    """
+    try:
+        data = json.loads(text)
+    except Exception:
+        return text[:300]
+
+    _FIELD_DIR = {
+        "unet_name": "models/diffusion_models 或 models/unet",
+        "ckpt_name": "models/checkpoints",
+        "vae_name": "models/vae",
+        "clip_name": "models/text_encoders 或 models/clip",
+        "clip_name1": "models/text_encoders",
+        "clip_name2": "models/text_encoders",
+        "lora_name": "models/loras",
+        "control_net_name": "models/controlnet",
+        "model_name": "models/upscale_models",
+    }
+    lines: list[str] = []
+    for node_id, node in (data.get("node_errors") or {}).items():
+        ntype = node.get("class_type") or f"节点{node_id}"
+        for err in node.get("errors") or []:
+            detail = str(err.get("details") or err.get("message") or "")
+            # details 形如：unet_name: 'xxx.safetensors' not in [...]
+            field, _, rest = detail.partition(":")
+            field = field.strip()
+            val = ""
+            if "'" in rest:
+                val = rest.split("'")[1]
+            if err.get("type") == "value_not_in_list" and field in _FIELD_DIR:
+                lines.append(
+                    f"{ntype} 的 {field} 找不到 “{val}”：ComfyUI 的 "
+                    f"{_FIELD_DIR[field]} 里没有这个文件（可能改名/未下载/换了子目录）")
+            elif err.get("type") == "required_input_missing":
+                lines.append(f"{ntype} 缺少必填输入 {detail[:80]}")
+            else:
+                lines.append(f"{ntype}：{detail[:120]}")
+    if lines:
+        return "；".join(lines[:4])
+    msg = (data.get("error") or {})
+    if isinstance(msg, dict):
+        m = msg.get("message") or msg.get("type") or ""
+        if m:
+            return str(m)[:200]
+    return text[:200]
+
+
 def _brief_exec_error(status: dict) -> str:
     """从 ComfyUI 的 status.messages 里取最有用的一行。
 
@@ -386,7 +440,7 @@ class ComfyUIAdapter:
             except httpx.TimeoutException:
                 raise ComfyUIError("提交 ComfyUI 超时（排队过长或进程卡死）")
             if r.status_code != 200:
-                raise ComfyUIError(f"/prompt 失败 {r.status_code}: {r.text[:500]}")
+                raise ComfyUIError(f"提交被 ComfyUI 拒绝（{r.status_code}）：{_brief_prompt_error(r.text)}")
             prompt_id = r.json()["prompt_id"]
 
             if on_stage:
