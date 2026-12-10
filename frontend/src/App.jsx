@@ -423,7 +423,7 @@ function SkillsPage() {
 
       <div style={{ ...box, display: 'flex', gap: 22, flexWrap: 'wrap', fontSize: 13 }}>
         <span>普通镜：<b>{b.max_items}</b> 条 / <b>{b.max_words}</b> 词</span>
-        <span>打斗镜：<b>3</b> 条 / <b>38</b> 词（短表情 + 受力链 + 场景交互）</span>
+        <span>打斗镜：<b>{b.fight?.max_items ?? 3}</b> 条 / <b>{b.fight?.max_words ?? 38}</b> 词（短表情 + 受力链 + 场景交互）</span>
         <span style={{ opacity: .6 }}>插入位置固定为提示词前段第 3–4 段</span>
       </div>
 

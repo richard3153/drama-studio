@@ -4350,7 +4350,11 @@ def list_director_skills():
     return {
         "count": len(ds.SKILLS),
         "skills": [{"id": k, "name": v} for k, v in ds.SKILLS.items()],
-        "budget": {"max_items": ds._MAX_ITEMS, "max_words": 28},
+        # 限额是**分档**的：普通镜 2 条/28 词，打斗镜 3 条/38 词（短表情 + 受力链 + 场景交互）。
+        # 早期这里只回普通档，看起来像全局限额，容易让人误判打斗镜的预算。
+        "budget": {"max_items": ds._MAX_ITEMS, "max_words": 28,
+                   "fight": {"max_items": 3, "max_words": 38},
+                   "note": "普通镜 2 条/28 词；打斗镜 3 条/38 词"},
         "script": ds.script_guide(),
         "consistency_layers": list(ds.CONSISTENCY_LAYERS),
         "shot_density": {k: list(v) for k, v in ds.SHOT_DENSITY.items()},
