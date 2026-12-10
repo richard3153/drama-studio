@@ -185,6 +185,48 @@ def _text_fields(sh: dict) -> list[str]:
             "blocking", "subject_action", "action", "state", "light_grade")
 
 
+# ── 天气词删完留下的残句（#193）──
+# weather_gate 只做"删词"，中文里删掉"雨水"会留下「顺着发梢滴落」这种没有主语的半句，
+# 删掉"雨幕"会留下「在中闪烁」。这里按标点分段，凡是以介词开头、又没有实义主语的
+# 残段整段去掉；同时把逗号统一回中文，避免中英混排。
+_BROKEN_SEG = re.compile(
+    r"^(在|顺着|沿着|从|被|向|朝|伴随|夹着)[^，。；,;]{0,10}"
+    r"(滴落|滴下|闪烁|飘落|滑落|落下|打湿|落下|散去|弥漫)?$")
+
+
+def _prune_broken_clauses(text: str) -> str:
+    if not text:
+        return text
+    # 句中的「在…中闪烁/滴落」：天气名词被删走后剩下的半个谓语，直接摘掉
+    t = re.sub(r"在[中空里]?(闪烁|滴落|飘落|滑落|落下|打湿)", "", str(text))
+    segs = [x.strip() for x in re.split(r"[，,。；;]+", t) if x.strip()]
+    keep = [x for x in segs if len(x) >= 4 and not _BROKEN_SEG.match(x)]
+    return "，".join(keep) if keep else str(text)
+
+
+# ── 静物悬浮（#193）──
+_FLOAT_ZH = ("悬在半空", "悬浮在半空", "悬浮在空", "悬浮", "悬空", "凌空", "飘浮在半空", "漂浮在半空")
+_FLOAT_EN = ("suspended mid-air", "suspended in mid-air", "suspended in the air",
+             "floating in mid-air", "floating in the air", "hovering in mid-air",
+             "levitating", "hovering")
+
+# ── 交通工具内不该有的家具（#193）──
+_VEHICLE_WORDS = ("公交", "巴士", "车厢", "bus", "minibus", "coach interior",
+                  "subway", "地铁", "列车", "train", "机舱", "cabin")
+_VEHICLE_FURNITURE = (
+    ("拍击桌面", "拍击前方座椅靠背"), ("砸向桌面", "砸向前方座椅靠背"),
+    ("桌面", "座椅靠背"), ("办公桌", "座椅靠背"), ("会议桌", "座椅靠背"),
+    ("木桌", "座椅"), ("餐桌", "座椅"), ("桌子", "座椅"),
+)
+
+
+def _is_vehicle(sh: dict) -> bool:
+    """车厢类场景判定：场景名或提示词里出现公交/巴士/车厢/地铁/机舱。"""
+    blob = " ".join(str(sh.get(f) or "") for f in
+                    ("scene", "scene_name", "location", "image_prompt", "subject_action")).lower()
+    return any(w in blob for w in _VEHICLE_WORDS)
+
+
 def audit_shot(sh: dict, prev: dict | None = None) -> tuple[dict, list[Issue]]:
     """单镜体检。返回 (清洗后的 dict, 问题清单)。不改原对象。"""
     idx = int(sh.get("idx") or 0)
@@ -197,18 +239,34 @@ def audit_shot(sh: dict, prev: dict | None = None) -> tuple[dict, list[Issue]]:
     if ind is True:
         try:
             from .weather_gate import strip_indoor_weather
-            for f in ("image_prompt", "video_prompt", "end_frame_prompt"):
+            for f in ("image_prompt", "video_prompt", "end_frame_prompt",
+                      "subject_action", "blocking"):
                 src = str(out.get(f) or "")
                 if not src:
                     continue
                 new, hits = strip_indoor_weather(src)
                 if hits:
+                    if f in ("subject_action", "blocking"):
+                        new = _prune_broken_clauses(new)
                     out[f] = new
                     issues.append(Issue(idx, "indoor_weather", "fix", f,
                                         src[:120], new[:120],
                                         f"室内镜剔除 {len(hits)} 段降水/湿身描述：{'/'.join(hits[:4])}"))
         except Exception as e:      # 闸门本身不能把拆解搞挂
             print(f"[#186] weather_gate 失败 s{idx}: {e}", flush=True)
+
+    # ── R1b 残句收口（#193，无条件执行）──
+    # 上一轮已经洗过的镜再跑一遍时没有新的降水词可删，残句会一直留在库里，
+    # 所以这里对 subject_action / blocking 无条件做一次残句清理。
+    for f in ("subject_action", "blocking"):
+        src = str(out.get(f) or "")
+        if not src:
+            continue
+        new = _prune_broken_clauses(src)
+        if new and new != src:
+            out[f] = new
+            issues.append(Issue(idx, "broken_clause", "fix", f, src, new,
+                                "天气词删完留下的残句收口"))
 
     # ── R2 室内"露天天光"──
     if ind is True:
@@ -295,7 +353,53 @@ def audit_shot(sh: dict, prev: dict | None = None) -> tuple[dict, list[Issue]]:
                                 "/".join(paper), "",
                                 "室外雨中拿纸会湿透、字看不清；如需观众读字，另拆定格镜（#185）"))
 
-    # ── R9 同一角色同时在左和右（越轴）──
+        # ── R10 静物不会自己飘在空中（#193）──
+    # 现场：s4 的 subject_action 写「半张被撕下的死亡登记簿悬在半空」，
+    # 提示词直接变成 "suspended mid-air"，画出来是纸和钥匙一起浮在夜街上。
+    # 纸/钥匙/证件这类静物只有一个物理答案：被手拿着，或者放在近处台面/座椅上。
+    if out.get("props") or any(w in blob for w in _FLOAT_ZH):
+        who = ""
+        try:
+            _cs = out.get("characters") or []
+            if isinstance(_cs, str):
+                import json as _j
+                _cs = _j.loads(_cs)
+            who = next((str(c).strip() for c in _cs if str(c).strip()), "")
+        except Exception:
+            who = ""
+        for f in ("subject_action", "image_prompt", "video_prompt", "end_frame_prompt"):
+            src = str(out.get(f) or "")
+            if not src:
+                continue
+            new = src
+            for w in _FLOAT_ZH:
+                if w in new:
+                    new = new.replace(w, f"被{who}捏在手中" if who else "平放在近处的座椅上")
+            for w in _FLOAT_EN:
+                if w in new.lower():
+                    new = re.sub(re.escape(w), "held in one hand close to the chest",
+                                 new, flags=re.I)
+            if new != src:
+                out[f] = new
+                issues.append(Issue(idx, "floating_prop", "fix", f, src, new,
+                                    "静物写成悬浮/凌空：改成被手持或放在台面上"))
+
+    # ── R11 车厢里没有桌子（#193）──
+    # 现场：公交车内景写「陈默愤怒地拍击桌面」——末班公交没有办公桌。
+    if _is_vehicle(out):
+        for f in ("subject_action", "blocking", "image_prompt", "video_prompt"):
+            src = str(out.get(f) or "")
+            if not src:
+                continue
+            new = src
+            for a, b in _VEHICLE_FURNITURE:
+                new = new.replace(a, b)
+            if new != src:
+                out[f] = new
+                issues.append(Issue(idx, "vehicle_furniture", "fix", f, src, new,
+                                    "车厢/机舱里写了桌子类家具：改成座椅靠背/扶手"))
+
+# ── R9 同一角色同时在左和右（越轴）──
     try:
         chars = out.get("characters") or []
         if isinstance(chars, str):

@@ -2997,10 +2997,36 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
     return ", ".join(parts)
 
 
+def _side_by_side(solos: list, save_root, prefix: str, w: int, h: int):
+    """多人镜最后一档兜底：两张单人图左右并置（各自裁掉边缘 5% 后拼）。
+
+    【#194】不追求接缝好看——它的意义是"这一镜一定有画面"，把 failed 变成"可返修"。
+    左右各占半幅并互相叠 40px，避免中间出现一条硬缝；边缘用羽化 alpha 过渡。
+    """
+    from PIL import Image
+
+    half = w // 2 + 40
+    a = Image.open(solos[0]).convert("RGB").resize((half, h), Image.LANCZOS)
+    b = Image.open(solos[1]).convert("RGB").resize((half, h), Image.LANCZOS)
+    canvas = Image.new("RGB", (w, h))
+    canvas.paste(a, (-40, 0))
+    # 右图左边缘做 40px 羽化，压到左图上方，接缝不再是硬切
+    mask = Image.new("L", (b.width, b.height), 255)
+    for x in range(40):
+        for_y = int(255 * (x / 40.0))
+        for y in range(0, b.height, 1):
+            mask.putpixel((x, y), for_y)
+    canvas.paste(b, (w // 2 - 40, 0), mask)
+    from pathlib import Path as _P
+    p = _P(str(save_root)) / f"{prefix}_sbs.png"
+    canvas.save(p)
+    return p
+
+
 async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt: str, neg: str,
-                              frame_type: str, save_root: Path, prefix: str,
-                              w: int, h: int, seed: int, comfy, model,
-                              qw: int, qh: int) -> Path:
+                             frame_type: str, save_root: Path, prefix: str,
+                             w: int, h: int, seed: int, comfy, model,
+                             qw: int, qh: int) -> Path:
     """多人镜：先每人出一张单人图，再用 Qwen-Image-Edit 合成成一张。
 
     【为什么绕这一圈（用户 2026-12-08 拍板的高成本路线）】
@@ -3063,26 +3089,30 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
                              save_root, f"{prefix}_solo{i + 1}")
         solos.append(out)
 
-    update_progress(db, task, 0.55, "编辑合成：Qwen-Image-Edit（image1=单人A，image2=单人B）")
+    # 【#194 换合成方案】原来这一步用 Qwen-Image-Edit(2511) 把两张单人图合成。
+    # 本机 8GB 显存实测每次都卡死在 55%：fp8 的 Edit 模型要 offload 大半，20 分钟
+    # 都不返回（P9 s9 连跑两次都是「超时 20 分钟」），一镜成本远高于收益。
+    # 改成两步都便宜的路子：
+    #   ① 单人A 当 init 的普通 img2img（denoise 0.62，一次采样 ~50s），A 的脸与构图
+    #      由 init 直接继承，第二人靠 `_compose_prompt`（含各人 looks / 站位 / 道具）落位；
+    #   ② 仍失败则 PIL 左右拼接兜底，保证"这一镜一定有图"，不至于整镜 failed。
+    update_progress(db, task, 0.55, "合成：单人A 当 init 的 img2img（denoise 0.62）")
     up1 = await comfy.upload_image(str(solos[0]))
-    up2 = await comfy.upload_image(str(solos[1]))
-    wf = comfy.load_template("char_qwen_edit_multi.json")
-    wf = comfy.apply_overrides(wf, {
+    wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
         "positive_text": _compose_prompt(names, shot, looks, _post, _props_all),
-        # 【2026-12-08 实测】negative 槽**不能**换成 CLIPTextEncode 的文本：
-        # Qwen-Image-Edit(2511) 这条链路 cfg 只有 2.5，negative 一上强文本
-        # （third person / extra character ...）画面直接掉成一片黑糊（s18 第 2 版，
-        # `p7_s18_first_00008_.png` 只剩一个剪影）。否定语义全部写进 positive 里，
-        # negative 继续用 ConditioningZeroOut（空）。
-        # 两个 LoadImage 用 Class@序号 语法分别指（节点顺序即 image1 / image2）
-        "LoadImage@0.image": up1, "LoadImage@1.image": up2,
-        "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
-        "KSampler.seed": seed + 99,
-        "UNETLoader.unet_name": "qwen_image_edit_2511_fp8_e4m3fn.safetensors",
+        "negative_text": neg,
+        "LoadImage.image": up1,
+        "ImageScale.width": qw, "ImageScale.height": qh,
+        "KSampler.denoise": 0.62, "KSampler.seed": seed + 99,
+        "UNETLoader.unet_name": model["weight"],
     })
-    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=1800)
+    try:
+        out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=600)
+    except Exception as e:      # 合成失败不能让整镜 failed，退拼接
+        print(f"[#194] 双人 img2img 合成失败，回退左右拼接：{type(e).__name__}: {e}", flush=True)
+        out = []
     if not out:
-        raise ComfyUIError("Qwen-Image-Edit 合成没有返回文件")
+        out = [_side_by_side(solos, save_root, prefix, w, h)]
     if (qw, qh) != (w, h):
         from PIL import Image
         with Image.open(out[0]) as im:

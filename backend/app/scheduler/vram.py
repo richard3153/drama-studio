@@ -70,7 +70,35 @@ async def pick_model(role: str, prefer_tier: str | None = None,
 
     default_key = (reg.get("defaults", {}).get("default_models") or {}).get(role)
     if not prefer_tier and default_key and default_key in all_candidates:
-        return default_key, all_candidates[default_key]
+        # 【#194 8GB 卡自动降档】原实现在这里**直接 return**，完全绕过下面的
+        # `fits = vram_gb <= free - margin` 检查：8GB 卡上无脑取 13.5GB 的 Qwen-Image，
+        # 每次都靠 ComfyUI 逐层 offload 硬撑（出图 ~50s 起、偶发 OOM），
+        # 而 registry 里明明有 6~8GB 档能整块进显存。
+        # 现在直取前补一次显存核对：放得下就走默认档（行为不变），放不下自动降到
+        # "能放下的最高档"，并打一行中文日志说明降到了哪一档，便于排查。
+        _dm = all_candidates[default_key]
+        try:
+            _free = await comfy_free_vram_gb()
+        except Exception:
+            _free = None          # ComfyUI 没起/查不到 → 不做判断，保持原行为
+        if _free is not None:
+            _margin = reg.get("scheduler", {}).get("vram_safety_margin_gb", 0.5)
+            _usable = _free - _margin
+            if float(_dm.get("vram_gb") or 0) <= _usable:
+                return default_key, _dm
+            _fit = {k: v for k, v in candidates.items()
+                    if float(v.get("vram_gb") or 0) <= _usable}
+            if _fit:
+                _rank = {"low": 0, "mid": 1, "high": 2}
+                _k = max(_fit, key=lambda k: (_rank.get(_fit[k].get("tier", "low"), 0),
+                                              float(_fit[k].get("vram_gb") or 0)))
+                print(f"[vram] {role} 默认档 {default_key} ({_dm.get('vram_gb')}GB) 装不下"
+                      f"（可用 {_usable:.1f}GB），自动降档 → {_k} "
+                      f"({_fit[_k].get('vram_gb')}GB)", flush=True)
+                return _k, _fit[_k]
+            print(f"[vram] {role} 默认档装不下且无可降档（可用 {_usable:.1f}GB），"
+                  f"按原档 {default_key} 尝试，由调度器等待卸载", flush=True)
+        return default_key, _dm
 
     if not candidates:
         raise RuntimeError(f"registry 中没有可自动选档的 role={role} 模型")

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 # 与角色板同一套纸面配色，资产库里两张板放一起不跳
@@ -36,6 +37,39 @@ _GLOSS_MEM: dict[str, str] = {}
 
 def _is_cjk(s: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in s)
+
+
+def _split_cn_lines(text: str, per: int = 12, max_lines: int = 4) -> list[str]:
+    """把一段中文按标点切成等宽短行，供便条/信纸直接排到纸面上。
+
+    【#193】拆解层把「剧情解释」写进 text_content 的情况（如
+    「陈默 真相线索：他曾是地下情报网核心成员，三年前因泄露名单被灭口」）——
+    旁白不是当事人会写下的话，而且一行几十个字印在纸上完全不成形。
+    这里先剥掉「…真相/线索/备注：」这种旁白前缀，再按标点断行、每行限宽。
+    """
+    t = str(text or "").strip()
+    t = re.sub(r"^[^：:]{0,12}(真相|线索|备注|摘要|内容|信息|说明)\s*[:：]\s*", "", t)
+    pieces = [p.strip() for p in re.split(r"[\n，。；、,;！？!?]+", t) if p.strip()]
+    lines: list[str] = []
+    buf = ""
+    for p in pieces:
+        while len(p) > per:                 # 单段就超宽：硬切
+            if buf:
+                lines.append(buf)
+                buf = ""
+            lines.append(p[:per])
+            p = p[per:]
+        if not p:
+            continue
+        if len(buf) + len(p) <= per:
+            buf += p
+        else:
+            if buf:
+                lines.append(buf)
+            buf = p
+    if buf:
+        lines.append(buf)
+    return [x for x in lines if x][:max_lines]
 
 
 def _load_gloss() -> dict:
@@ -144,7 +178,7 @@ async def cn_gloss(values: dict[str, str]) -> dict[str, str]:
         )
         raw = await OllamaAdapter().chat(
             prompt, system="你只输出 JSON，不要任何说明文字。",
-            json_mode=True, temperature=0.2, timeout=90, num_predict=900)
+            json_mode=True, temperature=0.2, timeout=200, num_predict=900)
         got = json.loads(raw)
     except Exception as e:
         print(f"[design_board] cn_gloss failed, fallback to raw: {e}")
@@ -720,6 +754,10 @@ _PAPER_KIND_KEYS = (
     ("manifest", ("manifest", "list", "roster", "ledger", "名单", "名册", "表")),
     ("ticket", ("ticket", "stub", "票")),
     ("report", ("report", "记录", "报告")),
+    # 【#193】便条/纸条/折叠纸：项目 9 的「折叠纸」subject 是 "folded paper with text"，
+    # 前三类一个都不命中 → 落 generic 分支，纸面只有一行标题 = 用户说的白纸。
+    # 放在最后，避免 "list"/"票" 这类更具体的类型被宽泛的 "纸/paper" 抢走。
+    ("note", ("note", "便条", "纸条", "字条", "手札", "信纸", "paper", "纸", "letter")),
 )
 
 
@@ -808,6 +846,29 @@ def _paper_content_spec_raw(name: str, slots: dict) -> dict:
                          "header": ("次序", "结论"),
                          "rows": [("第一次", "样本污染"), ("第二次", "不匹配"),
                                   ("复核人", "张宁")],
+                         "mark_row": -1}}
+    if kind == "note":
+        # 便条不排表头，按「字条/内容」两列写手写体的短句；背面给一段不同的批注，
+        # 满足"背面不得与正面相同"的口径。
+        # 内容优先用拆解层给的中文 text_content（一行一条），没有才用剧情向兜底文案——
+        # 绝不能用 slots.subject（常是 "folded paper with text" 这种英文描述）。
+        tc = [x.strip() for x in str(slots.get("text_content") or "").splitlines() if x.strip()]
+        tc = [x for x in tc if _is_cjk(x)]
+        # 【#193】拆解层有时把「剧情解释」当纸面字写进来，例如
+        # 「陈默 真相线索：他曾是地下情报网核心成员，三年前因泄露名单被灭口」——
+        # 这既不是便条该有的行宽，也是旁白而不是当事人会写下的话。
+        # 这里剥掉旁白前缀、按标点切行、每行限宽，宁可短也不能糊成一长条。
+        lines = _split_cn_lines("".join(tc), per=12, max_lines=4) if tc else []
+        rows = ([("正文", ln) for ln in lines] if lines else
+                [("事由", "三年前那趟车"), ("日期", "11 月 30 日"), ("落款", "别回头")])
+        return {"kind": kind, "title": given or "手写便条",
+                "header": ("字条", "内容"),
+                "rows": rows,
+                "mark_row": 0,
+                "note": "便条类道具：手写字迹，正文由程序排版合成",
+                "back": {"title": "背面批注",
+                         "header": ("项", "内容"),
+                         "rows": [("折痕", "对折两道"), ("笔记", "另起一行写了半个字")],
                          "mark_row": -1}}
     if given:
         return {"kind": "given", "title": given, "header": ("条目", "内容"),
@@ -1123,6 +1184,207 @@ def paper_text_overlay(hero_path, spec: dict, out_path, *, min_area: float = 0.0
     return True
 
 
+_BOOK_WORDS = ("登记簿", "花名册", "名册", "名录", "台账", "账本", "帐本", "簿", "册",
+               "本子", "手册", "记事本", "日记本", "笔记本", "档案袋", "卷宗",
+               "ledger", "book", "register", "journal", "notebook", "logbook", "dossier")
+
+
+def is_book_prop(name: str, subject: str = "", details: str = "") -> bool:
+    """书册类道具（有硬封面、有厚度，字只印在封面上）。
+
+    【2026-12-10 用户口径】「非平铺道具的字仍是伪字：给书册类也做封面标题由程序贴，
+    然后根据道具的角度调整字体形状」。平铺纸走 `paper_text_overlay` 贴整页内容；
+    书册只贴**封面标题**一条（正文在册子里，镜头看不到，也没必要画），
+    字体按封面四边形做透视，看起来像烫印在封面上而不是贴了一张标签。
+    """
+    try:
+        from ..style_presets import is_flat_prop
+    except Exception:
+        is_flat_prop = None
+    if is_flat_prop and is_flat_prop(subject, details, name):
+        return False          # 平铺纸优先走整页贴字
+    low = f"{name} {subject} {details}".lower()
+    return any(w in low for w in _BOOK_WORDS)
+
+
+def book_cover_quad(img_bgr, min_frac: float = 0.10):
+    """找**封面**的四角。与 `paper_quad` 相反：封面通常是深色，判据用边缘/色相。
+
+    三路，从严到宽：
+    ① **暖深色块**（封面的典型色：棕褐/酒红/墨绿，`V<140 且 r>b`）——最准。
+       夜街暗部是冷色（r<b），这一路能把它排除；实测 s4 首帧的深棕簿册正是这样被找到的。
+    ② Canny 最大四边形（封面是浅色、或与背景同色系时的退路）。
+    ③ 默认框："中心偏上横条"，带 3% 上宽下窄微透视。
+       —— 宁可位置略偏，也好过整册一个字都没有。
+    """
+    import cv2
+    import numpy as np
+
+    H, W = img_bgr.shape[:2]
+
+    def _pick4(mask):
+        m = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((17, 17), np.uint8))
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+        cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best, best_a = None, 0.0
+        for c in cs:
+            a = cv2.contourArea(c)
+            if a < H * W * float(min_frac) or a > H * W * 0.96:
+                continue
+            hl = cv2.convexHull(c)
+            pr = cv2.arcLength(hl, True)
+            for e in (0.02, 0.03, 0.04, 0.06, 0.08, 0.1):
+                ap = cv2.approxPolyDP(hl, e * pr, True)
+                if len(ap) != 4:
+                    continue
+                q = _order_quad(ap)
+                bw = max(np.linalg.norm(q[0] - q[1]), np.linalg.norm(q[3] - q[2]))
+                bh = max(np.linalg.norm(q[0] - q[3]), np.linalg.norm(q[1] - q[2]))
+                ar = bh / max(1.0, bw)
+                if 0.35 <= ar <= 2.8 and a > best_a:
+                    best, best_a = q, a
+                break
+        return best
+
+    b = img_bgr[:, :, 0].astype("int16")
+    r = img_bgr[:, :, 2].astype("int16")
+    v = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)[:, :, 2].astype("int16")
+    warm_dark = (((v < 142) & (v > 18) & ((r - b) > 12)).astype(np.uint8)) * 255
+    q = _pick4(warm_dark)
+    if q is not None:
+        return q
+
+    g = cv2.GaussianBlur(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    ed = cv2.dilate(cv2.Canny(g, 40, 120), np.ones((5, 5), np.uint8), iterations=2)
+    q = _pick4(ed)
+    if q is not None:
+        return q
+
+    cx, cy = W / 2.0, H * 0.46
+    bw, bh = W * 0.56, H * 0.26
+    return np.array([[cx - bw / 2, cy - bh / 2], [cx + bw / 2, cy - bh / 2],
+                     [cx + bw * 0.485, cy + bh / 2], [cx - bw * 0.485, cy + bh / 2]],
+                    dtype="float32")
+
+
+def blank_book_ink(path, min_frac: float = 0.10) -> bool:
+    """抹掉**深色封面上的浅色伪字**（模型自绘的"中旦白族单号"之类）。返回是否动过。
+
+    `blank_paper_ink` 认的是亮纸，靠 `paper_quad` 找白底；书册封面是深色，
+    那条路一个像素都找不到，于是程序标题只能叠在伪字上（实测 s4：五个字压在
+    一排金色乱码上，两层字互相打架）。这里反过来找"封面内比底色亮很多的像素"
+    —— 封面的烫金字/印刷字几乎都是这个特征 —— 再 inpaint。
+    """
+    try:
+        import cv2
+        import numpy as np
+        img = cv2.imread(str(path))
+        if img is None:
+            return False
+        q = book_cover_quad(img, min_frac=min_frac)
+        if q is None:
+            return False
+        h, w = img.shape[:2]
+        poly = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(poly, [q.astype(np.int32)], 255)
+        poly = cv2.erode(poly, np.ones((9, 9), np.uint8), iterations=1)
+        v = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[:, :, 2]
+        inside = v[poly > 0]
+        if inside.size == 0:
+            return False
+        base = float(np.median(inside))
+        ink = ((v > base + 26) & (poly > 0)).astype(np.uint8) * 255
+        if ink.sum() == 0:
+            return False
+        # 只抹**细笔画**：封面的高光/反光是一大片亮区，按亮阈值一起抹会在封面上
+        # 糊出一块灰雾（实测第一版右上角那块发白痕迹）。先用大核开运算提取"大块高光"，
+        # 再从待 inpaint 的 mask 里减掉，只留细线状的字。
+        big = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((15, 15), np.uint8))
+        if big.sum():
+            big = cv2.dilate(big, np.ones((9, 9), np.uint8), iterations=2)
+            ink = cv2.subtract(ink, big)
+        if ink.sum() == 0:
+            return False
+        ink = cv2.dilate(ink, np.ones((5, 5), np.uint8), iterations=2)
+        fixed = cv2.inpaint(img, ink, 5, cv2.INPAINT_TELEA)
+        out = img.copy()
+        out[poly > 0] = fixed[poly > 0]
+        cv2.imwrite(str(path), out)
+        return True
+    except Exception as e:
+        print(f"[book] blank ink failed: {e}")
+        return False
+
+
+def book_title_overlay(hero_path, title: str, out_path, *, min_frac: float = 0.10) -> bool:
+    """把**封面标题**按封面透视贴上去（书册类专用）。成功返回 True。
+
+    颜色按封面亮度自动选：深封面用烫金（会像真的烫印），浅封面用深墨。
+    同样避让红色印章/贴纸。字是"印"上去的：带描边阴影 + alpha 0.94，
+    不会像贴了一张白标签。
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    title = str(title or "").strip()
+    if not title:
+        return False
+    img = cv2.imread(str(hero_path))
+    if img is None:
+        return False
+    q = book_cover_quad(img, min_frac=min_frac)
+    bw = int(max(np.linalg.norm(q[0] - q[1]), np.linalg.norm(q[3] - q[2])))
+    bh = int(max(np.linalg.norm(q[0] - q[3]), np.linalg.norm(q[1] - q[2])))
+    if bw < 120 or bh < 60:
+        return False
+
+    poly = np.zeros(img.shape[:2], np.uint8)
+    cv2.fillPoly(poly, [q.astype(np.int32)], 255)
+    v = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[:, :, 2]
+    mean_v = float(v[poly > 0].mean()) if (poly > 0).any() else 120.0
+    if mean_v < 118:
+        fill, stroke = (55, 175, 212, 255), (16, 18, 22, 235)     # 烫金 + 深描边
+    else:
+        fill, stroke = (28, 24, 20, 255), (238, 236, 230, 225)    # 深墨 + 浅描边
+
+    lw, lh = max(360, bw * 2), max(150, bh * 2)
+    layer = Image.new("RGBA", (lw, lh), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    # 【#194 首测修正】第一版字号取 lh*0.44，实测字把整本册子吃满、还横溢到背景上
+    # （`_t_book_title.png`：五个字压住封面下缘和裤腿）。真实书脊/封面的书名只占
+    # 宽度一半左右、落在封面顶部 —— 收到 0.55 宽 + 上 30% 处，才像"印上去的"。
+    f = _font(max(28, int(lh * 0.24)))
+    while d.textlength(title, font=f) > lw * 0.55 and f.size > 22:
+        f = _font(f.size - 2)
+    tw = d.textlength(title, font=f)
+    tx = (lw - tw) / 2.0
+    ty = lh * 0.30 - f.size * 0.6
+    d.text((tx, ty), title, font=f, fill=fill,
+           stroke_width=max(2, int(f.size * 0.055)), stroke_fill=stroke)
+
+    bgra = cv2.cvtColor(np.array(layer), cv2.COLOR_RGBA2BGRA)
+    src = np.array([[0, 0], [lw, 0], [lw, lh], [0, lh]], dtype="float32")
+    M = cv2.getPerspectiveTransform(src, q.astype("float32"))
+    warped = cv2.warpPerspective(bgra, M, (img.shape[1], img.shape[0]),
+                                 flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0))
+    alpha = (warped[:, :, 3].astype("float32") / 255.0) * 0.94
+    if alpha.max() <= 0:
+        return False
+
+    b = img[:, :, 0].astype("int16")
+    g2 = img[:, :, 1].astype("int16")
+    r = img[:, :, 2].astype("int16")
+    red = ((r > 105) & ((r - b) > 45) & ((r - g2) > 45)).astype(np.uint8)
+    if red.any():
+        red = cv2.dilate(red, np.ones((9, 9), np.uint8), iterations=1)
+        alpha[red > 0] = 0
+    a3 = alpha[:, :, None]
+    out = img.astype("float32") * (1 - a3) + warped[:, :, :3].astype("float32") * a3
+    cv2.imwrite(str(out_path), out.clip(0, 255).astype(np.uint8))
+    return True
+
+
 def ensure_paper_slots(name: str, slots: dict) -> dict:
     """拆解层兜底：纸类道具必须带"纸上印什么"（中文），并落一份可复用的 `paper_spec`。
 
@@ -1137,7 +1399,9 @@ def ensure_paper_slots(name: str, slots: dict) -> dict:
         from ..style_presets import is_flat_prop
     except Exception:
         return slots
-    if not is_flat_prop(str(slots.get("subject") or ""), str(slots.get("details") or ""), name):
+    _sub = str(slots.get("subject") or "")
+    _det = str(slots.get("details") or "")
+    if not is_flat_prop(_sub, _det, name) and not is_book_prop(name, _sub, _det):
         return slots
     spec = paper_content_spec(name, slots)
     out = dict(slots)
@@ -1235,6 +1499,32 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
                 hero_src = str(txt)
         except Exception as e:
             print(f"[prop board] paper text overlay failed: {e}")
+
+    # 【#194】书册类：封面标题由程序贴（按封面四边形做透视，字体跟着角度走）。
+    if (not flat) and hero_src and is_book_prop(name, str(slots.get("subject") or ""),
+                                                str(slots.get("details") or "")):
+        try:
+            _bspec = slots.get("paper_spec") if isinstance(slots.get("paper_spec"), dict) \
+                else paper_content_spec(name, slots)
+            _bt = str((_bspec or {}).get("title") or "").strip()
+            if not _bt:
+                _bt = str(slots.get("text_content") or "").replace("\\n", "\n").split("\n")[0].strip()[:10]
+            _txt = out_dir / f"p{pid}_prop{eid}_hero_text_{seed}.png"
+            # 先抹掉模型自绘的封面伪字，再贴程序标题（否则两层字打架）
+            import shutil as _sh2
+            _base = Path(hero_src)
+            _bclean = out_dir / f"p{pid}_prop{eid}_hero_bclean_{seed}.png"
+            try:
+                _sh2.copy(_base, _bclean)
+                if blank_book_ink(_bclean):
+                    _base = _bclean
+            except Exception:
+                pass
+            if book_title_overlay(_base, _bt, _txt):
+                hero_src = str(_txt)
+                print(f"[prop board] 书册封面标题已程序贴：{name} → {_bt}")
+        except Exception as e:
+            print(f"[prop board] book title overlay failed: {e}")
 
     _paste_contain(board, draw, hero_src, P_BOX_HERO,
                    "主视角 · 俯视平铺" if flat else "主视角 · 参考", f_lab)

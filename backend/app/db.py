@@ -9,7 +9,15 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from .config import DB_PATH
 
-engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
+engine = create_engine(
+    f"sqlite:///{DB_PATH}",
+    connect_args={"check_same_thread": False, "timeout": 30},
+    # 【#193】默认 QueuePool(5, 10) 只有 15 个连接。批量出首帧时 22 个 shot_frame 任务
+    # 一起跑，每个都要落库/置进度，第 16 个请求就 `QueuePool limit of size 5 overflow 10
+    # reached`，整套批量生成从中间开始全部 500。SQLite 多连接读没问题，池子放大即可；
+    # 写冲突另有 busy_timeout=5000 兜底。
+    pool_size=20, max_overflow=40, pool_timeout=20, pool_pre_ping=True,
+    pool_recycle=1800)
 SessionLocal = sessionmaker(bind=engine, autoflush=False)
 
 

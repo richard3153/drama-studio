@@ -1329,11 +1329,25 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             # 而且不补全的占位实体永远渲染失败。
             # 分批调用：单次 LLM 出太多实体会被截断/漏项（实测 11 个候选时后两个静默丢失），
             # 每批 6 个、逐批合并。
+            # 【#193】原来这里是裸 await：本机 4B 模型单批能干到 5~10 分钟，
+            # 这个端点就整个挂在那里（前端 axios 早就超时、用户看到"确认失败"，
+            # 而服务端其实还在跑）。现在每批给 90 秒硬上限，超时就用名字兜底
+            # 主体词（`_fb`），宁可设计图糙一点，也不能让"确认候选"这一步卡死。
             for i in range(0, len(missing), 6):
-                got = await script_service.prefill_candidates_batch(
-                    db, pid, missing[i:i + 6],
-                    genre=getattr(project, "genre", "") or "",
-                    style_hint=preset)
+                try:
+                    got = await asyncio.wait_for(
+                        script_service.prefill_candidates_batch(
+                            db, pid, missing[i:i + 6],
+                            genre=getattr(project, "genre", "") or "",
+                            style_hint=preset),
+                        timeout=90)
+                except asyncio.TimeoutError:
+                    print(f"[#193] 槽位补全超时（90s，第 {i // 6 + 1} 批），"
+                          f"{len(missing[i:i + 6])} 个实体走名字兜底", flush=True)
+                    got = {}
+                except Exception as e:
+                    print(f"[#193] 槽位补全失败：{type(e).__name__}: {e}", flush=True)
+                    got = {}
                 if got:
                     filled.update(got)
             created["filled_slots"] = [f"{t}:{n}" for (t, n) in filled.keys()]

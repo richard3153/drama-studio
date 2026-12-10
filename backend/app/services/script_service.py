@@ -1261,9 +1261,15 @@ async def _chat_json(prompt: str, system: str, *, model: str = "",
                                     num_ctx=num_ctx, num_predict=num_predict)
             return _extract_json(raw)
         except Exception as e:
-            last_err = e
+            # 【#193】str(e) 可能是空串（httpx.TimeoutException），必须带类型名，
+            # 否则任务错误只剩 "LLM 结构化输出失败:" 一个空尾巴，现场无从定位。
+            last_err = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            # 超时不要拿同样的预算再等一轮（12288 token × 3 次 = 半小时纯浪费）：
+            # 把输出预算砍半逼模型写短，并强制走压短字段的 recover 提示。
+            if "超时" in str(e) and num_predict:
+                num_predict = max(2048, int(num_predict) // 2)
             if on_stage:
-                on_stage(f"JSON 解析失败（第 {attempt + 1} 次），重试")
+                on_stage(f"JSON 解析失败（第 {attempt + 1} 次），重试：{str(last_err)[:80]}")
     raise RuntimeError(f"LLM 结构化输出失败: {last_err}")
 
 
@@ -1611,8 +1617,13 @@ def parse_script(text: str) -> list[dict]:
 
 
 def _scene_script_text(scene: dict) -> str:
+    return _blocks_text(scene, scene.get("blocks") or [])
+
+
+def _blocks_text(scene: dict, blocks: list[dict]) -> str:
+    """场景头 + 指定叙事行的文本（分段拆镜时只喂本段）。"""
     out = [f"{scene['no']}-{scene['name']}[{scene['int_ext']}][{scene['tod']}]"]
-    for b in scene["blocks"]:
+    for b in blocks:
         if b["type"] == "dialogue":
             emo = f"({b['emotion']})" if b.get("emotion") else ""
             out.append(f"{b['speaker']}{emo}:{b['text']}")
@@ -1623,6 +1634,30 @@ def _scene_script_text(scene: dict) -> str:
         else:
             out.append(f"△{b['text']}")
     return "\n".join(out)
+
+
+# 【#193】分段拆镜：本地 4B 模型一次出 15~25 镜会被写成超长输出，
+# 12288 token 预算跑满 1536s 还没收尾，3 次重试白等 48 分钟、整集拆解作废。
+# 改成按叙事行切段（每段 6 行），每段独立拆 3~6 镜再合并——单次输出短、能收尾、
+# 进度可回报，而且段落之间用"上一段最后一镜"做承接提示，不丢连续性。
+_CHUNK_BLOCKS = 4
+
+
+def _scene_chunks(blocks: list[dict], per: int = _CHUNK_BLOCKS) -> list[list[dict]]:
+    if not blocks:
+        return [[]]
+    if len(blocks) <= per:
+        return [blocks]
+    out, cur = [], []
+    for b in blocks:
+        cur.append(b)
+        # 尽量在"动作行"（△）后断开，对白不拦腰截断
+        if len(cur) >= per and b.get("type") != "dialogue":
+            out.append(cur)
+            cur = []
+    if cur:
+        out.append(cur)
+    return out
 
 
 # ---------- 4. 拆解（分场景 + 资产强制引用 + 代码组装提示词） ----------
@@ -1644,7 +1679,7 @@ CUTTING_RULES = (
     "高潮段落允许特写↔全景大跨度对切制造冲击\n"
     "9. 每 45 秒至少安排一个 mini-climax 小爆点镜（打脸/揭露/冲突顶点），"
     "爆点镜用最强镜头语言（特写+慢推+fast）\n"
-    "10. 每镜头3-8秒；节拍错开：爽点刚落立刻抛新麻烦，不给观众松劲离场的空档\n"
+    "10. 每镜头3-6秒（用户口径，3-8 秒已废）；节拍错开：爽点刚落立刻抛新麻烦，不给观众松劲离场的空档\n"
     "11. 【尺度阶梯·硬约束】相邻两镜景别至少差一级（远→全→中→近→特），"
     "禁止连续 3 镜同一景别；同一场戏里特写占比不得超过 40%——"
     "连续人脸特写硬切是“AI 味/跳帧感”的头号来源\n"
@@ -1747,6 +1782,27 @@ def _gate_weather_on_save(text: str, sh: dict) -> str:
     except Exception as e:
         print(f"[#183] 天气闸门失败 s{sh.get('idx')}: {e}", flush=True)
         return text
+
+
+# 室内镜一律清掉的"天气类"特效（#193）。#183 只摘提示词文本，`vfx_type` 是
+# 独立枚举字段，fx 层照样会把 lightning 叠成全屏闪电——项目 9 s21 就是
+# 「末班公交[内]」+ vfx=lightning。天气只属于室外镜。
+_WEATHER_VFX = {"rain", "lightning", "fog", "wind", "petals"}
+
+
+def _gate_vfx_indoor(sh: dict) -> None:
+    """室内镜的天气类特效直接清成 none（就地改 dict，落库前调用）。"""
+    if not _dict_indoor(sh):
+        return
+    raw = str(sh.get("vfx_type") or "").strip()
+    if not raw or raw.lower() == "none":
+        return
+    keep = [x.strip() for x in re.split(r"[|,，/]", raw)
+            if x.strip() and x.strip().lower() not in _WEATHER_VFX]
+    new = "|".join(keep) if keep else "none"
+    if new != raw:
+        print(f"[#193] s{sh.get('idx')} 室内镜清掉天气特效 {raw} → {new}", flush=True)
+        sh["vfx_type"] = new
 
 
 def _shot_has_vfx(shot: dict) -> bool:
@@ -2005,7 +2061,7 @@ def _entity_concept(entity_row, fallback_name: str) -> str:
 
 
 async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
-                           model: str) -> dict:
+                           model: str, on_chunk=None) -> dict:
     """单场景 → 镜头 JSON + 本场景新增实体候选（槽位化）。"""
     asset_lines = (
         "【已确认角色资产（镜头 characters 只能引用以下名字或列入 new_characters）】\n" +
@@ -2135,25 +2191,65 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "否则下游拿不到道具参考图；没出现的道具一个都不要写\n"
         "- 只输出 JSON"
     )
-    prompt = (f"剧本场景：\n{_scene_script_text(scene)}\n\n{asset_lines}\n\n"
-              f"请为该场景输出分镜 JSON。")
-    # 分镜 JSON 一镜二十来个字段，12~18 镜很容易把输出预算写满被切断
-    # （现场 #430：`Unterminated string starting …`，10% 直接失败）。
-    # 给足输出预算 + 截断时压短字段重试，而不是整集拆解作废。
-    # 2026-12-09 用户口径：**不限制分镜数量，单镜 3~6 秒** → 一个 90 秒的场
-    # 正常 15~25 镜。原来的 num_ctx=11264 / num_predict=6144 在 14 镜就撞墙，
-    # 现在放到 16384 / 12288（约能装 25 镜），超出仍靠 recover 兜一次。
-    data = await _chat_json(
-        prompt, system, model=model, num_ctx=16384, num_predict=12288,
-        recover_hint=("上次输出在 JSON 中途被截断。请重新输出**完整闭合**的 JSON："
-                      "每镜的 subject_action/composition/light 各压到 10 词以内，"
-                      "只填必需字段（no/shot_size/camera/subject_action/characters/props/beat/dialogue），"
-                      "其余字段一律留空字符串，务必写完最后的 }。"))
-    for k, default in (("shots", []), ("new_characters", []),
-                       ("new_scenes", []), ("new_props", [])):
-        if not isinstance(data.get(k), list):
-            data[k] = default
-    return data
+    blocks = scene.get("blocks") or []
+    chunks = _scene_chunks(blocks)
+    merged = {"shots": [], "new_characters": [], "new_scenes": [], "new_props": []}
+    seen = {"new_characters": set(), "new_scenes": set(), "new_props": set()}
+    prev_tail = ""
+    for i, chunk in enumerate(chunks):
+        if on_chunk and len(chunks) > 1:
+            on_chunk(i + 1, len(chunks))
+        text = _blocks_text(scene, chunk) if len(chunks) > 1 else _scene_script_text(scene)
+        head = ""
+        if len(chunks) > 1:
+            head = (f"【分段拆镜】本场景共 {len(chunks)} 段，这是第 {i + 1} 段，"
+                    f"**只拆下面这段剧本**，只输出 3~6 镜（全场的镜数由各段累加，"
+                    f"不要再按「一场 15~25 镜」凑数）；no 从 1 开始编号（程序会统一重排），"
+                    f"段落边境的镜头不要重复别人的动作。\n")
+            if prev_tail:
+                head += f"【承接】上一段最后一镜：{prev_tail}\n"
+        prompt = f"剧本场景：\n{text}\n\n{asset_lines}\n\n{head}请输出本段分镜 JSON。"
+        # 分段后单次只需 3~6 镜：num_ctx 8192 / num_predict 3072 就够。
+        # 原来 12288/6144 在 8GB 卡上 prefill+生成能把 600s 超时吃干净
+        # （#193 实测第 6 段连 2048 预算都 600s 不返回）。
+        try:
+            data = await _chat_json(
+                prompt, system, model=model, num_ctx=8192, num_predict=1536,
+                retries=1,
+                recover_hint=("上次输出在 JSON 中途被截断。请重新输出**完整闭合**的 JSON："
+                              "每镜的 subject_action/composition/light 各压到 10 词以内，"
+                              "只填必需字段（no/shot_size/camera/subject_action/characters/props/beat/dialogue），"
+                              "其余字段一律留空字符串，务必写完最后的 }。"))
+        except Exception as e:
+            # 单段失败不能拖垮整集：记下来继续下一段，最后镜头数够就照常入库。
+            print(f"[#193] 第 {i + 1}/{len(chunks)} 段拆解失败：{e}", flush=True)
+            if len(chunks) == 1:
+                raise
+            merged.setdefault("_chunk_failed", []).append(i + 1)
+            continue
+        for k in ("shots", "new_characters", "new_scenes", "new_props"):
+            if not isinstance(data.get(k), list):
+                data[k] = []
+        for sh in data["shots"]:
+            if isinstance(sh, dict):
+                merged["shots"].append(sh)
+        for k in ("new_characters", "new_scenes", "new_props"):
+            for it in data[k]:
+                if not isinstance(it, dict):
+                    continue
+                nm = str(it.get("name") or "").strip()
+                if not nm or nm in seen[k]:
+                    continue
+                seen[k].add(nm)
+                merged[k].append(it)
+        if data["shots"]:
+            tail = data["shots"][-1]
+            prev_tail = (f"{str(tail.get('shot_size') or '')}"
+                         f"{str(tail.get('subject_action') or '')[:30]}")
+    # 段号重排
+    for j, sh in enumerate(merged["shots"], 1):
+        sh["no"] = j
+    return merged
 
 
 _CAMERA_MOVE_EN2CN = {
@@ -2763,6 +2859,13 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
     for name, cnt in sorted(ref_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         if name in known:
             continue
+        # 【#193】车窗玻璃 / 方向盘 / 隧道尽头红灯 这类"长在场景上"的东西不能被
+        # "全片出现 ≥2 次"晋升成道具——它一旦成道具，资产库会多一张诡异的玻璃
+        # 设计图，分镜还会把它当参考图注入（项目 9 的 s17/s18/s21 就是这样）。
+        if _is_ambient_structure(name):
+            prop_notes.setdefault("ambient_structure", []).append(
+                f"{name}({cnt})")
+            continue
         if cnt >= 2 or _is_text_paper_prop(name):
             if cnt >= 2:
                 desc = f"剧本关键道具（全片出现{cnt}次，自动晋升）"
@@ -2797,6 +2900,9 @@ _TEXT_PAPER_WORDS = (
     "合同", "契约", "协议", "档案", "卷宗", "文件", "报告", "报纸", "剪报",
     "告示", "通知", "通告", "启事", "通缉令", "寻人", "地图", "舆图",
     "征召", "文书", "公文", "诏书", "圣旨", "符纸", "符箓",
+    # 【#193】"折叠纸"这类连词表都没进的名字（subject 常写成 "folded paper"），
+    # 名字里带"纸"就按带字纸处理：宁可多重一张，也不能让它出成白纸。
+    "纸",
 )
 _TEXT_PAPER_EN = (
     "list", "roster", "manifest", "ledger", "register", "ticket", "receipt",
@@ -2804,6 +2910,23 @@ _TEXT_PAPER_EN = (
     "memo", "report", "newspaper", "clipping", "notice", "permit", "pass",
     "badge", "certificate", "map", "chart", "file", "dossier",
 )
+
+
+# 长在场景上、不可能是"拿在手里的道具"的东西（#193）：车窗玻璃 / 方向盘 /
+# 隧道尽头红灯 被"全片出现 ≥2 次"自动晋升成 core 道具，会多出一张诡异设计图，
+# 还会被当参考图注入首帧。它们属于场景槽位 elements，不是道具。
+_AMBIENT_STRUCTURE_WORDS = (
+    "车窗", "玻璃", "车门", "车头", "车尾", "后视镜", "方向盘", "座椅", "座位",
+    "扶手", "雨刷", "轮胎", "轮毂", "车牌", "顶灯", "吊灯", "路灯", "街灯",
+    "站牌", "招牌", "广告牌", "闸机", "门把", "窗框", "窗台", "护栏", "栏杆",
+    "地板", "地面", "天花板", "墙壁", "墙面", "台阶", "地毯", "窗帘", "门槛",
+    "电子屏", "显示屏", "大屏", "红灯", "绿灯", "信号灯", "指示灯",
+)
+
+
+def _is_ambient_structure(name: str) -> bool:
+    n = (name or "").strip()
+    return bool(n) and any(w in n for w in _AMBIENT_STRUCTURE_WORDS)
 
 
 def _is_text_paper_prop(name: str) -> bool:
@@ -3113,6 +3236,72 @@ def _clamp_durations(all_shots: list[dict], prop_notes: dict) -> None:
             f's{ x["idx"]}: {x["from"]}s→{x["to"]}s' for x in fixed)
 
 
+def _demote_props_from_cast(all_shots: list[dict], assets: dict,
+                            new_chars: list[dict], new_props: list[dict],
+                            prop_notes: dict) -> list[str]:
+    """镜头把道具写进 characters 时，把演员表里那条挪回 props。
+
+    2026-12-10 冒烟 P9 实测：剧本「特写：撕下的纸上写着林晚死于三年前车祸」被拆成
+    `characters=["死亡登记簿"]`、`props=[]`。连锁后果有三层，每一层都会毁掉这一镜：
+      ① 候选里多一个"叫道具名的角色"→ 按人物设计图渲染，会画出一个穿衣服的登记簿；
+      ② 首帧把登记簿当角色做脸锁 / IPAdapter → 本该是纸张特写的镜头里出一个人；
+      ③ props 反而是空的 → 纸上没有字，用户看到一张空白纸。
+    判据只用"道具侧证据"（已在道具候选 / 已在资产库 / 命中带字纸词表），
+    不靠名字长短猜——"系统""名单"这类两字道具名同样要能认出来。
+    """
+    prop_names: set[str] = set()
+    for p in (new_props or []):
+        n = str((p or {}).get("name") or "").strip()
+        if n:
+            prop_names.add(n)
+    for p in (assets.get("props") or []):
+        n = (p.get("name") if isinstance(p, dict) else getattr(p, "name", "")) or ""
+        n = str(n).strip()
+        if n:
+            prop_names.add(n)
+    if not prop_names:
+        return []
+
+    moved: list[str] = []
+    for sh in all_shots:
+        chars = [c for c in (sh.get("characters") or []) if str(c).strip()]
+        if not chars:
+            continue
+        keep, add = [], []
+        for c in chars:
+            nm = str(c).strip()
+            if nm in prop_names:
+                add.append(nm)
+            else:
+                keep.append(c)
+        if not add:
+            continue
+        sh["characters"] = keep
+        props = [p for p in (sh.get("props") or []) if str(p).strip()]
+        for nm in add:
+            if nm not in props:
+                props.append(nm)
+        sh["props"] = props
+        # 体位表里的同名条目要一起清，否则后面会给"登记簿"补一个 sit/stand
+        try:
+            ps = sh.get("posture")
+            if isinstance(ps, dict):
+                for nm in add:
+                    ps.pop(nm, None)
+                sh["posture"] = ps
+        except Exception:
+            pass
+        tag = f"s{sh.get('no', sh.get('idx', '?'))}"
+        moved.extend(f"{tag}·{nm}" for nm in add)
+
+    if moved:
+        drop = {m.split("·", 1)[1] for m in moved}
+        new_chars[:] = [c for c in new_chars
+                        if str((c or {}).get("name") or "").strip() not in drop]
+        prop_notes.setdefault("cast_prop_demoted", []).extend(moved)
+    return moved
+
+
 def _enforce_one_beat(all_shots: list[dict], assets: dict,
                       new_props: list[dict], prop_notes: dict) -> None:
     prop_pool = {}
@@ -3123,6 +3312,14 @@ def _enforce_one_beat(all_shots: list[dict], assets: dict,
                 prop_pool[nm] = p if not isinstance(p, dict) else _MiniRow(p)
     except Exception:
         prop_pool = {}
+    # 本次新晋升的道具必须一起进池子（2026-12-10 冒烟 P9 实测）：
+    # 池子只装资产库旧道具时，"死亡登记簿"这种本集才晋升的道具在 _prop_hit 里
+    # 永远查不到，连"纸/票据"的纸类兜底也走不到（_is_paper_prop 依赖池子里的行），
+    # 结果 3 处引用被全部剔成空数组，镜头卡上纸就凭空消失了。
+    for p in (new_props or []):
+        nm = str((p or {}).get("name") or "").strip()
+        if nm and nm not in prop_pool:
+            prop_pool[nm] = _MiniRow(p)
     char_pool: list[str] = []
     try:
         for c in assets.get("characters", []) or []:
@@ -3244,6 +3441,11 @@ def _enforce_one_beat(all_shots: list[dict], assets: dict,
 
 
 def _is_paper_prop(name: str, prop_pool: dict) -> bool:
+    # 【2026-12-10 #193】名字本身命中"纸张/票券/证件"词表就够，不必等槽位里长出
+    # paper_spec。本集新晋升的道具还没有槽位（要等 confirm 后 LLM 补），旧实现在这
+    # 一步恒返回 False，「死亡登记簿」因此在 s4「撕下的纸」特写里被剔出 props。
+    if _is_text_paper_prop(str(name)):
+        return True
     row = prop_pool.get(name)
     if row is not None and getattr(row, "_paper", False):
         return True
@@ -3471,17 +3673,32 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     for si, scene in enumerate(scenes):
         update_progress(db, task, 0.1 + 0.8 * si / max(len(scenes), 1),
                         f"拆解场景 {si + 1}/{len(scenes)}：{scene['name']}")
-        data = await _breakdown_scene(scene, assets, project.name if project else "", model)
+        _base = 0.1 + 0.8 * si / max(len(scenes), 1)
+        _span = 0.8 / max(len(scenes), 1)
+
+        def _onchunk(i, n, _b=_base, _s=_span, _nm=scene["name"], _si=si):
+            # 分段拆镜每段都报进度，否则一个长场景 20 分钟里进度条一动不动
+            update_progress(db, task, _b + _s * (i - 1) / max(n, 1),
+                            f"拆解场景 {_si + 1}/{len(scenes)}：{_nm} 第 {i}/{n} 段")
+
+        data = await _breakdown_scene(scene, assets, project.name if project else "",
+                                      model, on_chunk=_onchunk)
         _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
         problems = _validate_scene_result(data, assets)
-        if problems:
-            data = await _breakdown_scene(scene, assets, project.name if project else "", model)
+        # 【#193】原来是"有任何 problem 就整场重跑一次"。分段拆镜后整场 = 8 次 LLM 调用，
+        # 为了补几个空 subject_action 再全跑一遍＝白等 8 分钟（实测第 2 遍又从头开始）。
+        # 现在只有"一条镜头都没出"才值得重跑；其余就地补占位（中文）。
+        if problems and not data.get("shots"):
+            data = await _breakdown_scene(scene, assets, project.name if project else "",
+                                          model, on_chunk=_onchunk)
             _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
-            problems2 = _validate_scene_result(data, assets)
-            if problems2:  # 兜底：仍缺槽位则填占位值，不中断整个拆解
-                for i, shot in enumerate(data["shots"]):
-                    if not shot.get("subject_action"):
-                        shot["subject_action"] = "cinematic shot of the scene"
+        for shot in data["shots"]:
+            if not shot.get("subject_action"):
+                _who = "、".join(shot.get("characters") or []) or "空镜"
+                shot["subject_action"] = f"{_who}在{scene['name']}，{shot.get('shot_size') or '中景'}"
+        if data.get("_chunk_failed"):
+            prop_notes.setdefault("chunk_failed", []).extend(
+                [f"{scene['name']}#{x}" for x in data["_chunk_failed"]])
         _normalize_camera_values(data["shots"])
         _diversify_cameras(data["shots"])
         # #172 动机性运镜执法：补完运镜之后立刻校验由头，没由头的直接降级成固定，
@@ -3603,6 +3820,14 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         update_progress(db, task, 0.945,
                         f"光影执法：{_lt['fixed']} 镜主光跑偏已拉回本场基线 / "
                         f"{_lt['inherited']} 镜继承基线")
+
+    # 【2026-12-10 #193】实体类型纠偏：镜头把道具写进 characters 时挪回 props。
+    # 必须在 one-beat 之前——one-beat 按 props 判定"道具是否真在动作里"，
+    # 先纠偏才能让这条道具参与判定而不是被当成演员留在画面外。
+    _demoted = _demote_props_from_cast(all_shots, assets, new_chars, new_props, prop_notes)
+    if _demoted:
+        update_progress(db, task, 0.947,
+                        f"实体纠偏：{len(_demoted)} 处「道具被当角色」已归位（{_demoted[0]}…）")
 
     # 【2026-12-09 #167】一镜一事硬闸：道具必须真在本镜动作里（否则纸被凭空摆进画面），
     # 同镜最多一个入场事件（黑车滑入 + 司机持刀入场挤一镜 → 模型各画一半）。
@@ -3843,6 +4068,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
     from ..style_vocab import combined_shot_vocab
     from ..light_grades import apply_grade
     from ..db import Project as _Proj
+    # 室内镜的天气类特效必须在**组装提示词之前**清掉，否则闪电/雨的 token
+    # 已经写进 image/video prompt，落库时再改 vfx_type 也捞不回来（#193）。
+    for _sh in shots:
+        _gate_vfx_indoor(_sh)
     _proj = db.get(_Proj, project_id)
     _genre = (getattr(_proj, "genre", "") if _proj else "") or ""
     # 全片光影/色彩预设（RHTV 节点底部那类滤镜层）：只写提示词，不耗 token、不调云端
@@ -4968,6 +5197,9 @@ _PREFILL_RULES = {
              "（名单写「姓名 + 座位/站名 + 时间」，票券写「站名 + 票价 + 编号 + 日期」，"
              "信写「称呼 + 正文首句」，合同写「标题 + 双方姓名」），"
              "内容要来自剧本片段里的人名、站名、时间，不要编造剧本外的角色；"
+             "**便条/纸条/字条**要写成「称呼或抬头 + 一句正文 + 落款」，每行不超过 12 个汉字、最多 4 行"
+             "（例：「陈默：名单在你座位下。别回头。——晚」）；"
+             "禁止把剧情解释写成纸面字（如「XX 真相线索：他曾是…」这类旁白不是当事人会写下的话）；"
              "这串中文**不进底模提示词**，是由程序直接画在纸面上的，所以写具体内容不会产生伪字；"
              "其余普通器物（对讲机、手电、方向盘）text_content 一律留空串。"
              "**category 沿用输入里给的那个**（core=推动剧情、bond=角色随身物），"
