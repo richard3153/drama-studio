@@ -177,6 +177,7 @@ def apply_continuity(shots: list[dict]) -> None:
             # 一个都没被逮到。现在轴线的判定交给 script_service._enforce_axis 做
             # （按场取基线 + 越轴要有由头），这里只输出正向站位，不再自己判轴。
             _al = (sh.get("axis_left") or "").strip()
+            _ar = (sh.get("axis_right") or "").strip()
             _axis_en = ((sh.get("_en") or {}).get("axis_left") or "").strip() if _al else ""
             # 【#203】单人镜不许出现 "the other subject"。
             # 现场 P9 s20「特写 陈默握方向盘」只有 1 人，continuity 却写
@@ -191,9 +192,29 @@ def apply_continuity(shots: list[dict]) -> None:
                                 f"keep {_axis_en} on frame left and the other subject on frame right, "
                                 "camera stays on one side of the 180-degree line")
                 else:
-                    guidance = ("same staging as the previous shot; "
-                                f"{_axis_en} stays on frame left, single-subject framing, "
-                                "camera stays on one side of the 180-degree line")
+                    # 【#203b】单人镜不能照抄 axis_left：轴线是按场次定的，可能记的是
+                    # 另一个角色。P9 s19 本镜只有林晚，axis_left 却是「陈默」，于是提示词
+                    # 同时出现 "Chen Mo stays on frame left" 和 "Lin Wan on frame right"，
+                    # 模型只好画两个人。改成先确认本镜主角是不是轴线上的那位，再决定左右。
+                    _solo = next((str(c).strip() for c in (sh.get("characters") or [])
+                                  if str(c).strip()), "")
+                    _enm = sh.get("_en") or {}
+                    _al_en = (_enm.get("axis_left") or "").strip()
+                    _ar_en = (_enm.get("axis_right") or "").strip()
+                    _side, _who_en = "", ""
+                    if _solo and _al and _solo == _al and _al_en:
+                        _side, _who_en = "left", _al_en
+                    elif _solo and _ar and _solo == _ar and _ar_en:
+                        _side, _who_en = "right", _ar_en
+                    if _who_en:
+                        guidance = ("same staging as the previous shot; "
+                                    f"{_who_en} stays on frame {_side}, single-subject framing, "
+                                    "camera stays on one side of the 180-degree line")
+                    else:
+                        # 本镜主角不在这条轴线上（或拿不到英文名）→ 只锁单人取景，不点人名
+                        guidance = ("same staging as the previous shot; "
+                                    "single-subject framing, only one person in frame, "
+                                    "camera stays on one side of the 180-degree line")
             elif cd:
                 guidance = (f"same staging and lighting as previous shot; "
                             f"subject {DIR_EN.get(cd, '')}")

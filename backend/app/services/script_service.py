@@ -1781,13 +1781,17 @@ def _beat_tokens(beat: str) -> str:
 
 
 def _act_level(shot: dict) -> str:
-    """动作镜识别（打斗词库）：看 subject_action/blocking/dialogue/sfx 命中打击/追逐词。
+    """动作镜识别（打斗词库）：看 subject_action/blocking/dialogue 命中打击/追逐词。
 
     2026-12-09：镜头卡内容已改中文，词库仍是英文 → 一律读 `_en` 英文副本。
+    【#203b】**不听 sfx**。现场 P9 s3「陈默撕下登记簿一页」的 sfx 是
+    「纸张撕裂声、急促翻动声」，被 detect_action 判成打斗，于是这一镜的提示词里
+    多出 "wind-up then strike path then contact" "debris kick up around the feet"
+    —— 一个人坐着撕纸的镜头被写成对打。声音不是画面，和 vfx 那条同源。
     """
     return detect_action(_en_of(shot, "action", shot.get("action", "")),
                          _en_of(shot, "blocking", shot.get("blocking", "")),
-                         shot.get("dialogue", ""), shot.get("sfx", ""))
+                         shot.get("dialogue", ""))
 
 
 def _vfx_tokens(shot: dict, kind: str) -> str:
@@ -2040,7 +2044,19 @@ _PROP_STOPWORDS = {"black", "white", "large", "small", "modern", "metal", "metal
                    "printed", "single", "folded", "curled", "rectangular", "circular",
                    "square", "round", "flat", "texture", "surface", "fiber", "paper", "sheet",
                    "cream", "colored", "colored", "crease", "creases", "lines", "line",
-                   "slightly", "edges", "down", "text", "columns", "page", "printed"}
+                   "slightly", "edges", "down", "text", "columns", "page", "printed",
+                   # 【#203b】颜色词同样是零判别力：P9 三件道具的 subject 里都带 "red"
+                   # （红色圆印章/红色小戳），于是 s19、s22 只因背景写着「隧道尽头红灯
+                   # red light」就把「死亡登记簿」「乘客名单」「纸条」全注进画面，画面里
+                   # 凭空多出一张纸、质检反复报「道具没入画」。颜色永远不可能是道具指纹。
+                   "red", "green", "yellow", "golden", "amber", "crimson", "brown",
+                   "gray", "grey", "dark", "bright", "orange", "purple", "pink", "warm",
+                   "cool", "off", "white"}
+
+# 弱词：即使命中也不足以判定"这件道具在本镜里"——印章/油墨/官方/撕裂是纸类道具的
+# 通用属性，动作句里随便一个 "official" "stamp" 都能撞上。必须另有强词（ledger /
+# roster / knife / phone 这类具名词）才算命中。
+_PROP_WEAK = {"ink", "seal", "stamp", "official", "torn", "tissue"}
 
 
 def _match_prop_names(texts: list[str], props_db: dict) -> list[str]:
@@ -2059,8 +2075,12 @@ def _match_prop_names(texts: list[str], props_db: dict) -> list[str]:
         slots = json.loads(getattr(row, "prompt_json", "{}") or "{}")
         kws = [w for w in re.findall(r"[a-zA-Z]{3,}", (slots.get("subject") or "").lower())
                if w not in _PROP_STOPWORDS]
-        if any(re.search(rf"\b{re.escape(k)}\b", blob) for k in kws):
-            hits.append(n)
+        _hits = [k for k in kws if re.search(rf"\b{re.escape(k)}\b", blob)]
+        # 【#203b】只有弱词命中不算：道具描述里几乎每件纸都带 ink/seal/stamp/official，
+        # 必须有一个具名强词，否则「红灯」就会把登记簿注进画面。
+        if not _hits or not any(k not in _PROP_WEAK for k in _hits):
+            continue
+        hits.append(n)
     return hits
 
 

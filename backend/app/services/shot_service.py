@@ -904,12 +904,15 @@ def _vf_hook(shot) -> tuple[int, str]:
 
 
 def _action_level(shot) -> str:
-    """动作镜识别（打斗词库）：subject_action/blocking/dialogue/sfx 命中打击/追逐词。"""
+    """动作镜识别（打斗词库）：subject_action/blocking/dialogue 命中打击/追逐词。
+
+    【#203b】不读 sfx：s3 撕纸的「纸张撕裂声」曾被判成打斗，一个人坐着撕纸的镜头
+    被写进 "wind-up then strike path then contact"。声音不是画面，与 vfx 同源。
+    """
     from .action_vocab import detect_action
     return detect_action(getattr(shot, "subject_action", "") or "",
                          getattr(shot, "blocking", "") or "",
-                         getattr(shot, "dialogue", "") or "",
-                         getattr(shot, "sfx", "") or "")
+                         getattr(shot, "dialogue", "") or "")
 
 
 def _action_tokens(shot, kind: str) -> str:

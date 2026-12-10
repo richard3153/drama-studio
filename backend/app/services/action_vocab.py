@@ -31,11 +31,19 @@ _STRIKE_WORDS = (
     "punch", "kicks", "kick ", "slap", "fight", "combat", "brawl", "wrestle",
     "slash", "stab", "sword", "blade", "knife", "gun ", "gun,", "shoot",
     "firearm", "explosion", "explode", "struck", "strikes", "impact of the",
-    "elbow strike", "knee strike", "tackle", "chokes", "grabs",
-    "fist", "swings", "swing at", "swung", "punches", "uppercut", "haymaker",
-    "left hook", "right hook", "straight punch", "spin", "spinning back kick",
-    "side kick", "elbow strike", "knee strike", "low kick", "clinch",
-    "wrist control", "wind-up", "brawl", "jabs",
+    "elbow strike", "knee strike", "tackle", "chokes",
+    # 【#203b】泛动词收窄：原来这里写的是裸词 "grabs" / "swings" / "spin"。
+    # 现场 P9 s3「陈默抓起登记簿撕下一页」的英文是 "Chen Mo grabs the death
+    # registration book nearby"，一个 "grabs" 就让整镜被判成打斗，提示词里多出
+    # "wind-up then strike path then contact" "debris kick up around the feet"；
+    # 而接触动力学那句 "the pushed object swings on its hinge" 里的 "swings"
+    # 也会重复触发。抓取类动词（grab/hold/grip）是"拿东西"不是"打人"，
+    # 摆动类必须带受击对象才算挥击。
+    "fist", "swings at", "swing at", "swung at", "swings a", "punches",
+    "uppercut", "haymaker",
+    "left hook", "right hook", "straight punch", "spinning back kick",
+    "side kick", "low kick", "clinch",
+    "wrist control", "jabs",
 )
 _CHASE_WORDS = (
     "追逐", "追赶", "奔逃", "逃跑", "逃向", "夺路", "闪避", "躲开", "扑倒",
