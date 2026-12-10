@@ -588,6 +588,17 @@ button.small.accent {
 }
 .cfg-switch input { width: 15px; height: 15px; accent-color: var(--accent); }
 .cfg-tip { margin-top: 10px; font-size: 11.5px; color: var(--dim); line-height: 1.55; }
+.cfg-tip.warn { color: var(--warn); }
+/* 输入框 + 行内小按钮（显存建议的「应用建议 N」） */
+.cfg-inline { display: flex; align-items: center; gap: 8px; }
+.cfg-inline .cfg-input { flex: 1 1 auto; min-width: 0; }
+.cfg-mini {
+  flex: 0 0 auto; padding: 6px 10px; font-size: 11.5px; white-space: nowrap;
+  background: rgba(245, 166, 35, .12); border: 1px solid rgba(245, 166, 35, .4);
+  color: var(--accent); border-radius: 7px; cursor: pointer;
+  transition: background .15s;
+}
+.cfg-mini:hover { background: rgba(245, 166, 35, .22); }
 .cfg-actions {
   display: flex; align-items: center; justify-content: space-between; gap: 14px;
   padding: 12px 22px 16px; border-top: 1px solid var(--border);

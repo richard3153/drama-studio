@@ -1294,6 +1294,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                   <textarea readOnly value={s.end_frame_prompt} style={{ minHeight: 44, fontSize: 11, color: 'var(--dim)' }} />
                 </>) : null}
                 {s.continuity_guidance ? <div className="page-sub" style={{ fontSize: 11 }}>轴线/承接：{s.continuity_guidance}</div> : null}
+                <ArtifactMeta shotId={s.id} />
               </details>
             </div>
           </div>
@@ -3151,6 +3152,131 @@ function TaskBar({ tasks, vram, refreshTasks }) {
 }
 
 /* ---------- 后台配置面板（模型 / LoRA / 加速 / 服务地址） ---------- */
+/* ComfyUI 工作流体检（#191，对齐 Tela 的 workflow 导入器）。
+   只读解析：列出模型引用并逐条核对本机有没有，不覆盖内置模板。
+   为什么值得单独一块：模型改名/换子目录会让任务在提交时才 400，
+   提前看一眼就知道是"该改模板"还是"该装模型"。 */
+function WorkflowInspector() {
+  const [raw, setRaw] = useState('')
+  const [res, setRes] = useState(null)
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const run = async () => {
+    if (!raw.trim()) { setErr('先粘贴 ComfyUI 导出的 workflow JSON，或选择文件'); return }
+    setBusy(true); setErr(''); setRes(null)
+    try {
+      const r = await fetch('/api/workflows/inspect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ json: raw }),
+      })
+      const j = await r.json()
+      if (!r.ok) throw new Error((j && j.detail) || '解析失败')
+      setRes(j)
+    } catch (e) { setErr('体检失败：' + e.message) } finally { setBusy(false) }
+  }
+
+  const pickFile = async (e) => {
+    const f = e.target.files && e.target.files[0]
+    if (!f) return
+    try { setRaw(await f.text()) } catch { setErr('文件读取失败') }
+  }
+
+  const mono = {
+    fontSize: 10.5, lineHeight: 1.5, margin: '8px 0 0', padding: '6px 8px',
+    background: 'var(--panel3, #1b1b1f)', border: '1px solid var(--border, #2c2c31)',
+    borderRadius: 6, color: 'var(--text-soft, #bbb)', whiteSpace: 'pre-wrap',
+    wordBreak: 'break-all', maxHeight: 180, overflow: 'auto',
+  }
+
+  return (
+    <div className="cfg-group" data-tab="workflow">
+      <div className="cfg-group-title">ComfyUI 工作流体检</div>
+      <div className="cfg-tip" style={{ marginTop: 0 }}>
+        把 ComfyUI「导出(API)」得到的 json 粘进来或选文件。会列出它引用的模型、采样参数与画幅，
+        并逐条核对本机 ComfyUI 里有没有这些文件 —— 模型改名/换子目录是任务莫名失败最常见的原因。
+      </div>
+      <textarea className="cfg-input" value={raw} onChange={e => setRaw(e.target.value)}
+        placeholder='{"3": {"class_type": "UNETLoader", "inputs": {"unet_name": "xxx.safetensors"}}, ...}'
+        style={{ minHeight: 120, marginTop: 8, fontFamily: 'monospace', fontSize: 11 }} />
+      <div className="cfg-inline" style={{ marginTop: 8 }}>
+        <input type="file" accept=".json,application/json" onChange={pickFile}
+          style={{ fontSize: 11, flex: '1 1 auto', minWidth: 0 }} />
+        <button className="cfg-mini" onClick={run} disabled={busy}>
+          {busy ? '体检中…' : '开始体检'}
+        </button>
+      </div>
+      {err && <div className="cfg-tip warn">{err}</div>}
+      {res && <>
+        <div className="cfg-tip">
+          格式 {res.format === 'api' ? 'API' : 'UI'} · {res.node_count} 个节点 · 模型引用 {res.models.length} 条
+          {res.missing_count > 0 ? ` · ${res.missing_count} 条本机缺失` : ' · 全部就位'}
+        </div>
+        {(res.warnings || []).map((w, i) => <div key={i} className="cfg-tip warn">{w}</div>)}
+        {(res.models || []).map((m, i) => (
+          <div key={i} style={{
+            fontSize: 11.5, padding: '4px 0',
+            borderTop: i ? '1px solid var(--border, #2c2c31)' : 'none',
+          }}>
+            <span style={{
+              color: m.exists === false ? 'var(--warn)' : m.exists === true ? 'var(--ok)' : 'var(--dim)',
+            }}>
+              {m.exists === false ? '✕ 缺失' : m.exists === true ? '✓ 就位' : '? 未知'}
+            </span>{' '}
+            <code style={{ fontSize: 11 }}>{m.value}</code>{' '}
+            <span style={{ color: 'var(--dim)' }}>（{m.class_type}.{m.field} → {m.dir}）</span>
+            {m.suggest && m.suggest.length > 0 &&
+              <div style={{ color: 'var(--dim)', marginLeft: 18 }}>相近：{m.suggest.join('、')}</div>}
+          </div>
+        ))}
+        {(Object.keys(res.sampler || {}).length > 0 || Object.keys(res.size || {}).length > 0) && (
+          <pre style={mono}>{JSON.stringify({ sampler: res.sampler, size: res.size }, null, 2)}</pre>
+        )}
+      </>}
+    </div>
+  )
+}
+
+/* 产物参数（.meta.json 侧车）：点开才请求，避免每张镜头卡都发一次。
+   三份产物（首帧/尾帧/视频）各一段原文，字段名与磁盘上的一致——
+   用户是想知道"这条片是怎么生成的"，所以直接给原文比翻译一层更可靠。 */
+function ArtifactMeta({ shotId }) {
+  const [data, setData] = useState(null)
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const load = async () => {
+    setBusy(true); setErr('')
+    try {
+      const r = await fetch(`/api/shots/${shotId}/artifact-meta` + (CURRENT_PID ? `?p=${CURRENT_PID}` : ''))
+      if (!r.ok) throw new Error(await r.text())
+      setData(await r.json())
+    } catch (e) { setErr('读取失败：' + e.message) } finally { setBusy(false) }
+  }
+  return (
+    <div style={{ marginTop: 8 }}>
+      <button className="small ghost" onClick={load} disabled={busy}
+        title="读取本镜首帧/尾帧/视频旁的 .meta.json（模型、帧数、时长、分辨率、实际提示词、采样模式）">
+        {busy ? '读取中…' : '📄 产物参数'}
+      </button>
+      {err && <div className="page-sub" style={{ color: 'var(--warn)' }}>{err}</div>}
+      {data && Object.entries(data.artifacts || {}).map(([k, v]) => (
+        <div key={k} style={{ marginTop: 6 }}>
+          <div style={{ fontSize: 11, color: 'var(--dim)' }}>
+            {k === 'first' ? '首帧' : k === 'end' ? '尾帧' : '视频'}
+          </div>
+          <pre style={{
+            fontSize: 10.5, lineHeight: 1.5, margin: '2px 0 0', padding: '6px 8px',
+            background: 'var(--panel3, #1b1b1f)', border: '1px solid var(--border, #2c2c31)',
+            borderRadius: 6, color: 'var(--text-soft, #bbb)', whiteSpace: 'pre-wrap',
+            wordBreak: 'break-all', maxHeight: 200, overflow: 'auto',
+          }}>{JSON.stringify(v, null, 2)}</pre>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function CfgField({ label, hint, children }) {
   return (
     <div className="cfg-field">
@@ -3376,7 +3502,7 @@ function SettingsModal({ open, onClose }) {
 
         {data && <>
           <div className="cfg-tabs">
-            {[['models', '模型档位'], ['lora', 'LoRA 与加速'], ['server', '服务与路径'], ['tts', '音色源（本地）']]
+            {[['models', '模型档位'], ['lora', 'LoRA 与加速'], ['server', '服务与路径'], ['workflow', '工作流体检'], ['tts', '音色源（本地）']]
               .map(([k, l]) => (
                 <button key={k} className={'cfg-tab' + (tab === k ? ' on' : '')}
                   onClick={() => setTab(k)}>{l}</button>
@@ -3426,7 +3552,28 @@ function SettingsModal({ open, onClose }) {
                   <ModelSelect value={cfg.models?.upscale_model} options={opts.upscale}
                     onChange={v => set('models', 'upscale_model', v)} />
                 </CfgField>
+                <CfgField label="H3 视频长边"
+                  hint={data.vram_advice
+                    ? `你的卡 ${data.vram_advice.vram_total_gb}GB（空闲 ${data.vram_advice.vram_free_gb}GB），建议 ${data.vram_advice.suggested}`
+                    : '读不到 ComfyUI 显存信息，按经验填：8G 用 960，16G 以上可 1344'}>
+                  <div className="cfg-inline">
+                    <input className="cfg-input" type="number" step="32" min="640" max="1920"
+                      value={cfg.models?.h3_long_side ?? 960}
+                      onChange={e => set('models', 'h3_long_side', Number(e.target.value))} />
+                    {data.vram_advice && !data.vram_advice.match &&
+                      <button className="cfg-mini" onClick={() => set('models', 'h3_long_side', data.vram_advice.suggested)}>
+                        应用建议 {data.vram_advice.suggested}
+                      </button>}
+                  </div>
+                </CfgField>
               </div>
+              {data.vram_advice && (
+                <div className={'cfg-tip' + (data.vram_advice.match ? '' : ' warn')}>
+                  {data.vram_advice.match
+                    ? `长边 ${data.vram_advice.current} 与你的显存匹配。${data.vram_advice.reason}`
+                    : `当前长边 ${data.vram_advice.current} 与显存不匹配 —— ${data.vram_advice.reason}`}
+                </div>
+              )}
               <div className="cfg-tip">选档即时生效；参考链路只接受有对应工作流模板的档，选错会在任务里报错。</div>
             </div>
 
@@ -3745,6 +3892,7 @@ function SettingsModal({ open, onClose }) {
               </div>
             </>}
             {!vs && <div className="cfg-note">正在读取音色源…</div>}
+            {tab === 'workflow' && <WorkflowInspector />}
           </div>
 
           <div className="cfg-actions">

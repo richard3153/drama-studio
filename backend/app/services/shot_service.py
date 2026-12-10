@@ -32,6 +32,26 @@ logger = logging.getLogger(__name__)
 
 ASSETS_ROOT = BASE_DIR / "data" / "projects"
 
+
+def _write_meta_sidecar(media_path: str | Path, payload: dict) -> None:
+    """在产物旁写同名 `.meta.json`（#191，借鉴 Tela 的 `outputs/xxx.meta.json`）。
+
+    为什么不只写库里的 `AssetImage.meta_json`：产物会被手动复制、发给别人、挪到别的
+    目录，库里的元数据不跟着文件走。侧车跟着文件走，打开目录就知道这条片是怎么来的。
+
+    失败一律静默：元数据是附注，绝不能因为它把刚跑出来的成片搞挂。
+    """
+    try:
+        p = Path(media_path)
+        meta = dict(payload)
+        from datetime import datetime
+        meta["generated_at"] = datetime.now().isoformat(timespec="seconds")
+        meta["file"] = p.name
+        p.with_suffix(".meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        logger.warning("写 meta 侧车失败（忽略）：%s", e)
+
 # 2026-12-09：`FRAME_WF = "scene_sdxl.json"` 已删除 —— 首帧退出 SDXL 后没有任何调用点
 # （`_gen_frame` 现在直接走 `_qwen_frame`）。模板文件本身留着，别的链路没引用它。
 # 视频模板：低显存档默认 Wan2.1 480P fp8 + 4 步蒸馏（单模型，8G 实测 480x832x33 ≈108s）；
@@ -3608,15 +3628,16 @@ def _still_prop_video(db, task, shot: Shot, project: Project, spec: dict,
         raise RuntimeError(f"定格视频生成失败：{(r.stderr or '')[-400:]}")
     shot.video_path = str(dst)
     shot.status = "video_ready"
+    _meta = {"shot_id": shot.id, "episode_id": shot.episode_id, "shot_idx": shot.idx,
+             "model_key": "still_plate", "fps": fps, "frames": dur * fps,
+             "duration_s": dur, "width": W, "height": H,
+             "still_prop": spec.get("still_prop"), "zoom": z, "end_frame": False,
+             "note": "道具定格镜：首帧 + ffmpeg zoompan 推镜，不过扩散模型（保纸面文字不被重画）"}
+    _write_meta_sidecar(dst, _meta)
     db.add(AssetImage(project_id=shot.project_id, kind="shot_video",
                       file_path=str(dst),
                       prompt=f"still prop closeup: {spec.get('still_prop')}",
-                      meta_json=json.dumps({"shot_id": shot.id, "fps": fps,
-                                            "frames": dur * fps,
-                                            "model_key": "still_plate",
-                                            "still_prop": spec.get("still_prop"),
-                                            "zoom": z, "end_frame": False},
-                                           ensure_ascii=False)))
+                      meta_json=json.dumps(_meta, ensure_ascii=False)))
     db.commit()
     update_progress(db, task, 1.0, "定格视频写入镜头卡")
     return {"shot_id": shot.id, "video_path": str(dst), "frames": dur * fps,
@@ -3655,11 +3676,14 @@ def _record_frame(db, shot: Shot, frame_type: str, path: Path) -> None:
         shot.first_frame_path = str(path)
         if not shot.video_path:
             shot.status = "first_ready"
+    _prompt = shot.end_frame_prompt if frame_type == "end" else shot.image_prompt
+    _meta = {"shot_id": shot.id, "episode_id": shot.episode_id, "shot_idx": shot.idx,
+             "kind": f"shot_{frame_type}", "prompt": _prompt}
+    _write_meta_sidecar(path, _meta)
     db.add(AssetImage(project_id=shot.project_id, kind=f"shot_{frame_type}",
                       file_path=str(path),
-                      prompt=shot.end_frame_prompt if frame_type == "end" else shot.image_prompt,
-                      meta_json=json.dumps({"shot_id": shot.id, "shot_idx": shot.idx},
-                                           ensure_ascii=False)))
+                      prompt=_prompt,
+                      meta_json=json.dumps(_meta, ensure_ascii=False)))
     db.commit()
 
 
@@ -4882,11 +4906,18 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             logger.warning("fx 合成失败（保留原片）：%s", e)
 
     shot.status = "video_ready"
+    _meta = {"shot_id": shot.id, "episode_id": shot.episode_id, "shot_idx": shot.idx,
+             "model_key": model_key, "weight": model.get("weight"), "family": family,
+             "fps": fps, "frames": length, "duration_s": round(length / float(fps), 2),
+             "duration_requested": duration, "width": int(w) if is_h3 else None,
+             "height": int(h) if is_h3 else None, "end_frame": bool(end_name),
+             "first_frame": Path(shot.first_frame_path).name if shot.first_frame_path else "",
+             "end_frame_file": Path(shot.end_frame_path).name if end_name else "",
+             "video_prompt": prompt, "video_sampling": app_settings.get("models", "video_sampling", "flow")}
+    _write_meta_sidecar(out[0], _meta)
     db.add(AssetImage(project_id=shot.project_id, kind="shot_video",
                       file_path=str(out[0]), prompt=prompt,
-                      meta_json=json.dumps({"shot_id": shot.id, "fps": fps,
-                                            "frames": length, "model_key": model_key,
-                                            "end_frame": bool(end_name)}, ensure_ascii=False)))
+                      meta_json=json.dumps(_meta, ensure_ascii=False)))
     db.commit()
     update_progress(db, task, 1.0, "成片写入镜头卡")
     return {"shot_id": shot.id, "video_path": str(out[0]), "frames": length}

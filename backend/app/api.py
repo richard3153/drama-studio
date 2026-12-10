@@ -139,6 +139,48 @@ def _model_options() -> dict:
     return groups
 
 
+async def _h3_side_advice() -> dict | None:
+    """按 ComfyUI 实测显存给出 h3_long_side 建议值（#191，借鉴 Tela 的显存安全线）。
+
+    为什么按"总显存"而不是"空闲显存"分档：ComfyUI 常驻时会吃着一部分显存，
+    空闲值随工作流浮动（刚 free 过能到 90%，跑完一条视频可能只剩 3G），拿它分档
+    会让同一个面板在两次打开之间给出不同建议。总显存是稳定事实，空闲值只做展示。
+
+    档位依据（来自本机实测，不是拍的）：
+      · 960  约 0.5MP —— 8G 卡唯一能稳定跑完的档，1344 会卡在采样 2/4；
+      · 1088 约 0.65MP —— 12~16G 的折中，画质比 960 明显、换页量仍可控；
+      · 1344 约 1MP   —— H3 训练分辨率，16G 以上才建议。
+    """
+    try:
+        st = await ComfyUIAdapter().system_stats()
+        dv = (st.get("devices") or [{}])[0]
+        total = float(dv.get("vram_total") or 0) / 1024 ** 3
+        free = float(dv.get("vram_free") or 0) / 1024 ** 3
+    except Exception:
+        return None
+    if total <= 0:
+        return None
+    if total < 10:
+        sug = 960
+        why = "10GB 以下：1344 会让 32B 文本编码器与主模型反复换页（8G 实测卡在采样 2/4 达 70 分钟）"
+    elif total < 15.5:
+        sug = 1088
+        why = "12~15GB：1088 是画质与换页的折中（约 0.65MP），比 960 多一档细节"
+    else:
+        sug = 1344
+        why = "16GB 以上：可跑 H3 训练分辨率 1MP，细节最接近模型预期"
+    from . import settings as S
+    cur = int(S.get("models", "h3_long_side", 960) or 960)
+    return {
+        "vram_total_gb": round(total, 1),
+        "vram_free_gb": round(free, 1),
+        "current": cur,
+        "suggested": sug,
+        "reason": why,
+        "match": cur == sug,
+    }
+
+
 @router.get("/settings")
 async def settings_get():
     from . import settings as S
@@ -157,6 +199,11 @@ async def settings_get():
             "models": S.model_overrides(),
             "comfyui_url": COMFYUI_URL,
         },
+        # 显存自适应建议（借鉴 Tela 的显存安全线思路，2026-12-10）。
+        # 为什么值得做：h3_long_side 原先只能改 yaml，而它的取值直接决定"能不能跑完"——
+        # 8G 卡跑 1344 时 32B 文本编码器与 int8 主模型反复换页，实测一条 3 秒视频
+        # 卡在采样 2/4 达 70 分钟。这里读 ComfyUI 实测显存直接给结论，省掉试错。
+        "vram_advice": await _h3_side_advice(),
         # 生效方式说明（前端直接展示，避免用户改完不知道为什么没反应）
         "effect_hint": {
             "models": "即时生效（下一次生成任务按新档位选模）",
@@ -324,6 +371,27 @@ async def settings_restart_comfy():
         raise HTTPException(409, "ComfyUI 队列非空（正在推理/排队），等跑完再重启")
     ok = await asyncio.to_thread(sv.restart)
     return {"ok": ok, "comfy": sv.snapshot()}
+
+
+@router.post("/workflows/inspect")
+async def workflows_inspect(body: dict):
+    """解析并体检一份 ComfyUI 工作流（#191，对齐 Tela 的 workflow 导入器）。
+
+    只做只读解析，不落库、不覆盖模板——目的是在动手改模板之前先知道
+    「这份工作流引用了哪些模型、哪些本机没有、采样和画幅是多少」。
+    """
+    from .services.workflow_import import inspect_workflow
+    wf = (body or {}).get("workflow")
+    if wf is None:
+        raw = (body or {}).get("json") or ""
+        if isinstance(raw, str) and raw.strip():
+            try:
+                wf = json.loads(raw)
+            except Exception as e:
+                raise HTTPException(400, f"JSON 解析失败：{e}")
+    if not isinstance(wf, dict) or not wf:
+        raise HTTPException(400, "没收到工作流内容（传 {workflow: {...}} 或 {json: \"...\"}）")
+    return await inspect_workflow(wf, COMFYUI_URL)
 
 
 @router.get("/system")
@@ -3359,6 +3427,45 @@ def shot_video_file(sid: int):
         print(f"[#188] 拦下跨项目视频：s{s.idx} {Path(raw).name} — {why}")
         raise HTTPException(404, "该文件不属于本项目")
     return FileResponse(Path(raw), media_type="video/mp4", headers=_NO_STORE)
+
+
+@router.get("/shots/{sid}/artifact-meta")
+def shot_artifact_meta(sid: int):
+    """读该镜产物的 `.meta.json` 侧车（#191，对齐 Tela 的产物元数据）。
+
+    三级回退：磁盘侧车 → 库里 AssetImage.meta_json → 只报文件名。
+    为什么要有这个端点：侧车是给人看的（打开目录就能读），前端镜头卡想显示
+    「这条片用了什么模型/多少帧」时不该去扫目录，统一从这里拿。
+    """
+    with SessionLocal() as db:
+        shot = db.get(Shot, sid)
+        if not shot:
+            raise HTTPException(404, "镜头不存在")
+        out: dict = {}
+        for label, raw in (("first", shot.first_frame_path),
+                           ("end", shot.end_frame_path),
+                           ("video", shot.video_path)):
+            raw = (raw or "").strip()
+            if not raw:
+                continue
+            side = Path(raw).with_suffix(".meta.json")
+            if side.is_file():
+                try:
+                    out[label] = json.loads(side.read_text(encoding="utf-8"))
+                    continue
+                except Exception:
+                    pass
+            row = db.scalar(select(AssetImage).where(
+                AssetImage.project_id == shot.project_id,
+                AssetImage.file_path == raw).limit(1))
+            if row and row.meta_json:
+                try:
+                    out[label] = json.loads(row.meta_json)
+                except Exception:
+                    out[label] = {"raw": row.meta_json}
+            else:
+                out[label] = {"file": Path(raw).name, "note": "旧产物，没有侧车"}
+        return {"shot_id": sid, "artifacts": out}
 
 
 @router.get("/shots/{sid}/grid")
