@@ -383,6 +383,35 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 
 ![选中聚焦](docs/screenshots/e2e/18_画布_选中聚焦.png)
 
+## 最新一轮冒烟（#193 / #194，从头新建 P9 跑全链路）
+
+> 用户要求"从头到尾重新新建一个冒烟测试，发现问题并修复，修完继续跑，直到结束"。新建 `冒烟测试 P9`（9:16 / `anime_2d` / 22 镜），全程 HTTP API 驱动 + Playwright 截图。**这一轮抓出的最有价值的 bug 不在代码里，在环境**：8GB 卡上 Ollama 与 ComfyUI 不能共存（详见下方）。
+
+| 步 | 界面 | 实际结果 | 截图 |
+|---|---|---|---|
+| 1 | 项目中心 | 新建「冒烟测试 P9」，22 镜短片 | ![项目中心](docs/screenshots/smoke_p9/01_projects.png) |
+| 2 | 剧本页 | 大纲 → 剧本 → 拆解 22 镜（单镜 3-6 秒，不做数量限制） | ![剧本页](docs/screenshots/smoke_p9/02_script.png) |
+| 3 | 资产页 | 6 个实体（陈默 / 林晚 / 末班公交 / 死亡登记簿 / 乘客名单 / 纸条），设计板文字全中文、背面与正面内容不同 | ![资产页](docs/screenshots/smoke_p9/03_assets.png) |
+| 4 | 分镜页 | **22/22 首帧出图**，21 镜 VL 质检；4 条脏数据按新闸门回放修正 | ![分镜页](docs/screenshots/smoke_p9/04_storyboard.png) |
+| 5 | 无限画布 | 语义连线与孤岛补充 | ![画布页](docs/screenshots/smoke_p9/05_canvas.png) |
+| 6 | 配音页 | 音色自动分配就位 | ![配音页](docs/screenshots/smoke_p9/06_voice.png) |
+| 7 | 成片页 | 时间线 / 混音 / 字幕 / 导出入口 | ![成片页](docs/screenshots/smoke_p9/07_export.png) |
+| 8 | 后台配置 · 模型档位 | 生图 Qwen-Image / 生视频 H3 turbo / SDXL 仅剩九宫格拼版与 3D 白模两条轻量用途；H3 长边 960 + 显存建议 | ![配置模型档](docs/screenshots/smoke_p9/08_cfg_models.png) |
+| 9 | 后台配置 · LoRA 与加速 | 蒸馏 LoRA 与注意力后端 | ![配置LoRA](docs/screenshots/smoke_p9/09_cfg_lora.png) |
+| 10 | 后台配置 · 服务与路径 | ComfyUI / Ollama 地址与安装目录 | ![配置服务](docs/screenshots/smoke_p9/10_cfg_server.png) |
+| 11 | 后台配置 · 音色源 | edge / 本地服务切换 | ![配置音色](docs/screenshots/smoke_p9/11_cfg_tts.png) |
+| 12 | 后台配置 · 工作流体检 | 粘 ComfyUI workflow JSON 逐条核对模型是否就位 | ![配置工作流](docs/screenshots/smoke_p9/12_cfg_workflow.png) |
+
+### 这一轮修掉的问题
+
+1. **8GB 卡上 Ollama 与 ComfyUI 不能共存（本轮最大发现）**。实测：ComfyUI 空闲时 `qwen3.5:4b` 跑 80 token 只要 **4.8s（17.23 tok/s）**、加载 3s；**ComfyUI 出图中**，同样请求 **300 秒不返回**（不是慢，是卡死）。这一条解释了此前所有"LLM 神秘超时"：拆解跑 21 分钟、`confirm-candidates` 300s、槽位补全 90s 超时。修法：ComfyUI 队列非空时 LLM 请求先让路（`_comfy_yield`，最多等 60s），`keep_alive` 从 30 分钟收到 2 分钟。修后 6 个资产槽位重铸从"90s 超时"变成 **6~15 秒**全部成功。
+2. **连接池打满导致首帧后半段全 500**：`QueuePool limit of size 5 overflow 10 reached`，22 镜并发时从 s16 起全挂。扩到 `pool_size=20 / max_overflow=40 / pool_timeout=20` + `pool_pre_ping` + `pool_recycle=1800`。
+3. **多人镜合成在 8GB 卡上卡死**：`Qwen-Image-Edit(2511)` fp8 要 offload 大半，20 分钟不返回（连跑两次都超时）。换成「单人A 当 init 的普通 img2img（denoise 0.62，约 50s）+ PIL 羽化拼接兜底」，A 的脸与构图由 init 继承，第二人靠提示词落位。
+4. **道具名与内容不一致导致质检误判**：「折叠纸」里装的是一份名单，VL 顺着名字去认，反复判 s4/s11「道具没入画」。改名对齐内容（→「乘客名单」），并把质检的纸类宽容扩展到书册类（簿 / 册 / 卷宗 / 台账 / 名录）—— VL 在 560 分辨率下只会说"一本深色小册子"。
+5. **深色书册封面上的字是伪字**：程序贴字原来只接管平铺纸。新增 `book_cover_quad`（暖深色块 → Canny → 默认框三路找封面四角）+ `book_title_overlay`（按封面四边形 `warpPerspective`，**字体跟着封面角度变形**，深封面烫金/浅封面深墨）+ `blank_book_ink`（先抹掉模型自绘的伪字，`15×15` 开运算剔除大块高光只在细笔画上 inpaint，否则封面糊一块灰雾）。
+6. **8GB 卡默认直取 13.5GB 图片模型**：`pick_model` 的"直取 defaults"分支绕过了显存检查。补一次核对：放得下走默认档，放不下自动降到"能放下的最高档"并打中文日志。
+7. **拆解层的真实逻辑闸门**（延续"不符合认知的状态不该出现"）：`R10 floating_prop`（静物写成"悬浮/凌空"→ 被角色捏在手中）、`R11 vehicle_furniture`（车厢里出现"桌面"→"座椅靠背"）、`R1b broken_clause`（天气词删干净后留下的半个句子收口），并把 `R1` 的清洗字段补上 `subject_action` / `blocking`（原来只洗三个提示词字段，所以"雨幕"会漏进提示词）。
+
 ## 最新一轮冒烟（#181，清库后从零建项目跑通全链路）
 
 > SDXL 首帧通道退役（#179/#180）之后的回归验证：清掉历史项目与历史产物，新建 `冒烟测试 P8`（9:16 / `anime_2d`），全程只走 HTTP API 驱动，不点界面。除配音与合成外每一环都真跑，截图同机抓取（1680×1050）。
