@@ -140,11 +140,10 @@ MANHUA_WEIGHTS = {"subject": 0.20, "force": 0.30, "scene": 0.15,
 
 
 def fight_tokens(level: str) -> str:
-    """level: strike / chase / ''。返回受力链短语（压到 ≤21 词，给场景词留预算）。"""
+    """level: strike / chase / ''。受力链压到 16 词——打斗镜还要塞表情和场景词。"""
     if level == "strike":
-        return ("force-driven, not pose-driven: wind-up, strike path, clear contact, "
-                "body reaction, then a weight shift; one impact burst only on the "
-                "decisive hit")
+        return ("wind-up, strike path, clear contact, body reaction, weight shift; "
+                "one impact burst on the decisive hit only")
     if level == "chase":
         return ("chase keeps momentum across frame: visible direction change, cloth and "
                 "hair trailing, no weightless floating")
@@ -176,6 +175,22 @@ MICRO_EXPRESSION: dict[str, str] = {
                 "held, shoulders lifted a touch",
     "害怕-惊恐": "pupils dilate and the eyes widen, lips part, breath turns short and "
                  "fast, the body pulls back before the mind decides to",
+}
+
+# 打斗镜专用短版（每条 ≤9 词）。用户口径"打斗里也要有表情"，但一镜总预算就那么点：
+# 受力链 16 词是硬需求，完整表情 22 词进来就把场景词全挤掉了。所以打斗镜只留
+# **最可读的三处**（眉/眼/嘴），删掉呼吸与微动作——远景中景里那些本来也看不见。
+MICRO_SHORT: dict[str, str] = {
+    "克制愤怒": "brows lowered, lips pressed thin, jaw tight",
+    "压抑悲伤": "eyelids lowered, mouth corners down, eyes glossed",
+    "震惊": "brows up, lips parted, breath stopped",
+    "心虚": "gaze flicking aside, smile gone flat",
+    "轻蔑": "one brow lifted, one mouth corner raised, eyes flat",
+    "强装镇定": "face flat, breath forced slow, gaze sliding aside",
+    "决绝": "brows low, gaze hard, jaw set",
+    "如释重负": "long exhale, shoulders drop, eyes soften",
+    "警觉紧张": "brows knit, gaze fixed, breath shallow",
+    "害怕-惊恐": "pupils dilated, lips parted, body pulling back",
 }
 
 # 中文状态词 → 表情档。拆解层落库的 `state` 是"紧张/惊恐/车门大开"这种短状态词，
@@ -213,32 +228,40 @@ EMOTION_VARIANTS: dict[str, tuple[str, ...]] = {
 }
 
 
-def expression_tokens(text: str) -> str:
+def _emotion_key(text: str) -> str:
+    """认出这一镜属于哪个表情档（返回档名，认不出返回 ''）。三层：档名 → state 词 → 泛词。"""
+    blob = str(text or "")
+    if not blob:
+        return ""
+    for key in MICRO_EXPRESSION:
+        if key in blob:
+            return key
+    for words, key in _STATE_MAP:
+        if any(w in blob for w in words):
+            return key
+    if any(w in blob for w in ("怒", "恨", "咬牙", "瞪")):
+        return "克制愤怒"
+    if any(w in blob for w in ("悲", "哭", "泪", "委屈", "难过")):
+        return "压抑悲伤"
+    if any(w in blob for w in ("惊", "愣", "愕", "瞪大")):
+        return "震惊"
+    if any(w in blob for w in ("怕", "恐惧", "颤", "发抖")):
+        return "害怕-惊恐"
+    return ""
+
+
+def expression_tokens(text: str, short: bool = False) -> str:
     """从本镜文字里认情绪档，返回 1 条微表情短语（认不出返回空）。
 
+    `short=True` 取 ≤9 词的打斗版（只留眉/眼/嘴三处）。
     认法分三层，先精确后宽泛：已有档名 → `state` 短词映射 → 泛词兜底。
     `state` 那一层是必须的：P9 落库的是"紧张/惊恐/风雨欲来"，跟"压抑悲伤"这种
     档名一个字都不重合，不走映射就全部漏判（自测 22 镜全 0 词就是这么来的）。
     """
-    blob = str(text or "")
-    if not blob:
+    key = _emotion_key(text)
+    if not key:
         return ""
-    for key, en in MICRO_EXPRESSION.items():
-        if key in blob:
-            return en
-    for words, key in _STATE_MAP:
-        if any(w in blob for w in words):
-            return MICRO_EXPRESSION.get(key, "")
-    # 泛词兜底：只给"要拆细"的提示没用，这里挑最接近的一档
-    if any(w in blob for w in ("怒", "恨", "咬牙", "瞪")):
-        return MICRO_EXPRESSION["克制愤怒"]
-    if any(w in blob for w in ("悲", "哭", "泪", "委屈", "难过")):
-        return MICRO_EXPRESSION["压抑悲伤"]
-    if any(w in blob for w in ("惊", "愣", "愕", "瞪大")):
-        return MICRO_EXPRESSION["震惊"]
-    if any(w in blob for w in ("怕", "恐惧", "颤", "发抖")):
-        return MICRO_EXPRESSION["害怕-惊恐"]
-    return ""
+    return (MICRO_SHORT if short else MICRO_EXPRESSION).get(key, "")
 
 
 def voice_note(emotion: str) -> str:
@@ -429,9 +452,8 @@ def skill_tokens(shot, kind: str = "video") -> str:
                     ("subject_action", "blocking", "state", "atmosphere",
                      "vfx_note", "scene_name", "description"))
 
-    # 先判打斗：打斗镜的预算要先给受力链，表情得让位。
-    # 理由——打斗镜里脸通常占不到画面主体，硬塞微表情会把注意力从"受力"抢走，
-    # 出来的是"摆姿势瞪眼"而不是"被打中"。
+    # 先判打斗：打斗镜的排序与预算跟普通镜不一样（表情要给，但只能是短版，
+    # 因为受力链 16 词是硬需求，完整表情 22 词进来会把场景词全挤掉）。
     lvl = ""
     if kind == "video":
         try:
@@ -444,19 +466,26 @@ def skill_tokens(shot, kind: str = "video") -> str:
             lvl = ""
 
     if lvl:
+        # 用户口径：打斗里也要有表情。但一镜预算就那么多，所以给**短版**
+        # （≤9 词，只留眉/眼/嘴），把完整版留给非打斗镜。
+        _e = expression_tokens(blob, short=True)
+        if _e:
+            out.append(_e)
         out.append(fight_tokens(lvl))
         si = scene_impact_tokens(blob)
         if si:
             out.append(si)
     else:
-        # 非打斗镜：微表情是主菜
+        # 非打斗镜：微表情是主菜，给完整版
         e = expression_tokens(blob)
         if e:
             out.append(e)
 
-    # 去重 + 限额（2 条 / ≤28 词）。位置越靠前越"该演出来"，所以先到先得。
-    # 词数预算比条数更重要：两条 22 词的微表情叠在一起就是 44 词，比条数超限更糟。
-    _BUDGET = 28
+    # 去重 + 限额。打斗镜要装三类（短表情 / 受力链 / 场景），条数与预算都放宽一档；
+    # 非打斗镜仍守 2 条 28 词。
+    # 词数预算比条数更重要：两条 22 词的表情叠一起就是 44 词，比条数超限更糟。
+    _max_items = 3 if lvl else _MAX_ITEMS
+    _budget = 38 if lvl else 28
     seen, picked, used = set(), [], 0
     for x in out:
         if not x:
@@ -465,11 +494,11 @@ def skill_tokens(shot, kind: str = "video") -> str:
         if k in seen:
             continue
         w = len(x.split())
-        if picked and used + w > _BUDGET:
+        if picked and used + w > _budget:
             continue
         seen.add(k)
         picked.append(x)
         used += w
-        if len(picked) >= _MAX_ITEMS:
+        if len(picked) >= _max_items:
             break
     return ", ".join(picked)

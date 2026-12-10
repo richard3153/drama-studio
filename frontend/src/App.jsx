@@ -13,6 +13,9 @@ const STAGES = [
   { key: 'canvas', ico: '🖼️', lbl: '画布', enabled: true },
   { key: 'voice', ico: '🎙️', lbl: '配音', enabled: true },
   { key: 'export', ico: '📤', lbl: '成片', enabled: true },
+  // #199 十套导演/表演 Skill 的只读面板。不依赖项目，所以下面 StageNav 里单独放行。
+  // 导航项宽度只够两个字，标签用「技能」，页内标题才是完整的「导演 / 表演能力库」。
+  { key: 'skills', ico: '🧠', lbl: '技能', enabled: true },
 ]
 const ROLE_BY_ENTITY = { character: 'portrait', scene: 'scene', prop: 'prop' }
 const ENTITY_LABEL = { character: '角色', scene: '场景设计图', prop: '道具设计图' }
@@ -82,8 +85,9 @@ function StageNav({ stage, setStage, hasProject = false, openSettings }) {
   return (
     <div className="stage-nav">
       {STAGES.map(s => {
-        // 未选项目时除「项目」外的页面都不可进入，点进去只会看到空提示
-        const locked = !s.enabled || (!hasProject && s.key !== 'projects')
+        // 未选项目时除「项目」与「能力库」外的页面都不可进入，点进去只会看到空提示
+        const free = s.key === 'projects' || s.key === 'skills'
+        const locked = !s.enabled || (!hasProject && !free)
         return (
         <div key={s.key}
           className={`stage-item ${stage === s.key ? 'active' : ''} ${locked ? 'disabled' : ''}`}
@@ -383,6 +387,153 @@ function StoryboardPage({ project, setStage, wizardStage = 'storyboard' }) {
 }
 
 /* ---------- 成片：配音（edge-tts）+ 逐镜拼接 + 字幕 ---------- */
+/* #199 导演/表演能力库：十套 Skill 的说明面板（只读）。
+   数据全部来自 GET /api/skills，后端 `director_skills.py` 是唯一事实源——
+   这里不硬编码任何口径，改词库不需要动前端。 */
+function SkillsPage() {
+  const [data, setData] = useState(null)
+  const [err, setErr] = useState('')
+  const [open, setOpen] = useState('')
+  useEffect(() => {
+    api('/skills').then(setData).catch(e => setErr(e.message || '读取失败'))
+  }, [])
+
+  const box = {
+    background: 'var(--panel, #17181c)', border: '1px solid var(--line, #2a2c33)',
+    borderRadius: 10, padding: '14px 16px',
+  }
+  const grid = { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(280px,1fr))', gap: 12 }
+  const secTitle = { fontSize: 14, fontWeight: 600, margin: '22px 0 10px' }
+  const chip = {
+    display: 'inline-block', padding: '2px 8px', borderRadius: 999, fontSize: 12,
+    background: 'rgba(120,160,255,.12)', color: '#9db8ff', marginRight: 6, marginBottom: 6,
+  }
+
+  if (err) return <div style={{ padding: 20, color: '#ff8a8a' }}>读取能力库失败：{err}</div>
+  if (!data) return <div style={{ padding: 20, opacity: .6 }}>读取能力库…</div>
+
+  const b = data.budget || {}
+  return (
+    <div style={{ padding: '18px 22px', maxWidth: 1180 }}>
+      <div className="page-title" style={{ marginBottom: 4 }}>导演 / 表演能力库</div>
+      <div className="page-sub" style={{ marginBottom: 16 }}>
+        共 {data.count} 套。进提示词的只有修饰语，其余是流程约束——写进画面描述会挤掉叙事，
+        所以这里只展示口径，不提供编辑。
+      </div>
+
+      <div style={{ ...box, display: 'flex', gap: 22, flexWrap: 'wrap', fontSize: 13 }}>
+        <span>普通镜：<b>{b.max_items}</b> 条 / <b>{b.max_words}</b> 词</span>
+        <span>打斗镜：<b>3</b> 条 / <b>38</b> 词（短表情 + 受力链 + 场景交互）</span>
+        <span style={{ opacity: .6 }}>插入位置固定为提示词前段第 3–4 段</span>
+      </div>
+
+      <div style={secTitle}>十套能力</div>
+      <div style={grid}>
+        {(data.skills || []).map((s, i) => (
+          <div key={s.id} style={{ ...box, cursor: 'pointer' }}
+            onClick={() => setOpen(open === s.id ? '' : s.id)}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
+              <span style={{ opacity: .45, fontSize: 12 }}>{String(i + 1).padStart(2, '0')}</span>
+              <b style={{ fontSize: 13.5 }}>{s.name.split('：')[0]}</b>
+            </div>
+            <div style={{ fontSize: 12.5, opacity: .72, marginTop: 6, lineHeight: 1.55 }}>
+              {s.name.split('：')[1] || ''}
+            </div>
+            <div style={{ fontSize: 11, opacity: .38, marginTop: 6 }}>{s.id}</div>
+          </div>
+        ))}
+      </div>
+
+      {open && (
+        <div style={{ ...box, marginTop: 12, fontSize: 12.5, opacity: .85 }}>
+          <b>{open}</b>
+          <div style={{ marginTop: 6 }}>该套的具体词块与触发规则在 <code>backend/app/services/director_skills.py</code>，改词库不用动前端。</div>
+        </div>
+      )}
+
+      <div style={secTitle}>分镜节奏（秒 / 镜）</div>
+      <div style={grid}>
+        {Object.entries(data.shot_density || {}).map(([k, v]) => (
+          <div key={k} style={box}>
+            <b>{{ fight: '打斗', chase: '追逐', emotion: '情绪', default: '常规' }[k] || k}</b>
+            <div style={{ fontSize: 13, marginTop: 4 }}>{v[0]} – {v[1]} s</div>
+            <div style={{ fontSize: 11.5, opacity: .55, marginTop: 4 }}>
+              {k === 'fight' ? '超过 3 秒读起来像慢动作'
+                : k === 'emotion' ? '情绪镜要给足停留时间'
+                : k === 'chase' ? '追逐靠动量与变向，不靠单镜拉长'
+                : '常规对白与叙事'}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div style={secTitle}>剧本节拍表</div>
+      <div style={box}>
+        {(data.script?.beats || []).map(x => (
+          <div key={x.at} style={{ display: 'flex', gap: 14, padding: '5px 0', fontSize: 13 }}>
+            <span style={{ width: 74, opacity: .5, flexShrink: 0 }}>{x.at}</span>
+            <span>{x.job}</span>
+          </div>
+        ))}
+        <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid rgba(255,255,255,.07)' }}>
+          {(data.script?.hooks || []).map(h => (
+            <div key={h} style={{ fontSize: 12.5, opacity: .7, padding: '3px 0' }}>· {h}</div>
+          ))}
+        </div>
+      </div>
+
+      <div style={secTitle}>情绪拆解表（泛词 → 具体实现）</div>
+      <div style={box}>
+        {Object.entries(data.emotion_variants || {}).map(([k, v]) => (
+          <div key={k} style={{ padding: '6px 0', fontSize: 12.5 }}>
+            <b style={{ marginRight: 10 }}>{k}</b>
+            <span style={{ opacity: .72 }}>{v.join(' ／ ')}</span>
+          </div>
+        ))}
+        <div style={{ fontSize: 12, opacity: .5, marginTop: 8 }}>
+          只写“她很生气”，每次重生都是另一张脸——同一情绪至少有 3 种物理实现，必须选一种。
+        </div>
+      </div>
+
+      <div style={secTitle}>ACTING 表演 8 维</div>
+      <div style={box}>
+        {(data.acting_dims || []).map(x => <span key={x} style={chip}>{x}</span>)}
+      </div>
+
+      <div style={secTitle}>人物一致性四层栈</div>
+      <div style={box}>
+        {(data.consistency_layers || []).map((x, i) => (
+          <div key={i} style={{ fontSize: 13, padding: '4px 0' }}>{x}</div>
+        ))}
+        <div style={{ fontSize: 12, opacity: .5, marginTop: 8 }}>
+          上层能解决就不要动下层；这层只报“缺哪层”，不往提示词加词。
+        </div>
+      </div>
+
+      <div style={secTitle}>冲击帧白名单</div>
+      <div style={box}>
+        {(data.impact_fx_whitelist || []).map(x => <span key={x} style={chip}>{x}</span>)}
+        <div style={{ fontSize: 12, opacity: .5, marginTop: 8 }}>
+          只给决定性那一下。每一拳都加会糊成光污染。
+        </div>
+      </div>
+
+      <div style={secTitle}>九宫格场景（仅词库，未接场景设计板）</div>
+      <div style={box}>
+        {(data.nine_grid || []).map(x => (
+          <div key={x} style={{ fontSize: 12.5, padding: '3px 0', opacity: .75 }}>{x}</div>
+        ))}
+        <div style={{ fontSize: 12, opacity: .5, marginTop: 8 }}>
+          按当前口径不接设计板：真接意味着场景出图从 2–3 格变 9 格，耗时与显存翻几倍。
+        </div>
+      </div>
+
+      <div style={secTitle}>连续视频口径（CINEDANCE / HIGGSFIELD）</div>
+      <div style={{ ...box, fontSize: 13, lineHeight: 1.7 }}>{data.mcsla}</div>
+    </div>
+  )
+}
+
 function ExportPage({ project, setStage, wizardStage = 'export' }) {
   const [episodes, setEpisodes] = useState([])
   const [selId, setSelId] = useState(null)
@@ -5550,7 +5701,7 @@ export default function App() {
   useEffect(() => { refreshTasks() }, [])
   // #189：跨项目请求被后端拦下（404「该资源不属于当前项目」）时弹一条可读提示。
   // 触发源是 api() 里的全局事件——那里最全，任何页面的任何请求都覆盖得到。
-  const needProject = stage !== 'projects' && !project
+  const needProject = stage !== 'projects' && stage !== 'skills' && !project
 
   return (
     <>
@@ -5577,6 +5728,7 @@ export default function App() {
           {stage === 'canvas' && project && <CanvasPage project={project} key={`cv_${project.id}`} />}
           {stage === 'voice' && project && <ExportPage project={project} setStage={setStage} wizardStage="voice" key={`vo_${project.id}`} />}
           {stage === 'export' && project && <ExportPage project={project} setStage={setStage} key={`ex_${project.id}`} />}
+          {stage === 'skills' && <SkillsPage />}
         </div>
       </div>
       <TaskBar tasks={tasks} vram={vram} refreshTasks={refreshTasks} />
