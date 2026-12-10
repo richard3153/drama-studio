@@ -365,8 +365,16 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         issues.append(f"道具载体错了：本镜要纸质的{'、'.join(paper_names) or '道具'}，"
                       f"画面里却是「{carrier}」（带着模型自造的伪字）")
     elif has_text and not text_ok and not want_paper:
-        items.append({"k": "text", "ok": False, "why": "有字但不规范（乱码/伪字/非中文）"})
-        issues.append("画面里有带字物体，但字不规范（乱码或伪字）")
+        if not expect_props_all:
+            # 【#202 口径·用户确认"接受环境贴纸"】本镜没有任何指定道具，画面里的字只能
+            # 来自模型自发的环境装饰（车厢告示、站牌、海报、广告位）。这类字不该判 fail：
+            # 它不是资产库里要求"必须有真实内容"的纸类道具，压掉它反而会伤到构图与材质。
+            # 证据仍留在 carrier 里，回查是哪一版开始出现不用重新跑 VL。
+            items.append({"k": "text", "ok": True,
+                          "why": f"环境装饰文字（{carrier or '非指定载体'}），本镜无文字道具，按口径接受"})
+        else:
+            items.append({"k": "text", "ok": False, "why": "有字但不规范（乱码/伪字/非中文）"})
+            issues.append("画面里有带字物体，但字不规范（乱码或伪字）")
     elif want_paper and has_text:
         items.append({"k": "text", "ok": True,
                       "why": f"纸上文字由程序贴合（VL 在缩略分辨率下读不清属正常）"})
