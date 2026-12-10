@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **文字交给模型自己写 + 双人镜同脸根因（#195，2026-12-10）**：用户问"为什么网上 AI 短剧的文字生成很正常"，并指出"第二人 B 也该有资产、也要和 A/场景/道具一起当参考"。
+  - **伪字的真根因是我们自己在反向词里禁了文字**：`shot_service.NEGATIVE` 与 `negative_for()` 都写着 `text, watermark, gibberish letters, printed words, typography, logo, badge text, signage, signature`——模型被明令"不许出现文字"，而道具上又必须读出内容，它就只能"假装写字"。这不是模型能力问题，是提示词自锁。
+  - **决定性实验**（`_t_194_textprobe.py`，768×768，seed 194001）：同一套 Qwen-Image 2.1，只做两件事——反向词去掉文字类、正向用中文引号写明 `Chinese characters "死亡登记簿"`——**一次就把五个中文字全写对**，烫金质感、字随封面倾斜角自然贴合（产物 `t194_textprobe_00001_.png`）。
+  - **落地成三层**：① 主力＝模型直出：新增 `neg_allow_text()` / `_text_props()` / `_text_clause()`，镜内有带字道具时自动摘掉反向里的禁字词，并把 `text_content` 首行（截 12 字）用中文引号写进正向（`the 死亡登记簿 bears legible Chinese characters "死者姓名：林晚；死亡时间"…must follow the surface perspective`）；② 兜底＝`text_edit_service` 局部重绘（已有能力，框内重画不动其余画面）；③ 最后＝正面特写定格镜。**程序贴字从主力降为可选**。
+  - **实测质变**：s4 首帧从"封面一排金色伪字"变成纸页上清晰可读的「死者姓名：林晚；死亡时间」，质检由 fail 转 pass（100 分）；s3/s10/s13/s14/s15/s16 全部重跑后 pass。
+  - **双人镜"两个人共用一张脸"根因有三层**：① `_compose_prompt` 整段硬编码 `the man on the left / the second man`，只要一方是女性就被写成男人；② 单人图落库的 `solo_prompts_json` 带着"过肩机位"，单人版画出**纯背影**，合成时拿不到这张脸、只能复制另一个人的脸，而 `_solo_prompt` 的剥离只对"回剥兜底"生效、对落库 prompt 不生效；③ 性别字段读错了——正式槽位在 `identity`（`female, 25 years old`），不在 `gender`。
+  - **修法**：`_compose_prompt` 增加 `genders` 参数，全篇按 `male/female/person` 说话，并显式要求"一个是 female、另一个是 male，差异必须一眼看出"；`_SOLO_DROP` 补 `over-the-shoulder / from behind / rear view`；落库单人 prompt 也强制过一遍剥离；solo 词强化为 `solo shot, exactly one single character, no foreground shoulder or head` 并**提到句首**（T5 类编码器对句首权重最高，原来插在第 3 位压不住）；新增 `_gender_word()` 从 `identity` 取性别（不再依赖不存在的 `gender` 键）。
+  - **实测**：s9 从"两个同款西装短发男"变成"陈默（西装领带、发怒、手拍座椅）× 林晚（黑长发、白衬衫、抬头看）"，同帧、无拼贴、两张脸明确不同，质检 pass。
+  - **质检误判修正**：s11 的名单明明在画面正中（手挡了半边），Q2 仍返回空数组判"道具没入画"。改判据：纸类道具在"Q3 有字 + 载体是纸张/单据/表格"时视为已入画（Q2 只说"有哪些道具"，带字纸几乎必然漏报）。
 - **冒烟 P9 四条决策落地（#194，2026-12-10）**：用户就 P9 冒烟中暴露的四个问题逐条拍板，本轮全部落地。
   - **① 多人镜换合成方案**：原来"先出单人 + `Qwen-Image-Edit(2511)` 合成"在 8GB 卡上**每次都卡死在 55%**——fp8 的 Edit 模型要 offload 大半，20 分钟都不返回（P9 s9 连跑两次都是 20 分钟超时，一次被超时判死、一次长时间无响应）。改成两步都便宜的路子：**单人A 当 init 的普通 img2img（denoise 0.62，一次采样约 50s）**，A 的脸与构图由 init 直接继承、第二人靠 `_compose_prompt`（含各人 looks / 站位 / 道具）落位；**仍失败则 PIL 左右羽化拼接兜底**（`_side_by_side`，左右各占半幅互叠 40px，接缝不再是硬切）。兜底的意义是把 `failed` 变成"可返修"，保证这一镜一定有画面。
   - **② 道具名与内容不一致 → 改名对齐内容**：P9 的「折叠纸」里装的是一份名单（`序号 姓名 座位 备注 / 1 林晚 12A …`），名字与内容对不上，VL 质检顺着名字去认，反复判 s4/s11「道具没入画」。改名脚本按**内容要素**判断后再改（`text_content` 里要有 姓名/序号/座位 才允许改），并同步改写 `props_json` 与五个提示词字段里的引用；「折叠纸」→「乘客名单」。

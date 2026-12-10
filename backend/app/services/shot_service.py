@@ -191,6 +191,85 @@ NEGATIVE = ("nsfw, lowres, bad anatomy, bad hands, text, watermark, "
             + NO_PANEL_NEG + ", " + ANTI_OVER_RENDER_NEG)
 
 
+# 【#194 真根因】全局负向里有一串"禁止写字"的词：text / gibberish letters /
+# printed words / typography / logo / badge text / signage / signature。
+# 模型被明令"不许出现文字"，可道具上又必须读出内容，它就只能"假装写字"——
+# 这就是所有伪字的来源。实测：摘掉这些词 + 正向用中文引号给出原文，Qwen-Image 2.1
+# 一次就把「死亡登记簿」五个字写对了（`t194_textprobe_00001_.png`：烫金、贴合封面透视）。
+_TEXT_NEG_ITEMS = ("gibberish letters", "printed words", "badge text", "gibberish writing",
+                   "typography", "signage", "watermark", "signature", "logo", "text")
+
+
+def neg_allow_text(neg: str) -> str:
+    """把负向里的"禁字"词摘掉（只在镜内确实有要读的文字时用）。"""
+    out = ""
+    for seg in str(neg or "").split(","):
+        w = seg.strip().lower()
+        if not w:
+            continue
+        if w in _TEXT_NEG_ITEMS:
+            continue
+        out += (", " if out else "") + seg.strip()
+    return out
+
+
+def _text_props(db, shot: Shot, limit: int = 2) -> list[tuple[str, str]]:
+    """本镜里"纸上/面上必须有可读文字"的道具：[(名字, 原文)]。
+
+    口径：`prompt_json.text_content` 非空且含中文（英文 slug 不算内容）。
+    """
+    try:
+        from ..db import Prop
+        names = json.loads(shot.props_json or "[]") \
+            if isinstance(shot.props_json, str) else (shot.props_json or [])
+        names = [str(x).strip() for x in names if str(x).strip()]
+        if not names:
+            return []
+        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+        by_name = {p.name: p for p in rows}
+        out = []
+        for n in names[:limit]:
+            obj = by_name.get(n)
+            if obj is None:
+                continue
+            try:
+                tc = str(json.loads(obj.prompt_json or "{}").get("text_content") or "").strip()
+            except Exception:
+                tc = ""
+            if tc and _is_cjk_text(tc):
+                out.append((n, tc))
+        return out
+    except Exception:
+        return []
+
+
+def _is_cjk_text(t: str) -> bool:
+    n = sum(1 for ch in str(t or "") if "\u4e00" <= ch <= "\u9fff")
+    return n >= 2
+
+
+def _text_clause(items: list[tuple[str, str]]) -> str:
+    """把"要写什么字"写进正向：交给模型自己渲染，不做程序贴。
+
+    每个道具取原文首行、截到 12 字（长句塞进提示词会稀释构图），
+    并明确"这些字必须正确、清晰、按表面透视排布"。
+    """
+    if not items:
+        return ""
+    parts = []
+    for nm, tc in items:
+        line = str(tc).replace("\\n", "\n").split("\n")[0].strip()
+        line = line[:12]
+        if not line:
+            continue
+        parts.append(f'the {nm} bears legible Chinese characters "{line}" printed on its surface')
+    if not parts:
+        return ""
+    return (", " + "; ".join(parts) +
+            ", the characters must be correct, sharp and follow the surface perspective, "
+            "lettering like printed on the object rather than pasted on")
+
+
 def negative_for(preset_key: str, genre: str = "") -> str:
     """按风格族取负向（2026-11-26）：3D/动漫族不能带 "cgi plastic look / 3d render look"，
     否则 3D 国风被硬拽成写实电影风。"""
@@ -1247,6 +1326,23 @@ def _prop_brief(db, shot: Shot, limit: int = 2) -> list[str]:
                 except Exception:
                     subj = ""
             subj = subj.split(",")[0].strip()
+            # 【#194 二版】书册类：**书面文字一律不在分镜里由程序贴**，改为让模型"别写字"。
+            # 用户指出程序贴上去的字"没按书本实际角度平行，横在那里"——分镜里的书是斜着
+            # 拿的，四角检测稍有偏差，字与封面边缘的不平行就会被人眼立刻看出。
+            # 按既有口径（要看清纸面文字就单独给正面特写镜），这里做两件事：
+            #   ① 正向明确"封面是素的、没有任何字"——模型画中文必是伪字，禁掉最省事；
+            #   ② 需要书名时走正面特写定格镜（近正对镜头，贴字误差最小）。
+            # 设计板那边（道具主视图正对/俯视）仍保留程序贴字，那里角度接近 0。
+            if p is not None:
+                try:
+                    from .design_board import is_book_prop
+                    _pj = json.loads(p.prompt_json or "{}")
+                    if is_book_prop(p.name, str(_pj.get("subject") or ""),
+                                    str(_pj.get("details") or "")):
+                        subj = (subj + ", plain unmarked cover, no lettering, no emblem"
+                                ) if subj else "plain unmarked cover"
+                except Exception:
+                    pass
             out.append(subj or PROP_SHORT_EN.get(n, "") or "")
         return [x for x in out if x]
     except Exception:
@@ -2266,6 +2362,16 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 而同一提示词纯文生图（诊断 `qdiagp_A`）一次就正常。
     # 需要保持构图/承接上一镜时，用 params.keep_composition / params.chain_from_prev 显式开启。
 
+    # 【#194】镜内有"要读出内容"的道具时：摘掉负向里的禁字词 + 正向补中文原文，
+    # 交给 Qwen-Image 自己渲染（实测一次写对 5 个中文字，且透视/材质都对——
+    # 这正是"网上 AI 短剧文字正常"的做法：文字由原生双语渲染模型直出，不是程序贴）。
+    _tp = _text_props(db, shot)
+    if _tp:
+        neg = neg_allow_text(neg)
+        _clause = _text_clause(_tp)
+        if _clause and _clause.strip() not in (prompt or ""):
+            prompt = (prompt or "") + _clause
+
     # 【2026-12-08】多人镜走"先出单人再合成"（用户拍板的高成本路线）。
     # 触发条件：≥2 个角色、首帧、不处于接力/保构图重刷（那两种已有 init，构图由 init 决定）。
     # params.multi_compose=false 可关掉做对照实验。
@@ -2608,6 +2714,69 @@ _POSTURE_EN_S = {"sit": "sitting", "stand": "standing", "kneel": "kneeling",
                  "walk": "walking", "lean": "leaning against the door frame"}
 
 
+def _scene_ref(db, shot: Shot) -> str:
+    """本镜场景的资产锚图（`scenes.anchor_path`），取不到返回空串。
+
+    【#194 用户口径】"出现 2 个人时，B 也应该有资产在库里；生成多人镜时 A 资产、
+    B 资产、场景资产、道具资产都应该作为参考项一起服务于生图"。场景这张原来完全没进
+    参考——构图靠文字描述"末班公交内景"，光影与座椅排布每次都不一样。
+    名字常带后缀（镜头写「末班公交 - 车内」、资产叫「末班公交」），做双向包含匹配。
+    """
+    try:
+        from ..db import Scene
+        nm = str(getattr(shot, "scene_name", "") or "").strip()
+        if not nm:
+            return ""
+        rows = db.scalars(select(Scene).where(Scene.project_id == shot.project_id)).all()
+        hit = None
+        for sc in rows:
+            sn = str(getattr(sc, "name", "") or "").strip()
+            if sn and (sn in nm or nm in sn):
+                hit = sc
+                break
+        if hit is None:
+            return ""
+        p = str(getattr(hit, "anchor_path", "") or "")
+        return p if p and Path(p).exists() else ""
+    except Exception:
+        return ""
+
+
+def _prop_main_ref(db, shot: Shot, limit: int = 1) -> list[str]:
+    """本镜道具的**主视角干净图**（`p{pid}_prop{eid}_main_*.png`）。
+
+    道具图没有独立的表字段，是按命名约定落在 `projects/<pid>/assets/` 下的；
+    目录从首帧路径反推（`.../projects/9/shots/x.png` → `.../projects/9/assets/`），
+    比按配置拼路径稳。取最新一张（版本号最大）。
+    """
+    try:
+        from ..db import Prop
+        names = json.loads(shot.props_json or "[]") \
+            if isinstance(shot.props_json, str) else (shot.props_json or [])
+        names = [str(x).strip() for x in names if str(x).strip()][:limit]
+        if not names:
+            return []
+        ff = str(getattr(shot, "first_frame_path", "") or "")
+        if not ff:
+            return []
+        ads = Path(ff).parent.parent / "assets"
+        if not ads.is_dir():
+            return []
+        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+        by_name = {p.name: p for p in rows}
+        out: list[str] = []
+        for n in names:
+            obj = by_name.get(n)
+            if obj is None:
+                continue
+            cand = sorted(ads.glob(f"p{shot.project_id}_prop{obj.id}_main_*.png"))
+            if cand:
+                out.append(str(cand[-1]))
+        return out
+    except Exception:
+        return []
+
+
 def _refs_for_name(db, shot: Shot, name: str) -> list[str]:
     """单人参考图：[面部特写, 同版正面立绘]（与 `_face_ref_paths` 同一取法）。"""
     c = db.scalars(select(Character).where(
@@ -2629,7 +2798,55 @@ _SOLO_DROP = ("people in frame", "one person in frame", "no other characters",
               "clear gaps", "at left", "at right", "at frame left", "at frame right",
               "in the foreground", "further back", "one sitting", "one standing",
               "one lying", "one running", "one walking", "one leaning", "one kneeling",
-              "one crouching", "both standing", "both running", "both sitting")
+              "one crouching", "both standing", "both running", "both sitting",
+              # 【#195】单人图不能继承"过肩/背影"机位：单人阶段若生成背影，合成时模型
+              # 拿不到这张脸，只能复制另一个人的脸（P9 s9 实测：林晚被画成又一个陈默）。
+              "over-the-shoulder", "over-the-shoulder shot", "over the shoulder",
+              "from behind", "rear view", "back view", "seen from the back")
+
+
+_MALE_HINT = ("男性", "男子", "少年", "老汉", "大叔", "小伙", "他", "male", "man ", "boy")
+_FEMALE_HINT = ("女性", "女子", "少女", "姑娘", "女孩", "老太", "她", "female", "girl", "woman")
+
+
+def _gender_word(db, shot: Shot, name: str) -> str:
+    """角色的性别词（female / male / 空）。
+
+    【#195 为什么必须有】角色槽位里 `gender` 可以是空的（P9 林晚就没填），
+    空了以后单人生成与合成提示词里都没有"这是女的"——模型默认按前一个人的样子
+    再画一个男的，双人镜就变成"两个人共用一张脸"。
+    取法：槽位 gender → 中文 description/base_prompt 的性别词 → 都没有返回空（不猜）。
+    """
+    try:
+        from ..db import Character
+        c = db.scalars(select(Character).where(Character.project_id == shot.project_id,
+                                               Character.name == name)).first()
+        if c is None:
+            return ""
+        try:
+            pj = json.loads(c.prompt_json or "{}")
+        except Exception:
+            pj = {}
+        # 性别在正式槽位 `identity` 里（"female, 25 years old"），不在 gender 键上
+        blob0 = " ".join(str(pj.get(k) or "") for k in
+                         ("identity", "appearance", "face", "hair", "clothing"))
+        low0 = blob0.lower()
+        if re.search(r"\b(female|woman|women|girl|lady)\b", low0) or "女性" in blob0 \
+                or "女子" in blob0:
+            return "female"
+        if re.search(r"\b(male|man|men|boy|gentleman)\b", low0) or "男性" in blob0 \
+                or "男子" in blob0:
+            return "male"
+        blob = f"{c.description or ''} {c.base_prompt or ''}"
+        has_f = any(k in blob for k in _FEMALE_HINT)
+        has_m = any(k in blob for k in _MALE_HINT)
+        if has_f and not has_m:
+            return "female"
+        if has_m and not has_f:
+            return "male"
+    except Exception:
+        pass
+    return ""
 
 
 def _solo_prompt(prompt: str, looks: list[str], keep_i: int,
@@ -2688,14 +2905,14 @@ def _solo_prompt(prompt: str, looks: list[str], keep_i: int,
             break
     out = [p for j, p in enumerate(parts) if j not in drop]
     out = [p for p in out if not any(k in p.lower() for k in _SOLO_DROP)]
-    solo = "only one person in frame, no other characters"
+    # 【#195】原句太软：过肩镜里"前景那个大背影"照样被画进来（P9 s9 单人版实测）。
+    solo = ("solo shot, exactly one single character, no other person anywhere in frame, "
+            "no foreground shoulder or head, nobody entering the frame")
     # 幂等：这个函数会被调用两次（`_gen_frame` 的 `_look_tokens` 会把所有人外观
     # 再插一遍，所以要再剥一次），第二次进来时不能叠加出两句 solo 指令。
-    out = [p for p in out if p.lower() != solo.lower()]
-    if len(out) >= 2:
-        out = out[:2] + [solo] + out[2:]
-    else:
-        out = out + [solo]
+    out = [p for p in out if not p.lower().startswith("solo shot")]
+    # 放最前：T5 类编码器对句首权重最高，插在第 3 位时实测压不住"过肩背影"。
+    out = [solo] + out
     if posture_word:
         out = [p for p in out if p.lower() != posture_word.lower()]
         out = out[:3] + [posture_word] + out[3:]
@@ -2873,7 +3090,8 @@ def _restage_action(names: list[str], blocking: str, action: str,
 
 
 def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None,
-                    post: dict | None = None, props: list[str] | None = None) -> str:
+                    post: dict | None = None, props: list[str] | None = None,
+                    genders: list[str] | None = None) -> str:
     """合成指令：一张图里恰好两个人；每人的服装按名字点名，禁止互相串。
 
     【2026-12-08 三次试错记录】
@@ -2892,6 +3110,12 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
     a = names[0] if names else "the first character"
     b = names[1] if len(names) > 1 else "the second character"
     lk = [str(x) for x in (looks or [])]
+    # 【#195 同脸根因】下面所有句子原先硬编码 "the man on the left / the second man"。
+    # 双人镜里只要一个是女的（P9 s9 林晚），这句就把她也写成男人，模型照做——
+    # 出来就是"两个同款男性"，再叠加"不同脸"的要求才勉强分出两张脸。
+    gd = [str(x or "").strip().lower() for x in (genders or [])]
+    ga = gd[0] if len(gd) > 0 and gd[0] in ("male", "female") else "person"
+    gb = gd[1] if len(gd) > 1 and gd[1] in ("male", "female") else "person"
     g1 = _garment(lk[0]) if len(lk) > 0 else ""
     g2 = _garment(lk[1]) if len(lk) > 1 else ""
     bk_raw = getattr(shot, "blocking", "") or ""
@@ -2921,28 +3145,29 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
     # 贴近脸"这类镜改成过肩构图：前景那人侧背、中景那人面向镜头。
     if _close:
         parts = ["one single cinematic frame, exactly two people, no third person, "
-                 f"over-the-shoulder composition: the man on the {side_b} stands in the "
+                 f"over-the-shoulder composition: the {gb} on the {side_b} stands in the "
                  f"foreground at the {side_b} edge of the frame, turned three-quarters away "
-                 f"from the camera with his shoulder and profile visible, the man on the "
-                 f"{side_a} faces the camera in the middle ground, both men fully in frame, "
+                 f"from the camera with the shoulder and profile visible, the {ga} on the "
+                 f"{side_a} faces the camera in the middle ground, both people fully in frame, "
                  "clear difference in depth between the two"]
         # 【2026-12-08 五修】过肩版会多画一个人：s17 `00015` 出了三个（左侧背身 +
         # 中间林默 + 右侧风衣），因为道具句把"面对镜头的人"单独点了一次名，模型
         # 就把他当成第三个主体。这里补一句把人数钉死，前景那位只露背和肩。
-        parts.append("only these two men are in the frame, no third man, the foreground "
-                     "figure is seen only from behind with his face not visible")
+        parts.append("only these two people are in the frame, no third person, the "
+                     "foreground figure is seen only from behind with the face not visible")
     else:
         parts = ["one single cinematic frame, exactly two people, no third person, "
-                 "a medium two-shot, both men in the same frame at the same size"]
+                 "a medium two-shot, both people in the same frame at the same size"]
     if g1:
-        parts.append(f"the man on the {side_a} wears {g1}")
+        parts.append(f"the {ga} on the {side_a} wears {g1}")
     else:
-        parts.append(f"the man on the {side_a} keeps his own outfit")
+        parts.append(f"the {ga} on the {side_a} keeps the same outfit as in image 1")
     if g2:
-        parts.append(f"the second man {where} and wears {g2}")
+        parts.append(f"the {gb} {where} and wears {g2}")
     else:
-        parts.append(f"the second man {where}")
-    parts.append("his face and hairstyle come from image 2, his outfit stays his own")
+        parts.append(f"the {gb} {where}")
+    parts.append("the face and hairstyle of the second figure come from image 2, its "
+                 "outfit stays its own")
     # 领带/内搭串色治理：s17 `00012`（过肩版）人数终于对了，但中景的乘客内搭变成
     # "深蓝衬衫+白领带"（那是林默的）——乘客的外观串里本来就没写内搭，模型就顺手
     # 从前景那人身上借。所以对"风衣/外套类且没写衬衫"的一方，明确要求外套扣紧。
@@ -2950,12 +3175,16 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
     if "tie" in _g1l or "tie" in _g2l:
         _owner = side_a if "tie" in _g1l else side_b
         _other = side_b if _owner == side_a else side_a
-        parts.append(f"only the man on the {_owner} wears a tie, the white collar belongs "
-                     f"to him alone; the man on the {_other} has no tie, no white collar")
+        parts.append(f"only the person on the {_owner} wears a tie, the white collar "
+                     f"belongs to that figure alone; the person on the {_other} has no "
+                     "tie, no white collar")
     if g2 and ("coat" in _g2l or "jacket" in _g2l) and "shirt" not in _g2l:
-        parts.append(f"the man on the {side_b} keeps his coat buttoned shut, "
-                     "nothing but his own dark collar shows under it")
-    parts.append("they are two different men with different faces and different clothes, "
+        parts.append(f"the {gb} on the {side_b} keeps the coat buttoned shut, "
+                     "nothing but its own dark collar shows under it")
+    if ga != gb and "person" not in (ga, gb):
+        parts.append(f"the two figures are clearly different at a glance: one is a {ga}, "
+                     f"the other is a {gb}, the gender difference must be unmistakable")
+    parts.append("they are two different people with different faces and different clothes, "
                  "do not swap their outfits, do not dress both of them the same way, "
                  "do not blend their clothing")
     # 动作句：老版本合成指令里**一个动作词都没有**，模型直接照抄其中一张单人立绘
@@ -2982,15 +3211,15 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
             # 【2026-12-08 实测】过肩构图下"前景那人"永远落在 image1（林默）身上——
             # 模型不按左右，只按图序。所以道具归属改用"面向镜头的那人"（image2=乘客）
             # 来指，否则纸会跑到前景那人手里，动作方向整个反掉（s17 `00014`）。
-            rel = ("raised between the two men, held out from the foreground hand toward the man "
-                   "who faces the camera")
+            rel = ("raised between the two people, held out from the foreground hand toward "
+                   "the figure who faces the camera")
         else:
-            rel = f"held by the man on the {side_a} in his hands"
+            rel = f"held by the {ga} on the {side_a}"
         _blank = _paper_blank(_p0)
         parts.append(f"keep the main prop in the frame: {_blank}, small as a hand, {rel}, "
                      "same shape and color as in the source image")
         parts.append("only one single sheet is in the frame, the prop is small and never "
-                     "covers or replaces either man, both men stay fully visible")
+                     "covers or replaces either person, both people stay fully visible")
     parts.append("same subway interior, one light source from the ceiling, "
                  "thick-paint anime style, cinematic color grading, "
                  "single seamless frame, no collage, no split panels")
@@ -3062,6 +3291,12 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
         refs = _refs_for_name(db, shot, nm)
         if not refs:
             raise ComfyUIError(f"角色「{nm}」没有面部/立绘参考图，无法先出单人")
+        # 【#194】单人图也吃场景与道具参考：本人站在什么车厢里、手里那张纸长什么样，
+        # 都由资产图定，而不是每次靠文字重新想象（否则合成时两张单人图的背景对不上，
+        # 场景锚也没地方生效）。
+        for _extra in ([_scene_ref(db, shot)] + _prop_main_ref(db, shot, limit=1)):
+            if _extra and _extra not in refs:
+                refs.append(_extra)
         update_progress(db, task, 0.2 + i * 0.15,
                         f"先出单人 {i + 1}/{min(len(names), 2)}：{nm}（单人构图，不带另一人）")
         # 优先用组装层落库的单人提示词：它是在"每人外观/单人布局/本人动作/本身体位"
@@ -3075,6 +3310,11 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
             _sp = []
         if isinstance(_sp, list) and i < len(_sp) and str(_sp[i]).strip():
             p = str(_sp[i]).strip()
+        # 【#195】落库的单人提示词是拆解时按"双人过肩镜"写的，含 over-the-shoulder 与
+        # 双人布局词；不过一遍就必然画出第二个人（P9 s9 单人版里那个大背影）。
+        if p:
+            p = _solo_prompt(p, looks, i, names, getattr(shot, "blocking", "") or "",
+                             _POSTURE_EN_S.get(str(_post.get(nm) or ""), ""))
         if not p:
             p = _solo_prompt(prompt, looks, i, names, getattr(shot, "blocking", "") or "",
                              _POSTURE_EN_S.get(str(_post.get(nm) or ""), ""))
@@ -3082,6 +3322,13 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
                              _POSTURE_EN_S.get(str(_post.get(nm) or ""), ""))
         # 纸面道具的单人图同样要"空白纸"：主角单人图里那张报告，是合成时唯一
         # 的道具依据，若单图阶段就糊满伪字，合成只会把伪字一起搬过去。
+        # 【#195】单人图必须让"脸"进画：补性别词 + 明确正面/四分之三侧脸。
+        # 没有这两句时，过肩镜的单人版会画成纯背影（实测 s9 林晚），合成拿不到脸。
+        _g = _gender_word(db, shot, nm)
+        _add = [x for x in (_g, "face clearly visible, three-quarter front view, full head in frame")
+                if x and x.lower() not in p.lower()]
+        if _add:
+            p = p.rstrip(" ,.") + ", " + ", ".join(_add)
         _pp = [x for x in _props_all if _PAPER_EN_RE.search(str(x))]
         if _pp:
             p = (p.rstrip(" ,.") + f", {_paper_blank(_pp[0])}")
@@ -3096,21 +3343,58 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     #   ① 单人A 当 init 的普通 img2img（denoise 0.62，一次采样 ~50s），A 的脸与构图
     #      由 init 直接继承，第二人靠 `_compose_prompt`（含各人 looks / 站位 / 道具）落位；
     #   ② 仍失败则 PIL 左右拼接兜底，保证"这一镜一定有图"，不至于整镜 failed。
-    update_progress(db, task, 0.55, "合成：单人A 当 init 的 img2img（denoise 0.62）")
-    up1 = await comfy.upload_image(str(solos[0]))
-    wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
-        "positive_text": _compose_prompt(names, shot, looks, _post, _props_all),
-        "negative_text": neg,
-        "LoadImage.image": up1,
-        "ImageScale.width": qw, "ImageScale.height": qh,
-        "KSampler.denoise": 0.62, "KSampler.seed": seed + 99,
-        "UNETLoader.unet_name": model["weight"],
-    })
+    # 【#194 用户口径】合成阶段把**四类资产一起当参考**：A 单人图、B 单人图、
+    # 场景锚图、道具主图。两张单人图已经各自带过场景/道具参考，这里再把原资产塞进来，
+    # 是为了让"这一镜的场景与道具"有唯一答案（两张单人图的背景可能不一致）。
+    _genders = [_gender_word(db, shot, nm) for nm in names[:2]]
+    _refs_all = [str(solos[0]), str(solos[1])]
+    for _extra in ([_scene_ref(db, shot)] + _prop_main_ref(db, shot, limit=1)):
+        if _extra and _extra not in _refs_all:
+            _refs_all.append(_extra)
+    update_progress(db, task, 0.55,
+                    f"合成：{len(_refs_all)} 张参考（双人 + 场景 + 道具）合成单帧")
+    # 【#195】多图参考最容易犯的错是"把两张参考的脸平均成一张"（P9 s9 实测两人同脸）。
+    # 解法是把"谁站在哪一侧、各是什么性别/发型/衣着"逐人写死，并明确两个人不一样。
+    _who = ""
+    for _i, _nm in enumerate(names[:2]):
+        _lk = str(looks[_i]).strip() if _i < len(looks) and looks[_i] else ""
+        _gd = _gender_word(db, shot, _nm)
+        _desc = ", ".join([x for x in (_gd, _lk) if x])
+        _side = "frame right" if _i == 0 else "frame left"
+        _who += f"; the figure on {_side} is {_nm} ({_desc}), face from its own reference"
+    _merge_tail = (", two distinctly different people with different faces, different "
+                   "hairstyles and different clothing" + _who +
+                   ", both characters standing in the same single scene, one seamless frame, "
+                   "no collage, no split screen, no panel layout, no duplicated body, "
+                   "do not copy one face onto both figures")
+    out = []
     try:
-        out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=600)
-    except Exception as e:      # 合成失败不能让整镜 failed，退拼接
-        print(f"[#194] 双人 img2img 合成失败，回退左右拼接：{type(e).__name__}: {e}", flush=True)
+        out = [await _qwen_t2i(comfy, model,
+                               _compose_prompt(names, shot, looks, _post, _props_all,
+                                               _genders) + _merge_tail,
+                               neg, _refs_all, qw, qh, seed + 99, save_root,
+                               f"{prefix}_merge")]
+    except Exception as e:
+        print(f"[#194] 多参考合成失败：{type(e).__name__}: {e}", flush=True)
         out = []
+    if not out:
+        # 回退一档：A 单人图当 init 的 img2img（脸与构图由 init 继承，B 靠提示词落位）
+        update_progress(db, task, 0.62, "合成回退：单人A 当 init 的 img2img（denoise 0.62）")
+        try:
+            up1 = await comfy.upload_image(str(solos[0]))
+            wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
+                "positive_text": _compose_prompt(names, shot, looks, _post, _props_all,
+                                                 _genders),
+                "negative_text": neg,
+                "LoadImage.image": up1,
+                "ImageScale.width": qw, "ImageScale.height": qh,
+                "KSampler.denoise": 0.62, "KSampler.seed": seed + 99,
+                "UNETLoader.unet_name": model["weight"],
+            })
+            out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=600)
+        except Exception as e:
+            print(f"[#194] 双人 img2img 合成失败，回退左右拼接：{type(e).__name__}: {e}", flush=True)
+            out = []
     if not out:
         out = [_side_by_side(solos, save_root, prefix, w, h)]
     if (qw, qh) != (w, h):

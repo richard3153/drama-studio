@@ -320,6 +320,15 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # ③ 道具
     expect_props = _prop_names(shot)
     seen_props = _norm_props((q2 or {}).get("seen") or (q2 or {}).get("props"))
+    # 【#195】Q2 问的是"画面里有哪些道具"，带字纸几乎必然漏报——VL 只把它当"一张纸"
+    # 或在特写里被手挡住（P9 s11 实测：名单就在画面正中，Q2 仍返回空数组，判 fail）。
+    # 但 Q3 会稳定报出载体，所以纸类道具在"有字 + 载体是纸/单据/表格"时视为已入画。
+    if expect_props and not any(_prop_hit(p, seen_props) for p in expect_props):
+        _q3 = q3 or {}
+        _car = str(_q3.get("carrier") or "")
+        if _q3.get("has_text") and re.search(r"纸张|单据|纸|表格|文档|文件|单页", _car) \
+                and any(_PAPER_RE.search(p) for p in expect_props):
+            seen_props = list(seen_props) + [_car or "纸张"]
     if expect_props:
         missing = [p for p in expect_props if not _prop_hit(p, seen_props)]
         ok = not missing
