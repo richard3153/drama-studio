@@ -1001,6 +1001,21 @@ def _vfx_tokens(shot, kind: str) -> str:
     return toks
 
 
+def _skill_tokens(shot, kind: str) -> str:
+    """导演/表演 Skill 层（#199）：十套能力里"能写进画面描述"的那几条。
+
+    只出 2 条、合计 ≤30 词的修饰语；分镜节奏/一致性栈/剧本节拍属于**流程约束**，
+    不在这里出词——本工程被 716 字符的提示词坑过一次，主线叙事必须留位置。
+    任何异常都吞掉：这一层是增益，不该把出图任务带崩。
+    """
+    try:
+        from .director_skills import skill_tokens
+        return skill_tokens(shot, kind)
+    except Exception as e:
+        logger.warning("导演 Skill 层失败 %s: %s", getattr(shot, "id", "?"), e)
+        return ""
+
+
 def _gate_indoor_weather(shot, text: str, *, where: str = "") -> str:
     """室内镜的提示词天气闸门（#183）。
 
@@ -3307,6 +3322,13 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
     parts.append("same subway interior, one light source from the ceiling, "
                  "thick-paint anime style, cinematic color grading, "
                  "single seamless frame, no collage, no split panels")
+    # 【#199】多人镜也要吃微表情。这条合成路径**不走** `_gen_frame` 的兜底链，
+    # 所以 skill_tokens 在这里原本完全不生效——P9 s9 重跑后落库提示词里一个表情词
+    # 都没有，就是这条分支绕过了注入点。表情只给主角（names[0]），不写"两人都"，
+    # 否则两张脸会同步做同一个表情，比不写还假。
+    _expr = _skill_tokens(shot, "image")
+    if _expr:
+        parts.append(f"{a}'s face: {_expr}")
     return ", ".join(parts)
 
 
@@ -3462,10 +3484,13 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
                    "do not copy one face onto both figures")
     _papers_all = _paper_texts(db, shot)
     out = []
+    _mp = _compose_prompt(names, shot, looks, _post, _props_all,
+                          _genders, _papers_all) + _merge_tail
+    # 【#199 / #198 补漏】合成路径此前从不写 `_sent_prompt`，`_record_frame` 于是
+    # 一直记 `shot.image_prompt`（拆解原值）——多人镜的"实际发了什么"根本查不到。
+    shot._sent_prompt = _mp
     try:
-        out = [await _qwen_t2i(comfy, model,
-                               _compose_prompt(names, shot, looks, _post, _props_all,
-                                               _genders, _papers_all) + _merge_tail,
+        out = [await _qwen_t2i(comfy, model, _mp,
                                neg, _refs_all, qw, qh, seed + 99, save_root,
                                f"{prefix}_merge")]
     except Exception as e:
@@ -3477,8 +3502,7 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
         try:
             up1 = await comfy.upload_image(str(solos[0]))
             wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
-                "positive_text": _compose_prompt(names, shot, looks, _post, _props_all,
-                                                 _genders, _papers_all),
+                "positive_text": _mp,
                 "negative_text": neg,
                 "LoadImage.image": up1,
                 "ImageScale.width": qw, "ImageScale.height": qh,
@@ -3566,6 +3590,15 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     xtok = _vfx_tokens(shot, "image")
     if xtok and xtok[:24].lower() not in prompt.lower():
         prompt = prompt + ", " + xtok
+    # 运行时兜底：导演/表演 Skill 层（#199 微表情等静态可表达项）。
+    # 与前移结论一致——**插前段第 3 位**，不放句尾（句尾对编码器服从度最低）。
+    stok = _skill_tokens(shot, "image")
+    if stok and stok[:20].lower() not in prompt.lower():
+        _parts = [p.strip() for p in prompt.split(",") if p.strip()]
+        if len(_parts) >= 3:
+            prompt = ", ".join(_parts[:3] + [stok] + _parts[3:])
+        else:
+            prompt = prompt + ", " + stok
     # 运行时兜底：角色外形锚词。**必须插进前段**，不能追加到末尾——
     # 镜头提示词吃 77 token，CLIP 超长直接截尾，末尾追加等于没写。
     ltok = _look_tokens(db, shot, subject_text=prompt)
@@ -5019,10 +5052,28 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     xtok = _vfx_tokens(shot, "video")
     if xtok and xtok[:24].lower() not in prompt.lower():
         prompt = f"{prompt}, {xtok}"
+    # 运行时兜底：导演/表演 Skill 层（#199 表演推进 / 打斗受力链 / 场景交互物）。
+    # 插前段，让 clean_video_prompt 瘦身时不会把它当尾部冗余砍掉。
+    stok = _skill_tokens(shot, "video")
+    if stok and stok[:20].lower() not in prompt.lower():
+        _parts = [p.strip() for p in prompt.split(",") if p.strip()]
+        if len(_parts) >= 3:
+            prompt = ", ".join(_parts[:3] + [stok] + _parts[3:])
+        else:
+            prompt = f"{prompt}, {stok}"
     # 2026-12-05：提交前统一去重（旧镜头书里已污染的 video_prompt 也一并收口）。
     # style_lock 与 vocab 的 style 组是同一套词，重复 token 会摊薄注意力。
     from .prompt_clean import clean_video_prompt
     prompt = clean_video_prompt(prompt, has_first_frame=True)
+    # 【#199】一镜一动作 + 运镜不自相矛盾。这是**减法**守卫：不占 token 预算，
+    # 且治的是最费算力的废片——一镜里塞三个动作，模型会把它们平均成缓慢漂移。
+    try:
+        from .director_skills import one_action_guard
+        prompt, _guards = one_action_guard(prompt)
+        for _g in _guards:
+            logger.info("[#199] 镜 %s 提示词守卫：%s", getattr(shot, "id", "?"), _g)
+    except Exception as e:
+        logger.warning("一镜一动作守卫失败 %s: %s", getattr(shot, "id", "?"), e)
 
     update_progress(db, task, 0.1, f"上传首帧/尾帧（{model_key}，{duration}s / {length} 帧）")
     comfy = ComfyUIAdapter()

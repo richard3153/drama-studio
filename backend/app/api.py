@@ -4338,6 +4338,30 @@ def prompt_bank_harvest():
             "added": {"qwen_image": added_img, "minimax_h3": added_vid}}
 
 
+@router.get("/skills")
+def list_director_skills():
+    """#199 十套导演/表演 Skill 的清单与口径（只读，供前端/文档展示）。
+
+    这里返回的是**方法论落地位置**而不是提示词全文：真正进提示词的只有
+    `skill_tokens` 出的 ≤28 词修饰语，其余几条（节拍表、一致性栈、节奏密度、
+    九宫格）是流程约束，写进画面描述只会挤掉叙事。
+    """
+    from .services import director_skills as ds
+    return {
+        "count": len(ds.SKILLS),
+        "skills": [{"id": k, "name": v} for k, v in ds.SKILLS.items()],
+        "budget": {"max_items": ds._MAX_ITEMS, "max_words": 28},
+        "script": ds.script_guide(),
+        "consistency_layers": list(ds.CONSISTENCY_LAYERS),
+        "shot_density": {k: list(v) for k, v in ds.SHOT_DENSITY.items()},
+        "acting_dims": list(ds.ACTING_DIMS),
+        "nine_grid": ds.nine_grid_prompts(),
+        "emotion_variants": {k: list(v) for k, v in ds.EMOTION_VARIANTS.items()},
+        "impact_fx_whitelist": list(ds.IMPACT_FX_WHITELIST),
+        "mcsla": ds.mcsla_order_note(),
+    }
+
+
 # 允许 uvicorn 启动时建表
 init_db()
 
