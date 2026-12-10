@@ -147,25 +147,6 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
             "skipped": len(shots) - len(todo), "failed": failed}
 
 
-async def batch_end_frames(db, t: TaskRecord, params: dict) -> dict:
-    """批量尾帧：只处理 needs_end_frame 且缺尾帧文件的镜头。"""
-    eid = params["episode_id"]
-    shots = _collect(db, eid)
-    todo = [s for s in shots
-            if s.needs_end_frame and not _ok(s.end_frame_path, s.project_id)]
-    update_progress(db, t, 0.02, f"批量尾帧：待生成 {len(todo)} 镜")
-    failed = []
-    for i, sh in enumerate(todo):
-        err = await _run_step(db, t, f"尾帧 s{sh.idx}", i, len(todo),
-                              shot_service.generate_shot_frame(
-                                  db, t, {"shot_id": sh.id, "frame_type": "end",
-                                          "ipa_weight": params.get("ipa_weight")}))
-        if err:
-            failed.append({"shot_idx": sh.idx, "error": err})
-    update_progress(db, t, 1.0, f"批量尾帧完成：成功 {len(todo) - len(failed)}，失败 {len(failed)}")
-    return {"generated": len(todo) - len(failed), "failed": failed}
-
-
 async def batch_videos(db, t: TaskRecord, params: dict) -> dict:
     """批量视频：有首帧、缺视频的镜头逐个 i2v（needs_end_frame 缺尾帧的先补尾帧）。
 

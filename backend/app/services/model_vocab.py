@@ -24,18 +24,6 @@ from __future__ import annotations
 
 # ---------- 预判：这条提示词将来喂给哪个模型 ----------
 
-def predict_image_family(role: str, style_family: str = "",
-                         portrait_mode: str = "") -> str:
-    """镜像 asset_service 选模规则（#87 后 defaults.default_models 四角色全走 qwen_image）：
-    - 三视图 sheet / 场景 / 道具（photo、3d 等任意风格族）→ qwen_image
-    - 分镜首尾帧/宫格 → sdxl（IPA 锁脸链路依赖，显式 prefer 锁定，不受全局默认影响）"""
-    if role == "portrait" and portrait_mode == "sheet":
-        return "qwen_image"
-    if role in ("scene", "prop"):
-        return "qwen_image"
-    return "sdxl"
-
-
 def predict_video_family(model_key: str | None = None) -> str:
     """视频提示词组装期预判：#87 后全局默认 vid_h3_int8/vid_h3_turbo → minimax_h3；
     InfiniteTalk 说话镜按 model_key 特判（生成期已硬编码 vid_talk_infinitetalk）。"""

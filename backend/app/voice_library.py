@@ -181,6 +181,3 @@ def _add_many(codes: list[str], limit: int = 200) -> dict:
             "failed": failed[:10], "state": out["state"]}
 
 
-def voice_sources_public() -> dict:
-    from . import voice_sources
-    return voice_sources.public()

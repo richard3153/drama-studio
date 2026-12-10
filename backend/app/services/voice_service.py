@@ -42,10 +42,6 @@ def voice_gender(voice: str) -> str:
     return voice_sources.gender_map().get(voice, "")
 
 
-def voice_key(voice: str) -> str:
-    return voice_sources.key_map().get(voice, "")
-
-
 NARRATOR_DEFAULT = "zh-CN-YunyangNeural"
 
 

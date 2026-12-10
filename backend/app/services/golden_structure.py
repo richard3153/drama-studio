@@ -66,10 +66,6 @@ def episode_beat_plan(seconds: int = 90) -> str:
     return "\n".join(lines)
 
 
-def episode_beat_block() -> str:
-    return episode_beat_plan(90) + "\n" + episode_beat_plan(60)
-
-
 # ---------- 2. 题材五幕模板（季级弧线） ----------
 # 每条模板 = 五个"季级阶段"的叙事任务。单集是节拍表，季是以下五幕；
 # 每一幕对应 5~10 集，幕末必须有比上一幕更大的钩子（这是头部作品"越追越上头"的结构原因）。
@@ -135,10 +131,6 @@ GENRE_TEMPLATES = {
         "drift": "同一场景反复正反打容易「人物位置上飘」：每 3 镜必须给一次含环境参照的中景；围观群众用虚化背景板，不要给群众清晰正脸（会抢主体且每镜换脸）",
     },
 }
-
-
-def template_names() -> list[str]:
-    return list(GENRE_TEMPLATES)
 
 
 def template_block(name: str = "") -> str:

@@ -181,17 +181,3 @@ def apply_light(arr: np.ndarray, i: int, plan: dict) -> np.ndarray:
     return np.clip(out, 0.0, 1.0)
 
 
-def flicker_score(seq) -> float:
-    """闪烁指标：相邻帧亮度差的均值。用于验证"治理前 vs 治理后"。"""
-    x = np.asarray([v for v in seq if v is not None], np.float32)
-    if len(x) < 2:
-        return 0.0
-    return float(np.abs(np.diff(x)).mean())
-
-
-def color_drift(plan: dict) -> float:
-    """色漂指标：逐帧 tint 偏离 1 的绝对量之和的均值。"""
-    t = plan.get("tint") or []
-    if not t:
-        return 0.0
-    return float(np.mean([sum(abs(v - 1.0) for v in row) for row in t]))

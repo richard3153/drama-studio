@@ -169,22 +169,6 @@ def audio_path(sid: str, quality: str = "orig") -> Path | None:
     return orig
 
 
-def proxy_stats() -> dict:
-    """代理覆盖率（供设置页与工具输出用）。"""
-    rs = [r for r in rows() if r["downloaded"]]
-    ready = 0
-    pbytes = 0
-    for r in rs:
-        pp = PROXY / f"{r['id']}.mp3"
-        try:
-            if pp.exists() and pp.stat().st_size > 512:
-                ready += 1
-                pbytes += pp.stat().st_size
-        except OSError:
-            pass
-    return {"total": len(rs), "ready": ready, "bytes": pbytes, "missing": len(rs) - ready}
-
-
 def set_track(sid: str, track: str) -> dict:
     """人工纠正分轨（写回 index.json 的 track 字段；track="" 则恢复自动归类）。原子写。"""
     sid = str(sid or "").strip()
