@@ -178,11 +178,22 @@ def apply_continuity(shots: list[dict]) -> None:
             # （按场取基线 + 越轴要有由头），这里只输出正向站位，不再自己判轴。
             _al = (sh.get("axis_left") or "").strip()
             _axis_en = ((sh.get("_en") or {}).get("axis_left") or "").strip() if _al else ""
+            # 【#203】单人镜不许出现 "the other subject"。
+            # 现场 P9 s20「特写 陈默握方向盘」只有 1 人，continuity 却写
+            # "keep Chen Mo on frame left and the other subject on frame right" —— 这句把
+            # "另一个人"当既定事实写进提示词，模型就真在右边补一个模糊人影，人物计数/构图全乱。
+            # 站位句只在**本镜确实有 ≥2 人**时才提右侧那位；单人镜改成单人取景表述。
+            _n_chars = len([c for c in (sh.get("characters") or []) if str(c).strip()])
             if _axis_en:
                 # 正向表述（H3 cfg=1 无负面通道，"do not cross" 这类否定句不生效）
-                guidance = ("same staging as the previous shot; "
-                            f"keep {_axis_en} on frame left and the other subject on frame right, "
-                            "camera stays on one side of the 180-degree line")
+                if _n_chars >= 2:
+                    guidance = ("same staging as the previous shot; "
+                                f"keep {_axis_en} on frame left and the other subject on frame right, "
+                                "camera stays on one side of the 180-degree line")
+                else:
+                    guidance = ("same staging as the previous shot; "
+                                f"{_axis_en} stays on frame left, single-subject framing, "
+                                "camera stays on one side of the 180-degree line")
             elif cd:
                 guidance = (f"same staging and lighting as previous shot; "
                             f"subject {DIR_EN.get(cd, '')}")

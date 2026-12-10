@@ -2,6 +2,17 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **s20 首帧五天修不掉的那屏碎玻璃：音效被当成画面特效（#203，2026-12-11）**：P9 s20 的镜头卡是「车内特写，陈默右手死死扣住方向盘，指节泛白」，但无论怎么重跑，出图都是**满屏飞散的玻璃碎片**，VL 质检每次判 `extra`「多出：破碎玻璃碎片」。前后换了五种方案才找到根因，过程值得记下来。
+  - **不是提示词污染。** 库里的 `image_prompt` 一度带着 `a torn official death registration ledger page`（死亡登记簿被塞进一个没有道具的镜头），那是**道具兜底匹配**的锅：`_match_prop_names` 拿道具 subject 里所有 ≥3 字母的词去动作文本里做词边界匹配，s20 的动作写着 `with **right** hand`，正好命中登记簿 subject 里的 `large rectangular tear on the upper **right** corner`。修法是给 `_PROP_STOPWORDS` 补了方位/形状/材质/状态一大类"描写词"（right/left/center/upper/edge/margin/corner/visible/slight/aged/rectangular/crease…）——这类词几乎每件道具都有，判别力为零。改完 s20 匹配结果为空，纸页消失。
+  - **负向通道对 Qwen 基本无效。** 加了一整串 `broken glass, shattered glass, flying glass shards…` 到 negative，出图碎玻璃一个没少（Qwen-Image 这条链路 cfg 很低，负向几乎不参与）。反向还试过在正向写 `intact clean interior, unbroken window glass`——**更糟**：模型只读到了 "glass"。两个补丁都已撤除。
+  - **"是不是脸特写"不能看拼好的提示词。** 后端会往提示词里注入表演词（`gaze fixed and slightly wide`），`_facey` 判定被 "gaze" 命中，于是 s20 这个纯手部镜被当成脸特写处理：不瘦身、不紧构图 → 半身+大脸，空出来的半个画面全被底模用碎玻璃填满。改成看内容源 `subject_action`：新增 `_HAND_LEAD_RE`，动作开头 6 字内是"手/指节/掌心/腕/拳"且不含脸眼词 → 判手部特写。
+  - **顺带踩到瘦身的反效果。** 手部特写原来走 `_tighten_closeup`（真删内容），把方向盘、车厢全删干净后，模型面对"一只手 + 空背景"直接改画成"人站在飞散的碎玻璃里"（`00016`）。**提示词越空，Qwen 越爱用碎片/光斑填画面**。改成不瘦身、只前置一句 `extreme close-up on the hand, the hand and the wheel fill the whole frame…`。
+  - **真凶：`sfx` 被当成画面特效来源。** s20 的音效写的是「轰隆——雷声炸响，伴随**玻璃碎裂**的细微声响」——一句纯**声音**描写。`detect_vfx` 把 sfx 一起做关键词兜底，读出 `shatter_debris`，于是首帧提示词末尾被追加 `glass shattering mid-air, sharp shards and glittering fragments suspended around the subject`。**"听到玻璃碎"和"看见玻璃碎"是两件事**：两处 `_vfx_tokens` 都不再把 sfx 喂给画面特效判定（`shot_service` 运行时兜底 + `script_service` 组装层），音频层该有的雷声/碎裂声一个没动。
+  - **同一处还有室内兜底。** `_vfx_tokens` 原来对室内镜也做正文兜底，atmosphere 里的"雷声"被判成 `lightning_storm`，视频提示词里塞进 `a lightning bolt splitting the dark sky…`。现在室内镜只认显式 `vfx_type`（天气类已由 `_gate_vfx_indoor` 清成 none）。
+  - **连带修的三处**：① 单人镜不再写 "keep X on frame left and **the other subject** on frame right"（continuity，s20 单人镜却给个"另一个主体"，模型真会在右边补一个模糊人影）；② 词库里 `diegetic ambient audio: wind, footsteps, room tone` 与 `subtle wind…` 这两条种子不分场景注入，车内也被逼出风声——改成"按场景本身给声场"，已落盘的 `prompt_bank.json` 用一次性迁移换文本（kept/failed 权重保留）；③ 重组装的镜头 dict 缺 `int_ext` 字段，导致室内判定在 rebuild 路径上永远失效，已补。
+  - **全片影响面扫描**：P9 22 镜里只有 s1、s20、s21 的特效是"仅靠 sfx 触发"的，且三镜全是室内——s1/s21 是「暴雨声」被判成 `rain_storm`（本来就会被室内闸门清掉），s20 是「玻璃碎裂声」判成 `shatter_debris`。零副作用。
+  - **实测**：s20 重跑首帧 `p9_s20_first_00019_.png` —— 车内、陈默右手扣住方向盘、指节泛白、车窗完整、没有一片碎玻璃，VL 判 **pass / 100 分 / 六项通过**（景别「要 特写，画面是 特写」）。重跑前五版留存为 `00009/00011/00013/00015/00016/00018`，对照可见碎片逐版减少、构图逐版收拢。
+
 - **首帧景别取错字段 + 动作句混运镜 + 代词写死 he（#202，2026-12-11）**：起因是 P9 s19 反复被判「要远景，画面接近中景」。查下去发现不是出图的问题，是**三处语义错位**，画面其实一直是对的。
   - **错位 1：首帧景别取的是 `shot_size`（整镜代表景别），不是 `framing_start`（起幅）。** s19 的镜头卡是「中景起 → 拉远到远景」，`shot_size` 记的是落幅"远景"，于是首帧提示词第 3 段写 `extreme wide shot`，而构图、人物站位、道具全都按中景写的——提示词自相矛盾，模型只能折中。`script_service.py` 两处组装（拆解 ~4140 / 重组装 ~4654）都改取 `framing_start`，并同步 `_strip_dup_size` 的去重基准（原来拿 shot_size 的"远景"去和任务词去重，对象都不是同一回事）。
   - **错位 2：质检判据同样取 `shot_size`。** `frame_qc.judge()` 里 `shot_size = shot.shot_size or "中景"`，容差只有 1 档，中景 vs 远景差 2 档 → 无论重跑多少次都 fail。改成 `framing_start or shot_size`（三个调用点都是**首帧**质检，判据必须跟首帧的时刻走）。`size_is_closeup` 一并跟上，否则特写豁免也会误判。

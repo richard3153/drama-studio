@@ -312,6 +312,13 @@ def negative_for(preset_key: str, genre: str = "") -> str:
             "signature, jpeg artifacts, worst quality, blurry, deformed, "
             + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key))
 
+
+# 【#203】手部主语的镜头：action 开头就是"手/指/拳/腕"，这类镜的"特写"指手不指脸。
+_HAND_LEAD_RE = re.compile(
+    r"^(?:[^，,。]{0,6})?(?:手|指节|指尖|掌心|手掌|手腕|拳头|拳|knuckle|hand|fist|palm|wrist|finger)",
+    re.I)
+
+
 # 基础设施类错误（ComfyUI 进程不在 / 正在重启）：回落文生图同样是向同一个 8188 提交，
 # 必然再失败一次、白等一轮 timeout，所以这类错误直接上抛让任务落 interrupted。
 _INFRA_ERR_HINTS = ("连不上 ComfyUI", "ComfyUI 未就绪", "ComfyUI 无响应",
@@ -962,12 +969,19 @@ def _vfx_tokens(shot, kind: str) -> str:
     提示词里写 heavy rain 它就往车厢里下。首帧那条"要留雨的氛围"只管室外镜。
     """
     from .vfx_vocab import detect_vfx, vfx_tokens
+    # 【#203】sfx 不进画面特效判定。
+    # 现场 P9 s20：sfx 写的是「轰隆——雷声炸响，伴随**玻璃碎裂**的细微声响」——
+    # 这是一句**声音**的描写，却被正文兜底判成 shatter_debris，于是首帧里真的画满
+    # 飞散的玻璃碎片（连着五版都有，VL 每次都判 extra「多出：破碎玻璃碎片」）。
+    # 声音归音频层：画面要不要碎玻璃，只问 vfx_type / 动作 / 走位 / 氛围，
+    # 绝不问音效——"听到玻璃碎"和"看见玻璃碎"是两件事。
     keys = detect_vfx(getattr(shot, "vfx_type", "") or "",
                       getattr(shot, "vfx_note", "") or "",
                       getattr(shot, "subject_action", "") or "",
                       getattr(shot, "blocking", "") or "",
                       getattr(shot, "atmosphere", "") or "",
-                      getattr(shot, "sfx", "") or "")
+                      "",
+                      getattr(shot, "dialogue", "") or "")
     if keys and _indoor_shot(shot) is True:
         kept = [k for k in keys if k not in _INDOOR_BANNED_VFX]
         if len(kept) != len(keys):
@@ -2218,6 +2232,17 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     _size_s = str(getattr(shot, "shot_size", "") or "")
     _facey = any(k in _low for k in ("face", "eyes", "eye ", "pupils", "expression",
                                     "mouth", "gaze", "stare", "glare", "tear", "smile"))
+    # 【#203】"是不是脸特写"要看镜头卡的动作，不能看拼好的提示词。
+    # 现场 P9 s20：action 是「陈默右手死死扣住方向盘，指节泛白，手臂肌肉紧绷」——纯手部。
+    # 但后端往提示词里注入了表演词（gaze fixed / brows knit），"gaze" 命中了 _facey，
+    # 于是这一镜被当成脸特写处理：不瘦身、不紧构图，画出来是半身+大脸，空出来的
+    # 半个画面被底模用碎玻璃填满（连着三版都有玻璃渣）。判定改看内容源。
+    _act_low = (getattr(shot, "subject_action", "") or "").lower()
+    _hand_led = bool(_HAND_LEAD_RE.search(_act_low[:12])) and not any(
+        k in _act_low for k in ("脸", "眼", "目光", "表情", "嘴", "face", "eyes", "gaze"))
+    _hand_focus = _hand_led and any(k in _size_s for k in ("特写", "近景", "close"))
+    if _hand_focus:
+        _facey = False
     _wide = any(k in _size_s for k in ("全景", "远景", "wide", "establish"))
     # 【2026-12-08】全景/远景的构图必须显式写成"人小、环境大"。
     # 现场：项目 7 s2（全景·车门弹开）出成了一张占满画面的 Q 版大头 + 上方另一个人头，
@@ -2255,6 +2280,16 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             neg = (neg + ", " + _PANEL_NEG + ", close-up, extreme close-up, face fills the frame, "
                           "bust shot, portrait, fighting stance, legs apart, wide-legged stance, "
                           "battle pose, hero pose, dramatic pose, action figure pose") if neg else _PANEL_NEG
+    elif _hand_focus:
+        # 【#203】手部特写：**不瘦身**，只前置一句"手和方向盘占满画面"。
+        # 走过一次 `_tighten_closeup`（真删内容）的版本把方向盘、车厢全删干净了，
+        # 模型面对"一只手 + 空背景"直接改画成"人站在飞散的碎玻璃里"（`00016`）——
+        # 提示词越空，Qwen 越会用碎片/光斑把画面填满。保留实体、只加构图约束才对。
+        _obj = "wheel" if "wheel" in (prompt or "").lower() else "object"
+        prompt = _insert_comp(
+            prompt, "extreme close-up on the hand, the hand and the "
+                    f"{_obj} fill the whole frame, knuckles in sharp focus, "
+                    "background heavily out of focus, shallow depth of field")
     elif not _facey and ("hand" in _low or any(k in _size_s for k in ("特写", "近景", "close"))):
         # 物件/手特写：先瘦身，再把紧构图句插到风格词之后（同一条提示词里越靠前越管构图）。
         prompt = _tighten_closeup(prompt)

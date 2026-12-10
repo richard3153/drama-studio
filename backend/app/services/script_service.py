@@ -1792,13 +1792,26 @@ def _act_level(shot: dict) -> str:
 
 def _vfx_tokens(shot: dict, kind: str) -> str:
     """特效镜识别（特效词库 #81）：vfx_type/vfx_note 显式标注优先，正文关键词兜底。
-    允许多特效并存但封顶 2 个（词库层控制），词序稳定可断言。"""
+    允许多特效并存但封顶 2 个（词库层控制），词序稳定可断言。
+
+    【#203】室内镜不做正文兜底。现场 P9 s20「末班公交[内]、特写、握方向盘」：
+    atmosphere 写的是"压抑的紧张感，**雷声**掩盖了车内嘈杂声"——这是一个**声音**，
+    但正文兜底把它读成了 lightning_storm，于是视频提示词里塞进
+    "a lightning bolt splitting the dark sky… glass shattering mid-air"，出片变成
+    雨夜街道 + 满屏玻璃碎片。室内只认显式 `vfx_type`（天气类已由
+    `_gate_vfx_indoor` 清成 none），雷声交给音频层，不进画面。
+    """
+    if _dict_indoor(shot):
+        return vfx_tokens(detect_vfx(str(shot.get("vfx_type") or ""),
+                                     "", "", "", "", "", ""), kind)
+    # 【#203】同样不把 sfx 喂给画面特效判定：s20 的 sfx 是「雷声炸响，伴随玻璃碎裂的
+    # 细微声响」，纯声音描写，被读成 shatter_debris 后首帧糊满碎玻璃。
     return vfx_tokens(detect_vfx(shot.get("vfx_type", ""),
                                  _en_of(shot, "vfx_note", shot.get("vfx_note", "")),
                                  _en_of(shot, "action", shot.get("action", "")),
                                  _en_of(shot, "blocking", shot.get("blocking", "")),
                                  _en_of(shot, "atmosphere", shot.get("atmosphere", "")),
-                                 shot.get("sfx", ""),
+                                 "",
                                  shot.get("dialogue", "")), kind)
 
 
@@ -2012,7 +2025,22 @@ _PROP_STOPWORDS = {"black", "white", "large", "small", "modern", "metal", "metal
                    "wooden", "plastic", "digital", "glass", "with", "and", "the", "of",
                    "blue", "light", "screen", "standard", "matte", "silver", "finish",
                    "transparent", "projection", "pattern", "motion", "facial", "expression",
-                   "repetitive", "avatar", "figure"}
+                   "repetitive", "avatar", "figure",
+                   # 【#203】方位/形状/状态/材质这类"描写词"不算道具指纹。
+                   # 踩过的坑：P9 s20「特写 陈默握方向盘」props_json 为空，兜底匹配却因为
+                   # 动作里的 "with **right** hand"命中死亡登记簿 subject 里的
+                   # "large rectangular tear on the **upper right** corner"，于是这张
+                   # 死亡登记簿被注进一个根本没道具的镜头，画面上凭空多出一张飘着的纸。
+                   # 这类词在道具描述里几乎每件都有，判别力为零。
+                   "right", "left", "center", "centre", "upper", "lower", "bottom", "top",
+                   "edge", "edge", "margin", "corner", "near", "along", "behind", "front",
+                   "side", "middle", "off", "out", "into", "onto", "over", "under", "between",
+                   "visible", "slight", "faint", "aged", "dense", "heavy", "frequent",
+                   "featuring", "bearing", "arranged", "indicating", "handling", "stamped",
+                   "printed", "single", "folded", "curled", "rectangular", "circular",
+                   "square", "round", "flat", "texture", "surface", "fiber", "paper", "sheet",
+                   "cream", "colored", "colored", "crease", "creases", "lines", "line",
+                   "slightly", "edges", "down", "text", "columns", "page", "printed"}
 
 
 def _match_prop_names(texts: list[str], props_db: dict) -> list[str]:
@@ -4635,6 +4663,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "character_path": r.character_path, "duration": r.duration,
             "characters": json.loads(r.characters_json or "[]"),
             "props": json.loads(r.props_json or "[]"),
+            # 【#203】重组装必须带 int_ext：`_vfx_tokens` 靠它判室内，缺了字段就
+            # 一律当室外，室内镜照样吃正文兜底的闪电/玻璃特效词（s20 就这么中招）。
+            "int_ext": getattr(r, "int_ext", "") or "",
             "motion": json.loads(getattr(r, "motion_json", "") or "{}"),
             "transition_in": (getattr(r, "transition_in", "") or "").strip().lower(),
             "beat": (getattr(r, "beat", "") or "").strip().lower(),

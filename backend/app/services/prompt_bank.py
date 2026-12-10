@@ -50,9 +50,12 @@ SEED_CHUNKS = {
         {"text": "expressive facial performance, natural body movement", "kind": "video"},
         {"text": "camera movement motivated by subject action", "kind": "video"},
         {"text": "consistent character appearance and lighting throughout", "kind": "video"},
-        {"text": "diegetic ambient audio: wind, footsteps, room tone", "kind": "video"},
+        # 【#203】原来写死 "wind, footsteps, room tone" 和 "subtle wind"——这两条种子
+        # 不分场景注入所有视频提示词，结果车内/室内镜也被逼出风声和脚步声（P9 s20
+        # 车厢里出现 ambient wind）。改成"按场景本身给声场"，由镜头卡决定具体声源。
+        {"text": "diegetic ambient audio true to the location, room tone drawn from the space itself", "kind": "video"},
         {"text": "clear depth: subject in foreground, environment recedes naturally", "kind": "video"},
-        {"text": "subtle wind, cloth and hair secondary motion", "kind": "video"},
+        {"text": "subtle air movement, cloth and hair secondary motion", "kind": "video"},
     ],
     # 其余族（辅助链路仍用）：给空种子，靠 harvest 自学
     "sdxl": [],
