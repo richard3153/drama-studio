@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **首帧景别取错字段 + 动作句混运镜 + 代词写死 he（#202，2026-12-11）**：起因是 P9 s19 反复被判「要远景，画面接近中景」。查下去发现不是出图的问题，是**三处语义错位**，画面其实一直是对的。
+  - **错位 1：首帧景别取的是 `shot_size`（整镜代表景别），不是 `framing_start`（起幅）。** s19 的镜头卡是「中景起 → 拉远到远景」，`shot_size` 记的是落幅"远景"，于是首帧提示词第 3 段写 `extreme wide shot`，而构图、人物站位、道具全都按中景写的——提示词自相矛盾，模型只能折中。`script_service.py` 两处组装（拆解 ~4140 / 重组装 ~4654）都改取 `framing_start`，并同步 `_strip_dup_size` 的去重基准（原来拿 shot_size 的"远景"去和任务词去重，对象都不是同一回事）。
+  - **错位 2：质检判据同样取 `shot_size`。** `frame_qc.judge()` 里 `shot_size = shot.shot_size or "中景"`，容差只有 1 档，中景 vs 远景差 2 档 → 无论重跑多少次都 fail。改成 `framing_start or shot_size`（三个调用点都是**首帧**质检，判据必须跟首帧的时刻走）。`size_is_closeup` 一并跟上，否则特写豁免也会误判。
+  - **错位 3：动作句里混进运镜。** 拆解层把 `subject_action` 写成「镜头拉远展现林晚站在车窗边…」，译成英文进首帧就是 `the camera pulls back to show Lin Wan standing…`。首帧是**静态帧**，模型要么画运动模糊，要么干脆按"拉远之后"的景别构图（实测是后者）。新增 `_strip_camera_cue()`：只剥句首、只剥明确运镜动词（the camera pulls back to show / 镜头拉远展现…），整句都是运镜时返回空。同一个函数也用在 `character_path` 上——s19 那一格填的是「镜头从人物面部向外拉远」，进视频模板会变成 `character movement: the camera pulls back`，与 camera 段撞车且语义相反（人物没动，镜头在动）。
+  - **顺带揪出：代词写死 `he`。** `_action_short` 把角色名换成 "he"、`_ENV_REACTIONS` 整张表都是 "he …"、`_bind_subject` 的兜底也是 he。P9 s19 领衔的是林晚（female），提示词里因此是 `he glances up at the flickering light`，出来就是一张短发男人的脸——用户看到的是"画错人"，本质是代词没跟性别走。新增 `_gender_of` / `_pronoun_en`（性别从角色卡 `prompt_json.identity` 读，角色表没有 gender 列），三处调用点统一传本镜主角代词。
+  - **另一处兜底：翻译失败会产出 `he，` 这种残句。** 动作句翻译失败会回退中文，`_action_short` 删完中文只剩 "he，" —— 比没有动作更糟。现在删完若不足 2 个词直接返回空串。
+  - **实测**：s19 提示词首段景别 `extreme wide shot` → `medium shot`，动作句 `the camera pulls back to show Lin Wan standing…` → `Lin Wan standing by the window against the eerie red light at the tunnel's end`，反应句 `he glances up…` → `she glances up…`。重跑首帧（`p9_s19_first_00005_.png`）：人物变成长发女性林晚、站在车窗边、隧道尽头红灯，景别项 VL 判「要 中景，画面是 中景」通过。旧图备份 `_bk_s19_202.png`。
+  - **未解（需拍板）**：这张新图里车厢左侧窗上出现一张带字的告示贴纸，字是伪字，QC 的 text 项判 fail（与景别无关）。负向里本来就有 `text / signage`，Qwen-Image 仍会自发加环境文字。要么给"本镜无文字道具"的镜加更强的环境文字抑制词，要么接受这种环境贴纸（用户口径是"纸上有真实内容"，但这是模型自己贴的，不在资产里）。
+
 - **任务队列串行语义修正：排队的不再算"运行中"（#201，2026-12-11）**：用户反馈"所有任务队列应该串行跑，每次只跑一个，而不是并行"。
   - **先确认事实**：执行侧本来就是串行的——`run_task` 里所有任务都持同一把 `_heavy_lock`（asyncio.Lock），同一时刻只有一条真正上 GPU，其余在 `async with` 处等锁。真正的毛病在**状态语义**：等锁前就把 `status` 写成 `running`，于是 12 条一起派出去，队列里 12 条全是"运行中"，只有 1 条有进度、其余卡在 0%——看起来就是并行跑还全都卡死。
   - **改法**：新增 `_queued_ids`（按到达顺序登记等锁者）。判断与登记之间没有 await，单线程事件循环下是原子的。排队任务标 `pending`（前端本来就有「排队中」文案），stage 写「排队中：前面还有 N 条在等 GPU」，**不写 started_at**（它还没开始）；真正 `async with` 拿到锁的那一刻才转 `running`、补 started_at。获得顺序由 asyncio.Lock 的 FIFO 保证，即"派出顺序 = 执行顺序"。

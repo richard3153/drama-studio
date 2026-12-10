@@ -276,7 +276,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
 
     names = _char_names(shot)
     expect_people = len(names)
-    shot_size = (shot.shot_size or "").strip() or "中景"
+    # 【#202】景别按**起幅**判，不是整镜的 shot_size。
+    # 现场（P9 s19）：shot_size=远景、framing_start=中景、framing_end=远景，
+    # 动作是"镜头拉远"——首帧本来就该是中景，可判据拿 shot_size 去比，
+    # 于是每跑一次都判"景别偏了：要远景，画面接近中景"，重跑多少次都不会通过。
+    # 质检的对象是首帧，判据必须跟着首帧的时刻走。
+    shot_size = ((getattr(shot, "framing_start", "") or "").strip()
+                 or (shot.shot_size or "").strip() or "中景")
     size_is_closeup = any(k in shot_size for k in ("特写", "近景"))
     is_empty_shot = expect_people == 0
 
