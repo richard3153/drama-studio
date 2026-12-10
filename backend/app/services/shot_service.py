@@ -243,6 +243,35 @@ def _text_props(db, shot: Shot, limit: int = 2) -> list[tuple[str, str]]:
         return []
 
 
+def _paper_texts(db, shot: Shot, limit: int = 2) -> list[tuple[str, str, str]]:
+    """本镜带字纸道具的 (名字, 正面原文, 背面原文)。背面为空串表示该纸背面留白。"""
+    try:
+        from ..db import Prop
+        names = json.loads(shot.props_json or "[]") \
+            if isinstance(shot.props_json, str) else (shot.props_json or [])
+        names = [str(x).strip() for x in names if str(x).strip()]
+        if not names:
+            return []
+        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+        by = {p.name: p for p in rows}
+        out = []
+        for n in names[:limit]:
+            obj = by.get(n)
+            if obj is None:
+                continue
+            try:
+                pj = json.loads(obj.prompt_json or "{}")
+            except Exception:
+                pj = {}
+            f = str(pj.get("text_content") or "").replace("\\n", "\n").strip()
+            b = str(pj.get("back_content") or "").replace("\\n", "\n").strip()
+            if f and _is_cjk_text(f):
+                out.append((n, f.split("\n")[0].strip(), b.split("\n")[0].strip() if b else ""))
+        return out
+    except Exception:
+        return []
+
+
 def _is_cjk_text(t: str) -> bool:
     n = sum(1 for ch in str(t or "") if "\u4e00" <= ch <= "\u9fff")
     return n >= 2
@@ -262,12 +291,18 @@ def _text_clause(items: list[tuple[str, str]]) -> str:
         line = line[:12]
         if not line:
             continue
-        parts.append(f'the {nm} bears legible Chinese characters "{line}" printed on its surface')
+        # 【#196 实测】原来写成 `the {道具名} bears …`，模型把道具名当成纸上的大标题，
+        # s11 因此写出「乘客沾单」（错字），还自己补了一屏小字行、全是伪字。
+        # 现在只说"纸面上这一行字"，并明确不许多加标题、不许补小字。
+        parts.append(
+            f'the paper bears legible Chinese characters "{line}" printed in a straight row '
+            "on its surface, no title or header above that row")
     if not parts:
         return ""
     return (", " + "; ".join(parts) +
             ", the characters must be correct, sharp and follow the surface perspective, "
-            "lettering like printed on the object rather than pasted on")
+            "lettering like printed on the paper rather than pasted on, "
+            "the rest of the page stays clean without extra rows of small text")
 
 
 def negative_for(preset_key: str, genre: str = "") -> str:
@@ -942,13 +977,28 @@ def _vfx_tokens(shot, kind: str) -> str:
     if kind == "video" and keys:
         try:
             fx_cfg = app_settings.load().get("fx") or {}
-            if fx_cfg.get("enabled", True) and fx_cfg.get("strip_video_prompt", True):
+            # 【#197】只有"程序层真的会叠特效"时才需要把同类环境词从提示词里剥掉
+            # （否则两套雨打架）。model_only=True 下程序层不产任何画面内容，
+            # 这些词必须**留在提示词里**，模型才会画雨/雷/火光。
+            if (not fx_cfg.get("model_only", True)) and fx_cfg.get("enabled", True) \
+                    and fx_cfg.get("strip_video_prompt", True):
                 from . import fx_engine
                 taken = fx_engine.covered_keys(keys, fx_cfg)
                 keys = [k for k in keys if k not in taken]
         except Exception:
             pass
-    return vfx_tokens(keys, kind)
+    toks = vfx_tokens(keys, kind)
+    # 【#197】程序层停用后，光晕/粒子/接触/冲击这几类原本"只由程序叠"的效果
+    # 在提示词里没有对应说法。补一层模型侧词库，让模型自己去画。
+    if kind == "video":
+        try:
+            from .fx_prompt import fx_model_tokens
+            extra = fx_model_tokens(shot)
+            if extra:
+                toks = ", ".join(x for x in (toks, extra) if x)
+        except Exception as e:
+            logger.warning("特效模型侧词库失败 %s: %s", getattr(shot, "id", "?"), e)
+    return toks
 
 
 def _gate_indoor_weather(shot, text: str, *, where: str = "") -> str:
@@ -1145,27 +1195,12 @@ def _prop_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path 
                 im = im.resize((qw, qh), Image.LANCZOS)
                 out.parent.mkdir(parents=True, exist_ok=True)
                 im.save(out)
-                _blank_paper_text(out)
+                # 【#196】道具图上的字现在是模型写的真中文，**不能再抹**——
+                # 抹掉就等于把唯一一份正确文字毁掉，再让首帧去猜。
             return out
     except Exception as _e:
         print(f"[prop-init] s{getattr(shot, 'idx', '?')} 失败: {_e}", flush=True)
     return None
-
-
-def _blank_paper_text(path) -> bool:
-    """把 init 图**纸面上的印刷字抹掉**，只留纸（实现见 `design_board.blank_paper_ink`）。
-
-    【2026-12-09 实测】道具主图是设计板拼出来的"纸 + 程序贴的中文名单"，
-    直接当 img2img init，denoise 0.62 出来的首帧上会出现一排**长得像中文的伪字**
-    （`末亊车 · 蘸鬃奢亰` / `鸨脆 0> 礽闪`）——模型把底图的字当成纹理在复刻。
-    所以 init 必须是**干净纸**：纸面内容一律由生成后的程序贴。
-    """
-    try:
-        from .design_board import blank_paper_ink
-        return blank_paper_ink(path)
-    except Exception as _e:
-        print(f"[prop-init] 抹字失败: {_e}", flush=True)
-        return False
 
 
 def _scene_env_split(db, shot: Shot) -> tuple[str, str]:
@@ -1262,21 +1297,16 @@ _PAPER_EN_RE = re.compile(
     r"manifest|roster|memo|note|folio|dossier|logbook)\b", re.I)
 _PAPER_CN_KEYS = ("纸", "报告", "文件", "协议", "合同", "报纸", "告示", "信", "屏幕",
                   "手机", "平板", "名单", "车票", "票", "单", "册", "本子")
-_PAPER_NEG = ("printed characters, printed text on paper, handwriting, ink strokes, "
-              "dense text blocks, typographic texture, filled-in form lines, "
-              "fake chinese characters, unreadable script, calligraphy on the page, "
-              "document filled with writing, "
-              # 【2026-12-09 现场（项目 6 s2）】名单被画成了发蓝光的平板：模型把
-              # "list / 名单" 理解成移动设备。纸道具必须先把"屏幕化"压掉。
-              "tablet, touch screen, display panel, glowing panel, backlit lcd, "
-              "monitor, smartphone, ui window, blue screen glow, hologram")
-# 道具是否"这一镜的主体"：subject 里的名词要在 blocking / subject_action 里出现。
-# 只出现同义改写的情况（道具表写 `two-way radio`，分镜写 `holding walkie-talkie`）
-# 靠同义词组兜住。
+# 【#196】原 `_PAPER_NEG`（压 printed text / handwriting / typography）已删除：
+# 它正是纸面伪字的来源——模型被禁止写字，只能画'像字的笔画'。
+# 现在只有屏幕类保留压制（`_SCREEN_NEG`），纸类用 `_PAPER_FAKE_NEG`（只压伪字）。
+# 【#196 修复】删 `_PAPER_NEG` 时把紧邻的 `_PROP_STOP` 一起吞了，首帧全部
+# `NameError: _PROP_STOP`。这里原样补回。
 _PROP_STOP = {"with", "from", "that", "this", "their", "which", "texture", "stains",
               "surface", "visible", "lines", "slightly", "handheld", "rugged", "large",
               "small", "single", "heavy", "metal", "glossy", "yellowed", "crumpled",
               "folded", "medical", "legal", "transparent", "tempered", "brushed"}
+# 【#196 修复】`_PROP_SYN` 同上，被同一次误删带走，`_prop_in_action` 会 NameError。
 _PROP_SYN = {
     "radio": ("walkie", "radio", "talkie"),
     "report": ("report", "paper", "document", "sheet", "file"),
@@ -1326,23 +1356,9 @@ def _prop_brief(db, shot: Shot, limit: int = 2) -> list[str]:
                 except Exception:
                     subj = ""
             subj = subj.split(",")[0].strip()
-            # 【#194 二版】书册类：**书面文字一律不在分镜里由程序贴**，改为让模型"别写字"。
-            # 用户指出程序贴上去的字"没按书本实际角度平行，横在那里"——分镜里的书是斜着
-            # 拿的，四角检测稍有偏差，字与封面边缘的不平行就会被人眼立刻看出。
-            # 按既有口径（要看清纸面文字就单独给正面特写镜），这里做两件事：
-            #   ① 正向明确"封面是素的、没有任何字"——模型画中文必是伪字，禁掉最省事；
-            #   ② 需要书名时走正面特写定格镜（近正对镜头，贴字误差最小）。
-            # 设计板那边（道具主视图正对/俯视）仍保留程序贴字，那里角度接近 0。
-            if p is not None:
-                try:
-                    from .design_board import is_book_prop
-                    _pj = json.loads(p.prompt_json or "{}")
-                    if is_book_prop(p.name, str(_pj.get("subject") or ""),
-                                    str(_pj.get("details") or "")):
-                        subj = (subj + ", plain unmarked cover, no lettering, no emblem"
-                                ) if subj else "plain unmarked cover"
-                except Exception:
-                    pass
+            # 【#196】书册类原来禁止写字（"plain unmarked cover"），是配合程序贴封面标题的。
+            # 贴字下线后反过来：书名交给模型写（`_text_clause` 会给中文原文），
+            # 透视由模型自己算，不会再出现"横在那里"的错位。
             out.append(subj or PROP_SHORT_EN.get(n, "") or "")
         return [x for x in out if x]
     except Exception:
@@ -2145,6 +2161,42 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     task.model_key = model_key
     task.vram_gb = model["vram_gb"]
     qw, qh = _qwen_hires(w, h)
+    # 【#198】场景词**最终兜底**：Qwen 是首帧唯一的出图通道（SDXL 分支已删），
+    # 场景空间词一旦在上游任何环节断掉，画面就只剩"人物 + 动作"，模型会自由发挥
+    # 场景。现场：P9 s20 分镜写"陈默死死扣住方向盘"（末班公交·车内），提示词里
+    # 只有 `Chen Mo grips steering wheel tightly`，没有一句"这是车厢/驾驶座"，
+    # 模型便画成**雨夜街道上站着一个伸手的人**——既是场景错，也直接违反
+    # "车内不许下雨"。这里在最靠近模型的地方补一次，任何上游丢词都能救回来。
+    # 插在画风两段之后、景别之前：先定"在哪儿"，再定"拍多大"。
+    try:
+        _sp_txt, _ = _scene_env_split(db, shot)
+        if _sp_txt:
+            _parts = [x.strip() for x in (prompt or "").split(",") if x.strip()]
+            _idx = next((i for i, x in enumerate(_parts)
+                         if _sp_txt.lower() in x.lower()), -1)
+            if _idx < 0:
+                prompt = ", ".join(_parts[:2] + [_sp_txt] + _parts[2:])
+                print(f"[#198] s{shot.idx} 场景词补注入：{_sp_txt[:60]}", flush=True)
+            elif _idx > 3:
+                # 【#198 关键】词在，但排在很后面 —— 等于没写。
+                # 各类运行时兜底（外形锚词/打斗词/特效词/站位词/承接词）全都往
+                # 末尾追加，一圈下来提示词涨到 700+ 字符，场景词被顶到第 9 段之后。
+                # 文本编码器对尾部服从度最低，模型只认前几句（画风 + 景别 + 动作），
+                # 于是"车厢"这个前提整段失效，背景由模型自由发挥（P9 s20 画成雨夜街道）。
+                _parts.pop(_idx)
+                prompt = ", ".join(_parts[:2] + [_sp_txt] + _parts[2:])
+                print(f"[#198] s{shot.idx} 场景词前移（原第 {_idx + 1} 段 → 第 3 段）："
+                      f"{_sp_txt[:60]}", flush=True)
+    except Exception as _e:
+        print(f"[#198] 场景词兜底失败 s{shot.idx}: {_e}", flush=True)
+    # 【#198】落库的 prompt 必须等于**实际发给模型的这一串**。
+    # 原来 `_record_frame` 记的是 `shot.image_prompt`（拆解落库的原始值），
+    # 而运行时兜底（场景词/外形锚词/站位词/特效词/室内天气摘除）全都是在它之后
+    # 现拼上去的 —— 于是资产库里看到的那句话，从头到尾不是模型看到的那句话，
+    # 排查时最关键的证据一直是错的（P9 s20 就因此一度误判成"场景词没注入"）。
+    shot._sent_prompt = prompt
+    print(f"[#198] s{shot.idx} 最终正向 {len(prompt)} 字符 | 前段: {prompt[:120]} "
+          f"| 尾段: {prompt[-110:]}", flush=True)
     # 手部/物件特写：镜号说明写的"特写"是手，但 Qwen 倾向画成半身举物。
     # 只在画面主体确实不是脸时补一句紧构图（正向、短、不超 token）。
     _low = (prompt or "").lower()
@@ -2294,19 +2346,31 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     if _papers:
         _ptxt = _papers[0]
         # 先把"这张纸被写成平板"的说法掐掉（`handheld tablet with glitching interface`），
-        # 否则模型画的是发光设备，后面贴字/检测白纸全都无从下手。
+        # 否则模型画的是发光设备，纸上写字这条链路就无从下手。
         prompt = _paper_not_screen(prompt)
-        # 逐字替换而不是句尾追加：道具在提示词里的位置是"道具槽"，
-        # 追加到句尾会被后面的人物/光照词稀释（实测 s16 追加版照样满页字）。
-        _blank = _paper_blank(_ptxt)
-        if _blank and _ptxt in prompt:
-            prompt = prompt.replace(_ptxt, _blank)
-        elif _blank:
-            prompt = (prompt.rstrip(" ,.") + ", " + _blank)
-        # 屏幕类与纸类的伪字来源不是一回事：纸是"印刷体/手写笔画"，屏幕是"数字/UI"，
-        # 负面必须分开写，否则压纸的词对屏幕无效（s21 的绿色乱码就是这么漏过去的）。
-        _pneg = _SCREEN_NEG if _DEVICE_SCREEN_RE.search(_ptxt) else _PAPER_NEG
-        neg = (neg + ", " + _pneg) if neg else _pneg
+        if _DEVICE_SCREEN_RE.search(_ptxt):
+            # 屏幕类仍然要"不显示内容"：屏幕上的字属于后期字幕层，不归底模画。
+            _blank = _paper_blank(_ptxt)
+            if _blank and _ptxt in prompt:
+                prompt = prompt.replace(_ptxt, _blank)
+            elif _blank:
+                prompt = (prompt.rstrip(" ,.") + ", " + _blank)
+            neg = (neg + ", " + _SCREEN_NEG) if neg else _SCREEN_NEG
+        else:
+            # 【#196 用户口径】"文字既然可以通过模型直接生成，之前的程序生成可以删除"。
+            # 纸类不再抹成空白纸：把正文原文（正面/背面按镜头朝向选）连同"字要正确、
+            # 贴合纸面透视"一起写进正向，反向只压伪字，不再压"写字"本身。
+            _pf = _paper_texts(db, shot)
+            _front = _pf[0][1] if _pf else ""
+            _back = _pf[0][2] if _pf else ""
+            _face0 = _paper_face_of(shot)
+            _want = (_back or _front) if _face0 == "back" else _front
+            if _want and _want not in (prompt or ""):
+                prompt = (prompt.rstrip(" ,.") +
+                          f', the sheet carries legible Chinese characters "{_want[:12]}", '
+                          "characters correct and sharp, printed in a straight row that "
+                          "follows the paper surface, wide clean margins")
+            neg = (neg + ", " + _PAPER_FAKE_NEG) if neg else _PAPER_FAKE_NEG
         # 【2026-12-09 用户口径】「人看纸，看到的是有字的那面；背面有没有字看情况」。
         # 朝向必须由本镜动作决定，否则模型会随手把有字的正面甩给镜头、或者把两面
         # 画成同一面。这里把"哪一面朝观众"写进提示词（贴字环节按同一个面选文本）。
@@ -2314,16 +2378,17 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         if _DEVICE_SCREEN_RE.search(_ptxt):
             pass
         elif _face == "back":
-            # 【坑】朝向词里**不能出现 printed / printed side**：实测 "the printed side
-            # of the sheet faces up" 会直接激活模型写字，首帧纸上冒出一排模糊伪中文
-            # （`p6_s2_first_00019`）。纸面永远只说"干净未印">
+            # 【#196】原来这条写的是 "the surface is clean and unprinted"——和上面
+            # "纸上要写字"直接打架，模型只能折中：写一行标题 + 一屏看不清的小字。
+            # 现在按"有字的那面朝上"来说，只约束朝向与可读性。
             prompt = (prompt.rstrip(" ,.") +
-                      ", the sheet is turned over, its reverse side faces the camera, "
-                      "the surface is clean and unprinted")
+                      ", the sheet is turned over so its reverse side faces the camera, "
+                      "flat and fully visible, the characters on this side read upright "
+                      "and are never mirrored or cropped")
         else:
             prompt = (prompt.rstrip(" ,.") +
                       ", the sheet faces up toward the camera, flat and fully visible, "
-                      "the surface is clean and unprinted")
+                      "the characters read upright and are never mirrored or cropped")
     # 【2026-12-08 三修】光靠"道具描述+负面"压不住屏幕伪字，因为**动作句本身在要求写字**。
     # 项目 7 s21 的提示词原文是 `walkie-talkie screen displays rapidly scrolling green
     # numbers counting down` —— 模型忠实执行了这句话，屏幕上就是一串绿色乱码数字。
@@ -2365,7 +2430,8 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 【#194】镜内有"要读出内容"的道具时：摘掉负向里的禁字词 + 正向补中文原文，
     # 交给 Qwen-Image 自己渲染（实测一次写对 5 个中文字，且透视/材质都对——
     # 这正是"网上 AI 短剧文字正常"的做法：文字由原生双语渲染模型直出，不是程序贴）。
-    _tp = _text_props(db, shot)
+    # 纸类已在上面按正反面写过一次；这里只处理"非纸类的带字道具"（书册、牌子、票证）。
+    _tp = [] if _papers else _text_props(db, shot)
     if _tp:
         neg = neg_allow_text(neg)
         _clause = _text_clause(_tp)
@@ -2962,6 +3028,12 @@ _DEVICE_SCREEN_RE = re.compile(
 _SCREEN_BLANK_SUFFIX = (", its display panel is a plain unlit dark glass surface with a soft "
                         "uniform glow, completely blank, no characters, no digits, no icons, "
                         "no menu, no ui overlay")
+# 【#196】纸类道具的负向只剩"别写伪字"：不再压 text/printed words——
+# 那些词会让模型不敢写字，只能画"长得像字"的笔画，这正是伪字的来源。
+_PAPER_FAKE_NEG = ("gibberish characters, garbled text, mangled letters, "
+                   "duplicated characters, smudged illegible writing, "
+                   "tablet, touch screen, display panel, glowing panel")
+
 _SCREEN_NEG = ("screen text, digital numbers on screen, led digits, glowing characters, "
                "ui overlay, menu text, app icons, subtitle bar, battery icon")
 # 屏幕"显示内容"的动作句：`screen displays/shows/reads ... numbers/digits/code ...`
@@ -3034,7 +3106,10 @@ def _paper_not_screen(prompt: str) -> str:
 
 
 def _paper_blank(subject: str) -> str:
-    """纸面/屏幕类道具 → 净化成"空白"描述；非纸面道具原样返回。
+    """**屏幕类**道具 → 净化成"不显示内容"的描述；非屏幕道具原样返回。
+
+    【#196 口径变更】纸类道具不再走这个函数：用户已确认"文字交给模型直接生成"，
+    纸上必须写字（见 `_paper_texts`）。只有屏幕属于后期字幕层，才继续压成空白。
 
     【2026-12-08 现场（项目 7 s21）】对讲机屏幕特写那镜，屏幕上是成片绿色乱码数字。
     根因不只是负面压不住，而是这个函数把**整个对讲机**替换成了 `_PAPER_BLANK_EN`
@@ -3091,7 +3166,8 @@ def _restage_action(names: list[str], blocking: str, action: str,
 
 def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None,
                     post: dict | None = None, props: list[str] | None = None,
-                    genders: list[str] | None = None) -> str:
+                    genders: list[str] | None = None,
+                    papers: list[tuple] | None = None) -> str:
     """合成指令：一张图里恰好两个人；每人的服装按名字点名，禁止互相串。
 
     【2026-12-08 三次试错记录】
@@ -3215,7 +3291,15 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
                    "the figure who faces the camera")
         else:
             rel = f"held by the {ga} on the {side_a}"
-        _blank = _paper_blank(_p0)
+        # 【#196】纸类道具不再要求空白：把原文写进去，让模型直接渲染（与首帧同一口径）。
+        if _DEVICE_SCREEN_RE.search(str(_p0)):
+            _blank = _paper_blank(_p0)
+        else:
+            _pw = papers or []
+            _ptxt0 = _pw[0][1] if _pw else ""
+            _blank = (f'the paper sheet carries legible Chinese characters "{_ptxt0[:12]}", '
+                      "characters correct and sharp, following the paper surface"
+                      ) if _ptxt0 else "a plain paper sheet"
         parts.append(f"keep the main prop in the frame: {_blank}, small as a hand, {rel}, "
                      "same shape and color as in the source image")
         parts.append("only one single sheet is in the frame, the prop is small and never "
@@ -3329,9 +3413,18 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
                 if x and x.lower() not in p.lower()]
         if _add:
             p = p.rstrip(" ,.") + ", " + ", ".join(_add)
+        # 【#196】单人图里的纸同样要带字（多人镜里那张名单是唯一的道具依据，
+        # 单人阶段画成白纸，合成阶段就没有文字可继承）。
         _pp = [x for x in _props_all if _PAPER_EN_RE.search(str(x))]
         if _pp:
-            p = (p.rstrip(" ,.") + f", {_paper_blank(_pp[0])}")
+            if _DEVICE_SCREEN_RE.search(str(_pp[0])):
+                p = (p.rstrip(" ,.") + f", {_paper_blank(_pp[0])}")
+            else:
+                _pw1 = _paper_texts(db, shot)
+                if _pw1 and _pw1[0][1]:
+                    p = (p.rstrip(" ,.") +
+                         f', the paper carries legible Chinese characters "{_pw1[0][1][:12]}", '
+                         "characters correct and sharp, following the paper surface")
         out = await _qwen_t2i(comfy, model, p, neg, refs, qw, qh, seed + i,
                              save_root, f"{prefix}_solo{i + 1}")
         solos.append(out)
@@ -3367,11 +3460,12 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
                    ", both characters standing in the same single scene, one seamless frame, "
                    "no collage, no split screen, no panel layout, no duplicated body, "
                    "do not copy one face onto both figures")
+    _papers_all = _paper_texts(db, shot)
     out = []
     try:
         out = [await _qwen_t2i(comfy, model,
                                _compose_prompt(names, shot, looks, _post, _props_all,
-                                               _genders) + _merge_tail,
+                                               _genders, _papers_all) + _merge_tail,
                                neg, _refs_all, qw, qh, seed + 99, save_root,
                                f"{prefix}_merge")]
     except Exception as e:
@@ -3384,7 +3478,7 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
             up1 = await comfy.upload_image(str(solos[0]))
             wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
                 "positive_text": _compose_prompt(names, shot, looks, _post, _props_all,
-                                                 _genders),
+                                                 _genders, _papers_all),
                 "negative_text": neg,
                 "LoadImage.image": up1,
                 "ImageScale.width": qw, "ImageScale.height": qh,
@@ -3656,69 +3750,6 @@ def grade_to_scene_anchor(db, shot: Shot, img_path: str, alpha: float = 0.7) -> 
     return True
 
 
-def apply_paper_text(db, shot, path) -> bool:
-    """镜头里那张纸也要有内容（2026-12-09）。
-
-    用户的现场口径是「乘客名单不该是一张空白纸」。资产设计板上已经把字贴上去了，
-    但分镜首帧是模型重画的，纸上又变回空白。这里在首帧落盘后，把同一份 `paper_spec`
-    按画面里那张纸的透视再贴一次 —— 纸张来源是道具资产 `prompt_json.paper_spec`，
-    也就是拆解层定的那份内容，全片一致。
-
-    只对"纸是本镜主体"的镜头做（`_prop_in_action` 命中，或本镜没有人物）。
-    手持/倾斜的纸照样能贴（透视变换跟纸走），但面积与长宽比不合格就放弃，
-    否则文字会糊到白墙、白衬衫上。
-    """
-    try:
-        import json as _json
-        from ..db import Prop
-        from .design_board import paper_text_overlay
-        names = _json.loads(shot.props_json or "[]") if isinstance(shot.props_json, str) \
-            else (shot.props_json or [])
-        names = [str(x).strip() for x in names if str(x).strip()]
-        if not names:
-            return False
-        face = _paper_face_of(shot)
-        low = " ".join(str(getattr(shot, k, "") or "") for k in
-                       ("blocking", "subject_action", "beat", "image_prompt")).lower()
-        try:
-            chars = _json.loads(shot.characters_json or "[]") if isinstance(
-                shot.characters_json, str) else (shot.characters_json or [])
-            nchar = len(chars) if isinstance(chars, list) else 0
-        except Exception:
-            nchar = 0
-        for n in names:
-            p = db.scalars(select(Prop).where(Prop.project_id == shot.project_id,
-                                              Prop.name == n)).first()
-            if not p:
-                continue
-            slots = _json.loads(p.prompt_json or "{}")
-            spec = slots.get("paper_spec") if isinstance(slots, dict) else None
-            if not isinstance(spec, dict):
-                continue
-            if nchar > 0 and not _prop_in_action(str(slots.get("subject") or ""), low):
-                continue
-            # 【2026-12-09 三修】模型只要看到"名单/表格"这类词就一定会往纸上画字
-            # （`p6_s2_first_00019/00020`：模糊伪中文 + 手绘表格线，负面压不住）。
-            # 既然字归程序管，就不跟模型较劲：**先把它画的字抹掉，再贴正确的**。
-            # 抹完贴得上 → 纸上是干净的程序中文；纸太小贴不上 → 至少是一张白纸，
-            # 不会留下满纸看不懂的伪字（用户对伪字是零容忍）。
-            try:
-                from .design_board import blank_paper_ink
-                # 阈值必须与下面 overlay 的 min_area 一致：实测 0.05 时这张手持纸
-                # （占画面约 4%）被判"没有纸"，字没抹掉，程序字贴上去成了两层。
-                _bl = blank_paper_ink(path, min_frac=0.035)
-                print(f"[shot {shot.idx}] 纸面预抹字：{'ok' if _bl else 'skip'}", flush=True)
-            except Exception as _e:
-                print(f"[shot {shot.idx}] 纸面预抹字异常: {_e}", flush=True)
-            if paper_text_overlay(path, spec, path, min_area=0.035, max_area=0.92,
-                                  face=face):
-                print(f"[shot {shot.idx}] 纸面文字已贴：{n}（{face}）")
-                return True
-    except Exception as e:
-        print(f"[paper text] shot {getattr(shot, 'idx', '?')} 贴字失败: {e}")
-    return False
-
-
 def _still_prop_spec(shot: Shot) -> dict | None:
     """本镜是不是"道具定格镜"（#185）：`motion_json` 里带 `still_prop` 就是。
 
@@ -3973,13 +4004,8 @@ async def _produce_frame(db, task, shot: Shot, project: Project, frame_type: str
                 update_progress(db, task, 0.88, "场景调色（对齐场景锚图）")
         except Exception:
             pass
-    # 纸面内容：本镜的纸（名单/车票/协议）由程序贴中文，模型那边始终是空白纸
-    if params.get("paper_text", True):
-        try:
-            if apply_paper_text(db, shot, path):
-                update_progress(db, task, 0.92, "纸面文字：程序贴合")
-        except Exception as e:
-            print(f"[paper text] skip: {e}")
+    # 【#196】纸面文字不再由程序贴：字在出图阶段就由模型按提示词里的中文原文写好，
+    # 这里不需要任何后处理（原来这一段是把模型画的字抹掉再贴一遍）。
     return path
 
 
@@ -3990,7 +4016,10 @@ def _record_frame(db, shot: Shot, frame_type: str, path: Path) -> None:
         shot.first_frame_path = str(path)
         if not shot.video_path:
             shot.status = "first_ready"
-    _prompt = shot.end_frame_prompt if frame_type == "end" else shot.image_prompt
+    # 【#198】优先记"实际发给模型的那一串"（`_qwen_frame` 里挂上来的瞬态属性）。
+    # 没有时（老任务/别的通道）才回落到镜头卡里存的原值。
+    _prompt = getattr(shot, "_sent_prompt", None) \
+        or (shot.end_frame_prompt if frame_type == "end" else shot.image_prompt)
     _meta = {"shot_id": shot.id, "episode_id": shot.episode_id, "shot_idx": shot.idx,
              "kind": f"shot_{frame_type}", "prompt": _prompt}
     _write_meta_sidecar(path, _meta)
@@ -5118,6 +5147,14 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                                  getattr(shot, "sfx", "") or "")
             fx_w, fx_h = _res(project)
             fx_layers = fx_engine.layers_for_keys(fx_keys, fx_cfg)
+            _model_only = bool(fx_cfg.get("model_only", True))
+            if _model_only:
+                # 【#197】特效交给模型：程序层不再生成雨雾雷电火光。
+                # 这里只记一条日志，让人能确认"是模型画的，不是没生效"。
+                if fx_layers:
+                    print(f"[#197] 镜 {shot.id} 特效交由模型绘制，程序层跳过："
+                          f"{','.join(x.get('kind', '') for x in fx_layers)}", flush=True)
+                fx_layers = []
             # ── 室内不下雨（#182）─────────────────────────────────────────
             # 雨丝是"人站在雨里"的表达。室内镜直接叠满屏雨，等于在车厢里下雨——
             # 这是"背景凭空加元素"里最扎眼的一种（项目 8 镜 1 就中过）。
@@ -5166,7 +5203,8 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             # （拆解写的 flare 描述优先，其次 light / atmosphere / vfx_note）。
             # 光晕本身是镜片组对强光的反应，模型画不出来，只能程序叠。
             flare_plan = None
-            if fx_cfg.get("flare_enabled", True) and not _alloff and "flare" not in _foff:
+            if (not _model_only) and fx_cfg.get("flare_enabled", True) and not _alloff \
+                    and "flare" not in _foff:
                 from .lens_flare import plan_flare
                 _fl_txt = " ".join(str(getattr(shot, k, "") or "") for k in
                                    ("flare", "light", "atmosphere", "vfx_note", "vfx_type"))
@@ -5178,7 +5216,8 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             # 全是帧间节奏处理，扩散模型逐帧独立生成根本做不出来，写提示词只会乱抖，
             # 所以动作编排留在提示词里，冲击的"表达"在这里做。
             impact = None
-            if fx_cfg.get("impact_enabled", True) and not _alloff and "impact" not in _foff:
+            if (not _model_only) and fx_cfg.get("impact_enabled", True) and not _alloff \
+                    and "impact" not in _foff:
                 impact = impact_plan(shot, fx_cfg)
             # 光影连续性（#175）：帧级去闪烁 + 色偏回正。i2v 每帧重新猜曝光，
             # 提示词压不住，只能在成片这一层做。默认开，可在 settings.fx 关。
@@ -5191,12 +5230,18 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             # 接触动力学（#176）：抓握/落地/推门的受力。plan_contact 内部会让位于冲击镜
             # （一镜里既闪白又下沉又震屏，只会糊成一团什么都看不出）
             contact = None
-            if fx_cfg.get("contact_enabled", True) and not _alloff and "contact" not in _foff:
+            if (not _model_only) and fx_cfg.get("contact_enabled", True) and not _alloff \
+                    and "contact" not in _foff:
                 from .contact_fx import plan_contact
                 contact = plan_contact(shot, fx_cfg, impact=impact,
                                        w=int(fx_w), h=int(fx_h))
             if fx_layers or impact or light or contact:
-                dst = str(Path(out[0]).with_name(Path(out[0]).stem + "_fx.mp4"))
+                # 【#197】命名区分：只有真正"往画面里加了东西"才叫 _fx。
+                # 现在程序层停用，绝大多数镜只剩 light（去闪烁），产物再叫 _fx
+                # 会让人误以为特效还在跑（也让人分不清"没生效"和"已改成模型画"）。
+                _has_content = bool(fx_layers or impact or contact or flare_plan)
+                dst = str(Path(out[0]).with_name(
+                    Path(out[0]).stem + ("_fx.mp4" if _has_content else "_lc.mp4")))
                 _tag = "/".join(x["kind"] for x in fx_layers) or ""
                 if impact:
                     _tag = (_tag + "+冲击顿帧").strip("+")
@@ -5206,7 +5251,9 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                     _tag = (_tag + f"+接触{contact['kind']}").strip("+")
                 if flare_plan:
                     _tag = (_tag + f"+光晕{flare_plan['kind']}").strip("+")
-                update_progress(db, task, 0.90, f"后期合成（{_tag}）")
+                if not _has_content:
+                    _tag = _tag or "仅光影稳定"
+                update_progress(db, task, 0.90, f"后期处理（{_tag}）")
                 fx_engine.composite_video(out[0], dst, fx_layers, w=fx_w, h=fx_h,
                                           fps=int(fps), ffmpeg=str(_ff_bin),
                                           impact=impact, light=light, contact=contact)
@@ -5215,7 +5262,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                 # 磁盘上多一个 _fx.mp4 没人看——#173/#175/#176/#177 全部白做，
                 # 而且不报错。这是和 fps 错位同级的"静默失效"。
                 shot.video_path = str(dst)
-                logger.info("fx 合成 %s -> %s", shot.id, Path(dst).name)
+                logger.info("后期处理 %s -> %s（%s）", shot.id, Path(dst).name, _tag)
         except Exception as e:      # 特效层是增强，失败不能毁掉刚跑出来的片
             logger.warning("fx 合成失败（保留原片）：%s", e)
 

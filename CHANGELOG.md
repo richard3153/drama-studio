@@ -2,6 +2,38 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **首帧证据链两处失真（#198，2026-12-10）**：查"车内为什么画成雨夜街道"时顺带揪出的两个真 bug，与特效改造同批修。
+  - **落库的 prompt 不是发给模型的 prompt**：`_record_frame` 记的是 `shot.image_prompt`（拆解落库的原始值），而运行时兜底（场景词/外形锚词/打斗词/特效词/站位词/室内天气摘除/承接词）全是在它之后现拼的。于是资产库里那句话从头到尾不是模型看到的那句话——排查时最关键的一条证据一直是错的。现在 `_qwen_frame` 把最终串挂到 `shot._sent_prompt`，`_record_frame` 优先取它。
+  - **场景词被顶到提示词尾部，等于没写**：各类兜底都往末尾追加，一圈下来 P9 s20 的提示词涨到 716 字符、18 段，"interior bus cabin" 排在第 20 段。文本编码器对尾部服从度最低，模型只认前几句（画风 + 景别 + 动作）——"车厢"这个前提整段失效，背景就由模型自由发挥。现在在 `_qwen_frame` 里做一次**前移**：场景空间词若不在前 3 段，就从原位摘出来插到画风两段之后（实测第 20 段 → 第 3 段）。缺失时补注入。
+  - **新增最终提示词日志**：`[#198] s20 最终正向 716 字符 | 前段: … | 尾段: …`，出图有问题时先看这一行，不用再猜"到底发了什么"。
+- **特效改由模型生成，程序特效层停用（#197，2026-12-10）**：用户口径"特效部分也通过模型直接生成，不再使用程序代码生成"。
+  - **停用范围**：`fx_engine` 的元素层（雨/雾/雪/浮尘/灰烬/闪电/火光/玻璃雨痕）、`lens_flare`（ghost/拉丝/雾化）、`impact_fx`（顿帧/闪白/震屏/径向拉伸）、`contact_fx`（下沉/回弹/抓握卡感/横向位移）全部不再执行。开关是 `settings.fx.model_only`，默认 `True`；改回 `False` 就整条恢复（代码一行没删，用于对比与回滚）。
+  - **唯一的例外是 `light_lock`**：逐帧去闪烁 + 色偏回正。它不制造画面上不存在的效果，只是压掉 i2v 每帧重新猜曝光的抖动，属于画质稳定而非特效，所以留着。若也要关，改 `fx.light_lock`。
+  - **关键连带修复——提示词方向反转**：`_vfx_tokens` 原本有一条配套逻辑「程序层已经叠了雨，就把视频提示词里的 `heavy rain` 剥掉，免得两套雨打架」（#171）。程序层停用后这条逻辑会让特效**彻底消失**：既没有程序画的雨，提示词里也没有。现在只在 `model_only=False` 时才剥。
+  - **补一层模型侧词库 `services/fx_prompt.py`**：光晕/粒子/接触/冲击这四类此前**只有**程序实现，提示词里根本没有对应说法（`lens_flare.py` 的注释甚至写着"模型画不出来，只能程序叠"）。新模块把它们翻成 Wan/H3 能画的可见结果描述，按检测结果注入视频提示词，单镜最多 2 条（预算紧，堆多了糊）。
+  - **误判坑**：`impact` 词表里原本有单字 `震`，把 s12–s16 一串"看纸条后震惊抬头"的静态镜全判成了冲击镜，每条提示词都被塞进 `frame kicks / debris blasts away`——读纸条的镜开始抖。改成词组（重击/命中/撞上/撞击/击飞…），并在匹配前剪掉 `震惊 / 震撼 / 震住 / 震慑` 这类看着像动作其实不是的词。收紧后 P9 只剩 s7（车门被猛推撞上扶手）命中 impact、s6/s8（推门、坐下）命中 contact，其余 15 镜干净。
+  - **保留不动**：室内/车内天气闸门（`_INDOOR_BANNED_VFX` + `_gate_indoor_weather`）。它不是"生成特效"，而是**拦住不该出现的特效**——程序层不画雨了，提示词里也不能让模型在车厢里下雨，这道闸门反而更关键。
+  - **P9 实测命中**：s1/s21 检测出 rain/lightning 但 `int_ext=内`，在 `_vfx_tokens` 里被室内规则剔除，不会进提示词。
+
+- **删除程序贴字整条链路（#196，2026-12-10）**：用户确认"文字既然可以通过模型直接生成，之前的程序生成可以删除"，要求删完再做一次全程序 bug 排查。
+  - **删掉的**（`design_board.py`，共 567 行）：`_paper_face_layer` / `_order_quad` / `paper_quad` / `blank_paper_ink` / `paper_text_overlay` / `is_book_prop` / `book_cover_quad` / `_cover_tilt` / `blank_book_ink` / `book_title_overlay`，以及 `compose_prop_board` 里两个贴字块；`shot_service.py` 删 `apply_paper_text` / `_blank_paper_text` 与两处调用、删书册"封面禁字"块；`shot_service._PAPER_NEG`（压 `printed text / handwriting / typography`）整条删除——**它正是纸面伪字的源头**，只保留 `_PAPER_FAKE_NEG`（只压 `gibberish characters / garbled text`）。
+  - **提示词口径反转成"写字"**：道具板 hero 格 `the sheet is plain paper with no lettering` → `the sheet bears legible Chinese characters "{原文}"…following the paper surface`；ortho 格左面写 `text_content`、右面写 `back_content`，两面不得相同；**非平铺道具（书册/牌子）的 hero 也从 `plain and unmarked, no engraved lettering` 改成把书名交给模型、透视由它自己算**（用户原话："贴上去的字没按照书本实际角度平行，横在那里其实是不对的"）。
+  - **带字格的 negative 单列一条** `NO_LAYOUT_NEG_PLAIN`：原 `NO_LAYOUT_NEG` 含 `watermark`，实测这类词会连带压掉"写字"本身——这是首帧伪字的第二个成因。
+  - **背面回退**：拆解层常不给 `back_content`，但现在会从 `paper_spec.back.title` 取（名单=内部调度批注、票=乘车须知、报告=复检记录），仍没有才用"背面留白，仅一枚骑缝章"，保证"正反面内容不得相同"不会退化成两面粉白纸。
+  - **合成/单人阶段同步**：原来这两处把纸道具洗成"空白纸"，多人镜里那张名单就成了白纸、合成阶段无字可继承；现在只有**屏幕类**（后期字幕层）继续压空白，纸类一律带原文。
+  - **排查结果**：56 个模块全部 import 正常；7 个已删符号 `hasattr` 全为 False；新链路 `_paper_texts / _text_props / _text_clause / neg_allow_text / _paper_blank` 齐备；三个道具（死亡登记簿 / 乘客名单 / 纸条）的 hero、ortho 提示词实测均带中文原文、negative 已无禁字词。
+  - **踩坑**：用 `rindex("\\n# ---", 0, i)` 找切割起点时，把 `def ensure_paper_slots` 整行吞进了注释——`py_compile` 依然通过（注释合法），但函数消失、导入时才炸。教训：删函数后必须跑一次**全模块 import**，不能只看语法。
+  - **排查中揪出的连带 bug（真机跑出来的，不是静态看出来的）**：
+    - `hero_src is not defined`：`compose_prop_board` 的主视图变量原本定义在贴字块里，贴字删掉就连带消失，**道具板 100% 拼版失败**。主视图与贴字无关，挪回外面。
+    - `_PROP_STOP` / `_PROP_SYN` 被同一次删除带走，`_prop_in_action` 直接 NameError，**首帧 8 镜连挂 8 次**（都停在 15%）。两个常量已原样补回；此后用 `pyflakes` 全量扫了一遍 `app/`，`undefined name` 归零。
+    - `_compose_prompt` 里我加了 `_paper_texts(db, shot)`，但这个函数拿不到 session（`db` 未定义）。改成显式参数 `papers`，由调用方传入。
+    - `cn_gloss` 无条件 `str(v)`：`paper_spec` 这个嵌套 dict 被压成 Python repr 字符串，拼版 `spec.get()` 报 `'str' object has no attribute 'get'`。改成非文本值原样透传，另在 `compose_prop_board` 里加一层 `_spec` 归一化兜底。
+    - **口径自相矛盾**：纸类分支前面刚写了"纸上有字"，后面又追加 `the surface is clean and unprinted`——模型只能折中成"一行标题 + 一屏伪字"（s11 实测写出「乘客沾单」错字，表头下全是假笔画）。已改成"有字那面朝上、字正不镜像"。
+    - `_text_clause` 原文是 `the {道具名} bears …`，模型把道具名当成纸上大标题（于是有了「乘客沾单」）。改成只说"纸面上这一行字"，并明确"不许加标题、不许补小字行"。
+    - 纸面模板原来把一切都往名单/票/报告三个壳里塞，「死亡登记簿」的内容参照面板因此排出「末班车 · 乘客名单」，与道具名直接打架。新增 `_kv_rows` 键值解析（`死者姓名：林晚；…` → 两列表），标题取道具名；`text_content` 首行若是表头（序号/姓名/座位）不再当标题。
+    - 便条的表头 `("字条","内容")` 会被模型当正文排上去，纸面凭空多两行；正文行的 `正文` 标签同理。表头置空、行键留空。
+    - 纸纹格原本写"整张纸铺满画面 + 不许有字"，模型反而排一屏伪英文（`WOWHIE IOTLIIIES…`）。改成只拍撕口纤维剖面，没有大面积纸面就没地方写字。
+  - **实测结果（P9）**：三个纸道具设计板重出——「死亡登记簿」hero 格模型自己排出「项目 / 内容 + 死者姓名 林晚 + 死亡时间 2024 年 11 月 15 日 03:42 + 登记编号 D-8976」四行中文表格；「乘客名单」排出表头 + 3 行数据；「纸条」两行正文全对；三张的撕边格都没有伪字。8 个带字镜首帧重跑全部 qc=pass（100 分），s4 是纸页上「死者姓名：林晚；死亡时间」随纸面透视倾斜，s11 只写表头「序号 姓名 座位 备注」、干净无伪字。
 - **文字交给模型自己写 + 双人镜同脸根因（#195，2026-12-10）**：用户问"为什么网上 AI 短剧的文字生成很正常"，并指出"第二人 B 也该有资产、也要和 A/场景/道具一起当参考"。
   - **伪字的真根因是我们自己在反向词里禁了文字**：`shot_service.NEGATIVE` 与 `negative_for()` 都写着 `text, watermark, gibberish letters, printed words, typography, logo, badge text, signage, signature`——模型被明令"不许出现文字"，而道具上又必须读出内容，它就只能"假装写字"。这不是模型能力问题，是提示词自锁。
   - **决定性实验**（`_t_194_textprobe.py`，768×768，seed 194001）：同一套 Qwen-Image 2.1，只做两件事——反向词去掉文字类、正向用中文引号写明 `Chinese characters "死亡登记簿"`——**一次就把五个中文字全写对**，烫金质感、字随封面倾斜角自然贴合（产物 `t194_textprobe_00001_.png`）。
