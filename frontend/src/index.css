@@ -920,6 +920,12 @@ button.small.accent {
 .cv-toolbar .ghost:hover { border-color: var(--border-strong); background: var(--panel3); }
 .cv-toolbar .danger { border-color: rgba(255, 97, 97, .55); color: var(--err); background: rgba(255, 97, 97, .12); }
 .cv-counts { font-size: 11.5px; color: var(--dim); margin-left: 2px; }
+/* 「自动连线」还差几条时给个视觉信号，否则用户不知道要再点一次（#192） */
+.cv-need-link {
+  color: #ffc35b !important;
+  border-color: rgba(255, 195, 91, .55) !important;
+  background: rgba(255, 195, 91, .10) !important;
+}
 .cv-msg { font-size: 11.5px; color: var(--accent-strong); cursor: pointer; max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .cv-stage {
@@ -936,7 +942,9 @@ button.small.accent {
 .cv-edge-line { fill: none; stroke: rgba(150, 160, 180, .5); stroke-width: 2; vector-effect: non-scaling-stroke; }
 .cv-edge-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
 /* 连线按语义配色：参考=琥珀 / 驱动=蓝 / 镜头串联=绿 / 其它=灰 */
-.cv-edge.ref .cv-edge-line { stroke: rgba(245, 166, 35, .65); }
+/* 参考线（资产→镜头）数量天生比主链多：一个场景会连到所有镜，
+   所以描边比主链细一档、透明度低一档，避免十几条橙线把镜头链糊住（#192） */
+.cv-edge.ref .cv-edge-line { stroke: rgba(245, 166, 35, .45); stroke-width: 1.6; }
 .cv-edge.drive .cv-edge-line { stroke: rgba(91, 147, 255, .7); }
 .cv-edge.seq .cv-edge-line { stroke: rgba(53, 211, 153, .6); }
 .cv-edge.misc .cv-edge-line { stroke: rgba(150, 160, 180, .45); stroke-dasharray: 5 4; }

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
@@ -3989,6 +3989,68 @@ const cvEdgeOf = (a, b) => {
   if (ak === 'video' && bk === 'video') return CV_EDGE.seq
   return CV_EDGE.misc
 }
+/* ---- 语义连线规则（#192）----
+   旧版只有「铺满素材」顺带连同一镜的 首帧→白模→视频，其余全靠手动点「自动连线」，
+   于是画布上永远是"10 节点 2 连线"：素材和镜头、镜头和镜头之间全是孤岛。
+   这里把"谁和谁有关系"收成一份规则表，铺满 / 自动连线 / 载入补线三处共用：
+     ① 同镜链：首帧 → 白模 → 视频（无白模则首帧直连视频）
+     ② 跨镜承接：上一镜视频（没视频用首帧）→ 下一镜首帧
+     ③ 参考源：角色/场景/道具资产 → 用到它的那一镜首帧
+   只产出候选对，去重与落盘由 mergeLinks 负责。 */
+const cvNorm = s => String(s || '').replace(/[\s·・\-—_()（）[\]【】:：,，。.]+/g, '').toLowerCase()
+/* 名称匹配：先做包含，再做字符覆盖率兜底。
+   为什么不能只用完全相等：拆解里镜头写「末班公交-车内」，资产叫「末班公交车」，
+   同一个东西两种叫法，严格相等会把场景参考全漏掉（这正是之前"没连上"的一半原因）。 */
+const cvNameLike = (a, b) => {
+  const x = cvNorm(a), y = cvNorm(b)
+  if (!x || !y) return false
+  if (x === y || x.includes(y) || y.includes(x)) return true
+  const short = x.length <= y.length ? x : y
+  const long = x.length <= y.length ? y : x
+  let hit = 0
+  new Set(short).forEach(ch => { if (long.includes(ch)) hit++ })
+  return hit >= 2 && hit / new Set(short).size >= 0.6
+}
+const cvSemanticLinks = (nodes, shots, assets) => {
+  const out = []
+  const byShot = {}
+  ;(nodes || []).forEach(n => {
+    if (!n.shotId || (n.kind !== 'frame' && n.kind !== 'white' && n.kind !== 'video')) return
+    byShot[n.shotId] = byShot[n.shotId] || {}
+    if (!byShot[n.shotId][n.kind]) byShot[n.shotId][n.kind] = n.id
+  })
+  Object.values(byShot).forEach(p => {
+    if (p.white) out.push([p.frame, p.white], [p.white, p.video])
+    else out.push([p.frame, p.video])
+  })
+  const ordered = (shots || []).filter(s => byShot[s.id])
+  for (let i = 0; i < ordered.length - 1; i++) {
+    const a = byShot[ordered[i].id], b = byShot[ordered[i + 1].id]
+    out.push([a.video || a.frame, b.frame])
+  }
+  const assetNodes = (nodes || []).filter(n => n.kind === 'asset')
+  if (assetNodes.length) {
+    const nameOf = { character: {}, scene: {}, prop: {} }
+    ;((assets && assets.characters) || []).forEach(c => { nameOf.character[c.id] = c.name })
+    ;((assets && assets.scenes) || []).forEach(s => { nameOf.scene[s.id] = s.name })
+    ;((assets && assets.props) || []).forEach(p => { nameOf.prop[p.id] = p.name })
+    assetNodes.forEach(an => {
+      const nm = (nameOf[an.entityKind] || {})[an.entityId] || an.title || ''
+      const short = String(nm).replace(/^[^·]*·/, '')   // 「角色·陈默」→「陈默」
+      ;(shots || []).forEach(s => {
+        const tgt = byShot[s.id] && byShot[s.id].frame
+        if (!tgt) return
+        let hit = false
+        if (an.entityKind === 'character') hit = (s.characters || []).some(c => cvNameLike(c, short))
+        else if (an.entityKind === 'scene') hit = cvNameLike(s.scene_name, short)
+        else hit = (s.props || []).some(p => cvNameLike(p, short))
+        if (hit) out.push([an.id, tgt])
+      })
+    })
+  }
+  return out.filter(([a, b]) => a && b && a !== b)
+}
+
 const cvCurve = (p1, p2) => {
   const dx = Math.max(56, Math.abs(p2.x - p1.x) * 0.5)
   return { d: `M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}`,
@@ -4030,6 +4092,7 @@ function CanvasPage({ project }) {
   const dragRef = useRef(null)
   const panRef = useRef(null)
   const loadedRef = useRef(false)
+  const autoLinkedRef = useRef(false)   // 每个项目只自动补一次连线（#192）
 
   const assetSrc = id => `${API}/assets/${id}/file?p=${pid}&t=${tick}`
   const frameSrc = sid => `${API}/shots/${sid}/frame-file?which=first&t=${tick}`
@@ -4042,6 +4105,7 @@ function CanvasPage({ project }) {
     let live = true
     loadedRef.current = false
     setDoc(null); setSel([]); setMsg(''); setSaving('')
+    autoLinkedRef.current = false
     get(`/projects/${pid}/canvas`).then(d => {
       if (!live) return
       const nodes = (d.nodes || []).map(n => ({
@@ -4238,41 +4302,63 @@ function CanvasPage({ project }) {
     }
   }, [linking && linking.from])
 
-  /* ---- 自动配对：镜头链 + 角色→镜头 ----
-     旧版只有「一键铺满」顺带连线；用户手动加的节点全是孤岛，看不出关系。
-     这里按语义补：首帧→白模→视频、上一镜视频→下一镜首帧、角色资产→出现该角色的首帧。 */
+  /* ---- 合并语义连线（#192）----
+     只在原有边上"追加"，不删用户手拖的线：画布上的线可能是用户表达的特殊关联，
+     重建式覆盖会把它抹掉。 */
+  const mergeLinks = (base, pairs) => {
+    const edges = [...(base || [])]
+    const has = (a, b) => edges.some(e => (e.from === a && e.to === b) || (e.from === b && e.to === a))
+    let added = 0
+    ;(pairs || []).forEach(([a, b]) => {
+      if (!a || !b || a === b || has(a, b)) return
+      edges.push({ id: cvId('e'), from: a, to: b })
+      added++
+    })
+    return { edges, added }
+  }
+
+  /* ---- 有白模的镜：去掉「首帧↔视频」这条直连线 ----
+     语义上它已经被 首帧→白模→视频 取代，三条线并存会把节点之间的空隙糊死，
+     反而看不出"哪条是 previz、哪条是成片驱动"。 */
+  const pruneByWhite = (nodesArg, base) => {
+    const wByShot = {}, kindOf = {}, shotOfNode = {}
+    ;(nodesArg || []).forEach(n => {
+      kindOf[n.id] = n.kind
+      shotOfNode[n.id] = n.shotId
+      if (n.shotId && n.kind === 'white' && !wByShot[n.shotId]) wByShot[n.shotId] = n.id
+    })
+    return (base || []).filter(e => {
+      const sid = shotOfNode[e.from]
+      if (!sid || sid !== shotOfNode[e.to] || !wByShot[sid]) return true
+      const ks = [kindOf[e.from], kindOf[e.to]].sort().join('+')
+      return ks !== 'frame+video'
+    })
+  }
+
+  /* ---- 自动配对：镜头链 + 跨镜承接 + 角色/场景/道具→镜头 ----
+     规则见文件头 cvSemanticLinks。这里只做"补差"，并报出补了几条。 */
   const autoLink = () => {
     if (!doc) return
-    const edges = [...doc.edges]
-    const has = (a, b) => edges.some(e => (e.from === a && e.to === b) || (e.from === b && e.to === a))
-    const link = (a, b) => { if (a && b && a !== b && !has(a, b)) edges.push({ id: cvId('e'), from: a, to: b }) }
-    const byShot = {}
-    doc.nodes.forEach(n => {
-      if (!n.shotId) return
-      byShot[n.shotId] = byShot[n.shotId] || {}
-      if (!byShot[n.shotId][n.kind]) byShot[n.shotId][n.kind] = n.id
-    })
-    Object.values(byShot).forEach(p => {
-      if (p.white) { link(p.frame, p.white); link(p.white, p.video) } else link(p.frame, p.video)
-    })
-    const ordered = (shots || []).filter(s => byShot[s.id])
-    for (let i = 0; i < ordered.length - 1; i++) {
-      const a = byShot[ordered[i].id], b = byShot[ordered[i + 1].id]
-      link(a.video || a.frame, b.frame)
-    }
-    const charName = {}
-    ;((assets && assets.characters) || []).forEach(c => { if ((c.image_ids || []).length) charName[c.id] = c.name })
-    doc.nodes.filter(n => n.kind === 'asset' && n.entityKind === 'character').forEach(an => {
-      const nm = charName[an.entityId]
-      if (!nm || !shots) return
-      shots.forEach(s => {
-        if ((s.characters || []).includes(nm) && byShot[s.id] && byShot[s.id].frame) link(an.id, byShot[s.id].frame)
-      })
-    })
-    const added = edges.length - doc.edges.length
-    setDoc({ ...doc, edges })
-    setMsg(added ? `已按镜头/角色关系补 ${added} 条连线` : '关系已经连好了（没有新的可连对）')
+    const pairs = cvSemanticLinks(doc.nodes, shots, assets)
+    const { edges, added } = mergeLinks(doc.edges, pairs)
+    if (!added) { setMsg('关系都已经连上了（没有新的可连对）'); return }
+    setDoc({ ...doc, edges: pruneByWhite(doc.nodes, edges) })
+    setMsg(`已补齐 ${added} 条关系连线：镜头链 + 跨镜承接 + 角色/场景/道具参考`)
   }
+
+  /* ---- 载入后静默补一次 ----
+     用户预期是"打开画布就该看到关系"，而不是每次都要点按钮。
+     只在"节点/镜头/资产都就绪"的第一轮跑，避免用户手动删线后被反复补回。 */
+  useEffect(() => {
+    if (!doc || !doc.nodes.length || !shots.length || !assets) return
+    if (autoLinkedRef.current) return
+    autoLinkedRef.current = true
+    const pairs = cvSemanticLinks(doc.nodes, shots, assets)
+    const added = mergeLinks(doc.edges, pairs).added
+    if (!added) return
+    setDoc(old => (old ? { ...old, edges: pruneByWhite(old.nodes, mergeLinks(old.edges, pairs).edges) } : old))
+    setMsg(`已自动补齐 ${added} 条关系连线（多余的可以点线删除）`)
+  }, [doc && doc.nodes.length, shots.length, !!assets])
 
   /* ---- 整理布局：按 资产 → 首帧 → 白模 → 视频 → 成片 分列，同列按镜头序号纵向排 ----
      节点加了提示词/按钮区之后比以前高，旧画布的坐标会互相压住，一键重排最省事。
@@ -4464,34 +4550,13 @@ function CanvasPage({ project }) {
     setDoc(old => {
       if (!old) return old
       const nodes = [...old.nodes, ...laid]
-      const edges = [...old.edges]
-      // 同一镜首帧 → 白模 → 视频自动连线，一眼看出素材对应关系
-      const byShot = {}
-      nodes.forEach(n => {
-        if ((n.kind === 'frame' || n.kind === 'white' || n.kind === 'video') && n.shotId) byShot[n.shotId] = { ...(byShot[n.shotId] || {}), [n.kind]: n.id }
-      })
-      Object.values(byShot).forEach(p => {
-        const link = (a, b) => {
-          if (!a || !b) return
-          const dup = edges.some(e => (e.from === a && e.to === b) || (e.from === b && e.to === a))
-          if (!dup) edges.push({ id: cvId('e'), from: a, to: b })
-        }
-        if (p.white) {
-          // 有白模时走 首帧→白模→视频，去掉旧的首帧直连视频，避免三条线并存
-          for (let i = edges.length - 1; i >= 0; i--) {
-            const e = edges[i]
-            if ((e.from === p.frame && e.to === p.video) || (e.from === p.video && e.to === p.frame)) edges.splice(i, 1)
-          }
-          link(p.frame, p.white)
-          link(p.white, p.video)
-        } else {
-          link(p.frame, p.video)
-        }
-      })
-      return { ...old, nodes, edges }
+      // 铺完就按语义连好（#192）：镜头链 + 跨镜承接 + 角色/场景/道具参考，
+      // 不用再手动点一次「自动连线」——旧版就是这么留下"10 节点 2 连线"的。
+      const { edges } = mergeLinks(old.edges, cvSemanticLinks(nodes, shots, assets))
+      return { ...old, nodes, edges: pruneByWhite(nodes, edges) }
     })
     fitView(laid)
-    setMsg(`已铺 ${laid.length} 个素材到画布`)
+    setMsg(`已铺 ${laid.length} 个素材到画布，关系连线一并补上`)
   }
 
   /* ---- 快捷键动作：画布上直接重出首帧/视频 ---- */
@@ -4611,6 +4676,16 @@ function CanvasPage({ project }) {
     })
   }
   const nearEdge = e => selSet.size > 0 && (selSet.has(e.from) || selSet.has(e.to))
+
+  /* 还有多少条"语义上该连、实际没连"的关系（#192）。
+     用户不该靠猜：按钮上直接报数，点一下就知道还差什么。
+     依赖刻意取长度而不是 doc 本身 —— 拖节点时每帧都变，重算这堆名字匹配会拖慢拖动。 */
+  const pendingLinks = useMemo(() => {
+    if (!doc || !doc.nodes.length) return 0
+    const pairs = cvSemanticLinks(doc.nodes, shots, assets)
+    const has = (a, b) => doc.edges.some(e => (e.from === a && e.to === b) || (e.from === b && e.to === a))
+    return pairs.filter(([a, b]) => a && b && a !== b && !has(a, b)).length
+  }, [doc && doc.nodes.length, edges.length, shots.length, !!assets])
 
   const previewOf = n => {
     if (n.kind === 'video' || n.kind === 'final') {
@@ -4753,7 +4828,10 @@ function CanvasPage({ project }) {
             <button className="ghost" onClick={() => fitView()}>适配视图</button>
             <button className="ghost" onClick={() => setDoc(old => (old ? { ...old, view: { ...old.view, z: 1 } } : old))}>100%</button>
             <button className="ghost" onClick={autoFill}>✨ 铺满素材</button>
-            <button className="ghost" onClick={autoLink} title="按镜头链（首帧→白模→视频→下一镜）和角色出场关系自动补连线">🔗 自动连线</button>
+            <button className={`ghost${pendingLinks ? ' cv-need-link' : ''}`} onClick={autoLink}
+              title="按镜头链（首帧→白模→视频→下一镜）+ 角色/场景/道具出场关系补齐连线">
+              🔗 自动连线{pendingLinks ? `（还差 ${pendingLinks} 条）` : ''}
+            </button>
             <button className="ghost" onClick={layoutAll} title="按 资产→首帧→白模→视频→成片 分列重排，解决节点互相压住">🧹 整理布局</button>
             <button className="ghost" disabled={!eid || !!busy} onClick={genEpisodeWhites}
               title="给本集所有已有首帧、还没有白模的镜头排队（首帧→无贴图灰白 previz）">🧊 补白模</button>
