@@ -25,6 +25,10 @@ _main_loop: asyncio.AbstractEventLoop | None = None
 _ticks: dict[int, float] = {}
 # 正在等 _heavy_lock 的任务 id：排队是"正常在等"，不算假运行
 _waiting: set[int] = set()
+# 已派发、正在等锁的任务 id（按到达顺序）。队列**串行**执行：同一时刻只有一条真正
+# 上 GPU，其余都在这里等。之前这些任务也被标成 running，队列里于是同时出现十几条
+# "运行中"，看起来像并行跑；现在只有持锁那条是 running，排队的是 pending。
+_queued_ids: list[int] = []
 
 # 环境类错误：ComfyUI 失联/超时/断连，重跑一次通常就好，不该在队列里留红色失败。
 # 这类标 interrupted（灰「已中断」+ 继续按钮）；提示词/参数/代码类真错仍走 failed。
@@ -279,11 +283,17 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
     if t.status in ("paused", "cancelled"):   # 派发前已被暂停/取消：不启动
         await publish("task_update", {"task": task_to_dict(t)})
         return
-    # 等锁的任务也标 running（前端才知道"已派发、在排队"），但文案要说清是在排队，
-    # 否则用户看到 0% 的"推理中"以为卡死。
-    queued_behind = heavy and _heavy_lock.locked()
-    _set(db, t, status="running", started_at=now(),
-         stage="排队中：等待 GPU 空闲（前面有任务在跑）" if queued_behind else (t.stage or ""))
+    # 【串行闸门】同一时刻只允许一条任务真正执行，其余全是"排队中"。
+    # 判断与登记之间没有 await，单线程事件循环下是原子的（不会被另一条抢进来）。
+    queued_behind = bool(heavy and (_heavy_lock.locked() or _queued_ids))
+    if queued_behind:
+        _queued_ids.append(t.id)
+        # 排队不写 started_at（它还没开始），状态用 pending——前端已有「排队中」文案，
+        # 队列视图因此只会看到一条 running，其余都是 pending，不再像并行跑。
+        _set(db, t, status="pending",
+             stage=f"排队中：前面还有 {len(_queued_ids)} 条在等 GPU")
+    else:
+        _set(db, t, status="running", started_at=now())
     await publish("task_update", {"task": task_to_dict(t)})
     try:
         if heavy:
@@ -293,14 +303,20 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
             _waiting.add(t.id)
             try:
                 async with _heavy_lock:
+                    if t.id in _queued_ids:
+                        _queued_ids.remove(t.id)
                     if t.status == "paused":      # 排队期间被暂停：持锁即让位
                         await publish("task_update", {"task": task_to_dict(t)})
                         return
                     if queued_behind:
+                        # 真正拿到 GPU：这一刻才转 running、写 started_at。
+                        _set(db, t, status="running", started_at=now())
                         update_progress(db, t, t.progress or 0.0, "开始执行（已拿到 GPU）")
                     result = await fn()
             finally:
                 _waiting.discard(t.id)
+                if t.id in _queued_ids:
+                    _queued_ids.remove(t.id)
         else:
             result = await fn()
         _set(db, t, status="done", progress=1.0,

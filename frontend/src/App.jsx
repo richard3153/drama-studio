@@ -3219,6 +3219,10 @@ function TaskBar({ tasks, vram, refreshTasks }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(null)
   const active = tasks.filter(t => t.status === 'running' || t.status === 'pending')
+  // 队列是**串行**的：同一时刻只有 1 条真正上 GPU，其余按派出顺序排队。
+  // 底部只报"执行 1 · 排队 11"，避免十几条一起铺开看着像并行跑。
+  const nRun = tasks.filter(t => t.status === 'running').length
+  const nWait = tasks.filter(t => t.status === 'pending').length
   // 终态只回显最近 10 分钟内结束的：服务重启把任务收尸成 interrupted 后会一直占住
   // 「最近两条」的位置（实测 11-19 的 rebuild_slots 到 11-29 还挂在状态栏），
   // 看起来像队列卡死。更早的历史留在「队列详情」里翻。
@@ -3230,7 +3234,11 @@ function TaskBar({ tasks, vram, refreshTasks }) {
   const recent = tasks
     .filter(t => !['running', 'pending', 'paused'].includes(t.status))
     .filter(t => Date.now() - endedMs(t) < 10 * 60 * 1000)
-  const shown = active.length ? active : recent.slice(0, 2)
+  // 串行队列下只铺"正在执行"的那一条（优先 running，其次排在最前的 pending），
+// 其余条数用「排队 N」表示。原来把十几条 active 全铺开，状态栏被撑爆还像并行。
+  const liveOne = tasks.filter(t => t.status === 'running')
+    .concat(tasks.filter(t => t.status === 'pending')).slice(0, 1)
+  const shown = (nRun || nWait) ? liveOne : recent.slice(0, 2)
   const act = async (tid, action) => {
     setBusy(tid)
     try { await post(`/tasks/${tid}/${action}`) }
@@ -3257,6 +3265,12 @@ function TaskBar({ tasks, vram, refreshTasks }) {
     <div className="taskbar">
       <span className="vram">GPU 空闲 {vram?.vram_free_gb ?? '—'} / {vram?.vram_total_gb ?? '—'} GB</span>
       <span style={{ color: 'var(--dim)' }}>任务队列：</span>
+      {active.length > 0 && (
+        <span style={{ color: 'var(--dim)', fontSize: 12 }}
+              title="串行执行：同一时刻只跑一条，其余按派出顺序排队">
+          {nRun ? `执行 ${nRun}` : '等待'}{nWait ? ` · 排队 ${nWait}` : ''}
+        </span>
+      )}
       {shown.length ? shown.map(t => (
         <div key={t.id} className="task-item" title={t.stage || t.error}>
           <span className={`badge ${t.status}`}>{t.type}</span>
@@ -3270,7 +3284,7 @@ function TaskBar({ tasks, vram, refreshTasks }) {
       </button>
       {open && (
         <div className="task-detail-panel">
-          <div className="task-detail-head">任务详情（进行中 {active.length} 条 + 最近 10 分钟内的终态 · 排队中可暂停，推理中只能取消）</div>
+          <div className="task-detail-head">任务详情（执行 {nRun} · 排队 {nWait} · 最近 10 分钟内的终态 · 排队中可暂停，推理中只能取消）</div>
           {detail.length === 0 && (
             <div style={{ color: 'var(--dim)', fontSize: 12, padding: '8px 2px' }}>暂无近期任务</div>
           )}
