@@ -754,6 +754,7 @@ async def _run_task(task_id: int):
             "shot_qc": lambda: shot_service.generate_shot_qc(db, t, params),
             "episode_qc": lambda: shot_service.qc_episode_frames(db, t, params),
             "white_model": lambda: shot_service.generate_white_model(db, t, params),
+            "previz3d": lambda: shot_service.generate_previz3d(db, t, params),
             "white_mesh": lambda: shot_service.generate_white_mesh(db, t, params),
             "character_white_mesh": lambda: shot_service.generate_character_white_mesh(db, t, params),
             "character_body_base": lambda: shot_service.generate_character_body_base(db, t, params),
@@ -2965,6 +2966,91 @@ async def gen_episode_white_models(eid: int, body: ShotGenBody | None = None):
     head = tids[-1] if tids else None
     return {"task_id": head, "task_ids": tids, "queued": len(tids),
             "skipped": skipped, "task_type": "white_model"}
+
+
+@router.post("/shots/{sid}/previz3d")
+async def gen_previz3d_api(sid: int, body: ShotGenBody | None = None):
+    """真 3D previz（Blender）：按镜头卡参数搭空间出体块图。
+
+    与 white-model 的差别：**不要求已有首帧** —— 它是凭空搭出来的，
+    所以能在开跑首帧之前先验机位。
+    """
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        ep_idx = None
+        if s.episode_id:
+            ep = db.get(Episode, s.episode_id)
+            ep_idx = ep.idx if ep else None
+        t = TaskRecord(type="previz3d", status="pending",
+                       params_json=json.dumps({"shot_id": sid, "shot_idx": s.idx,
+                                               "episode_id": s.episode_id, "episode_idx": ep_idx},
+                                              ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "previz3d"}
+
+
+@router.get("/shots/{sid}/previz3d")
+def previz3d_meta(sid: int):
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        img = shot_service.latest_previz3d(db, sid)
+    if not img:
+        return {"has": False, "shot_id": sid}
+    return {"has": True, "shot_id": sid, "asset_id": img.id,
+            "url": f"/api/assets/{img.id}/file?p={s.project_id}",
+            "created_at": img.created_at.isoformat() if img.created_at else None}
+
+
+@router.get("/shots/{sid}/previz3d-file")
+def shot_previz3d_file(sid: int):
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404)
+        img = shot_service.latest_previz3d(db, sid)
+    if not img:
+        raise HTTPException(404, "previz 尚未生成")
+    return FileResponse(Path(img.file_path), headers=_NO_STORE)
+
+
+@router.get("/episodes/{eid}/previz3d")
+def episode_previz3d(eid: int):
+    with SessionLocal() as db:
+        rows = shot_service.previz3d_index(db, eid)
+    return {"episode_id": eid, "count": len(rows), "items": rows}
+
+
+@router.post("/episodes/{eid}/previz3d")
+async def gen_episode_previz3d(eid: int):
+    """整集批量 previz：全部镜头入队（不需要首帧，所以是"全量"）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "分集不存在")
+        shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
+                           .order_by(Shot.idx)).all()
+        tids = []
+        for s in shots:
+            t = TaskRecord(type="previz3d", status="pending",
+                           params_json=json.dumps({"shot_id": s.id, "shot_idx": s.idx,
+                                                   "episode_id": eid, "episode_idx": ep.idx},
+                                                  ensure_ascii=False))
+            db.add(t)
+            db.commit()
+            db.refresh(t)
+            tids.append(t.id)
+    for tid in tids:
+        task_queue.spawn_bg(_run_bg(tid))
+    head = tids[-1] if tids else None
+    return {"task_id": head, "task_ids": tids, "queued": len(tids), "task_type": "previz3d"}
 
 
 @router.post("/shots/{sid}/white-mesh")

@@ -4661,6 +4661,111 @@ async def generate_white_model(db, task, params: dict) -> dict:
     return {"asset_id": img.id, "shot_id": shot.id, "path": str(path), "denoise": strength}
 
 
+def _previz_assets(db, shot_id: int, project_id: int | None = None) -> list[AssetImage]:
+    q = select(AssetImage).where(AssetImage.kind == "previz3d")
+    if project_id is not None:
+        q = q.where(AssetImage.project_id == project_id)
+    rows = db.scalars(q.order_by(AssetImage.id.desc())).all()
+    out = []
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        if meta.get("shot_id") == shot_id:
+            out.append(r)
+    return out
+
+
+def latest_previz3d(db, shot_id: int) -> AssetImage | None:
+    shot = db.get(Shot, shot_id)
+    for r in _previz_assets(db, shot_id, getattr(shot, "project_id", None)):
+        if Path(r.file_path).is_file():
+            return r
+    return None
+
+
+def previz3d_index(db, episode_id: int) -> list[dict]:
+    """整集 Blender previz 索引：shot_id → 最新一张。"""
+    from ..db import Episode
+    ep = db.get(Episode, episode_id)
+    if not ep:
+        return []
+    rows = db.scalars(select(AssetImage).where(
+        AssetImage.project_id == ep.project_id,
+        AssetImage.kind == "previz3d").order_by(AssetImage.id.desc())).all()
+    latest: dict[int, dict] = {}
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        sid = meta.get("shot_id")
+        if not sid or sid in latest or not Path(r.file_path).is_file():
+            continue
+        if meta.get("episode_id") not in (None, episode_id):
+            continue
+        latest[sid] = {"shot_id": sid, "asset_id": r.id,
+                       "created_at": r.created_at.isoformat() if getattr(r, "created_at", None) else None}
+    return list(latest.values())
+
+
+_PREVIZ_SIZE = {
+    "9:16": (544, 960), "16:9": (960, 544), "1:1": (768, 768),
+    "3:4": (720, 960), "4:3": (960, 720), "21:9": (1120, 480),
+}
+
+
+async def generate_previz3d(db, task, params: dict) -> dict:
+    """真几何 previz：Blender 按镜头卡参数搭空间 + 摆人形，渲一张体块图。
+
+    与 generate_white_model（首帧 img2img 洗灰）的关键差别：**不需要首帧**。
+    它从镜头字段（景别/机位角/blocking/场景名）凭空搭出来，所以可以在出首帧之前
+    就用它验"这个机位装不装得下这两个人"，这是白模做不到的。
+    """
+    from . import blender_previz
+    shot = db.get(Shot, params["shot_id"])
+    if not shot:
+        raise RuntimeError("镜头不存在")
+    project = db.get(Project, shot.project_id)
+    exe = blender_previz.blender_exe()
+    if not exe:
+        raise RuntimeError("没找到 blender.exe：请在后台设置 server.blender_exe，"
+                           "或把 Blender 解压到 D:\\WFMJ\\tools\\")
+    w, h = _PREVIZ_SIZE.get((getattr(project, "aspect_ratio", "") or "9:16").strip(), (544, 960))
+    out_dir = ASSETS_ROOT / str(shot.project_id) / "shots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # 版本号自增，不覆盖上一版（与首帧/视频的 _00001_ 命名习惯一致）
+    n = len(list(out_dir.glob(f"p{shot.project_id}_s{shot.idx}_previz_*.png"))) + 1
+    out_path = out_dir / f"p{shot.project_id}_s{shot.idx}_previz_{n:05d}_.png"
+
+    update_progress(db, task, 0.15, f"Blender 搭景（{getattr(shot, 'shot_size', '') or '中景'}）")
+    out = await asyncio.to_thread(blender_previz.render_previz, shot, str(out_path), w, h)
+    out = Path(out)
+    if not out.is_file():
+        raise RuntimeError("Blender 没有输出图片")
+    side = {}
+    side_f = out.with_suffix(".json")
+    if side_f.is_file():
+        try:
+            side = json.loads(side_f.read_text(encoding="utf-8"))
+        except Exception:
+            side = {}
+    update_progress(db, task, 0.9, "写入 previz 资产")
+    img = AssetImage(project_id=shot.project_id, kind="previz3d",
+                     file_path=str(out),
+                     prompt=(getattr(shot, "blocking", "") or "")[:400],
+                     meta_json=json.dumps({"shot_id": shot.id, "shot_idx": shot.idx,
+                                           "episode_id": params.get("episode_id"),
+                                           "camera": side, "previz": True},
+                                          ensure_ascii=False))
+    db.add(img)
+    db.commit()
+    db.refresh(img)
+    return {"asset_id": img.id, "shot_id": shot.id, "path": str(out),
+            "size": [w, h], "camera": side}
+
+
 def _white_mesh_assets(db, shot_id: int, project_id: int | None = None) -> list[AssetImage]:
     q = select(AssetImage).where(AssetImage.kind == "white_mesh")
     if project_id is not None:

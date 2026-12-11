@@ -946,6 +946,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   const [grids, setGrids] = useState({})     // shotId -> cells[]
   const [whites, setWhites] = useState({})   // shotId -> 白模 asset_id
   const [meshes, setMeshes] = useState({})   // shotId -> 3D 白模 asset_id
+  const [previz, setPreviz] = useState({})   // shotId -> Blender previz asset_id
   const [meshFor, setMeshFor] = useState(null)   // 正在 3D 视口里看的镜头
   const [meshBusy, setMeshBusy] = useState({})   // shotId -> true
   const [busy, setBusy] = useState({})       // shotId -> 'frame'|'end'|'video'|'grid'
@@ -1037,6 +1038,37 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
       setMeshBusy(b => { const n = { ...b }; delete n[s.id]; return n })
     }
   }
+  // Blender 真 3D previz：不依赖首帧，按镜头卡参数搭空间渲体块图（1-2 秒/张）
+  const genPreviz = async (s) => {
+    if (previz[s.id]) { window.open(`${API}/shots/${s.id}/previz3d-file`, '_blank'); return }
+    setBusy(b => ({ ...b, [s.id]: 'previz3d' }))
+    setGenMsg(`第 ${s.idx} 镜 Blender previz 入队：按景别/机位/站位搭体块，渲一张真几何机位图（约 2 秒/张，不用等首帧）`)
+    try {
+      const r = await post(`/shots/${s.id}/previz3d`, {})
+      for (let i = 0; i < 60; i++) {
+        await new Promise(res => setTimeout(res, 2000))
+        let t
+        try { t = await getTask(r.task_id) } catch (e) { continue }
+        if (t.status === 'done') {
+          const idx = await get(`/episodes/${episodeId}/previz3d`).catch(() => null)
+          if (idx) {
+            const m = {}
+            ;(idx.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
+            setPreviz(m)
+          }
+          setGenMsg(`第 ${s.idx} 镜 previz 已生成：点「🧱 Previz ✓」看大图，可核对机位能否装下这些人`)
+          return
+        }
+        if (TASK_FINAL.includes(t.status)) { setGenMsg(`previz 失败：${t.error || t.status}`); return }
+        if (t.stage) setGenMsg(`第 ${s.idx} 镜 previz：${t.stage}`)
+      }
+      setGenMsg('previz 等待超时：任务可能仍在跑，稍后点「🧱 Previz」再看')
+    } catch (e) {
+      setGenMsg('previz 提交失败：' + e.message)
+    } finally {
+      setBusy(b => { const n = { ...b }; delete n[s.id]; return n })
+    }
+  }
   const genTalk = async (id, idx) => {
     if (!confirm(`🗣 第 ${idx} 镜说话镜头：用台词配音驱动口型/表情重新生成本镜视频（InfiniteTalk，口型跟音频，比普通 i2v 慢得多，约 10-20 分钟）。现有视频会被覆盖。确定？`)) return
     try {
@@ -1122,6 +1154,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
         ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
         setMeshes(m)
       }).catch(() => setMeshes({}))
+      get(`/episodes/${episodeId}/previz3d`).then(r => {
+        const m = {}
+        ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
+        setPreviz(m)
+      }).catch(() => setPreviz({}))
     } catch (e) { setShots([]) }
   }
   const loadGrids = async (rows) => {
@@ -1283,6 +1320,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                   title={whites[s.id] ? '已有白模：点击看大图（再点「重出」可换一版）' : '首帧 → 无贴图灰白 3D previz，检查机位/构图/人物站位'}
                   onClick={() => genWhite(s)}>
                   {busy[s.id] === 'white-model' ? '提交中…' : (whites[s.id] ? '🧊 白模 ✓' : '🧊 白模')}
+                </button>
+                <button className="small ghost" disabled={!!busy[s.id]}
+                  title={previz[s.id] ? '已有 Blender previz：点击看大图（重出会加一版）' : 'Blender 真 3D previz：按景别/机位/blocking 搭体块渲一张，不需要首帧，用来验机位装不装得下人和遮挡'}
+                  onClick={() => genPreviz(s)}>
+                  {busy[s.id] === 'previz3d' ? '搭建中…' : (previz[s.id] ? '🧱 Previz ✓' : '🧱 Previz')}
                 </button>
                 <button className="small ghost" disabled={!!busy[s.id] || meshBusy[s.id] || !s.first_frame_path}
                   title={meshes[s.id] ? '已有可环绕 3D 白模：点开视口（左键环绕/滚轮缩放/右键平移）' : '2D 白模 → Hunyuan3D 单图重建 → 无贴图 GLB，可在 3D 视口里环绕检查体块与站位'}

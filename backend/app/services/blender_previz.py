@@ -1,0 +1,307 @@
+# -*- coding: utf-8 -*-
+"""真 3D previz 后端（Blender headless）。
+
+与 #123 的 `white_model` 的区别：
+  · `white_model` 是**假 3D** —— 把首帧用 img2img 洗成灰模观感，几何没变，机位/站位还是画里的。
+  · 这里是**真几何** —— Blender 里按镜头卡参数（景别/机位角/blocking/场景类型）搭一个粗略
+    空间，摆上灰模人形替身，用真相机渲一张。它能回答"这个机位到底能不能装下这两个人"，
+    也能作为下游视频的深度/构图参考。
+
+为什么用 Workbench 而不是 EEVEE/Cycles：
+  previz 要的是"体块 + 遮挡 + 站位"，不要材质和光。Workbench 的 studio 光 + cavity
+  正好就是这个观感，单帧 1-2 秒，8G 卡上不吃显存，也不跟 ComfyUI 抢资源。
+
+坐标约定：+Y 是场景纵深（车厢往车尾），+X 是画面右，Z 向上。相机在 -Y 侧看向 +Y。
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+from .. import settings as settings_mod
+
+BLENDER_FALLBACK = r"D:\WFMJ\tools\blender-4.2.23-windows-x64\blender.exe"
+
+# 景别 → (相机距离米, 焦距 mm, 相机高度修正)
+_SIZE_CAM = {
+    # 特写不能真的贴到 1.15 米：85mm 在那个距离视野只有 32cm，整张画面就是一截
+    # 圆柱侧壁（s4 渲出来就是一板竖条纹，没有任何信息）。抬到 1.7 米 + 视线抬到脸部，
+    # 才是"头肩特写"该有的读法。
+    "特写": (3.40, 70.0, 0.48),
+    "近景": (2.40, 50.0, 0.12),
+    "中景": (3.80, 35.0, 0.0),
+    "全景": (6.20, 24.0, 0.15),
+    "远景": (9.00, 18.0, 0.35),
+}
+
+
+def blender_exe() -> str:
+    """Blender 可执行文件：设置项 > 本机默认路径 > 空（调用方报错）。"""
+    try:
+        p = str(settings_mod.get("server", "blender_exe", "") or "")
+    except Exception:
+        p = ""
+    if p and Path(p).is_file():
+        return p
+    if Path(BLENDER_FALLBACK).is_file():
+        return BLENDER_FALLBACK
+    return ""
+
+
+def _scene_kind(scene_name: str) -> str:
+    n = (scene_name or "").lower()
+    if any(k in n for k in ("公交", "巴士", "地铁", "bus", "subway", "车厢")):
+        return "bus"
+    if any(k in n for k in ("隧道", "tunnel")):
+        return "tunnel"
+    return "room"
+
+
+def _people(shot) -> list[dict]:
+    """从 characters_json + blocking 推每个人的站位（x, y）与朝向。
+
+    站位解析只认四个最硬的中文方位词，判不出来就按"人数均匀铺开"——
+    previz 的用途是检机位，不是还原表演，站位错半米不影响判断。
+    """
+    try:
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")
+                 if str(x).strip()]
+    except Exception:
+        names = []
+    blk = str(getattr(shot, "blocking", "") or "")
+    out: list[dict] = []
+    n = len(names)
+    for i, nm in enumerate(names):
+        x, y = 0.0, 2.0
+        # 按"这个名字附近"的方位词判左右，而不是按出场序号硬分 ±0.75：
+        # s9 的 blocking 是「陈默位于右侧前景，林晚位于左侧背景」，按序号分会把两个人
+        # 摆成反的，渲出来前景那个人贴在左边、和镜头卡写的画面完全对不上。
+        pos = blk.find(nm) if nm else -1
+        seg = blk[pos:pos + len(nm) + 12] if pos >= 0 else blk
+        if "右" in seg:
+            x = 0.75
+        elif "左" in seg:
+            x = -0.75
+        elif n > 1:
+            x = -0.75 if i == 0 else 0.75
+        if "前景" in seg and n > 1:
+            y += 1.2
+        elif "背景" in seg:
+            y -= 1.6
+        # "站在驾驶位"这类词要覆盖方位推断：驾驶位在车头（-Y），不盖住就会被摆到车厢中央，
+        # 渲染出来像站在过道中间，和 blocking 描述对不上。
+        if "驾驶" in blk:
+            y = -3.0
+            x = -0.55 if ("左" in blk) else (0.55 if ("右" in blk) else 0.0)
+        out.append({"name": nm, "x": x, "y": y})
+    if not out:
+        out = [{"name": "", "x": 0.0, "y": 2.0}]
+    return out
+
+
+def build_params(shot, out_png: str, w: int, h: int) -> dict:
+    size = str(getattr(shot, "shot_size", "") or "")
+    dist, lens, dz = 2.2, 50.0, 0.0
+    for k, v in _SIZE_CAM.items():
+        if k in size:
+            dist, lens, dz = v
+            break
+    angle = str(getattr(shot, "camera_angle", "") or "")
+    pitch = 0.0
+    if any(k in angle for k in ("俯", "down", "high")):
+        pitch = 0.55
+    elif any(k in angle for k in ("仰", "up", "low")):
+        pitch = -0.45
+    people = _people(shot)
+    return {
+        "w": int(w), "h": int(h), "out": str(out_png),
+        "scene_kind": _scene_kind(str(getattr(shot, "scene_name", "") or "")),
+        "people": people,
+        "dist": dist, "lens": lens, "cam_dz": dz, "pitch": pitch,
+        "wide": any(k in size for k in ("全景", "远景")),
+    }
+
+
+# Blender 端脚本：只做"搭空间 → 摆人 → 架相机 → 渲一张"，刻意保持无依赖
+_SCRIPT = r'''
+import bpy, json, sys, math
+
+argv = sys.argv
+P = json.load(open(argv[argv.index("--") + 1], encoding="utf-8"))
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+sc = bpy.context.scene
+sc.render.engine = 'BLENDER_WORKBENCH'
+sc.render.resolution_x = P["w"]
+sc.render.resolution_y = P["h"]
+sc.render.resolution_percentage = 100
+sc.render.image_settings.file_format = 'PNG'
+sc.render.film_transparent = False
+
+sh = sc.display.shading
+sh.light = 'STUDIO'
+sh.color_type = 'OBJECT'
+sh.show_cavity = True
+sh.cavity_type = 'BOTH'
+sh.curvature_ridge_factor = 1.4
+sh.curvature_valley_factor = 1.0
+sh.show_shadows = True
+sh.shadow_intensity = 0.35
+sh.show_object_outline = True
+# 默认 background_type='THEME' 渲的是主题深灰，previz 会像关灯的房间；显式用 VIEWPORT 色。
+sh.background_type = 'WORLD'
+sc.view_settings.view_transform = 'Standard'
+sc.view_settings.exposure = 0.15
+sc.display.render_aa = '8'
+
+wd = bpy.data.worlds.new("W")
+wd.use_nodes = True
+# Workbench 的 WORLD 背景读的是 world.color，不是节点树里的 Background 色；
+# 只改节点会让没天花板的地方留一片近黑。
+wd.color = (0.72, 0.73, 0.76)
+wd.node_tree.nodes["Background"].inputs[0].default_value = (0.86, 0.87, 0.90, 1)
+wd.node_tree.nodes["Background"].inputs[1].default_value = 1.0
+sc.world = wd
+
+TONE = {
+    "floor": (0.42, 0.43, 0.46, 1), "ceiling": (0.60, 0.61, 0.64, 1),
+    "wall": (0.66, 0.67, 0.70, 1), "seat": (0.50, 0.51, 0.55, 1),
+    "dash": (0.36, 0.37, 0.40, 1), "body": (0.74, 0.75, 0.78, 1),
+}
+
+
+def box(name, dims, loc):
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=loc)
+    o = bpy.context.object
+    o.name = name
+    o.scale = dims
+    for k, c in TONE.items():
+        if name.startswith(k):
+            o.color = c
+            break
+    return o
+
+
+kind = P["scene_kind"]
+if kind == "bus":
+    L, W, H = 11.0, 2.55, 2.45
+    box("floor", (W, L, 0.12), (0, 0, -0.06))
+    # 不做 ceiling：Workbench 的 studio 光打不到朝下的面，一整块天花板会渲成纯黑，
+    # 占掉画面上半张。改用两条顶灯槽暗示车顶高度，顶部留 world 浅灰。
+    for lx in (-0.55, 0.55):
+        box("lamp", (0.16, L - 1.2, 0.08), (lx, 0, H - 0.18))
+    box("wall_l", (0.10, L, H), (-W / 2, 0, H / 2))
+    box("wall_r", (0.10, L, H), (W / 2, 0, H / 2))
+    box("wall_back", (W, 0.10, H), (0, L / 2, H / 2))
+    box("wall_front", (W, 0.10, H), (0, -L / 2, H / 2))
+    box("dash", (1.9, 0.9, 0.95), (0, -L / 2 + 0.85, 0.48))
+    box("wheel", (0.42, 0.10, 0.42), (-0.55, -L / 2 + 1.15, 1.02))
+    for i in range(6):
+        y = -2.6 + i * 1.05
+        for sx in (-0.93, 0.93):
+            box("seat", (0.50, 0.50, 0.80), (sx, y, 0.40))
+            box("seatback", (0.50, 0.11, 0.62), (sx, y + 0.24, 0.86))
+    for i in range(5):
+        y = -2.0 + i * 1.9
+        for sx in (-0.62, 0.62):
+            bpy.ops.mesh.primitive_cylinder_add(radius=0.022, depth=H - 0.2, location=(sx, y, H / 2))
+elif kind == "tunnel":
+    box("floor", (6.0, 40.0, 0.12), (0, 15, -0.06))
+    box("wall_l", (0.3, 40.0, 4.2), (-3.0, 15, 2.1))
+    box("wall_r", (0.3, 40.0, 4.2), (3.0, 15, 2.1))
+    for i in range(9):
+        bpy.ops.mesh.primitive_torus_add(location=(0, 2 + i * 4.0, 3.6), major_radius=3.0, minor_radius=0.12, rotation=(math.pi / 2, 0, 0))
+else:
+    box("floor", (8.0, 8.0, 0.12), (0, 0, -0.06))
+    box("wall_back", (8.0, 0.12, 3.0), (0, 4.0, 1.5))
+    box("wall_l", (0.12, 8.0, 3.0), (-4.0, 0, 1.5))
+    box("wall_r", (0.12, 8.0, 3.0), (4.0, 0, 1.5))
+    box("table", (1.6, 0.8, 0.75), (0.0, 1.6, 0.37))
+
+for p in P["people"]:
+    x, y = p["x"], p["y"]
+    bpy.ops.mesh.primitive_cylinder_add(radius=0.17, depth=1.45, location=(x, y, 0.75))
+    o = bpy.context.object
+    o.name = "body_" + (p["name"] or "x")
+    o.color = TONE["body"]
+    box("shoulder_" + (p["name"] or "x"), (0.44, 0.22, 0.22), (x, y, 1.40)).color = TONE["body"]
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.13, location=(x, y, 1.60))
+    h = bpy.context.object
+    h.name = "head_" + (p["name"] or "x")
+    h.color = (0.88, 0.88, 0.90, 1)
+
+pts = P["people"]
+tx = sum(p["x"] for p in pts) / len(pts)
+ty = sum(p["y"] for p in pts) / len(pts)
+tgt = bpy.data.objects.new("aim", None)
+sc.collection.objects.link(tgt)
+tgt.location = (tx, ty, 1.05 + P["cam_dz"])
+
+camp = bpy.data.cameras.new("cam")
+camp.lens = P["lens"]
+camp.sensor_fit = 'VERTICAL'
+camp.sensor_height = 24.0
+cam = bpy.data.objects.new("cam", camp)
+sc.collection.objects.link(cam)
+# 双人/三人镜按人数把机位往后拉：竖屏水平视角窄，两人只隔 1.5 米贴在 3.8 米处
+# 会各自顶到画框边（s9 就是这样把人头切掉的），拉远一半才装得下。
+_n = max(1, len(P["people"]))
+dist = P["dist"] * (1.0 + 0.5 * (_n - 1))
+cz = 1.05 + P["cam_dz"] + P["pitch"] * dist
+# 相机永远站在人物的 +Y 侧朝 -Y 看（车厢里就是"从车尾看向车头"）。
+# 早期版本站在 -Y 侧，结果整台相机嵌进了驾驶台里，渲染出一张纯灰。
+cy = ty + dist
+if P["scene_kind"] == "bus":
+    cy = min(cy, 5.2)
+elif P["scene_kind"] == "tunnel":
+    cy = min(cy, 34.0)
+cam.location = (tx, cy, cz)
+# 车厢只有 11 米，全景想要的 6.2 米机位根本退不到——相机被墙夹住后按实际距离
+# 反算焦距补偿（广角补距离），构图密度才不会一进车厢就从"全景"变成"半身"。
+_actual = abs(cy - ty)
+if _actual > 0.05 and _actual < dist:
+    camp.lens = round(P["lens"] * _actual / dist, 1)
+con = cam.constraints.new('TRACK_TO')
+con.target = tgt
+con.track_axis = 'TRACK_NEGATIVE_Z'
+con.up_axis = 'UP_Y'
+sc.camera = cam
+
+sc.render.filepath = P["out"]
+bpy.ops.render.render(write_still=True)
+
+# 附带一份机位元数据，便于事后核对（不参与出图）
+with open(P["out"].rsplit(".", 1)[0] + ".json", "w", encoding="utf-8") as f:
+    json.dump({"camera": [round(c, 3) for c in cam.location],
+               "aim": [round(tx, 3), round(ty, 3), round(1.05 + P["cam_dz"], 3)],
+               "lens_mm": P["lens"], "pitch": P["pitch"], "people": pts}, f, ensure_ascii=False)
+'''
+
+
+def render_previz(shot, out_png: str | Path, w: int, h: int,
+                  timeout: int = 180) -> Path:
+    """搭场景 → 渲染 → 返回 PNG 路径。失败抛 RuntimeError（调用方写任务错误）。"""
+    exe = blender_exe()
+    if not exe:
+        raise RuntimeError("没有找到 Blender：请在 设置 → blender_exe 填可执行文件路径")
+    out = Path(out_png)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    params = build_params(shot, str(out), w, h)
+    with tempfile.TemporaryDirectory(prefix="previz_") as td:
+        pj = Path(td) / "p.json"
+        pj.write_text(json.dumps(params, ensure_ascii=False), encoding="utf-8")
+        sp = Path(td) / "render.py"
+        sp.write_text(_SCRIPT, encoding="utf-8")
+        try:
+            r = subprocess.run([exe, "-b", "--factory-startup", "-noaudio",
+                                "-P", str(sp), "--", str(pj)],
+                               capture_output=True, text=True, timeout=timeout,
+                               encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"Blender 渲染超时（>{timeout}s）")
+    if not out.is_file() or out.stat().st_size < 1024:
+        tail = (r.stderr or r.stdout or "")[-600:]
+        raise RuntimeError("Blender 没有产出图片：" + tail.replace("\n", " ")[:400])
+    return out

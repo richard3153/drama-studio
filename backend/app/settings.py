@@ -33,6 +33,9 @@ DEFAULTS: dict[str, Any] = {
         # prefill 0.56 t/s、生成 1.6 t/s，一张图要 10 分钟以上（ollama 强制
         # --image-min-tokens 1024，每张图至少 1024 个视觉 token，躲不掉）。
         "qc_model": "qwen3-vl:2b",
+        # Blender 可执行文件（真 3D previz 后端）。留空则回退到
+        # D:\WFMJ\tools\blender-4.2.23-windows-x64\blender.exe
+        "blender_exe": "",
     },
     "models": {
         "default_image": "img_qwen_image",
@@ -138,7 +141,7 @@ DEFAULTS: dict[str, Any] = {
 # 允许写入的键（白名单；避免前端误传把 yaml 写坏）
 _ALLOWED = {
     "server": {"comfyui_url", "comfyui_dir", "extra_model_paths", "ollama_url", "ollama_model",
-               "qc_model"},
+               "qc_model", "blender_exe"},
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
                "default_video", "ref_video", "talk_video", "upscale_model",
                "h3_long_side", "video_stall_minutes", "video_sampling", "video_shift"},
