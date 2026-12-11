@@ -2401,6 +2401,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         except Exception as _e:
             print(f"[prop-init] s{shot.idx} 接入失败: {_e}", flush=True)
     if not init and frame_type == "first" and _p.get("scene_init") is not False \
+            and _nchar_all < 2 \
             and any(k in str(getattr(shot, "shot_size", "") or "")
                     for k in ("全景", "远景", "wide", "establish")):
         try:
@@ -2549,6 +2550,29 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             "KSampler.denoise": denoise, "KSampler.seed": seed,
             "UNETLoader.unet_name": model["weight"],
         })
+        # 【#204i】init 只负责构图，不提供身份。这里补角色参考图（脸/立绘），
+        # 否则场景图当 init 的全景镜里，人物完全靠文字自由发挥（s22 实测换脸 + 少一人）。
+        _irefs: list[str] = []
+        try:
+            _inames = [str(x).strip() for x in json.loads(shot.characters_json or "[]")
+                       if str(x).strip()]
+        except Exception:
+            _inames = []
+        if _inames:
+            try:
+                if len(_inames) > 1:
+                    # 多人：每人一张脸（喂两张立绘会让 Qwen 出宫格拼贴）
+                    _irefs = _multi_face_refs(db, shot, max_people=3)
+                else:
+                    _irefs = _face_ref_paths(db, shot, limit=2)
+            except Exception as _e:
+                print(f"[#204i] s{shot.idx} 参考图取用失败: {_e}", flush=True)
+                _irefs = []
+        _irefs = _keep_project_refs(shot.project_id, _irefs, "首帧")
+        if _irefs:
+            _n_ref = await _inject_ref_nodes(wf, comfy, _irefs)
+            print(f"[#204i] s{shot.idx} img2img 补参考图 {_n_ref} 张（init={init_from}）: "
+                  + " | ".join(Path(str(x)).name for x in _irefs), flush=True)
     else:
         update_progress(db, task, 0.18, f"Qwen 首帧文生图（{model_key}，同资产板底模）")
         # 【2026-12-07】把资产的脸锁图当**参考图**喂进 Qwen 文本编码器。
@@ -2827,6 +2851,37 @@ async def _paper_object_shot(db, shot: Shot) -> bool:
     return False
 
 
+async def _inject_ref_nodes(wf, comfy, refs: list[str]) -> int:
+    """把参考图挂到 `TextEncodeQwenImage21.images`（动态追加 LoadImage 节点）。
+
+    【#204i 为什么要把这段抽出来】原先只有文生图模板走参考图注入，img2img 模板
+    （`char_qwen_img2img.json`）没有这个逻辑 —— 而全景/远景首帧正是走 img2img 的
+    （用场景资产图当 init）。结果是：**构图由场景图锁死、人物却一张参考图都没有**，
+    脸全靠文字自由发挥。P9 s22 就是典型：场景/隧道/车灯全对，陈默的脸是另一张脸，
+    林晚直接没画出来。
+    """
+    idx = comfy.index_by_class(wf)
+    enc = (idx.get("TextEncodeQwenImage21") or [None])[0]
+    if not enc:
+        return 0
+    imgs: dict[str, list] = {}
+    nid = 20
+    for i, p in enumerate(refs, start=1):
+        try:
+            up = await comfy.upload_image(p)
+        except Exception:
+            continue
+        wf[str(nid)] = {"class_type": "LoadImage", "inputs": {"image": up}}
+        imgs[f"image_{i}"] = [str(nid), 0]
+        nid += 1
+    if not imgs:
+        return 0
+    # resolution=0：参考图按自身分辨率拼进序列（1024 会把脸压糊）
+    wf[enc]["inputs"]["images"] = imgs
+    wf[enc]["inputs"]["resolution"] = 0
+    return len(imgs)
+
+
 async def _qwen_t2i(comfy, model, prompt: str, neg: str, refs: list[str],
                    qw: int, qh: int, seed: int, save_root: Path, prefix: str) -> Path:
     """单次 Qwen 文生图（可带参考图）——抽出来给"先出单人再合成"复用。"""
@@ -2837,22 +2892,7 @@ async def _qwen_t2i(comfy, model, prompt: str, neg: str, refs: list[str],
         "UNETLoader.unet_name": model["weight"],
     })
     if refs:
-        idx = comfy.index_by_class(wf)
-        enc = (idx.get("TextEncodeQwenImage21") or [None])[0]
-        imgs: dict[str, list] = {}
-        nid = 20
-        for i, p in enumerate(refs, start=1):
-            try:
-                up = await comfy.upload_image(p)
-            except Exception:
-                continue
-            wf[str(nid)] = {"class_type": "LoadImage", "inputs": {"image": up}}
-            imgs[f"image_{i}"] = [str(nid), 0]
-            nid += 1
-        if enc and imgs:
-            # resolution=0：参考图按自身分辨率拼进序列（1024 会把脸压糊）
-            wf[enc]["inputs"]["images"] = imgs
-            wf[enc]["inputs"]["resolution"] = 0
+        await _inject_ref_nodes(wf, comfy, refs)
     out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
     if not out:
         raise ComfyUIError(f"Qwen 单人图生成没有返回文件（{prefix}）")
