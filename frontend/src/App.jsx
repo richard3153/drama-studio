@@ -5531,8 +5531,12 @@ const POSE_LABELS = {
 
 /* 骨骼名归一化：GLTFLoader 用 PropertyBinding.sanitizeNodeName 清洗节点名，
    空白换下划线、点号直接删掉（"upper_arm.R" → "upper_armR"）。
-   预设里写的是 Blender 原名，两边都用这套规则抹平才能对上。 */
-const boneKey = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+   预设里写的是 Blender 原名，两边都用这套规则抹平才能对上。
+   另：多人 GLB 里第二个人有一套同名骨骼，GLTFLoader 会给重名节点加 `_1` 后缀
+   （head_1 / thigh.L_1），所以先把后缀剥掉——否则第二个人的骨一棵都对不上，
+   关节把手长不出来、姿势档也静默失效。 */
+const boneKey = s => String(s || '').trim().replace(/_\d+$/, '')
+  .toLowerCase().replace(/[^a-z0-9]/g, '')
 
 /* 可以拖的关节把手（写 Blender 原名，查的时候走 boneKey 归一）。
    手指数、脚趾、脊柱中段这类碎骨不给把手，否则模型上会插满小球，点哪儿都在拖。 */
@@ -5968,7 +5972,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         }
         const rad = Math.max(0.03, (g.jrWorld || 0.02) * 3.2)
         const ring = new THREE.Mesh(
-          new THREE.RingGeometry(rad * 0.55, rad, 24),
+          new THREE.RingGeometry(rad * 0.5, rad * 1.45, 28),
           new THREE.MeshBasicMaterial({ color: 0x4fc3f7, transparent: true, opacity: 0.85,
             depthTest: false, side: THREE.DoubleSide }))
         ring.rotation.x = -Math.PI / 2
@@ -5978,6 +5982,19 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         g.moveHandle = ring
         g.node.add(ring)
         moves.push(ring)
+        // 命中盘：环只有十几像素宽，鼠标几乎点不中（实测两次都漏到画布上、变成环绕视角），
+        // 所以真正好抓的是这层大一圈的透明圆盘——画面上看不见，但 raycast 打得到。
+        const pad = new THREE.Mesh(
+          new THREE.CircleGeometry(Math.max(rad * 2.8, 0.075), 20),
+          new THREE.MeshBasicMaterial({ color: 0x4fc3f7, transparent: true, opacity: 0,
+            depthTest: false, depthWrite: false, side: THREE.DoubleSide }))
+        pad.rotation.x = -Math.PI / 2
+        pad.position.copy(g.footLocal)
+        pad.renderOrder = 18
+        pad.userData.moveKey = g.key
+        pad.userData.isMovePad = true
+        g.node.add(pad)
+        moves.push(pad)
       })
 
       // 头顶名字标签：直接操作 DOM（每帧写 transform），不走 React 状态，
@@ -6544,13 +6561,25 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         // 曾经试过固定 +Z 前方 / 从车厢中轴往外看，两种都会在人贴着车壁时把相机送进墙里，
         // 切过去只剩一块车皮（老陈站在右侧座椅旁实测如此）。
         let dir = homeDir.clone()
-        // 只人物是拿来"对姿势"的：从角色自己的正面看过去（空物体的本地 +Z 就是他的朝向，
-        // MPFB 摆人时会把人朝过道/对家转过去）。不这么做常常从背后看，头和手的相位根本判不出来。
+        // 只人物是拿来"对姿势"的：从角色正面看过去。朝向不能只看空物体的 +Z——两个人面对面站着时，
+        // 那个 +Z 一个朝前一个朝后（老陈实测切过去就是从背后看）。改用「脚尖 - 脚跟」这条可靠的
+        // 人体朝向量（MPFB 骨架带 toe1-1.L/R），判不出来再退回空物体 +Z。
         if (partRef.current === 'person') {
-          const fwd = new THREE.Vector3(0, 0, 1)
-            .applyQuaternion(c.node.getWorldQuaternion(new THREE.Quaternion()))
-          fwd.y = 0
-          if (fwd.lengthSq() > 1e-6) dir = fwd.normalize().setY(0.22).normalize()
+          let fwd = null
+          const toe = c.bones[boneKey('toe1-1.L')], ft = c.bones[boneKey('foot.L')]
+          if (toe && ft) {
+            const v = toe.getWorldPosition(new THREE.Vector3())
+              .sub(ft.getWorldPosition(new THREE.Vector3()))
+            v.y = 0
+            if (v.lengthSq() > 1e-6) fwd = v.normalize()
+          }
+          if (!fwd) {
+            const v = new THREE.Vector3(0, 0, 1)
+              .applyQuaternion(c.node.getWorldQuaternion(new THREE.Quaternion()))
+            v.y = 0
+            if (v.lengthSq() > 1e-6) fwd = v.normalize()
+          }
+          if (fwd) dir = fwd.clone().setY(0.22).normalize()
         }
         if (dir.lengthSq() < 1e-6) dir.set(0.45, 0.3, 1)
         dir.normalize()
