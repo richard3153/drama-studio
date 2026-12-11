@@ -63,6 +63,12 @@ def taken_voices(db, project_id: int, exclude_character_id: int | None = None) -
     taken: dict[str, str] = {}
     proj = db.get(Project, project_id)
     nv = getattr(proj, "narrator_voice", "") if proj else ""
+    # 旁白没锁音色时也要占住默认旁白音色（NARRATOR_DEFAULT）：
+    # 新建项目往往先建角色后配旁白，若此时不预留，自动分配会把默认旁白音色
+    # 发给第一个同性别角色（2026-12-11 冒烟 P10：林晚被锁成 Yunyang 组里的女声），
+    # 等用户到配音页给旁白选音色就只剩"和角色同一个声音"这一条路。
+    if not nv:
+        nv = NARRATOR_DEFAULT
     if nv:
         taken[nv] = "旁白"
     chars = db.scalars(select(Character).where(Character.project_id == project_id)).all()
@@ -103,7 +109,7 @@ def pick_free_voice(db, project_id: int, description: str = "",
     描述永远是占位文案「剧本新角色（拆解自动发现，需补全槽位）」，一个性别词都没有，
     旧逻辑按"女→男"兜底其实走的是 else 分支（男组优先），于是 P9 的两个角色
     陈默/林晚**都被锁成男声**——林晚是 25 岁女性，配音页显示「云希 · 阳光青年（男主常用）」。
-    错锁比空着更坏：空着会被 `_missing_voices` 拦下来提醒用户选，错锁则一路念到成片里。
+    错锁比空着更坏：空着会被出配音前的说话人校验拦下来提醒用户选，错锁则一路念到成片里。
     真正的性别信息要等「资产槽位补全」拿到 identity，那条路径会走 `reconcile_voice()` 纠偏。
     """
     g = guess_gender(description)
@@ -139,19 +145,6 @@ def reconcile_voice(db, project_id: int, char, text: str = "") -> str:
         return ""
     char.voice = new
     return new
-
-
-def _missing_voices(db, project_id: int, dialogue_names: set[str]) -> list[str]:
-    """校验：出现过的台词角色（或旁白）音色是否已锁死，返回缺失清单。"""
-    from ..db import Project
-    p = db.get(Project, project_id)
-    chars = db.scalars(select(Character).where(Character.project_id == project_id)).all()
-    assigned = {c.name: c.voice for c in chars if getattr(c, "voice", "")}
-    missing = [n for n in sorted(dialogue_names) if n not in assigned]
-    narrator_ok = bool(getattr(p, "narrator_voice", ""))
-    if not narrator_ok:
-        missing.insert(0, "【旁白/无前缀台词】")
-    return missing
 
 
 def _parse_lines(dialogue: str) -> list[tuple[str, str, str]]:

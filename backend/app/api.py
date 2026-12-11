@@ -437,7 +437,10 @@ def create_project(body: ProjectIn):
                                      "请换个名字，或先删掉旧项目再新建。")
         p = Project(id=alloc_project_id(db), name=clean_name,
                     description=body.description,
-                    aspect_ratio=normalize_aspect(body.aspect_ratio))
+                    aspect_ratio=normalize_aspect(body.aspect_ratio),
+                    # 新建项目就把旁白音色锁成默认值：配音页不用先报"旁白未锁音色"，
+                    # 角色自动分配音色时也早已把默认旁白音色排除在外（见 taken_voices）。
+                    narrator_voice=voice_service.NARRATOR_DEFAULT)
         db.add(p)
         db.commit()
         db.refresh(p)
@@ -1385,6 +1388,31 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             return script_service.sanitize_asset_slots(
                 etype, c.slots if isinstance(c.slots, dict) else {})
 
+        def _sync_desc(etype: str, row, slots: dict) -> None:
+            """槽位补全成功后，把资产卡上的占位描述换成可读摘要。
+
+            占位文案「剧本新角色（拆解自动发现，需补全槽位）」在槽位其实已经补全
+            之后仍留在卡片上（2026-12-11 冒烟 P10 现场：两张角色卡都写着"需补全槽位"，
+            用户会以为补全失败了）。这里只改占位文案，用户手写过的描述一律不动。
+            """
+            d = (row.description or "").strip()
+            if d and "需补全槽位" not in d and "拆解自动发现" not in d:
+                return
+            keymap = {
+                "character": ("identity", "appearance", "hair", "clothing", "accessories"),
+                "scene": ("space", "elements", "light", "mood"),
+                "prop": ("subject", "details", "material"),
+            }.get(etype, ())
+            parts = []
+            for k in keymap:
+                v = slots.get(k)
+                if isinstance(v, str) and v.strip():
+                    parts.append(v.strip())
+                elif isinstance(v, list) and v:
+                    parts.append("，".join(str(x) for x in v if str(x).strip()))
+            if parts:
+                row.description = "，".join(parts)[:90]
+
         for c in body.characters:
             slots = _slots_for("character", c)
             row = _dup_row(Character, c.name)
@@ -1404,6 +1432,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                         db, pid, row, f"{c.description} {slots.get('identity', '')}")
                     if _fixed:
                         created.setdefault("voice_fixed", []).append(f"{c.name}→{_fixed}")
+                    _sync_desc("character", row, slots)
                     db.commit()
                     created["filled_slots"].append(f"character:{c.name}(回填)")
                 elif (row.base_prompt or "").strip():
@@ -1425,6 +1454,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 # 音色跨集锁定：新角色自动分配未占用音色；同名角色已被 _dup_row 复用（继承已锁音色）
                 _desc = f"{c.description} {slots.get('identity', '')}"
                 row.voice = voice_service.pick_free_voice(db, pid, _desc) or ""
+                _sync_desc("character", row, slots)
                 db.add(row)
                 db.commit()
                 db.refresh(row)
@@ -1438,6 +1468,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                     row.prompt_json = json.dumps(slots, ensure_ascii=False)
                     row.base_prompt = assemble_scene_prompt(
                         slots, preset, lifelike, fallback_subject=sname)
+                    _sync_desc("scene", row, slots)
                     db.commit()
                     created["filled_slots"].append(f"scene:{sname}(回填)")
                 else:
@@ -1449,6 +1480,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                             base_prompt=s.base_prompt or assemble_scene_prompt(
                                 slots, preset, lifelike, fallback_subject=sname),
                             prompt_json=json.dumps(slots, ensure_ascii=False))
+                _sync_desc("scene", row, slots)
                 db.add(row)
                 db.commit()
                 db.refresh(row)
@@ -1482,6 +1514,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                     row.prompt_json = json.dumps(slots, ensure_ascii=False)
                     row.base_prompt = assemble_prop_prompt(
                         slots, preset, lifelike, fallback_subject=p.name)
+                    _sync_desc("prop", row, slots)
                     db.commit()
                     created["filled_slots"].append(f"prop:{p.name}(回填)")
                 else:
@@ -1493,6 +1526,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                            base_prompt=p.base_prompt or assemble_prop_prompt(
                                slots, preset, lifelike, fallback_subject=p.name),
                            prompt_json=json.dumps(slots, ensure_ascii=False))
+                _sync_desc("prop", row, slots)
                 db.add(row)
                 db.commit()
                 db.refresh(row)

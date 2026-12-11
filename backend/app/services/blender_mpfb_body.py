@@ -61,6 +61,9 @@ CANON_BONES = {
 # 姿势预览：骨骼局部 XYZ 欧拉角（和 19 骨链路同一套写法）。
 # 方向已实测：绕 X 正角 = 手臂/大腿向前抬，绕 Z 正角 = 左右转（yaw）。
 # 注意只有第一段骨要动，第二段（upperarm02 等）会自动跟随，别叠加，否则会拧成麻花。
+# 这 8 档必须和前端 frontend/src/App.jsx 的 MPFB_POSE_PRESETS 逐字一致：
+# 视口里的姿势档、🖼 对照 的离线渲染、导出给 previz 的姿态，用的都是同一套角度。
+# 特殊键 "__drop"：整身下落多少米（坐姿 = 公交车座高 0.42），压的是骨架根 root。
 MPFB_POSE_PRESETS = {
     "rest": {},
     "turn": {"spine": (0, 0, 10), "neck": (0, 0, 14), "head": (0, 0, 26)},
@@ -68,6 +71,20 @@ MPFB_POSE_PRESETS = {
              "thigh.R": (25, 0, 0), "shin.R": (-15, 0, 0),
              "upper_arm.L": (15, 0, 0), "upper_arm.R": (-15, 0, 0)},
     "wave": {"upper_arm.R": (55, 0, 0), "forearm.R": (60, 0, 0), "hand.R": (10, 0, 0)},
+    # 坐姿：大腿水平前伸、小腿垂直向下、脚掌平放、手落在大腿上，头/颈/脊柱保持自然直立
+    "sit": {"__drop": 0.42,
+            "spine": (0, 0, 0), "chest": (0, 0, 0), "neck": (0, 0, 0), "head": (0, 0, 0),
+            "thigh.L": (-90, 0, 3), "shin.L": (90, 0, 0), "foot.L": (0, 0, 0),
+            "thigh.R": (-90, 0, -3), "shin.R": (90, 0, 0), "foot.R": (0, 0, 0),
+            "upper_arm.L": (10, 0, -40), "forearm.L": (0, 0, 0),
+            "upper_arm.R": (10, 0, 40), "forearm.R": (0, 0, 0)},
+    "lean": {"spine": (9, 0, 0), "chest": (4, 0, 0),
+             "upper_arm.L": (72, 0, 12), "forearm.L": (38, 0, 0),
+             "upper_arm.R": (72, 0, -12), "forearm.R": (38, 0, 0)},
+    "look": {"neck": (20, 0, 0), "head": (14, 0, 0),
+             "upper_arm.R": (38, 0, 0), "forearm.R": (66, 0, 0), "hand.R": (8, 0, 0)},
+    "talk": {"head": (0, 0, -7), "neck": (0, 0, -4),
+             "upper_arm.R": (24, 0, 0), "forearm.R": (46, 0, 0), "hand.R": (0, 0, -14)},
 }
 
 # 槽位文字（项目里的 clothing / hair 是自由文本）→ MPFB 衣库资产关键字。
@@ -456,10 +473,26 @@ if P.get("preview_dir"):
     for tag, rots in P["poses"].items():
         reset_pose()
         bpy.context.view_layer.update()
+        # 整身下落（坐姿）：压骨架根 root 的位移，其他骨一律不动。
+        # 单位是模型米，要换算到 root 的骨骼局部轴（骨架带 Z-up→Y-up 旋转，不能直接改 z）。
+        drop = 0.0
+        if isinstance(rots, dict):
+            try:
+                drop = float(rots.get("__drop") or 0.0)
+            except (TypeError, ValueError):
+                drop = 0.0
+        if drop:
+            rb = arm.pose.bones.get("root") or arm.pose.bones.get("hips")
+            if rb:
+                axis_local = (rb.bone.matrix_local.to_3x3().inverted() @ Vector((0.0, -drop, 0.0)))
+                rb.location = axis_local
+                bpy.context.view_layer.update()
         # 姿势写法两种：
         #   {"upper_arm.R": (0, 0, 55)}            → 骨骼局部 XYZ 欧拉角（和 19 骨链路一致）
         #   {"upper_arm.R": {"axis": "Y", "deg": 55}} → 绕世界轴摆，抬手/迈步方向可预期
         for bn, rot in rots.items():
+            if str(bn).startswith("__"):      # __drop 等控制键已单独处理，别当骨头去查
+                continue
             pb = arm.pose.bones.get(bn)
             if not pb:
                 continue
@@ -486,6 +519,12 @@ if P.get("preview_dir"):
             else:
                 pb.rotation_mode = 'XYZ'
                 pb.rotation_euler = tuple(math.radians(v) for v in rot)
+        bpy.context.view_layer.update()
+        # 坐姿整身下沉后相机仍瞄 0.95m 就会俯视头顶：跟随下沉并退远一点，保证全身在画面里
+        empty.location = (0, 0, 0.95 - drop * 0.6)
+        dd = 3.4 + drop * 1.5
+        cam.location = (dd * math.sin(math.radians(30)), -dd * math.cos(math.radians(30)),
+                        1.15 - drop * 0.45)
         bpy.context.view_layer.update()
         fp = "%s/%s_%s.png" % (P["preview_dir"], P["prefix"], tag)
         sc.render.filepath = fp

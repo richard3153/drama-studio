@@ -2,6 +2,22 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **坐姿「头 180° 朝后」不是头转了，是相机没跟着人下沉（#217，2026-12-11 深夜）**：用户截图指出「设置 MPFB 人物坐姿的时候，人物的头是 180° 朝后的，与正常人坐姿完全违背」，要求认真校准人体姿势常态。
+  - **先证伪，不猜**：写 `_t_head_dir.py` 直接解 GLB 的节点树在 Python 里跑 FK，打印 rest / sit 两套姿态下 root→head 各骨的世界坐标与「本地 +Z（glTF 正面）在世界里的方向」。结果：**sit 相对 rest 的 head 四元数完全没动**，`head 与 chest 的夹角 rest 12.5° / sit 12.5°`（这 12.5° 是这套骨架自己的自然微前倾），坐姿关节世界坐标 `髋 0.48 / 膝 (0.024,0.478,0.397) / 踝 (0.042,0.060,0.376)`——大腿水平、小腿垂直、双脚落地。**几何是对的**。
+  - **再用 Blender 自渲四方位把"是不是导出坏了"也排除**：`_t_glb_views.py` 用 Workbench 在正前/正侧/正后/头部特写四个机位渲同一份 GLB，正前与特写里五官左右对称、鼻梁正对镜头——**rest 姿态的头部本来就是正的**（顺带修掉两处脚本坑：`bpy.types.RenderEngine.__subclasses__()` 里 `HydraRenderEngine` 没有 `bl_idname`；EEVEE 在 `-b` 下渲染直接 0xC0000005 崩，改 Workbench）。
+  - **真凶是取景**：坐姿档 `__drop 0.42` 把整身压下去，但 `controls.target` / 相机还在「站姿的中心高度」，于是变成从斜上方俯视一个沉到画面下沿的人——看到的全是头顶和一点眉毛，光头又没有头发做前后参照，看起来就像"头转到背后去了"。真机复现：切 `🪑 坐姿` 后只截得到一颗头，躯干整片掉出画框。
+  - **修法一：相机跟着姿势走**。`setPose` 结束处算「髋-头中点」的世界位移，把它整体加到 `controls.target` 与 `camera.position` 上（不动用户的环绕角度），新增 `frameRef` 记录上一次的中点；`⟲ 复位` 也改成按这个中点复位，不再回绑定时那个固定点。
+  - **修法二：给两个能核对姿势的机位**。顶栏新增「👁 正视」「◧ 侧视」：按**当前姿势的真实包围盒**（`SkinnedMesh.computeBoundingBox()` 逐顶点过骨骼）算中心与机距，竖屏按高度、横屏按宽度取更远的那个，×1.25 留边。这样站姿/坐姿切换后都能一眼看全身，正面平视时头有没有歪是直接可比对的。
+  - **修法三：后端补上缺的四档**。`blender_mpfb_body.MPFB_POSE_PRESETS` 原来只有 `rest/turn/step/wave`，前端 8 档里的 `sit/lean/look/talk` 既没有离线对照图、也导不出来。补齐到 8 档并逐字对齐前端角度；Blender 脚本新增 `__drop` 支持（按 `root` 骨骼局部轴把整身 -0.42m，`__` 开头的控制键不再当骨头名去查），坐姿预览的相机与 aim 也按 drop 跟随下沉并退远（原来渲出来头被切在框外）。实测 `_t_sitprev.py` 单渲 sit：`previews:["sit"]`、7.9 秒出图，四分之三视角下是完整落座。
+  - **坐姿口径写进注释**：`spine/chest/neck/head` 显式归零并注明「落座只动下半身+整体下沉，头相对胸腔应≈0（rest 自带 12.5° 自然前倾属正常）」，防止以后又往 sit 里塞转头角度。
+  - **截图归档**：`docs/screenshots/114_sit_pose_side.png`（坐姿正侧：髋膝踝成直角、脚掌平放、手搭大腿）、`115_sit_pose_front.png`（坐姿正前：头正对镜头、左右对称）、`116_sit_pose_blender.png`（后端 Blender 离线渲的 sit）。
+
+- **关节把手悬停显示部位名（#217 一并）**：`MeshViewer` 加 `JOINT_LABELS` + `hoverJoint`，鼠标移到橙球上球体放大 1.35 倍、变亮、光标 `grab`，并在旁边浮层显示两行（中文部位名 + `bone · 拖=小幅度修形 · 双击=复位`）；按下即清悬停，`pointerleave` 与关把手时一起撤。真机逐点扫过 7 个关节核对标签：`头 head / 右上臂根 upper_arm.R / 右肘 forearm.R / 左肘 forearm.L / 右膝 shin.R / 左膝 shin.L / 左踝 foot.L`。截图 `111_joint_hover_label.png`、`112_joint_hover_knee.png`。
+
+- **全程序检查 + 冒烟 P10 中揪出的两个真 bug（#217 一并）**：`compileall` + `import app.main` + `pyflakes` 全过，24 条 GET 接口全 200（`/api/projects/{id}` 无 GET 路由，404 属预期），任务队列无 running 残留，删掉 `voice_service._missing_voices()` 死函数并修 docstring 引用。
+  - **旁白音色被角色抢占**：`taken_voices()` 只在 `project.narrator_voice` 非空时才占位，新项目该字段为空 → 第一个同性别角色顺手拿走默认旁白音色（P10 林晚抢到 `zh-CN-XiaoxiaoNeural`）。修法：未锁旁白时也把 `NARRATOR_DEFAULT`（云扬）预留，`create_project` 直接写入该值。
+  - **资产卡永远显示「需补全槽位」**：槽位已补满但 `description` 没更新。新增 `_sync_desc()`，在 `confirm_candidates` 的角色/场景/道具入库与回填分支各调一次，用 identity/appearance/hair/clothing 等拼摘要，**用户手写描述不动**。
+
 - **摆姿势：默认档 + 小幅度关节微调 + 复位 + 调整球面（#216，2026-12-11 夜）**：用户要求「人物姿势设立几个默认方便切换，关节节点只用于小幅度调整（大幅度容易把人搞畸形），要有关节复位，拖动时别只显示一个点，要张开一个透明的调整球面」。
   - **姿势档从 4 个扩到 8 个**：`rest / turn / step / wave` 之外新增 `sit（🪑 坐姿）/ lean（🚏 扶杆）/ look（📱 低头看）/ talk（💬 说话）`，加 `POSE_LABELS` 统一文案；顶栏 8 个按钮会挤爆，改成一个 `<select>` 下拉（选中即 `setPose`，并清掉对照图与拖动提示）。
   - **关节只给小幅**：`MAX_DRAG` 70°→**45°**，新增 `WARN_DRAG=32°`；拖动提示分三档（`head 12°` / `… 38° · 接近上限` / `… 45° · 已到小幅度上限（再大交给姿势档）`）。口径就是"手拖只修形，大动作换档"。

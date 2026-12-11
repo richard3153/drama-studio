@@ -5506,6 +5506,9 @@ const MPFB_POSE_PRESETS = {
   // —— 脚落在地面高度（站姿脚踝 0.07），大腿水平、小腿垂直，是标准落座。
   // 注意这个骨架的轴向：髋关节在 pelvis.L（不是 hips），thigh 正角=向后踢、负角=向前抬。
   sit: { __drop: 0.42,
+    // 头/颈/脊柱显式归零：落座只是"下半身+整体下沉"，上半身和头必须仍是自然直立，
+    // 头相对胸腔的偏转应约等于 0（实测这套骨架 rest 本身就带 12.5° 的自然前倾，属正常）。
+    spine: [0, 0, 0], chest: [0, 0, 0], neck: [0, 0, 0], head: [0, 0, 0],
     'thigh.L': [-90, 0, 3], 'shin.L': [90, 0, 0], 'foot.L': [0, 0, 0],
     'thigh.R': [-90, 0, -3], 'shin.R': [90, 0, 0], 'foot.R': [0, 0, 0],
     // 手落在大腿上（FK 搜出来的最近点：手到 (0.19,0.56,0.29)）
@@ -5537,6 +5540,22 @@ const DRAG_JOINTS = ['hips', 'spine', 'chest', 'neck', 'head',
   'shoulder.L', 'shoulder.R', 'upper_arm.L', 'upper_arm.R', 'forearm.L', 'forearm.R',
   'hand.L', 'hand.R', 'thigh.L', 'thigh.R', 'shin.L', 'shin.R', 'foot.L', 'foot.R']
 
+/* 关节把手的中文注解：鼠标移上去就报"这根球调的是哪儿"。
+   注意别照骨骼名直译——这套 MPFB 骨架的名字是反的（实测站姿世界高度，单位米）：
+   hips 1.267 其实是肩胛之间的上背，chest 0.999 是肋下，真正的大腿根在 thigh（0.907 髋关节）、
+   膝盖在 shin（0.489）、脚踝在 foot（0.070）。照名字写"髋/胸/膝"会全部指错地方。 */
+const JOINT_LABELS = {
+  hips: '上背（肩胛间）', spine: '后背中段', chest: '肋下（上腹）',
+  neck: '颈根', head: '头',
+  'shoulder.L': '左肩头', 'shoulder.R': '右肩头',
+  'upper_arm.L': '左上臂根', 'upper_arm.R': '右上臂根',
+  'forearm.L': '左肘', 'forearm.R': '右肘',
+  'hand.L': '左手腕', 'hand.R': '右手腕',
+  'thigh.L': '左髋（大腿根）', 'thigh.R': '右髋（大腿根）',
+  'shin.L': '左膝', 'shin.R': '右膝',
+  'foot.L': '左踝', 'foot.R': '右踝',
+}
+
 function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, onOpenRig }) {
   const hostRef = useRef(null)
   const [meta, setMeta] = useState(null)
@@ -5552,12 +5571,17 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
   const [showJoints, setShowJoints] = useState(true)
   const [bonesFound, setBonesFound] = useState(false)
   const [dragInfo, setDragInfo] = useState('')
+  const [hoverJoint, setHoverJoint] = useState(null)
+  const hoverRef = useRef(null)
   const wireRef = useRef(false)
   const skinRef = useRef(true)
   const poseRef = useRef('rest')
   const jointsOnRef = useRef(true)
   const apiRef = useRef({})
   const focusRef = useRef(null)
+  // 上次取景时"髋-头中点"的世界坐标：换姿势（尤其坐姿把整身压下去）后相机跟着走，
+  // 否则原位机位站着看一个沉到画面外的人，只能看见头顶——很容易被误读成"头转过去了"。
+  const frameRef = useRef(null)
   const isLayered = !!characterId && meshKind === 'layered'
   const isBlender = !!characterId && meshKind === 'blender'
   const isMpfb = !!characterId && meshKind === 'mpfb'
@@ -5808,6 +5832,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         focusR = Math.max(0.45, hipHead * 3.0)
       }
       focusRef.current = { center: focus3, radius: focusR }
+      frameRef.current = focus3.clone()
       controls.target.copy(focus3)
       camera.position.set(focus3.x + 0.45 * focusR, focus3.y + 0.42 * focusR, focus3.z + 1.0 * focusR)
       camera.near = 0.02
@@ -5921,6 +5946,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       if (!h) return
       root?.updateMatrixWorld(true)
       const b = h.userData.bone
+      // 抓起来先撤掉悬停高亮（球要换成拖拽用的 1.9 倍 + 球面），否则两套 scale 打架
+      clearHover()
       drag.on = true
       drag.bone = b
       drag.name = h.userData.boneName
@@ -5943,11 +5970,42 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       gizmo.lookAt(camera.position)
       gizmo.visible = true
     }
-    const onMove = ev => {
-      if (!drag.on) {
-        renderer.domElement.style.cursor = hitAt(ev) ? 'grab' : 'default'
+    // 悬停报名字：19 个橙球长得一模一样，光看位置分不清"这颗是肩还是上臂根"。
+    // 只还原视觉、不动 state 的那一半单独拆出来，避免每次换球都触发两次 render。
+    const resetHoverVisual = () => {
+      const prev = hoverRef.current
+      if (prev) {
+        prev.scale.setScalar(1)
+        if (prev.material) prev.material.color.setHex(0xffb02e)
+        hoverRef.current = null
+      }
+    }
+    const clearHover = () => {
+      resetHoverVisual()
+      setHoverJoint(null)
+    }
+    const markHover = (h, ev) => {
+      if (hoverRef.current === h && h) {
+        setHoverJoint({ x: ev.clientX, y: ev.clientY,
+          name: JOINT_LABELS[h.userData.boneName] || h.userData.boneName, bone: h.userData.boneName })
         return
       }
+      resetHoverVisual()
+      if (!h) { setHoverJoint(null); return }
+      hoverRef.current = h
+      h.scale.setScalar(1.35)
+      if (h.material) h.material.color.setHex(0xffd76a)
+      setHoverJoint({ x: ev.clientX, y: ev.clientY,
+        name: JOINT_LABELS[h.userData.boneName] || h.userData.boneName, bone: h.userData.boneName })
+    }
+    const onMove = ev => {
+      if (!drag.on) {
+        const h = hitAt(ev)
+        renderer.domElement.style.cursor = h ? 'grab' : 'default'
+        markHover(h, ev)
+        return
+      }
+      if (hoverJoint) setHoverJoint(null)
       const r = renderer.domElement.getBoundingClientRect()
       ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1)
       raycaster.setFromCamera(ndc, camera)
@@ -5991,6 +6049,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
     const dom = renderer.domElement
     dom.addEventListener('pointerdown', onDown)
     dom.addEventListener('dblclick', onDbl)
+    dom.addEventListener('pointerleave', clearHover)
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
@@ -5998,9 +6057,52 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
     apiRef.current = {
       reset: () => {
         const f = focusRef.current
-        const c = f ? f.center : controls.target
+        // 取景中心优先用"当前姿势的髋-头中点"：坐姿把人压下去 0.42m 后，
+        // 仍按站姿的中心复位 = 相机在高处俯着看一个蹲在画面下沿的人，只能看到头顶。
+        const c = (frameRef.current ? frameRef.current.clone() : null) || (f ? f.center.clone() : controls.target.clone())
         const cd = f ? f.radius : (characterId ? 3.9 : 2.9)
+        controls.target.copy(c)
         camera.position.set(c.x + 0.45 * cd, c.y + 0.42 * cd, c.z + 1.0 * cd)
+        controls.update()
+      },
+      // 身体取景框：按"当前姿势下的真实包围盒"算中心与机距，而不是按绑定时那一个中心点。
+      // 站姿/坐姿身高差 0.4m 以上，用固定点会把坐姿的小腿和脚切到画面外，也会变成俯视头顶。
+      _bodyFrame: () => {
+        const fallback = {
+          c: (frameRef.current ? frameRef.current.clone() : null)
+            || (focusRef.current ? focusRef.current.center.clone() : controls.target.clone()),
+          cd: focusRef.current ? focusRef.current.radius : (characterId ? 3.9 : 2.9),
+        }
+        const box = new THREE.Box3()
+        let got = false
+        meshes.forEach(m => {
+          if (!m.visible) return
+          if (m.isSkinnedMesh && m.computeBoundingBox) {
+            m.computeBoundingBox()
+            if (m.boundingBox) { box.union(m.boundingBox.clone().applyMatrix4(m.matrixWorld)); got = true }
+          }
+        })
+        if (!got) return fallback
+        const size = box.getSize(new THREE.Vector3())
+        const c = box.getCenter(new THREE.Vector3())
+        const fov = (camera.fov || 45) * Math.PI / 180
+        // 竖屏取景按高度、横屏按宽度都要装得下：取两者里更远的那个距离
+        const dv = (size.y / 2) / Math.tan(fov / 2)
+        const dh = (size.x / 2) / Math.tan(fov / 2) / Math.max(0.35, camera.aspect || 1)
+        return { c, cd: Math.max(dv, dh, size.z * 0.9) * 1.25 }
+      },
+      // 正前方平视：核对姿势（尤其头/颈有没有被扭到背离躯干）时用这个机位看最准
+      front: () => {
+        const { c, cd } = apiRef.current._bodyFrame()
+        controls.target.copy(c)
+        camera.position.set(c.x, c.y + 0.05 * cd, c.z + cd)
+        controls.update()
+      },
+      // 正侧方平视：看坐姿的膝/踝、看驼背弓背时用这个
+      side: () => {
+        const { c, cd } = apiRef.current._bodyFrame()
+        controls.target.copy(c)
+        camera.position.set(c.x + cd, c.y + 0.05 * cd, c.z)
         controls.update()
       },
       setWire: v => {
@@ -6049,11 +6151,27 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
           dropB.position.copy(w.applyMatrix4(dropB.parent.matrixWorld.clone().invert()))
         }
         root.updateMatrixWorld(true)
+        // 换姿势后把人重新框进画面：只平移机位/目标点，不动用户当前的环绕角度。
+        const hb = bones[boneKey('hips')]
+        const hd = bones[boneKey('head')]
+        if (hb && hd) {
+          const mid = hb.getWorldPosition(new THREE.Vector3()).lerp(hd.getWorldPosition(new THREE.Vector3()), 0.5)
+          const prev = frameRef.current
+          if (prev) {
+            const d = mid.clone().sub(prev)
+            controls.target.add(d)
+            camera.position.add(d)
+            controls.update()
+          }
+          frameRef.current = mid
+        }
       },
       boneCount: () => Object.keys(bones).length,
       setJoints: v => {
         jointsOnRef.current = !!v
         joints.forEach(j => { j.visible = !!v })
+        // 关掉把手时悬停气泡也要撤，否则球没了气泡还挂在画面上
+        if (!v) clearHover()
       },
       jointCount: () => joints.length,
       // 全关节复位：把所有骨还原到 bind，再重放当前姿势档（= 撤掉所有手调，不动预设）
@@ -6093,6 +6211,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       renderer.domElement.remove()
       dom.removeEventListener('pointerdown', onDown)
       dom.removeEventListener('dblclick', onDbl)
+      dom.removeEventListener('pointerleave', clearHover)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
@@ -6157,6 +6276,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
               {auto ? '⏸ 停转' : '▶ 自转'}
             </button>
             <button className="small ghost" onClick={() => apiRef.current.reset?.()} title="回到默认三分之四视角">⟲ 复位</button>
+            {rigged && <button className="small ghost" onClick={() => apiRef.current.front?.()}
+              title="正前方平视：核对姿势（头/颈有没有被扭得背离躯干、双臂是否对称）最准">👁 正视</button>}
+            {rigged && <button className="small ghost" onClick={() => apiRef.current.side?.()}
+              title="正侧方平视：核对坐姿的髋/膝/踝是否成直角、有没有弓背探颈">◧ 侧视</button>}
             {onOpenRig && <button className="small" onClick={onOpenRig}
               title="打开本镜导演台的线控运镜：起落距离/机位高度/横移/环绕角一次设完，先渲一条预览片再写进提示词">
               🎛 线控运镜
@@ -6191,6 +6314,16 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
           {rigged && dragInfo && <div style={{ position: 'absolute', right: 12, top: 10, fontSize: 12,
             color: '#ffd48a', background: 'rgba(30,24,12,.9)', border: '1px solid #5a4520',
             padding: '5px 9px', borderRadius: 6, pointerEvents: 'none' }}>🖐 {dragInfo}</div>}
+          {rigged && hoverJoint && (
+            <div style={{ position: 'fixed', left: Math.min(hoverJoint.x + 16, window.innerWidth - 190),
+              top: Math.min(hoverJoint.y + 14, window.innerHeight - 54), pointerEvents: 'none', zIndex: 200,
+              background: 'rgba(16,20,26,.94)', border: '1px solid #3a4a63', borderRadius: 6,
+              padding: '5px 9px', boxShadow: '0 4px 14px rgba(0,0,0,.5)' }}>
+              <div style={{ fontSize: 12.5, color: '#ffe1a6', whiteSpace: 'nowrap' }}>{hoverJoint.name}</div>
+              <div style={{ fontSize: 10.5, color: '#7f8b9c', whiteSpace: 'nowrap', marginTop: 1 }}>
+                {hoverJoint.bone} · 拖=小幅度修形 · 双击=复位
+              </div>
+            </div>)}
           {!err && !loading && <div style={{ position: 'absolute', left: 12, bottom: 10, fontSize: 11,
             color: '#8b95a3', background: 'rgba(15,17,21,.72)', padding: '4px 8px', borderRadius: 6,
             pointerEvents: 'none' }}>{isLayered
