@@ -5470,11 +5470,12 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       const box2 = new THREE.Box3().setFromObject(root)
       root.position.y -= (box2.min.y + 1.0)
       root.updateMatrixWorld(true)
-      // 相机按最终尺寸复位
+      // 相机按最终尺寸复位：镜头级是整条车厢（长边已归一化到 2），比单人模型退得近一点才看得清体块
       const box3 = new THREE.Box3().setFromObject(root)
       const c3 = box3.getCenter(new THREE.Vector3())
+      const camDist = characterId ? 3.9 : 2.9
       controls.target.copy(c3)
-      camera.position.set(c3.x + 1.2 * viewScale, c3.y + 1.6 * viewScale, c3.z + 3.9 * viewScale)
+      camera.position.set(c3.x + 1.2 * viewScale, c3.y + 1.6 * viewScale, c3.z + camDist * viewScale)
       camera.near = 0.02
       camera.far = 40
       camera.updateProjectionMatrix()
@@ -5508,7 +5509,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
     apiRef.current = {
       reset: () => {
         const c = controls.target
-        camera.position.set(c.x + 1.2 * viewScale, c.y + 1.6 * viewScale, c.z + 3.9 * viewScale)
+        const cd = characterId ? 3.9 : 2.9
+        camera.position.set(c.x + 1.2 * viewScale, c.y + 1.6 * viewScale, c.z + cd * viewScale)
         controls.update()
       },
       setWire: v => {
@@ -5607,7 +5609,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
             color: '#8b95a3', background: 'rgba(15,17,21,.72)', padding: '4px 8px', borderRadius: 6,
             pointerEvents: 'none' }}>{isLayered
               ? '左键拖拽环绕 · 滚轮缩放 · 按层染色：白衬衫/蓝围裙/白鞋/深棕短发，可单独隐藏素体'
-              : '左键拖拽环绕 · 滚轮缩放 · 右键平移 · 模型无贴图，灰色即白模'}</div>}
+              : '左键拖拽环绕 · 滚轮缩放 · 右键平移 · 这是 previz 场景体块（车厢 / 座椅 / 人形替身），用来核对机位与站位，不是最终画面'}</div>}
         </div>
       </div>
     </div>
