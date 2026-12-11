@@ -1184,6 +1184,90 @@ def _scene_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path
         return None
 
 
+_OBJ_ONLY_HINT = ("paper", "sheet", "document", "notebook", "ledger", "list",
+                  "screen", "steering wheel", "palm", "fingertip", "hand", "hands",
+                  "fingers", "phone", "badge", "ticket")
+_FACE_HINT_EN = ("face", "eyes", "expression", "gaze", "stare", "staring",
+                 "looking", "glance", "eyebrow", "cheek")
+
+
+def _obj_only_shot(shot: Shot, text: str) -> bool:
+    """这一镜是不是"只有物件/手、脸不参与"的特写。
+
+    【#204j 为什么要单独判】`_closeup_no_face` 的判据是"特写/近景 + 没有面部动作词"，
+    它服务的是"要不要塞脸部锚词/脸参考图"，宽泛是有意的（笔尖特写也不该出现脸）。
+    但拿它来决定"能不能用同角色人脸帧当 init"就太严：s1（手指按屏幕，背景就是陈默的
+    大脸）会被判成无脸镜，于是整条近景/特写锚链从第二镜起就断掉。
+
+    判定写成"物件词命中 且 面部词未命中"。**故意偏向保守**：宁可把一镜人物镜误判成
+    物件镜（降级回文生图 + 参考图，没有副作用），也不能把"手按方向盘"锚成一张脸。
+    """
+    low = (text or "").lower()
+    if not any(k in str(getattr(shot, "shot_size", "") or "") for k in ("特写", "近景")):
+        return False
+    return any(w in low for w in _OBJ_ONLY_HINT) and not any(w in low for w in _FACE_HINT_EN)
+
+
+def _near_anchor_image(db, shot: Shot) -> str:
+    """近景/特写：取**同片同角色、同景别档、QC 已过**的前一张首帧当 init。
+
+    【#204j 用户口径】"有参考图或首尾帧的情况下，应该用 img2img 的方式，而不是文生图。"
+    全景/远景有场景主图可当锚，近景/特写没有 —— 场景主图那种大视角喂进去，
+    特写会被锁成"空镜 + 一颗头"（2026-12-07 实测）。所以这里换成**同角色的上一张首帧**：
+    脸、发型、服装、画风都是既定值，模型只需要按本镜提示词改动作/光位/景别。
+
+    三重限制，把"继承坏图"的风险压到最低：
+      · 单人镜才用（多人镜走合成通道，各自的脸由单人图保证）；
+      · 同景别档（特写只找特写、近景只找近景）—— 差一档构图就差一个身位；
+      · `qc_status == "pass"`（warn 也会把瑕疵带进来）。
+    只往前找，不让后面的镜倒灌前面的镜。
+    """
+    try:
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]") if str(x).strip()]
+    except Exception:
+        return ""
+    if len(names) != 1:
+        return ""
+
+    def _cls(sz: str) -> str:
+        low = sz.lower()
+        if "特写" in sz or "close" in low:
+            return "close"
+        if "近景" in sz:
+            return "near"
+        return ""
+
+    _want = _cls(str(getattr(shot, "shot_size", "") or ""))
+    if not _want:
+        return ""
+    try:
+        rows = db.scalars(select(Shot).where(
+            Shot.project_id == shot.project_id,
+            Shot.id != shot.id,
+            Shot.first_frame_path != "",
+        ).order_by(Shot.idx.desc())).all()
+    except Exception:
+        return ""
+    for r in rows:
+        if r.idx >= shot.idx:
+            continue
+        if str(getattr(r, "qc_status", "") or "") != "pass":
+            continue
+        try:
+            rn = [str(x).strip() for x in json.loads(r.characters_json or "[]")
+                  if str(x).strip()]
+        except Exception:
+            continue
+        if rn != names:
+            continue
+        if _cls(str(getattr(r, "shot_size", "") or "")) != _want:
+            continue
+        p = str(getattr(r, "first_frame_path", "") or "")
+        if p and Path(p).exists():
+            return p
+    return ""
+
+
 def _prop_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path | None:
     """把**道具资产主图** cover 裁成目标画幅，当物件镜的 img2img init。
 
@@ -2400,16 +2484,41 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                     _p.get("prop_denoise") or 0.62), "道具资产图"
         except Exception as _e:
             print(f"[prop-init] s{shot.idx} 接入失败: {_e}", flush=True)
+    # 【#204j 2026-12-11】用户口径："有参考图或首尾帧的情况下，应该用 img2img 的方式，
+    # 而不是文生图。"——只要存在**形状对得上的锚图**，就走 img2img 让画面落到既定环境里，
+    # 不再每次重掷空间关系。
+    # 景别分档（锚图是场景主图，视角是"站进去看"的全景，只能喂给容纳得下环境的景别）：
+    #   · 全景/远景：denoise 0.85（环境骨架保留，人物由参考图 + 提示词画进去）
+    #   · 中景：denoise 0.92（环境只当空间骨架，人物占比更大，重画力度要够）
+    #   · 近景/特写：**不喂**。场景主图那种大视角当 init，特写会被锁成"空镜 + 一颗头"，
+    #     这是 2026-12-07 实测过的老坑（脸图/场景图当 init → 正面大头 + 白底）。
+    _sz_now = str(getattr(shot, "shot_size", "") or "")
+    _is_wide = _wide
+    _is_mid = (not _is_wide) and any(k in _sz_now for k in ("中景", "medium"))
     if not init and frame_type == "first" and _p.get("scene_init") is not False \
-            and _nchar_all < 2 \
-            and any(k in str(getattr(shot, "shot_size", "") or "")
-                    for k in ("全景", "远景", "wide", "establish")):
+            and _nchar_all < 2 and (_is_wide or _is_mid):
         try:
             _sinit = _scene_init_image(db, shot, save_root, qw, qh)
             if _sinit:
-                init, denoise, init_from = str(_sinit), float(_p.get("scene_denoise") or 0.85), "场景资产图"
+                _dn = float(_p.get("scene_denoise") or 0.85)
+                if _is_mid:
+                    _dn = float(_p.get("scene_denoise_mid") or 0.92)
+                init, denoise, init_from = str(_sinit), _dn, "场景资产图"
         except Exception as _e:
             print(f"[scene-init] s{shot.idx} 失败: {_e}", flush=True)
+    # 【#204j】近景/特写：没有同构的资产锚，就退回"同角色上一张 QC-pass 首帧"当 init。
+    # 这是把用户口径落在最后一档景别上——整片 22 镜里 17 镜是近景/特写，只要它们还走
+    # 纯文生图，"脸不像"就会一直复发。
+    if not init and frame_type == "first" and _p.get("near_anchor") is not False \
+            and _nchar_all == 1 and not _is_wide and not _is_mid \
+            and not _obj_only_shot(shot, prompt):
+        try:
+            _nid = _near_anchor_image(db, shot)
+            if _nid:
+                init, denoise, init_from = _nid, float(
+                    _p.get("near_anchor_denoise") or 0.60), "同角色同景别锚"
+        except Exception as _e:
+            print(f"[near-anchor] s{shot.idx} 失败: {_e}", flush=True)
     # 【2026-12-07】画面内零伪字：陈默手里永远有"平板"，模型一定会往屏幕上糊字
     # （`p6_s2_first_00009`：屏幕上是成片绿色伪英文）。用户对伪字是零容忍，
     # 这里统一在负面里压掉"文字类"内容——屏幕只允许有柔光/色块。
