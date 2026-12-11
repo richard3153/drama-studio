@@ -130,21 +130,29 @@ def _parse_lines(dialogue: str) -> list[tuple[str, str, str]]:
     - 「角色名（语气）：台词」——语气标注（低语/急促/愤怒/悲伤…见 TONE_MAP）
     - 「角色名：台词」——语气默认平静
     - 无前缀行 → ("", "", text) 归旁白
+    - 「【字幕】/【旁白】/【画外音】**前置标注**」——先剥掉再按上面规则解析。
+      现场：P9 s11 是「【字幕】（林晚）：上车了，陈司机。」，标注里的"字幕"是汉字，
+      旧正则的前缀位只吃非汉字，整行掉进旁白分支，于是林晚的台词被旁白音色念了、
+      项目没设旁白音色时还会直接报"旁白没锁音色"。
     """
     out = []
     for raw in re.split(r"[\n；;]+", dialogue or ""):
         line = raw.strip().strip("。")
         if not line:
             continue
+        line = _MARK_PREFIX.sub("", line).strip() or line
         # 2026-12-06：拆解产出的台词是「司机 (惊恐): 台词」——半角括号 + 括号前有空格，
         # 旧正则只认全角「（语气）：」且要求冒号紧贴名字，整行会掉进 else 归成旁白，
         # 于是配音在「旁白未选音色」处直接报错，而真正说话的角色音色其实早就锁好了。
-        m = re.match(r"^([^\u4e00-\u9fa5\w]{0,4})([\u4e00-\u9fa5\w]{1,8})\s*"
-                     r"(?:[（(]\s*([^）)]{1,8})\s*[）)])?\s*[:：]\s*(.+)$", line)
+        m = re.match(r"^[（(]?\s*([^\u4e00-\u9fa5\w（(]{0,4})([\u4e00-\u9fa5\w]{1,8})\s*"
+                     r"(?:[（(]\s*([^）)]{1,8})\s*[）)])?\s*[）)]?\s*[:：]\s*(.+)$", line)
         if m and len(m.group(2)) <= 6:
             out.append((m.group(2), (m.group(3) or "").strip(), m.group(4).strip()))
         else:
-            out.append(("", "", line))
+            # 无冒号的行归旁白，但开头的「（画外音）（低沉地）」是标注、不是台词，
+            # 不剥掉 TTS 会把括号内容念出来（P9 s22 就是"（画外音）欢迎回家，陈默。"）。
+            bare = re.sub(r"^[（(][^）)]{1,6}[）)]\s*", "", line) or line
+            out.append(("", "", bare))
     return out
 
 
@@ -156,6 +164,23 @@ TONE_MAP = {
     "悲伤": ("-15%", "-10Hz"), "惊喜": ("+6%", "+16Hz"),
     "温柔": ("-6%", "-3Hz"), "迟疑": ("-20%", "-5Hz"),
     "兴奋": ("+10%", "+8Hz"), "冷峻": ("-8%", "-8Hz"),
+    # 2026-12-11：P9 拆解实际产出的语气词，之前全落默认档，惊恐/震惊念得像平静陈述
+    "惊恐": ("+12%", "+6Hz"), "震惊": ("+6%", "+8Hz"),
+    "恐惧": ("+10%", "+4Hz"), "慌乱": ("+14%", "+2Hz"),
+    "绝望": ("-18%", "-8Hz"), "嘲讽": ("-4%", "+4Hz"),
+    "虚弱": ("-22%", "-6Hz"), "低沉的广播腔": ("-8%", "-6Hz"),
+}
+
+# 前置方括号标注（【字幕】【旁白】【画外音】【OS】…）：解析台词前先剥掉
+_MARK_PREFIX = re.compile(r"^\s*(?:[【\[][^】\]]{0,10}[】\]]\s*)+")
+
+# 非人声源 → 走旁白音色。"广播（女声）：…" 这类不该逼用户去建一个叫"广播"的角色资产；
+# 真正的角色名缺音色仍然硬报错（音色必须锁死，这条口径不变）。
+VOICE_ALIAS = {
+    "广播": "", "广播员": "", "广播声": "", "电视": "", "电视机": "",
+    "收音机": "", "新闻": "", "系统": "", "系统提示": "", "旁白": "",
+    "画外音": "", "字幕": "", "片头": "", "预告": "", "监视器": "",
+    "对讲机": "", "手机": "", "录音": "", "电话": "",
 }
 
 
@@ -254,7 +279,7 @@ async def tts_episode(db, t: TaskRecord, params: dict) -> dict:
         if not (sh.dialogue or "").strip():
             continue
         for seq, (who, tone, text) in enumerate(_parse_lines(sh.dialogue)):
-            if who == "旁白":       # 旁白前缀行走 narrator_voice
+            if who == "旁白" or who in VOICE_ALIAS:   # 旁白前缀行/非人声源 → narrator_voice
                 who = ""
             v = voices.get(who) if who else None
             if not v and who:
@@ -352,6 +377,63 @@ def _segments_uniform(segs: list) -> bool:
     first = probes[0]
     return all(p["w"] == first["w"] and p["h"] == first["h"]
                and abs(p["fps"] - first["fps"]) < 0.01 for p in probes[1:])
+
+
+def _has_audio(path: Path) -> bool:
+    """这一段有没有音轨（H3/LTX 原生出 aac，静图段/转场段没有）。"""
+    r = subprocess.run([str(FFPROBE), "-v", "error", "-select_streams", "a:0",
+                        "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True)
+    return "audio" in (r.stdout or "")
+
+
+def _build_ambient(segs: list, out: Path) -> Path | None:
+    """按镜头顺序把各段原生环境音拼成一条与成片等长的音轨，无音轨段补静音。
+
+    背景：成片拼接一直是 `-an`（视频母版不要音轨），混音只混台词/BGM/贴片音，
+    于是 H3、LTX 原生出的雨声、雷声、引擎声在成片里全没了——画面在下雨，声音是干的。
+    这里逐段取 a:0，统一到 44100/stereo，`apad`+`atrim` 掐到该段时长后 concat，
+    交给混音当一路底噪（台词区间做轻闪避）。全段都没音轨时返回 None，
+    行为与老 wan21 无声片完全一致。
+    """
+    if not any(_has_audio(s["video"]) for s in segs):
+        return None
+    args = [str(FFMPEG), "-y"]
+    chains = []
+    for i, s in enumerate(segs):
+        dur = max(float(s["dur"] or 0), 0.04)
+        if _has_audio(s["video"]):
+            args += ["-i", str(s["video"])]
+        else:
+            # 静图段/转场段：补一段等长静音，否则 concat 会把后面的音轨整体前移
+            args += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=44100:cl=stereo"]
+        chains.append(f"[{i}:a]aresample=44100,"
+                      f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                      f"apad,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS[a{i}]")
+    fc = ";".join(chains) + ";" + \
+        "".join(f"[a{i}]" for i in range(len(segs))) + \
+        f"concat=n={len(segs)}:v=0:a=1[aout]"
+    args += ["-filter_complex", fc, "-map", "[aout]",
+             "-c:a", "aac", "-b:a", "192k", str(out)]
+    _run_ff(args, "拼接原生环境音")
+    return out
+
+
+def _duck_gain_expr(vol: float, duck_db: float, iv: list, ramp: float = 0.10) -> str:
+    """台词区间压低增益的 volume 表达式（BGM 与环境音共用）。
+
+    只用 volume 表达式、不引侧链压缩：这条长 filtergraph 上侧链会把底噪压成数字静音。
+    """
+    level = 10 ** (-duck_db / 20.0)
+    parts = []
+    for a, b in iv:
+        s0 = max(a - ramp, 0.0)
+        parts.append(f"min(1,max(0,(t-{s0:.3f})/{ramp}))"
+                     f"*min(1,max(0,({b + ramp:.3f}-t)/{ramp}))")
+    gain = parts[0]
+    for p in parts[1:]:
+        gain = f"max({gain},{p})"
+    return f"{vol}*(1-{1 - level:.4f}*({gain}))".replace(",", "\\,")
 
 
 def _subtitle_font_px(w: int, h: int) -> float:
@@ -612,7 +694,7 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
                  "-pix_fmt", "yuv420p", "-an", str(novoice)], "拼接（含转场段）")
     else:
         _run_ff([str(FFMPEG), "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
-                 "-c", "copy", str(novoice)], "无损拼接")
+                 "-c", "copy", "-an", str(novoice)], "无损拼接")
     total_dur = _ffprobe_duration(novoice) or total_dur
     sub_w, sub_h = _video_size(novoice)   # 字幕单行容量基准（成片实际分辨率）
 
@@ -698,24 +780,42 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
         fo = max(min(float(bgm.get("fade_out") or 2.0), total_dur), 0.0)
         vol_arg = f"{vol}"
         if duck_on:
-            level = 10 ** (-duck_amt / 20.0)        # 台词期间 BGM 的剩余增益（-12dB → 0.25）
-            ramp = 0.10                             # 进出各 100ms 斜坡，避免台阶式爆音
-            parts = []
-            for a, b in duck_iv:
-                s0 = max(a - ramp, 0.0)
-                parts.append(f"min(1,max(0,(t-{s0:.3f})/{ramp}))"
-                             f"*min(1,max(0,({b + ramp:.3f}-t)/{ramp}))")
-            gain = parts[0]
-            for p in parts[1:]:
-                gain = f"max({gain},{p})"
-            expr = f"{vol}*(1-{1 - level:.4f}*({gain}))".replace(",", "\\,")
-            vol_arg = f"{expr}:eval=frame"
+            vol_arg = f"{_duck_gain_expr(vol, duck_amt, duck_iv)}:eval=frame"
             duck_note = f" + BGM（台词闪避 -{duck_amt:.0f}dB）"
         filters.append(
             f"[{idx}:a]aresample=44100,aformat=channel_layouts=stereo,volume={vol_arg},"
             f"atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
             f"afade=t=in:st=0:d={fi},afade=t=out:st={max(total_dur - fo, 0):.3f}:d={fo}[bgmraw]")
         bgm_on = True
+
+    # 原生环境音：H3/LTX 生成时自带的雨声、雷声、引擎声，之前被拼接的 -an 整条丢掉。
+    # 现在拼成一条与成片等长的音轨当底噪，台词区间轻闪避（默认 -6dB，比 BGM 的 -12dB 轻，
+    # 环境音是氛围不是干扰，压太狠雨天就变棚内了）。
+    amb_cfg = (mixcfg.get("ambient") or {}) if isinstance(mixcfg, dict) else {}
+    amb_on = bool(amb_cfg.get("enabled", True))
+    amb_label = None
+    amb_note = ""
+    if amb_on:
+        amb_path = _build_ambient(segs, export_dir / f"final_ep{eid}_ambient.m4a")
+        if amb_path:
+            idx = len(inputs) + 1
+            inputs.append({"path": amb_path})
+            vol = float(amb_cfg.get("volume") or 0.6)
+            try:
+                amb_duck = float(6.0 if amb_cfg.get("duck_db") is None else amb_cfg.get("duck_db"))
+            except (TypeError, ValueError):
+                amb_duck = 6.0
+            amb_duck = max(0.0, min(amb_duck, 24.0))
+            vol_arg = f"{vol}"
+            if n > 0 and duck_iv and amb_duck > 0:
+                vol_arg = f"{_duck_gain_expr(vol, amb_duck, duck_iv)}:eval=frame"
+                amb_note = f"（台词期间 -{amb_duck:.0f}dB）"
+            filters.append(
+                f"[{idx}:a]aresample=44100,aformat=channel_layouts=stereo,volume={vol_arg},"
+                f"apad,atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS[ambraw]")
+            amb_label = "[ambraw]"
+        else:
+            print("[export_final] 本集各镜都没有原生音轨，跳过环境音混入", flush=True)
 
     if _sfx:
         for k, (s, st) in enumerate(zip(segs, shot_starts)):
@@ -736,8 +836,11 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
             fx_labels.append(f"[{name}]")
 
     vo_labels = [f"[a{i}]" for i in range(n)]
-    mix_inputs = vo_labels + (["[bgmraw]"] if bgm_on else []) + fx_labels
+    mix_inputs = (vo_labels + (["[bgmraw]"] if bgm_on else [])
+                  + ([amb_label] if amb_label else []) + fx_labels)
     mix_note = (duck_note if (duck_on and bgm_on) else (" + BGM" if bgm_on else ""))
+    if amb_label:
+        mix_note += " + 环境音" + amb_note
 
     if len(mix_inputs) == 1:
         # amix 至少要两路输入：只剩 BGM（或只剩一条台词）时先 asplit 成两路，否则 ffmpeg 报错
