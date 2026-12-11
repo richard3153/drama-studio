@@ -625,6 +625,7 @@ button.small.accent {
 .cfg-body[data-tab="models"] .cfg-group[data-tab="models"],
 .cfg-body[data-tab="lora"] .cfg-group[data-tab="lora"],
 .cfg-body[data-tab="server"] .cfg-group[data-tab="server"],
+.cfg-body[data-tab="workflow"] .cfg-group[data-tab="workflow"],
 .cfg-body[data-tab="tts"] .cfg-group[data-tab="tts"] { display: block; }
 
 .vs-probe {
