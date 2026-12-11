@@ -1208,6 +1208,32 @@ def _obj_only_shot(shot: Shot, text: str) -> bool:
     return any(w in low for w in _OBJ_ONLY_HINT) and not any(w in low for w in _FACE_HINT_EN)
 
 
+def _prop_subject_shot(shot: Shot) -> bool:
+    """物件是不是这一镜的**主体**（只用于"能否拿道具资产图当 init"）。
+
+    和 `_obj_only_shot` 是两个方向：那个故意宽（宁可判成物件，避免拿人脸帧当锚），
+    这个故意紧（宁可不用道具图，也不要拿登记簿的资产图去锚一张人物特写）。
+
+    判据只看 `blocking` 的冒号前缀——拆解写 blocking 的格式是"主体：细节"：
+      · `画面中央：半张被撕下的死亡登记簿` → 前缀是"画面中央"，主体是纸 ✓
+      · `陈默位于画面左侧，登记簿在右侧前景` → 没有冒号，整句以角色开头，人是主体 ✗
+    """
+    sz = str(getattr(shot, "shot_size", "") or "")
+    if not any(k in sz for k in ("特写", "近景")):
+        return False
+    blk = str(getattr(shot, "blocking", "") or "")
+    parts = re.split(r"[：:]", blk, maxsplit=1)
+    if len(parts) < 2:
+        return False
+    head = parts[0]
+    try:
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")
+                 if str(x).strip()]
+    except Exception:
+        names = []
+    return not any(n in head for n in names)
+
+
 def _near_anchor_image(db, shot: Shot) -> str:
     """近景/特写：取**同片同角色、同景别档、QC 已过**的前一张首帧当 init。
 
@@ -2474,9 +2500,18 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 金属座椅 + 纵深过道），只要让它当 init、只把人物"画进去"，环境一致性就是确定的。
     # 这与"拿脸锁图当 init 会锁死大头构图"不同：这里锁死的正是我们想锁的环境。
     # 画幅差（16:9 锚图 vs 9:16 首帧）用 cover 中心裁切解决，不拉伸。
+    # 【#204k 2026-12-11】用户口径升级："没有资产图的才用文生图。"
+    # 原来道具 init 只给"画面里零角色"的镜，于是 s20（手紧握方向盘、画面里没有别人）
+    # 这种"人物在场但主体是物件"的特写又落回文生图。现在放宽到物件镜，但加一条：
+    # 本镜 props_json 必须非空，避免把"死亡登记簿"的资产图锚到方向盘上。
+    _has_prop = False
+    try:
+        _has_prop = bool(json.loads(getattr(shot, "props_json", "") or "[]"))
+    except Exception:
+        _has_prop = False
     if not init and frame_type == "first" and _p.get("prop_init") is not False \
-            and _nchar_all == 0:
-        # 物件镜（无人物）：纸类道具的资产主图当 init，纸的大小/位置/朝向固定
+            and (_nchar_all == 0 or (_has_prop and _prop_subject_shot(shot))):
+        # 物件镜：纸类道具的资产主图当 init，纸的大小/位置/朝向固定
         try:
             _pinit = _prop_init_image(db, shot, save_root, qw, qh)
             if _pinit:
@@ -2519,6 +2554,18 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                     _p.get("near_anchor_denoise") or 0.60), "同角色同景别锚"
         except Exception as _e:
             print(f"[near-anchor] s{shot.idx} 失败: {_e}", flush=True)
+    # 【#204k】最后一档兜底：只要还有资产图，就不该落到纯文生图。
+    # denoise 0.93 表示"只借同一个车厢的材质、光源方向和色调"，构图几乎完全交给提示词——
+    # 它不锁构图，但能保证特写里的座椅纹路、车窗冷光、顶灯暖调跟全景同一套。
+    if not init and frame_type == "first" and _p.get("scene_init") is not False \
+            and _nchar_all <= 1:
+        try:
+            _soft = _scene_init_image(db, shot, save_root, qw, qh)
+            if _soft:
+                init, denoise, init_from = str(_soft), float(
+                    _p.get("scene_denoise_soft") or 0.93), "场景弱锚"
+        except Exception as _e:
+            print(f"[scene-soft] s{shot.idx} 失败: {_e}", flush=True)
     # 【2026-12-07】画面内零伪字：陈默手里永远有"平板"，模型一定会往屏幕上糊字
     # （`p6_s2_first_00009`：屏幕上是成片绿色伪英文）。用户对伪字是零容忍，
     # 这里统一在负面里压掉"文字类"内容——屏幕只允许有柔光/色块。
