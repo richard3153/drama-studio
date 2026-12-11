@@ -3731,6 +3731,20 @@ function SettingsModal({ open, onClose }) {
                       </button>}
                   </div>
                 </CfgField>
+                <CfgField label="LTX 视频长边" hint="LTX-2.3 的长边（9:16 时短边按 32 对齐）。8G 实测 768 比 512 清楚得多，出片只多 30 秒——慢的是权重换页，不是分辨率">
+                  <input className="cfg-input" type="number" step="32" min="384" max="1536"
+                    value={cfg.models?.ltx_long_side ?? 768}
+                    onChange={e => set('models', 'ltx_long_side', Number(e.target.value))} />
+                </CfgField>
+                <CfgField label="短镜头优先档（秒）"
+                  hint="不超过这个时长的普通镜（特效镜除外）自动走 LTX-2.3：8G 上约 2 分钟，H3 要 5–45 分钟。填 0 关闭">
+                  <div className="cfg-inline">
+                    <input className="cfg-input" type="number" step="0.5" min="0" max="5"
+                      value={cfg.models?.ltx_short_shot_max ?? 3}
+                      onChange={e => set('models', 'ltx_short_shot_max', Number(e.target.value))} />
+                    <button className="cfg-mini" onClick={() => set('models', 'ltx_short_shot_max', 3)}>恢复 3 秒</button>
+                  </div>
+                </CfgField>
               </div>
               {data.vram_advice && (
                 <div className={'cfg-tip' + (data.vram_advice.match ? '' : ' warn')}>

@@ -2,6 +2,13 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **LTX 设为「短镜头优先档」（#204f，2026-12-11 夜）**：用户拍板短镜头交给 LTX。
+  - 规则：没有显式 `model_key`、没有 `prefer_tier` 的视频任务，时长 ≤ `models.ltx_short_shot_max`（默认 3 秒）且 `vfx_type` 为空/none 且已有首帧 → 走 `vid_ltx23_distilled`；其余仍走 `default_video`（H3）。
+  - 为什么排除特效镜：LTX 是 distilled `cfg=1`，模板里没有负向通道，粒子/光爆这类容易糊成一片，交 H3 更稳。
+  - 为什么不碰 `prefer_tier`：那是"我要低/中/高档"的语义，代表用户主动点名档位，自动分流不该抢。
+  - 实测依据：同一个 s20 首帧，LTX 90–120 秒；H3 330 秒起，5 秒全景镜 45 分钟（`_t_204_wait` 全程记录）。省的是换页时间，不是画质降级换速度。
+  - 落地：`shot_service._auto_video_model()` + `shot_generate_video` 选档处改调用；`data/settings.yaml` 加 `ltx_short_shot_enabled: true` / `ltx_short_shot_max: 3.0`；后台配置「模型」页补「LTX 视频长边」「短镜头优先档（秒）」两个可调项（填 0 即关闭）。
+  - 分流自测 7 例全对：3 秒普通镜→ltx、5 秒→h3、3 秒特效镜→h3、显式点名 H3→h3、指定 prefer_tier→None（交档位语义）、params 覆盖 duration=2→ltx、无首帧→h3。
 - **成片丢掉整条环境音 + 三处台词解析错位（#204e，2026-12-11 傍晚）**：
   - **bug：成片是"画面在下雨、声音是干的"。** `export_final` 拼接三路（`-c copy` / concat demuxer / concat filter）全都 `-an`，把视频母版做成无声，混音阶段只混台词、BGM、贴片音——H3 和 LTX 原生出的雨声、雷声、引擎声一次都没进过成片。修法：新增 `_build_ambient()`，按镜头顺序逐段取 `a:0`，统一 44100/stereo，`apad`+`atrim` 掐到该段时长后 `concat` 成一条与成片等长的音轨；静图段/转场段没有音轨就用 `anullsrc` 补等长静音（不补会让后面的音轨整体前移，台词全错位）。这条音轨作为一路进 `amix`，音量默认 0.6、台词区间轻闪避 -6dB（比 BGM 的 -12dB 轻，环境音是氛围不是干扰）。全段都没音轨时直接返回 None，老 wan21 无声片行为不变。
   - **闪避表达式抽成 `_duck_gain_expr()`**：BGM 和环境音共用同一套 volume 表达式（区间内压增益、进出各 100ms 斜坡），不再复制粘贴。实测三路 amix（台词 + BGM + 环境音）能过 ffmpeg。

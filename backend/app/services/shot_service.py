@@ -5057,6 +5057,37 @@ def impact_plan(shot, fx_cfg: dict) -> dict | None:
     }
 
 
+def _auto_video_model(shot, params: dict):
+    """【#204f 短镜头优先档】短镜头自动走 LTX-2.3，长镜头仍交 H3。返回 model_key 或 None。
+
+    8G 卡实测（同一个 s20 首帧）：LTX 单条 90–120 秒，H3 同镜 330 秒起、
+    5 秒全景镜能拖到 45 分钟——瓶颈全在 39G/23G 权重的换页次数，跟分辨率关系不大。
+    所以"短镜头优先档"省的是实打实的时间，不是画质换速度。
+
+    不覆盖的两类：显式 model_key（用户点名）；prefer_tier（档位语义交给 pick_model，
+    这里返回 None）。特效镜（vfx_type 非 none）也不走——LTX 是 distilled cfg=1，
+    没有负向通道，粒子/光效容易糊成一片，这类交给 H3。
+    """
+    key = (params.get("model_key") or "").strip()
+    if key:
+        return key
+    if (params.get("prefer_tier") or "").strip():
+        return None                      # 用户按档位点名，别抢
+    if app_settings.get("models", "ltx_short_shot_enabled", True) is False:
+        return default_video_model()
+    try:
+        thr = float(app_settings.get("models", "ltx_short_shot_max") or 3.0)
+    except (TypeError, ValueError):
+        thr = 3.0
+    dur = float(params.get("duration") or getattr(shot, "duration", 0) or 4)
+    vfx = (getattr(shot, "vfx_type", "") or "").strip().lower()
+    if (dur <= thr and vfx in ("", "none")
+            and (getattr(shot, "first_frame_path", "") or "")):
+        logger.info("[#204f] 短镜头 %.1fs ≤ %.1fs 且无特效 → 走 LTX 优先档", dur, thr)
+        return "vid_ltx23_distilled"
+    return default_video_model()
+
+
 async def generate_shot_video(db, task, params: dict) -> dict:
     """双帧 i2v：首帧必给，尾帧按 needs_end_frame。params: shot_id, duration?"""
     shot = db.get(Shot, params["shot_id"])
@@ -5074,7 +5105,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
 
     project = db.get(Project, shot.project_id)
     model_key, model = await pick_model("video", params.get("prefer_tier"),
-                                        params.get("model_key") or default_video_model())
+                                        _auto_video_model(shot, params))
     task.model_key = model_key
     task.vram_gb = model["vram_gb"]
     family = model.get("family", "wan22")
