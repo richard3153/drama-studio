@@ -2,6 +2,18 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **胸肌压平定版 + 着衣改走 MPFB 衣库 + SAM3D 通道彻底下线（#212，2026-12-11 深夜）**：用户四条口径一次落地——①胸肌再压一层；②206 骨值不值得；③服装走 MPFB 自带衣库；④SAM3D 素体彻底下线。
+  - **胸肌压平（1b 段）**：`create_human` 之后、`add_builtin_rig` 之前，用 `TargetService.target_full_path` + `load_target(human, tp, weight=w, name=tname)` 叠负向 target，最后 `bake_targets(human)` 烘进网格。**必须先 bake**：留 shape key 导出会变成 GLTF morph target，权重和姿势都不稳。
+    - 第一版（0.7，四条约 target 含 `nipple-point-decr` / `nipple-size-decr`）胸是平了，但乳晕周围留一圈明显的"圆盘 / 垫圈"边；缩乳头那两条就是元凶，**不要用**。
+    - 对比后定版：`breast-volume-vert-down`×1.0 + `breast-dist-decr`×0.6（体积 + 收外扩，不缩乳头），胸廓平、乳头自然凸起、没有垫圈边。`DEFAULT_PARAMS.chest_flatten = 0.8`。
+    - **副作用（意外收获）**：bake 掉 shape key 后 GLB 从 **4.86MB 降到 0.94MB（-80%）**，面数顶点数不变（13,378 面 / 13,380 顶点），姿势预览依旧干净——旧那份体积里一大块是 `create_human` 遗留的 morph targets。137 骨本身不占体积，不用裁。
+  - **206 骨？没必要**：137 骨是 MakeHuman 的**变形骨**（手指三段、下颌、眼睛、表情肌），206 是**解剖骨**（肋骨、颅骨缝、听小骨这类对动画毫无意义的骨）。GLB / 游戏管线惯例 40–80 变形骨就够，往上加只增加体积和权重成本，动作不会更好看。
+  - **着衣改走 MPFB 衣库（2b 段）**：`garments` 参数 + `HumanService.add_mhclo_asset`。**顺序是硬约束**：必须在**删 helper 顶点之前**套衣服，mhclo 的顶点索引对着"带 helper 的原始 basemesh"，先删顶点再 fit 会整体错位（与绑骨那个坑同源）。`set_up_rigging=True, import_weights=True` 让衣服跟着同一副骨架蒙皮；每件独立对象，命名 `clothes_<键>` / `hair_<键>`，前端按关键字上色、按 `body_skin` 区分素体与衣层。
+  - **选款要打分，不能取"最短文件名"**：shirts01 里带 shirt 的有 T 恤、polo、老头衫。"crude" 是低模占位款（-40），反性别款直接排除（男身套女装会顶破胸口），`polo` 略加分（更像衬衫），最后才用名字长度兜底。陈默这身命中 `namuhekam_male_polo_shirt`——衣领、短袖、下摆全部贴合，2189 顶点。
+  - **衣库包的 URL 形态（上一轮全 404 的真因）**：不是 `/asset_packs/<pack>_cc0.zip`，而是 `/asset_packs/<pack>/<pack>_cc0.zip`。另外两个源速度差 10 倍：`files2.` 约 10–12 KB/s（探速 2MB 就要 200 秒，足以把整条队列堵死），`files.` 约 100–230 KB/s。现在探速只取 300KB，主源优先。
+  - **SAM3D 彻底下线**：删 `generate_character_body_base`（留抛错 stub 认人）、删 `POST/GET /characters/{cid}/body-mesh` 三个端点、删任务分发表里的 `character_body_base`、`latest_character_body_base` 恒返回 None（给历史 `body_base: true` 老资产和旧前端书签一个干净空态，而不是 404）、`body_mesh_id` 恒 None；`generate_character_blender_mesh` 的 `source` 去掉 `body`（默认改 `white`），要干净人体直接走 MPFB（自带 137 骨与权重，不需要再后处理绑骨一遍）；`garment_layers.py`（程序化衬衫/围裙/鞋/发的 572 行）**整个删除**——它的坐标是按 SAM3D 1.662m / Y-up 素的调的，换 MPFB 1.72m 后每层都要重标定，而衣库已经能给出带领带袖的真衣服。需要考古从 git 历史取。
+  - **「分层服装白模」改名「着衣白模」**：后端 `generate_character_layered_mesh` 改成"复用角色 MPFB 人体的 body_params 重新生成人体 + 套衣库"，前置条件从"有素体"改成"有 MPFB 人体"；前端按钮、空态文案、重算提示、`MeshViewer` 文案一并对齐，`body_mesh_id` / `🧍 人体基础网格` / `meshKind='body'` 分支全部移除。
+
 - **角色白模从 SAM3D 换 MPFB：参数化基座 + 137 骨标准骨架（#211，2026-12-11 夜）**：用户"换成 MPFB"，指的就是 Blender 里的 MakeHuman 参数化人体生成器——不再拿设计板图去拟合体块，而是按性别/年龄/肌肉/体重/身高直接参数化生成，代价是通用脸、服装要另做（用户已接受）。
   - **环境**：MPFB 2.0.18 装进 Blender 4.2.23（`bl_ext.user_default.mpfb`），新服务 `blender_mpfb_body.py` 内嵌脚本调 `HumanService.create_human` / `add_builtin_rig`，只用 Blender 自带能力，不加模型、不占显存。
   - **四个坑（每个都表现为"看着像没生效"）**：

@@ -4885,12 +4885,13 @@ def latest_character_white_mesh(db, cid: int) -> AssetImage | None:
 
 
 def latest_character_body_base(db, cid: int) -> AssetImage | None:
-    rows = _char_mesh_rows(db, cid)
-    for r in rows:
-        meta = json.loads(r.meta_json or "{}")
-        if (meta.get("entity_type") == "character" and meta.get("entity_id") == cid
-                and meta.get("body_base")):
-            return r
+    """【已下线】SAM3D 人体素体。
+
+    SAM3D 单图人体重建通道按用户口径彻底下线，素体一律由 MPFB 参数化人体提供
+    （`latest_character_mpfb_body`）。这里保留一个永远返回 None 的桩：
+    老项目历史资产里还挂着 `body_base: true` 的记录，浏览器书签 / 旧缓存的前端
+    还会请求这条数据，返回 None 让前端走"没有"分支，比 404 干净，也比删掉引用炸掉旧页面好。
+    """
     return None
 
 
@@ -4904,187 +4905,101 @@ def latest_character_layered_mesh(db, cid: int) -> AssetImage | None:
     return None
 
 
+# 【已下线】SAM3D 人体素体 —— 用户口径：SAM3D 通道彻底下线，素体一律走 MPFB。
+# 老代码在这里做「设计图正面整身 → U2Net 去背 → sam3d_body.json 单图人体重建 →
+# 3.6 万面 MHR 网格」。问题有三：
+#   1) 输出是开口壳体，没有手指拓扑，手部只能靠离线 *_preposed.glb 补救；
+#   2) 与 MPFB 人体并存在资产库里，两套素体坐标/骨架不同（Y-up / 1.662m vs 1.72m），
+#      衣层、previz、绑骨都得各调一份参数；
+#   3) 单次重建要跑 ComfyUI 十几分钟，换来的是"不如 MPFB 干净"的底模。
+# 保留 stub 是为了让历史记录（body_base: true 的老资产）和旧调用方不炸，
+# 任务类型 character_body_base 已从调度表与 API 端点一并移除，正常流程不会再走到这里。
 async def generate_character_body_base(db, task, params: dict) -> dict:
-    """角色「人体基础网格」：SAM3D Body 单图人体重建，输出干净的人体白模。
-
-    和服装白模分开：Hunyuan3D 重建的是设计图里看得见的衣服外壳，表面是体素等值面，
-    没有人体拓扑；SAM3D Body 走 MHR 人体模型，得到 3.6 万面的人体基础网格，
-    比例、四肢、手指、脚型都是完整人体，适合当 Blender 里继续雕刻/绑定的底模。
-    衣服与头发不在这条链路里，要带服装请用「全身 3D 白模」。
-    """
-    from PIL import Image
-
-    cid = int(params["character_id"])
-    character = db.get(Character, cid)
-    if not character:
-        raise RuntimeError("角色不存在")
-    rows = [i for i in db.scalars(
-        select(AssetImage).where(AssetImage.project_id == character.project_id,
-                                 AssetImage.kind == "base_look").order_by(AssetImage.id.desc())).all()
-        if json.loads(i.meta_json or "{}").get("entity_type") == "character"
-        and json.loads(i.meta_json or "{}").get("entity_id") == cid]
-    if not rows:
-        raise RuntimeError("该角色还没有设计图：先渲染一张角色设计图再做人体基础网格")
-    src = rows[0].file_path
-    if not Path(src).is_file():
-        raise RuntimeError("角色设计图文件丢失，请重新渲染")
-
-    update_progress(db, task, 0.08, "裁出三视图正面整身、去纸纹背景")
-    with Image.open(src) as im0:
-        im = _design_body_source(im0.convert("RGB"), character)
-        alpha = _u2net_mask(im)
-        if alpha is not None:
-            white = Image.new("RGB", im.size, (255, 255, 255))
-            white.paste(im, mask=alpha)
-            im = white
-        g = im.convert("L")
-        bbox = g.point(lambda v: 255 if v < 250 else 0).getbbox()
-        if bbox:
-            pad = int(max(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 0.04)
-            im = im.crop((max(0, bbox[0] - pad), max(0, bbox[1] - pad),
-                          min(im.width, bbox[2] + pad), min(im.height, bbox[3] + pad)))
-        side = max(im.size)
-        canvas = Image.new("RGB", (side, side), (255, 255, 255))
-        canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
-        out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        body_src = out_dir / f"p{character.project_id}_c{cid}_body_in_{random.randint(0, 99999):05d}_.png"
-        canvas.save(body_src)
-
-    comfy = ComfyUIAdapter()
-    update_progress(db, task, 0.16, "上传人体重建底图")
-    img_name = await comfy.upload_image(body_src)
-    stl_name = f"p{character.project_id}_c{cid}_body_{random.randint(0, 99999):05d}_.stl"
-    prefix = f"drama_studio/p{character.project_id}_c{cid}_body"
-    wf = comfy.load_template("sam3d_body.json")
-    wf = comfy.apply_overrides(wf, {
-        "LoadImage.image": img_name,
-        "SAM3DBodyProcess.bbox_threshold": float(params.get("bbox_threshold") or 0.8),
-        "SAM3DBodyProcess.inference_type": "full",
-        "SAM3DBodyExportMesh.filename": stl_name,
-        "SaveImage.filename_prefix": prefix,
-    })
-    update_progress(db, task, 0.22, "SAM3D Body 重建人体（MHR 基础网格）")
-    await comfy.run(wf, filename_prefix=prefix,
-                    save_root=ASSETS_ROOT / str(character.project_id) / "shots", timeout=2400)
-    await comfy.free_memory()
-
-    stl_path = COMFYUI_DIR / "ComfyUI" / "output" / stl_name
-    if not stl_path.is_file():
-        found = list((COMFYUI_DIR / "ComfyUI").rglob(stl_name))
-        stl_path = found[0] if found else stl_path
-    if not stl_path.is_file():
-        raise ComfyUIError(f"SAM3D Body 没有导出网格（{stl_name}）")
-
-    update_progress(db, task, 0.86, "导出 GLB（保留人体原拓扑）")
-    import trimesh
-    mesh = trimesh.load(str(stl_path), force="mesh")
-    if not hasattr(mesh, "faces") or len(mesh.faces) < 5000:
-        raise ComfyUIError("SAM3D Body 网格为空或面数异常")
-    glb = ASSETS_ROOT / str(character.project_id) / "shots" / stl_name.replace(".stl", ".glb")
-    mesh.export(str(glb))
-    stats = _glb_stats(glb)
-    update_progress(db, task, 0.92, "写入人体基础网格资产")
-    meta = {"entity_type": "character", "entity_id": cid,
-            "character_name": character.name, "source_design": src,
-            "body_base": True, "body_mesh": True,
-            "topology": "SAM3D Body / MHR", "thumbnail": src}
-    meta.update(stats)
-    row = AssetImage(project_id=character.project_id, kind="white_mesh",
-                     file_path=str(glb),
-                     prompt="sam3d body human base mesh, untextured",
-                     meta_json=json.dumps(meta, ensure_ascii=False))
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return {"asset_id": row.id, "character_id": cid, "path": str(glb),
-            "faces": stats.get("faces"), "vertices": stats.get("vertices")}
+    raise RuntimeError("SAM3D 人体素体已下线：请改用「🧬 MPFB 人体」生成参数化人体")
 
 
 async def generate_character_layered_mesh(db, task, params: dict) -> dict:
-    """角色「分层服装白模」：SAM3D 素体 + 程序化衬衫/围裙/鞋/头发独立层。
+    """角色「MPFB 着衣」：MPFB 参数化人体 + MPFB 衣库（mhclo 资产）逐件套上。
 
-    与「全身 3D 白模」不同：底模是干净的人体拓扑，衣层是按人体截面重建的
-    闭合网格，每层一个 GLB 节点，可单独显隐/赋材质，进 Blender 后能拆开。
-    若角色还没有素体，任务内部自动先跑一次 SAM3D Body。
+    老实现是 SAM3D 素体 + 程序化衬衫/围裙/鞋/发（`garment_layers.build_layers`）。
+    SAM3D 通道已彻底下线（用户口径），着衣改走 MPFB 衣库：衣服是真的 mhclo 资产，
+    跟着骨架蒙皮、有袖子有领子，不再是按截面扫出来的筒状壳。
+    每件衣服是独立对象，前端 3D 视口可以逐层显隐。
     """
     cid = int(params["character_id"])
     character = db.get(Character, cid)
     if not character:
         raise RuntimeError("角色不存在")
 
-    body = latest_character_body_base(db, cid)
-    if body and not Path(body.file_path or "").is_file():
-        # 记录还在但文件被删（清理磁盘/换机迁移）：当成没有素体，重跑一版而不是直接失败
-        print(f"[warn] 角色 {cid} 的素体文件丢失，自动重建：{body.file_path}")
-        body = None
-    if not body:
-        update_progress(db, task, 0.05, "角色还没有素体：先自动生成 SAM3D 人体基础网格")
-        await generate_character_body_base(db, task, params)
-        body = latest_character_body_base(db, cid)
-    if not body or not Path(body.file_path).is_file():
-        raise RuntimeError("人体素体缺失，无法生成分层服装白模")
+    body_row = latest_character_mpfb_body(db, cid)
+    if not body_row or not Path(body_row.file_path or "").is_file():
+        raise RuntimeError("该角色还没有 MPFB 人体：先在角色卡点「🧬 MPFB 人体」生成一版")
 
-    update_progress(db, task, max(0.82, float(getattr(task, "progress", 0.0) or 0.0)),
-                    "按素体截面生成衬衫/围裙/白鞋/短发分层")
-    from app.services.garment_layers import build_layers
+    from . import blender_mpfb_body as bmb
+
+    slots = {}
+    try:
+        slots = json.loads(character.prompt_json or "{}")
+    except Exception:
+        slots = {}
+    garments = params.get("garments") or bmb.garments_for(character, slots)
+
     out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
     out_dir.mkdir(parents=True, exist_ok=True)
-    glb = out_dir / f"p{character.project_id}_c{cid}_layered_{random.randint(0, 99999):05d}_.glb"
-    # build_layers 是纯 CPU（trimesh 建网格 + 导出 GLB，约 10 秒）：直接 await 会把整个
-    # 事件循环堵死，SSE 进度、其它接口、前端轮询全部卡住。丢到线程里跑。
-    stats = await asyncio.to_thread(build_layers, str(body.file_path), str(glb))
-    if not glb.is_file() or stats.get("faces", 0) < 10000:
-        raise RuntimeError("分层白模导出失败或面数异常")
+    tag = random.randint(0, 99999)
+    glb = out_dir / f"p{character.project_id}_c{cid}_dressed_{tag:05d}_.glb"
+    meta_path = out_dir / f"p{character.project_id}_c{cid}_dressed_{tag:05d}_.json"
+
+    body_params = json.loads(body_row.meta_json or "{}").get("body_params") or mpfb_params_for(character)
+    update_progress(db, task, 0.2, f"MPFB 生成人体并套衣库（{len(garments)} 件）")
+    stats = await asyncio.to_thread(
+        bmb.build, str(glb), str(meta_path), preview_dir=None, timeout=1200,
+        garments=garments, **body_params)
+    update_progress(db, task, 0.9, "导出着衣 GLB")
+    if not glb.is_file():
+        raise RuntimeError("MPFB 着衣没有导出 GLB")
+
+    applied = [g for g in (stats.get("garments") or []) if g and g[1] == "OK"]
+    if not applied:
+        raise RuntimeError("衣库里没有匹配到任何服装：确认 MPFB 资产包已装（设置 → MPFB → 资产库）")
 
     file_stats = _glb_stats(glb)
-    stats.update(file_stats)
-    update_progress(db, task, 0.94, "写入分层服装白模资产")
-    body_meta = json.loads(body.meta_json or "{}")
-    src = body_meta.get("source_design") or body.file_path
-    body_src = stats.get("body_source") or "raw"
-    topology = ("精修素体（离线摆姿/细分）+ 程序化衣层" if body_src == "preposed"
-                else "人体素体 + 程序化衣层")
-    # raw 意味着同目录没有（或已过期的）*_preposed.glb：素体仍是 SAM3D 开口壳体，
-    # 没有手指拓扑，手部会退化成开口壳。不报错，但必须在元信息里讲清楚。
-    warning = ("" if body_src == "preposed" else
-               "素体未经离线精修（原始重建壳体，无手指拓扑），手部仍是开口壳；"
-               "跑 backend/_mh_build_body.py 生成 *_preposed.glb 后重算即可恢复五指。")
+    layer_names = [g[2] for g in applied]
     meta = {"entity_type": "character", "entity_id": cid,
-            "character_name": character.name, "source_design": src,
+            "character_name": character.name,
             "layered_mesh": True, "body_base": False,
-            "body_mesh_id": body.id,
-            "topology": topology,
-            "body_source": body_src,
-            "warning": warning,
-            "layer_count": len(stats.get("layers") or []),
-            "layer_names": [x["name"] for x in (stats.get("layers") or [])],
-            "thumbnail": src}
-    meta.update({k: v for k, v in stats.items() if k != "layers"})
-    meta["layers"] = stats.get("layers")
+            "mpfb_dressed": True, "body_mesh_id": body_row.id,
+            "topology": "MPFB 参数化人体 + 衣库 mhclo 资产",
+            "garments": stats.get("garments"), "layer_names": layer_names,
+            "layer_count": len(layer_names),
+            "body_params": body_params,
+            "thumbnail": (json.loads(body_row.meta_json or "{}").get("thumbnail"))}
+    meta.update(file_stats)
     row = AssetImage(project_id=character.project_id, kind="white_mesh",
                      file_path=str(glb),
-                     prompt="human body + separable garment layers, untextured",
+                     prompt="MPFB parametric human dressed with library clothes",
                      meta_json=json.dumps(meta, ensure_ascii=False))
     db.add(row)
     db.commit()
     db.refresh(row)
     return {"asset_id": row.id, "character_id": cid, "path": str(glb),
             "faces": meta.get("faces"), "vertices": meta.get("vertices"),
-            "layer_count": meta.get("layer_count")}
+            "layer_count": meta.get("layer_count"), "garments": stats.get("garments")}
 
 
 async def generate_character_blender_mesh(db, task, params: dict) -> dict:
     """角色网格进 Blender：保守档后处理 + 19 骨绑骨 + 姿势预览（#209）。
 
-    三种来源（`source` 参数）：
+    两种来源（`source` 参数）：
       · white   —— Hunyuan3D 全身外壳。跑 voxel 重采样（台阶是它的固有缺陷）。
-      · body    —— SAM3D/MHR 素体。跳过体素重采样，保住指节和体块。
-      · layered —— 分层服装白模，同 white 处理。
+      · layered —— MPFB 着衣白模，同 white 处理。
+
+    （`body` = SAM3D 素体已随该通道整体下线；干净人体 + 标准骨架直接用 MPFB 人体，
+    它自带 137 骨与权重，无需再来一遍后处理绑骨。）
 
     产物是**带 skin 的 GLB**（前端 MeshViewer 能直接按骨骼名摆姿）+ 四张姿势预览图
     （rest / turn / step / wave）。绑在外壳上的效果要打折：外壳双臂贴在躯干上，
-    抬到 62° 就会拉丝；素体才是可靠的绑定基底，这一点在服务模块开头写清了。
+    抬到 62° 就会拉丝。
     """
     from . import blender_character_mesh as bcm
 
@@ -5092,15 +5007,17 @@ async def generate_character_blender_mesh(db, task, params: dict) -> dict:
     character = db.get(Character, cid)
     if not character:
         raise RuntimeError("角色不存在")
-    source = (params.get("source") or "body").strip().lower()
+    source = (params.get("source") or "white").strip().lower()
+    if source == "body":
+        raise RuntimeError("SAM3D 素体已下线：要「干净人体 + 标准骨架」请用「🧬 MPFB 人体」，"
+                           "它自带 137 骨与权重，不需要再走一遍 Blender 后处理绑骨")
     getter = {"white": latest_character_white_mesh,
-              "body": latest_character_body_base,
               "layered": latest_character_layered_mesh}.get(source)
     if getter is None:
         raise RuntimeError(f"未知的网格来源：{source}")
     row = getter(db, cid)
     if not row or not Path(row.file_path or "").is_file():
-        raise RuntimeError("该角色还没有对应网格：先点「全身白模 / 人体基础网格 / 分层白模」生成一版")
+        raise RuntimeError("该角色还没有对应网格：先点「全身白模 / 着衣白模」生成一版")
 
     out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
     out_dir.mkdir(parents=True, exist_ok=True)

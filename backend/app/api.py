@@ -755,7 +755,6 @@ async def _run_task(task_id: int):
             "episode_qc": lambda: shot_service.qc_episode_frames(db, t, params),
             "previz3d": lambda: shot_service.generate_previz3d(db, t, params),
             "character_white_mesh": lambda: shot_service.generate_character_white_mesh(db, t, params),
-            "character_body_base": lambda: shot_service.generate_character_body_base(db, t, params),
             "character_layered_mesh": lambda: shot_service.generate_character_layered_mesh(db, t, params),
             "character_blender_mesh": lambda: shot_service.generate_character_blender_mesh(db, t, params),
             "character_mpfb_body": lambda: shot_service.generate_character_mpfb_body(db, t, params),
@@ -1669,8 +1668,9 @@ def project_assets(pid: int):
                                                    if not json.loads(i.meta_json or "{}").get("body_base")
                                                    and not json.loads(i.meta_json or "{}").get("layered_mesh")
                                                    and not json.loads(i.meta_json or "{}").get("blender_rigged")), None),
-                            "body_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
-                                                   if json.loads(i.meta_json or "{}").get("body_base")), None),
+                            # SAM3D 素体已下线：body_mesh_id 恒为 None，前端入口一并移除。
+                            # 保留字段是为了不让旧前端崩（读到 None 即走空态）。
+                            "body_mesh_id": None,
                             "layered_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
                                                    if json.loads(i.meta_json or "{}").get("layered_mesh")), None),
                             "blender_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
@@ -3092,69 +3092,6 @@ def character_white_mesh_file(cid: int):
     return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
 
 
-@router.post("/characters/{cid}/body-mesh")
-async def gen_character_body_base_api(cid: int, body: ShotGenBody | None = None):
-    """角色人体基础网格：SAM3D Body 单图人体重建 → 干净的人体白模 GLB。"""
-    with SessionLocal() as db:
-        c = db.get(Character, cid)
-        if not c:
-            raise HTTPException(404, "角色不存在")
-        active = _active_character_mesh_task(db, "character_body_base", cid)
-        if active:
-            return {"task_id": active.id, "task_type": "character_body_base", "dedup": True}
-        rows = [i for i in db.scalars(
-            select(AssetImage).where(AssetImage.project_id == c.project_id,
-                                     AssetImage.kind == "base_look").order_by(AssetImage.id.desc())).all()
-            if json.loads(i.meta_json or "{}").get("entity_type") == "character"
-            and json.loads(i.meta_json or "{}").get("entity_id") == cid]
-        if not rows:
-            raise HTTPException(400, "该角色还没有设计图：先渲染一张角色设计图")
-        t = TaskRecord(type="character_body_base", status="pending", project_id=c.project_id,
-                       params_json=json.dumps({"character_id": cid}, ensure_ascii=False))
-        db.add(t)
-        db.commit()
-        db.refresh(t)
-        tid = t.id
-    task_queue.spawn_bg(_run_bg(tid))
-    return {"task_id": tid, "task_type": "character_body_base"}
-
-
-@router.get("/characters/{cid}/body-mesh")
-def character_body_base_meta(cid: int):
-    with SessionLocal() as db:
-        c = db.get(Character, cid)
-        if not c:
-            raise HTTPException(404, "角色不存在")
-        row = shot_service.latest_character_body_base(db, cid)
-        if not row:
-            return {"has": False, "character_id": cid, "kind": "body"}
-        if not Path(row.file_path or "").is_file():
-            return {"has": False, "character_id": cid, "kind": "body",
-                    "reason": "asset_file_missing"}
-        meta = json.loads(row.meta_json or "{}")
-    return {"has": True, "character_id": cid, "kind": "body", "asset_id": row.id,
-            "url": f"/api/characters/{cid}/body-mesh-file?v={row.id}",
-            "faces": meta.get("faces"), "vertices": meta.get("vertices"),
-            "bytes": meta.get("bytes"), "name": c.name,
-            "topology": meta.get("topology"),
-            "created_at": row.created_at.isoformat() if row.created_at else None}
-
-
-@router.get("/characters/{cid}/body-mesh-file")
-def character_body_base_file(cid: int):
-    with SessionLocal() as db:
-        c = db.get(Character, cid)
-        if not c:
-            raise HTTPException(404)
-        row = shot_service.latest_character_body_base(db, cid)
-    if not row:
-        raise HTTPException(404, "角色人体基础网格尚未生成")
-    p = Path(row.file_path or "")
-    if not p.is_file():
-        raise HTTPException(404, "角色人体基础网格文件已丢失，请重新生成")
-    return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
-
-
 @router.post("/characters/{cid}/layered-mesh")
 async def gen_character_layered_mesh_api(cid: int, body: ShotGenBody | None = None):
     """角色分层服装白模：素体 + 衬衫/围裙/白鞋/短发独立层 → 可分解 GLB。"""
@@ -3165,14 +3102,8 @@ async def gen_character_layered_mesh_api(cid: int, body: ShotGenBody | None = No
         active = _active_character_mesh_task(db, "character_layered_mesh", cid)
         if active:
             return {"task_id": active.id, "task_type": "character_layered_mesh", "dedup": True}
-        if not shot_service.latest_character_body_base(db, cid):
-            rows = [i for i in db.scalars(
-                select(AssetImage).where(AssetImage.project_id == c.project_id,
-                                         AssetImage.kind == "base_look").order_by(AssetImage.id.desc())).all()
-                if json.loads(i.meta_json or "{}").get("entity_type") == "character"
-                and json.loads(i.meta_json or "{}").get("entity_id") == cid]
-            if not rows:
-                raise HTTPException(400, "该角色还没有设计图或素体：先渲染角色设计图")
+        if not shot_service.latest_character_mpfb_body(db, cid):
+            raise HTTPException(400, "该角色还没有 MPFB 人体：先点「🧬 MPFB 人体」生成一版，再做着衣分层")
         t = TaskRecord(type="character_layered_mesh", status="pending", project_id=c.project_id,
                        params_json=json.dumps({"character_id": cid}, ensure_ascii=False))
         db.add(t)

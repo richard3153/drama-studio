@@ -2254,7 +2254,6 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [versions, setVersions] = useState(asset.image_ids || [])
   const [delMsg, setDelMsg] = useState('')
   const [meshOpen, setMeshOpen] = useState(false)
-  const [bodyMeshOpen, setBodyMeshOpen] = useState(false)
   const [layeredMeshOpen, setLayeredMeshOpen] = useState(false)
   const [blenderMeshOpen, setBlenderMeshOpen] = useState(false)
   const [mpfbBodyOpen, setMpfbBodyOpen] = useState(false)
@@ -2325,25 +2324,15 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
       onClose(true, `超分放大任务 #${r.task_id} 已入队（像素级 2x/4x，构图身份不变，显存占用极小）`)
     } finally { setBusy(false) }
   }
-  const characterBodyBase = async () => {
-    if (asset.body_mesh_id) { setBodyMeshOpen(true); return }
-    setBusy(true)
-    try {
-      const r = await post(`/characters/${asset.id}/body-mesh`, {})
-      refreshTasks && refreshTasks()
-      onClose(true, `人体基础网格任务 #${r.task_id} 已入队（约 1 分钟）；完成后重新打开角色卡，点「🧍 环绕人体网格」`)
-    } catch (e) { setMeshMsg('入队失败：' + e.message) }
-    finally { setBusy(false) }
-  }
   const characterBlenderMesh = async () => {
     if (asset.blender_mesh_id) { setBlenderMeshOpen(true); return }
-    // 素体是唯一可靠的绑定基底：外壳双臂贴着躯干，自动权重会把手和肩拉成面条。
-    const source = asset.body_mesh_id ? 'body' : (asset.layered_mesh_id ? 'layered' : 'white')
+    // 素体（SAM3D）已下线：绑骨只在外壳与着衣白模上做，干净人体直接走 MPFB。
+    const source = asset.layered_mesh_id ? 'layered' : 'white'
     setBusy(true)
     try {
       const r = await post(`/characters/${asset.id}/blender-mesh`, { mesh_source: source })
       refreshTasks && refreshTasks()
-      const label = { body: '人体素体', layered: '分层白模', white: '全身白模' }[source]
+      const label = { layered: '着衣白模', white: '全身白模' }[source]
       onClose(true, `Blender 后处理 + 绑骨任务 #${r.task_id} 已入队（按${label}处理，约 40 秒）；完成后重新打开角色卡，点「🦴 环绕绑骨网格」`)
     } catch (e) { setMeshMsg('入队失败：' + e.message) }
     finally { setBusy(false) }
@@ -2364,7 +2353,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
     try {
       const r = await post(`/characters/${asset.id}/layered-mesh`, {})
       refreshTasks && refreshTasks()
-      onClose(true, `分层服装白模任务 #${r.task_id} 已入队（已有素体时约 10 秒，无素体会先跑 SAM3D）；完成后重新打开角色卡，点「👕 环绕分层白模」`)
+      onClose(true, `着衣白模任务 #${r.task_id} 已入队（MPFB 人体 + 衣库，约 40 秒）；完成后重新打开角色卡，点「👕 环绕着衣白模」`)
     } catch (e) { setMeshMsg('入队失败：' + e.message) }
     finally { setBusy(false) }
   }
@@ -2558,13 +2547,9 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
                 title="从角色设计板中间那一整身重建可环绕的全身白模（Blender 式黏土视口），不是只到脖子">
                 🗿 {asset.white_mesh_id ? '环绕全身白模' : '全身 3D 白模'}
               </button>}
-              {asset._etype === 'character' && <button className="small ghost" onClick={characterBodyBase} disabled={busy}
-                title="SAM3D Body 人体基础网格：干净的人体白模，比例/四肢/手/脚完整，适合进 Blender 继续雕刻或绑定；不含衣服">
-                🧍 {asset.body_mesh_id ? '环绕人体网格' : '人体基础网格'}
-              </button>}
               {asset._etype === 'character' && <button className="small ghost" onClick={characterLayeredMesh} disabled={busy}
-                title="人体素体 + 服装分层：白衣/蓝围裙/白鞋/短发各为独立节点，可单独显隐；干净闭合、可进 Blender 拆分">
-                👕 {asset.layered_mesh_id ? '环绕分层白模' : '分层服装白模'}
+                title="MPFB 参数化人体 + MPFB 衣库：按角色槽位套衬衫/裤/鞋/发型（真 mhclo 资产，带袖子领口、跟着骨架蒙皮），每件独立节点可显隐">
+                👕 {asset.layered_mesh_id ? '环绕着衣白模' : '着衣白模'}
               </button>}
               {asset._etype === 'character' && <button className="small ghost" onClick={characterBlenderMesh} disabled={busy}
                 title="Blender 后处理：归一 1.72m → 体素 4mm → 平滑 3 次 → 15 万面，再建 19 骨人形骨架自动权重，导出带骨骼的 GLB + 4 张姿势预览">
@@ -2579,7 +2564,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
             </div>
             {asset._etype === 'character' && (
               <div style={{ marginTop: 8, fontSize: 11.5, color: 'var(--muted)' }}>
-                🧍 人体基础网格 = 素体底模：人体比例/四肢/手脚完整，不含衣服和五官细节，适合进 Blender 雕刻或绑定；👕 分层服装白模 = 在素体上叠白衣/蓝围裙/白鞋/短发，每层独立节点、可显隐；🗿 全身白模 = 按设计板重建的带衣体块，适合查机位/站位。
+                👕 着衣白模 = MPFB 素体 + MPFB 衣库（衬衫/裤/鞋/发型，按角色槽位自动匹配，每件独立节点可显隐）；🧬 MPFB 人体 = 干净四边面人体 + 137 骨标准骨架，可拖关节摆姿势；🗿 全身白模 = 按设计板重建的带衣体块，适合查机位/站位。SAM3D 素体通道已下线。
               </div>
             )}
             {meshMsg && <div style={{ marginTop: 8, fontSize: 12, color: 'var(--accent-strong)' }}>{meshMsg}</div>}
@@ -2592,8 +2577,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
         </div>
       </div>
       {meshOpen && <MeshViewer characterId={asset.id} title={`${asset.name} · 全身 3D 白模`} onClose={() => setMeshOpen(false)} />}
-      {bodyMeshOpen && <MeshViewer characterId={asset.id} meshKind="body" title={`${asset.name} · 人体基础网格`} onClose={() => setBodyMeshOpen(false)} />}
-      {layeredMeshOpen && <MeshViewer characterId={asset.id} meshKind="layered" title={`${asset.name} · 分层服装白模`} onClose={() => setLayeredMeshOpen(false)} />}
+      {layeredMeshOpen && <MeshViewer characterId={asset.id} meshKind="layered" title={`${asset.name} · 着衣白模`} onClose={() => setLayeredMeshOpen(false)} />}
       {blenderMeshOpen && <MeshViewer characterId={asset.id} meshKind="blender" title={`${asset.name} · Blender 绑骨网格`} onClose={() => setBlenderMeshOpen(false)} />}
       {mpfbBodyOpen && <MeshViewer characterId={asset.id} meshKind="mpfb" title={`${asset.name} · MPFB 参数化人体`} onClose={() => setMpfbBodyOpen(false)} />}
     </div>
@@ -5354,7 +5338,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
   const isMpfb = !!characterId && meshKind === 'mpfb'
   const POSE_TABLE = isMpfb ? MPFB_POSE_PRESETS : MESH_POSE_PRESETS
 
-  // 分层白模换过生成逻辑后，旧资产不会自动更新：这里给一个显式重算入口，
+  // 着衣白模换过生成逻辑后，旧资产不会自动更新：这里给一个显式重算入口，
   // 不用再靠删历史版本（以前只能在角色卡里点，且已有资产时按钮只开视口）。
   const regenLayered = async () => {
     if (!characterId) return
@@ -5363,8 +5347,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
     try {
       const r = await post(`/characters/${characterId}/layered-mesh`, {})
       setRegen(r.dedup
-        ? `已有分层白模任务 #${r.task_id} 在跑，等它完成即可`
-        : `已入队 #${r.task_id}（约 10 秒）；完成后关闭并重开本窗口就是新网格`)
+        ? `已有着衣白模任务 #${r.task_id} 在跑，等它完成即可`
+        : `已入队 #${r.task_id}（MPFB 人体 + 衣库，约 40 秒）；完成后关闭并重开本窗口就是新网格`)
     } catch (e) {
       setRegen('重算失败：' + e.message)
     } finally { setRegenBusy(false) }
@@ -5372,29 +5356,25 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
 
   useEffect(() => {
     let live = true
-    const isBody = characterId && meshKind === 'body'
     const isLayered = characterId && meshKind === 'layered'
     const isBlender = characterId && meshKind === 'blender'
     const isMpfb = characterId && meshKind === 'mpfb'
     const url = characterId
-      ? `/characters/${characterId}/${isBody ? 'body-mesh'
-        : (isLayered ? 'layered-mesh'
-          : (isMpfb ? 'mpfb-body' : (isBlender ? 'blender-mesh' : 'white-mesh')))}`
+      ? `/characters/${characterId}/${isLayered ? 'layered-mesh'
+        : (isMpfb ? 'mpfb-body' : (isBlender ? 'blender-mesh' : 'white-mesh'))}`
       : `/shots/${shotId}/previz-mesh`
     setMeta(null); setErr(''); setLoading(true)
     get(url).then(m => {
       if (!live) return
       setMeta(m)
       if (!m.has) setErr(characterId
-        ? (isBody
-          ? '该角色还没有人体基础网格：先在角色卡点「🧍 人体基础网格」生成一版'
-          : (isLayered
-            ? '该角色还没有分层服装白模：先在角色卡点「👕 分层服装白模」生成一版'
-            : (isMpfb
-              ? '该角色还没有 MPFB 参数化人体：先在角色卡点「🧬 MPFB 人体」跑一次（约 20 秒）'
-              : (isBlender
-                ? '该角色还没有 Blender 绑骨网格：先在角色卡点「🦴 Blender 绑骨」跑一次'
-                : '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版'))))
+        ? (isLayered
+          ? '该角色还没有着衣白模：先在角色卡点「👕 着衣白模」生成一版'
+          : (isMpfb
+            ? '该角色还没有 MPFB 参数化人体：先在角色卡点「🧬 MPFB 人体」跑一次（约 20 秒）'
+            : (isBlender
+              ? '该角色还没有 Blender 绑骨网格：先在角色卡点「🦴 Blender 绑骨」跑一次'
+              : '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版')))
         : '本镜 previz 还没有导出场景 GLB：在分镜页点「🧱 重出」跑一次，就会连 3D 场景一起导出来')
     }).catch(e => { if (live) setErr('取 3D 场景失败：' + e.message) })
     return () => { live = false }
@@ -5505,9 +5485,21 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
     const joints = []
     let root = null
     const layerColor = nm => {
+      // ⚠ 顺序：所有衣层都是 body_skin.rig 的子节点，父名里必然带 body_skin。
+      // 先判 body_skin 会把整身都染成肤色（第一版就是这个症状：人衣同色）。
+      // 所以先认 clothes_/hair_ 前缀，最后才轮到素体。
+      if (nm.includes('clothes_') || nm.includes('hair_')) {
+        if (nm.includes('pant') || nm.includes('trouser') || nm.includes('jeans')) return 0x4a4d55
+        if (nm.includes('skirt') || nm.includes('dress')) return 0x5c74ad
+        if (nm.includes('boot') || nm.includes('shoe')) return 0x2f2f33
+        if (nm.includes('hair')) return 0x4b352a
+        if (nm.includes('shirt') || nm.includes('polo')) return 0xf4f3ef
+        return 0xbfc4cc
+      }
       if (nm.includes('body_skin')) return 0xd8c6b2
       if (nm.includes('shirt_pocket')) return 0xe2e0d8
       if (nm.includes('shirt')) return 0xf4f3ef
+      if (nm.includes('apron_skirt')) return 0x5c74ad
       if (nm.includes('apron_skirt')) return 0x5c74ad
       if (nm.includes('apron_bow')) return 0x40538a
       if (nm.includes('apron')) return 0x465a93
@@ -5535,7 +5527,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           // GLB 只有 POSITION（无 NORMAL）：不补算法线，MeshStandardMaterial 会全黑
           if (!o.geometry?.attributes?.normal) o.geometry?.computeVertexNormals?.()
           const nm = `${o.parent?.name || ''} ${o.name || ''}`.toLowerCase()
-          const isSkin = nm.includes('body_skin')
+          // 衣库的件都挂在 body_skin.rig 底下，父名里必然带 body_skin：
+          // 只按父名判"是不是素体"会把整身都当成皮肤，"只看衣层"就变成"全隐藏"。
+          const own = (o.name || '').toLowerCase()
+          const isSkin = nm.includes('body_skin') && !own.includes('clothes_') && !own.includes('hair_')
           if (isLayered) {
             o.material = loadMat(nm)
             o.material.wireframe = wireRef.current
@@ -5808,7 +5803,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
               {showSkin ? '👕 只看衣层' : '🧍 显示素体'}
             </button>}
             {isLayered && <button className="small ghost" disabled={regenBusy} onClick={regenLayered}
-              title="按当前素体与衣层参数重算一版分层白模（换过生成逻辑后用这个刷新）">
+              title="按当前角色槽位重算一版着衣白模（换过生成逻辑或改了服装槽位后用这个刷新）">
               {regenBusy ? '↻ 重算中' : '↻ 重算'}
             </button>}
             {isBlender && <button className="small ghost" onClick={() => setShowJoints(v => !v)}
@@ -5870,7 +5865,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           {!err && !loading && <div style={{ position: 'absolute', left: 12, bottom: 10, fontSize: 11,
             color: '#8b95a3', background: 'rgba(15,17,21,.72)', padding: '4px 8px', borderRadius: 6,
             pointerEvents: 'none' }}>{isLayered
-              ? '左键拖拽环绕 · 滚轮缩放 · 按层染色：白衬衫/蓝围裙/白鞋/深棕短发，可单独隐藏素体'
+              ? '左键拖拽环绕 · 滚轮缩放 · 按层染色：衬衫/西裤/皮鞋（MPFB 衣库资产，按角色槽位自动匹配），可单独隐藏素体'
               : (isBlender
                 ? '左键拖拽环绕 · 滚轮缩放 · 抓住橙球直接拖关节摆姿势（单骨压 70° 内）· 姿势按钮只当快捷起手'
                 : (isMpfb
