@@ -5570,6 +5570,11 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
   const [showPosePng, setShowPosePng] = useState(false)
   const [showJoints, setShowJoints] = useState(true)
   const [bonesFound, setBonesFound] = useState(false)
+  // 人物/场景分离：previz 的 GLB 里既有车厢体块（普通网格）也有角色真身（蒙皮网格绑定骨架），
+  // 渲在一张图上时角色被场景挡住、关节球也容易和非人几何混在一起，摆姿势很难对准。
+  const [showPart, setShowPart] = useState('both')       // both | person | scene
+  const [hasScenePart, setHasScenePart] = useState(false)
+  const partRef = useRef('both')
   const [dragInfo, setDragInfo] = useState('')
   const [hoverJoint, setHoverJoint] = useState(null)
   const hoverRef = useRef(null)
@@ -5582,6 +5587,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
   // 上次取景时"髋-头中点"的世界坐标：换姿势（尤其坐姿把整身压下去）后相机跟着走，
   // 否则原位机位站着看一个沉到画面外的人，只能看见头顶——很容易被误读成"头转过去了"。
   const frameRef = useRef(null)
+  // 整个 GLB 的取景（车厢体块）：切到「只场景」时按它复位，否则会对着人的位置看一片空墙
+  const sceneRef = useRef(null)
   const isLayered = !!characterId && meshKind === 'layered'
   const isBlender = !!characterId && meshKind === 'blender'
   const isMpfb = !!characterId && meshKind === 'mpfb'
@@ -5796,6 +5803,16 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
           o.frustumCulled = false
           o.userData.layer = nm
           o.userData.isSkin = isSkin
+          // 人物判定：previz 里角色是从 GLB 导进来的蒙皮网格（SkinnedMesh 绑在 137 骨骨架上）；
+          // 车厢/座椅/车门这些体块是普通网格。名字兜底防某些导出把 skin 拍平。
+          o.userData.isPerson = !!o.isSkinnedMesh
+            || /body_skin|clothes_|hair_|body|skin/.test(nm)
+          // 角色的材质单独一份：人+景模式下要能把人画在墙前面（X 光），
+          // 共用同一份 mat 会把车厢也一起改成穿透。
+          if (o.userData.isPerson && !isLayered) {
+            o.material = mat.clone()
+            o.userData.ownMat = o.material
+          }
           if (isSkin) o.visible = skinRef.current
           meshes.push(o)
         }
@@ -5833,6 +5850,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       }
       focusRef.current = { center: focus3, radius: focusR }
       frameRef.current = focus3.clone()
+      sceneRef.current = { center: c3.clone(), radius: 2.9 * viewScale }
       controls.target.copy(focus3)
       camera.position.set(focus3.x + 0.45 * focusR, focus3.y + 0.42 * focusR, focus3.z + 1.0 * focusR)
       camera.near = 0.02
@@ -5864,6 +5882,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       }
       setLoading(false)
       setBonesFound(Object.keys(bones).length > 0)
+      setHasScenePart(meshes.some(m => !m.userData.isPerson))
+      apiRef.current?.setPart?.(partRef.current)
       apiRef.current?.setPose?.(poseRef.current)
       apiRef.current?.setJoints?.(jointsOnRef.current)
     }, undefined, e => {
@@ -6110,14 +6130,60 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         if (isLayered) {
           meshes.forEach(m => { if (m.material) m.material.wireframe = !!v })
         } else {
-          meshes.forEach(m => { m.material = mat })
+          meshes.forEach(m => { m.material = m.userData.ownMat || mat })
           mat.wireframe = !!v
+          meshes.forEach(m => { if (m.userData.ownMat) m.userData.ownMat.wireframe = !!v })
         }
       },
       setAuto: v => { controls.autoRotate = !!v },
+      // 人物 / 场景 显示开关：both=都显示，person=只留角色真身，scene=只留车厢体块
+      setPart: v => {
+        partRef.current = v || 'both'
+        const keepPerson = partRef.current !== 'scene'
+        const keepScene = partRef.current !== 'person'
+        meshes.forEach(m => {
+          const okPart = m.userData.isPerson ? keepPerson : keepScene
+          m.visible = okPart && (m.userData.isSkin ? skinRef.current : true)
+        })
+        // 人+景：把角色画在场景前面（类似 X 光），否则相机站在车厢外侧时人整块被墙挡住，
+        // 只剩几个 depthTest:false 的橙球浮在墙上——看不见形体就没法判断关节拖成了什么样。
+        meshes.forEach(m => {
+          const mm = m.userData.ownMat
+          if (!mm) return
+          const xray = partRef.current === 'both'
+          if (mm.depthTest !== !xray) {
+            mm.depthTest = !xray
+            mm.needsUpdate = true
+          }
+          m.renderOrder = xray ? 8 : 0
+        })
+        // 只看场景时把手没意义（会浮在车厢里），跟着一起收；切回来按用户原来的开关还原
+        joints.forEach(j => { j.visible = keepPerson && jointsOnRef.current })
+        // 换了主体就换取景：只场景 → 整条车厢；只人物 → 按身体包围盒；人+景 → 回到默认三分之四
+        const dir = camera.position.clone().sub(controls.target)
+        const len = dir.length() || 1
+        dir.normalize()
+        if (partRef.current === 'scene' && sceneRef.current) {
+          const { center, radius } = sceneRef.current
+          controls.target.copy(center)
+          camera.position.copy(center).add(dir.multiplyScalar(radius))
+        } else if (partRef.current === 'person') {
+          const { c, cd } = apiRef.current._bodyFrame()
+          controls.target.copy(c)
+          camera.position.copy(c).add(dir.multiplyScalar(cd))
+        } else {
+          apiRef.current.reset?.()
+          return
+        }
+        controls.update()
+      },
       setSkin: v => {
         skinRef.current = !!v
-        meshes.forEach(m => { if (m.userData.isSkin) m.visible = !!v })
+        meshes.forEach(m => {
+          if (m.userData.isSkin) {
+            m.visible = !!v && (partRef.current !== 'scene')
+          }
+        })
       },
       // 骨骼驱动：先把所有骨还原到 bind 姿态，再在每条骨上叠加预设欧拉角。
       // glTF 保留骨骼局部轴（Y 沿骨），所以这里的角度和 Blender 侧同一套参数等价。
@@ -6292,6 +6358,25 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         </div>
         <div style={{ position: 'relative', flex: '1 1 auto', minHeight: 0 }}>
           <div ref={hostRef} style={{ position: 'absolute', inset: 0 }} />
+          {/* 人物/场景分离开关：贴在画布左上角。放进顶栏会被 8 个姿势/机位按钮挤到滚动区外面去，
+              而它恰恰是"场景挡人时"最需要随手点到的按钮。 */}
+          {rigged && hasScenePart && (
+            <div style={{ position: 'absolute', left: 12, top: 10, display: 'inline-flex',
+              border: '1px solid #3a4a63', borderRadius: 7, overflow: 'hidden',
+              background: 'rgba(16,20,26,.9)', boxShadow: '0 3px 10px rgba(0,0,0,.45)' }}
+              title="人物/场景分离：同一个 GLB 里既有角色真身又有车厢体块。场景挡人时切「只人物」摆关节，核对机位/走位时切「只场景」">
+              {[['both', '人+景'], ['person', '👤 只人物'], ['scene', '🏙 只场景']].map(([k, label]) => (
+                <button key={k} className="small ghost"
+                  onClick={() => { setShowPart(k); apiRef.current.setPart?.(k) }}
+                  style={{
+                    border: 'none', borderRadius: 0, padding: '5px 10px', fontSize: 12,
+                    background: showPart === k ? 'rgba(90,169,255,.26)' : 'transparent',
+                    color: showPart === k ? '#d7e9ff' : '#98a4b6',
+                    fontWeight: showPart === k ? 600 : 400,
+                  }}>{label}</button>
+              ))}
+            </div>
+          )}
           {regen && <div style={{ position: 'absolute', left: 12, right: 12, top: 10, fontSize: 12,
             color: '#a8d8ad', background: 'rgba(22,38,26,.9)', border: '1px solid #2f4a34',
             padding: '6px 10px', borderRadius: 6 }}>{regen}</div>}
