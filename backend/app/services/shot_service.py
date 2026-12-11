@@ -62,6 +62,10 @@ VIDEO_WF_BY_MODEL = {
     "vid_wan22_flf_q4": "i2v_first_last.json",
     "vid_h3_int8": "video_h3_i2v.json",
     "vid_h3_turbo": "video_h3_turbo.json",
+    # 【#204】LTX-2.3 22B distilled（本地权重）单阶段 i2v：25fps、原生音频 latent，
+    # 模板由 ComfyUI blueprint `image_to_video_ltx_2_3` 简化而来（去掉了需要
+    # ltx-2.3-spatial-upscaler 的二阶段上采样，本机没有那份权重）。
+    "vid_ltx23_distilled": "video_ltx23_i2v.json",
 }
 VIDEO_WF = "i2v_wan21_480p.json"
 DEFAULT_VIDEO_MODEL = "vid_wan21_480p"   # 兜底常量；实际以 settings.models.default_video 为准
@@ -342,6 +346,34 @@ def _h3_length(duration: int) -> int:
     """MiniMax H3 帧数网格 17k+5（24fps，124≈5s，训练范围约 124-362 帧 ≈ 5-15s）。"""
     n = max(5, int(round(duration * 24)))
     return min(362, n + (5 - n % 17) % 17)
+
+
+def _ltx_length(duration: int) -> int:
+    """LTX-2.3 帧数网格 8k+1 @25fps（97≈4s，121≈4.8s 是蒸馏档的实用上限）。
+
+    8G 显存跑 121 帧已经是"整夜能跑完一条"的量级，再长只会把换页次数翻倍。
+    """
+    n = min(121, max(9, int(round(duration * 25))))
+    return max(9, n - ((n - 1) % 8))
+
+
+def _ltx_dims(project: Project | None) -> tuple[int, int]:
+    """LTX 画幅：长边按 `models.ltx_long_side`（默认 512）缩放，双向对齐 32。
+
+    22B 蒸馏档 + Gemma 3 12B 编码器在 8G 上只能靠分页，画幅是第一调节旋钮；
+    512 长边约 0.2MP，先把"能不能跑通"坐实，画质档留给 16G 以上机器改配置。
+    """
+    w, h = _res(project)
+    try:
+        from .. import settings as _S
+        long_side = float(_S.get("models", "ltx_long_side", 512) or 512)
+    except Exception:
+        long_side = 512.0
+    long_side = max(320.0, long_side)
+    scale = long_side / max(1, max(w, h))
+    # 短边下限只到 256：给 320 会把 9:16 的 288 顶成 320，画幅从 0.5625 变 0.625，
+    # 首帧被拉伸；按 32 对齐后 288 本身是合法值。
+    return (max(256, round(w * scale / 32) * 32), max(256, round(h * scale / 32) * 32))
 
 
 def _h3_dims(project: Project | None) -> tuple[int, int]:
@@ -5048,10 +5080,11 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     family = model.get("family", "wan22")
     wf_name = VIDEO_WF_BY_MODEL.get(model_key, VIDEO_WF)
     is_h3 = family == "minimax_h3"
+    is_ltx = family == "ltx"
     # 两套模板的采样键名不同：Wan2.2 双模型用两个 KSamplerAdvanced，Wan2.1 单段用 KSampler
     samp_prefix = "KSamplerAdvanced" if wf_name == "i2v_first_last.json" else "KSampler"
 
-    fps = 24 if is_h3 else 16
+    fps = 25 if is_ltx else (24 if is_h3 else 16)
     raw_duration = int(params.get("duration") or shot.duration or 5)
     duration = clamp_duration(raw_duration, family)      # 模型方言层收住时长上限
     if is_h3:
@@ -5060,6 +5093,12 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         w, h = _h3_dims(project)
         has_end = bool(shot.needs_end_frame and shot.end_frame_path
                        and Path(shot.end_frame_path).exists())
+    elif is_ltx:
+        # LTX-2.3 distilled：8k+1 帧 @25fps，单阶段 i2v（首帧 inplace 锁死），
+        # 音频 latent 与视频帧数必须同网格，否则 ConcatAVLatent 报形状不匹配。
+        length = _ltx_length(duration)
+        w, h = _ltx_dims(project)
+        has_end = False   # 本模板没有尾帧输入（首尾帧 LTX 需要另一套 blueprint）
     else:
         length = max(17, min(121, int(round(duration * fps / 4.0)) * 4 + 1))
         # 单帧 i2v（无尾帧约束）超过约 3s 后 4 步蒸馏模型容易漂移、末帧跑飞（实测 65 帧末帧塌进货架），
@@ -5119,7 +5158,28 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     start_name = await comfy.upload_image(shot.first_frame_path)
 
     seed = random.randint(0, 2**31 - 1)
-    if is_h3:
+    if is_ltx:
+        # LTX-2.3：提示词进两个 CLIPTextEncode（模板里正/负各一，顺序固定），
+        # 采样走 CFGGuider(cfg=1) + ManualSigmas 蒸馏步表，没有 KSampler 的 seed 字段，
+        # 种子落在 RandomNoise。帧数同时喂给视频 latent 与音频 latent（形状必须一致）。
+        neg = dialect_negative(family, _shot_neg("shot_video", preset, genre=genre))
+        overrides = {
+            "LoadImage@0.image": start_name,
+            "CLIPTextEncode@0.text": prompt,
+            "CLIPTextEncode@1.text": neg,
+            "EmptyLTXVLatentVideo.width": w,
+            "EmptyLTXVLatentVideo.height": h,
+            "EmptyLTXVLatentVideo.length": length,
+            "LTXVEmptyLatentAudio.frames_number": length,
+            "LTXVEmptyLatentAudio.frame_rate": fps,
+            "LTXVConditioning.frame_rate": fps,
+            "LTXVImgToVideoInplace.strength": 0.9,
+            "RandomNoise.noise_seed": seed,
+            "CreateVideo.fps": fps,
+        }
+        end_name = None
+        wf = comfy.apply_overrides(wf, overrides)
+    elif is_h3:
         # H3 走 BasicGuider（cfg=1 无负面输入）；提示词直接进 ImageToVideo 节点。
         # 尾帧可选：无尾帧时断开 last_frame（退化单帧 i2v），
         # LoadImage@1 仍会执行，指向首帧防空跑报错。
@@ -5707,6 +5767,12 @@ async def extend_shot_video(db, task, params: dict) -> dict:
     project = db.get(Project, shot.project_id)
     model_key, model = await pick_model("video", params.get("prefer_tier"),
                                         params.get("model_key") or default_video_model())
+    if (model.get("family") or "") == "ltx":
+        # 【#204】LTX 单阶段模板没有尾帧输入，续写靠"末帧接力"接不上它；
+        # 回退到单帧 i2v 默认档（Wan2.1 480P），而不是让用户看到一个
+        # "模板中不存在节点 class_type=WanFirstLastFrameToVideo" 的报错。
+        logger.info("[#204] 续写不支持 ltx 档，回退 vid_wan21_480p（原 %s）", model_key)
+        model_key, model = await pick_model("video", None, "vid_wan21_480p")
     task.model_key = model_key
     task.vram_gb = model["vram_gb"]
     family = model.get("family", "wan22")

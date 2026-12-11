@@ -308,6 +308,16 @@ def _probe_fps(ff: str, src: Path) -> float | None:
     return None
 
 
+def _probe_audio(ff: str, src: Path) -> bool:
+    """源片是否带音轨（H3/LTX 都出原生音频，重建画面时不能把它丢掉）。"""
+    try:
+        p = subprocess.run([ff, "-hide_banner", "-i", str(src)],
+                           capture_output=True, text=True, timeout=30)
+        return " Audio:" in (p.stderr or "")
+    except Exception:
+        return False
+
+
 def _apply_heat_warp(base: np.ndarray, warp_rows: np.ndarray, phase: float) -> np.ndarray:
     """按行做亚像素水平位移，模拟热空气折射。"""
     h, w, _ = base.shape
@@ -498,9 +508,18 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
             Image.fromarray((o * 255).astype(np.uint8)).save(out_dir / f"{i + 1:05d}.png")
             prev_o = o
 
-        subprocess.run([ff, "-y", "-loglevel", "error", "-framerate", str(fps),
-                        "-i", str(out_dir / "%05d.png"), "-c:v", "libopenh264",
-                        "-pix_fmt", "yuv420p", "-b:v", "8M", str(dst)], check=True)
+        # 【#204】音轨接力：H3 / LTX 这类带原生音频的档（踩踏、雨声、玻璃碎裂）在
+        # 逐帧重建画面后如果只从 PNG 序列编码，整条音轨会消失——项目 9 的 s20
+        # 就是 H3 出了 aac 音轨、落到镜头卡只剩无声 h264。这里把源片音轨直通接回。
+        _enc = [ff, "-y", "-loglevel", "error", "-framerate", str(fps),
+                "-i", str(out_dir / "%05d.png")]
+        _vtail = ["-pix_fmt", "yuv420p", "-b:v", "8M"]
+        if _probe_audio(ff, src):
+            subprocess.run(_enc + ["-i", str(src), "-map", "0:v:0", "-map", "1:a:0",
+                                   "-c:v", "libopenh264"] + _vtail +
+                           ["-c:a", "copy", "-shortest", str(dst)], check=True)
+        else:
+            subprocess.run(_enc + ["-c:v", "libopenh264"] + _vtail + [str(dst)], check=True)
     finally:
         # 一镜两套 PNG 序列约 20MB，不清理的话批量跑 15 镜就积下几百兆
         if own_tmp:

@@ -12,7 +12,7 @@
 """
 from __future__ import annotations
 
-MAX_SECONDS = {"wan22": 5, "minimax_h3": 10, "seedance": 15, "generic": 10}
+MAX_SECONDS = {"wan22": 5, "minimax_h3": 10, "seedance": 15, "ltx": 5, "generic": 10}
 
 # 每族惯用运镜措辞（同样的意图，换模型要换词）
 CAMERA_WORDS = {
@@ -21,6 +21,9 @@ CAMERA_WORDS = {
                    "pan": "camera pans", "orbit": "camera circles around"},
     "seedance": {"push": "push-in shot", "pull": "pull-out shot", "pan": "panning shot",
                  "orbit": "orbit shot"},
+    # LTX-2.3 文本编码器是 Gemma 3（自然语言强），吃得下完整运动句，反倒不喜欢 tag 堆砌
+    "ltx": {"push": "slow push in", "pull": "slow pull back",
+            "pan": "smooth pan", "orbit": "orbit around the subject"},
     "generic": {"push": "push in", "pull": "pull back", "pan": "pan", "orbit": "orbit"},
 }
 
@@ -30,6 +33,8 @@ TAIL = {
     "minimax_h3": ("one continuous shot, stable camera, no scene change, "
                    "keep character identity and costume consistent"),
     "seedance": ("single shot, continuous action, consistent character identity"),
+    "ltx": ("one continuous take, natural motion with correct physics, "
+            "consistent character identity and lighting"),
     "generic": ("single continuous shot, consistent character"),
 }
 
@@ -64,5 +69,10 @@ def negative_for(family: str, base: str = "") -> str:
     if family in ("wan22", "minimax_h3"):
         core = ("static, blurry, watermark, text, deformed limbs, flicker, jump cut, "
                 "morphing, warping, distorted face, extra fingers")
+        return ", ".join(x for x in (core, base) if x)
+    if family == "ltx":
+        # LTX-2.3 蒸馏档走 CFGGuider cfg=1（负向基本不参与），模板里已内置一条负面，
+        # 这里只补基础画质词，不叠中文/长句（Gemma 编码器会把它们当正向语义读进去）
+        core = "blurry, watermark, distorted face, extra fingers"
         return ", ".join(x for x in (core, base) if x)
     return base

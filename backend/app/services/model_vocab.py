@@ -26,9 +26,13 @@ from __future__ import annotations
 
 def predict_video_family(model_key: str | None = None) -> str:
     """视频提示词组装期预判：#87 后全局默认 vid_h3_int8/vid_h3_turbo → minimax_h3；
-    InfiniteTalk 说话镜按 model_key 特判（生成期已硬编码 vid_talk_infinitetalk）。"""
-    if model_key and "talk" in model_key:
+    InfiniteTalk 说话镜按 model_key 特判（生成期已硬编码 vid_talk_infinitetalk）；
+    LTX 档按 model_key 识别（默认档不动，LTX 只做显式点名的高质档）。"""
+    key = (model_key or "").lower()
+    if "talk" in key:
         return "infinitalk"
+    if "ltx" in key:
+        return "ltx"
     return "minimax_h3"
 
 
@@ -67,6 +71,16 @@ MODEL_PROMPT_VOCAB = {
         "video": ("smooth continuous motion, natural physics, "
                   "actions unfold step by step, one clear action per clip"),
         "negative": "static, flicker, jump cut",   # dialects.negative_for 已有同源词，此处供组装层引用
+    },
+    "ltx": {
+        # LTX-2.3 用 Gemma 3 12B 做文本编码：自然语言整句 > tag 堆砌；
+        # 它对"物理合理性/镜头语言"最敏感，明确写出运动因果与运镜目的收益最大。
+        # 蒸馏档 CFGGuider cfg=1 → 否定句基本无效，一律正向表述。
+        "video": ("natural motion with believable weight and physics, "
+                  "clear cause and effect in the movement, "
+                  "camera language stays motivated by the action, "
+                  "consistent lighting and materials throughout the shot"),
+        "negative": "",
     },
     "infinitalk": {
         "video": ("talking naturally, lip movements match speech, "
