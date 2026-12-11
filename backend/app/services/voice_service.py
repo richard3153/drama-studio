@@ -672,13 +672,21 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
     lst.write_text("".join(f"file '{s['video'].as_posix()}'\n" for s in segs),
                    encoding="utf-8")
     if mixed_params:
-        base_w, base_h = _video_size(segs[0]["video"])
+        # 【#204h】基准画幅取**面积最大**的段，不再取首段：短镜头现在会落到 LTX
+        # 448×768，若它刚好排在第一位，整片会被压到 448 宽（H3 的 544×960 全白瞎）。
+        # 缩放策略也从 pad 改成 crop：`increase` 先放大到两个方向都覆盖基准画幅，
+        # 再居中裁掉多出来的部分——1% 的画幅差（448/768=0.583 vs 544/960=0.567）
+        # 换成左右各 3.7% 的裁切，好过上下留黑边（黑边在竖屏成片里很显眼，
+        # 裁掉的又都是边缘）。
+        probes = [_video_probe(s["video"]) for s in segs]
+        base = max(probes, key=lambda p: (p["w"] or 0) * (p["h"] or 0))
+        base_w, base_h = base["w"] or 544, base["h"] or 960
         base_fps = _video_probe(segs[0]["video"])["fps"] or 24.0
         chains = []
         for i, s in enumerate(segs):
             chains.append(
-                f"[{i}:v]scale={base_w}:{base_h}:force_original_aspect_ratio=decrease,"
-                f"pad={base_w}:{base_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+                f"[{i}:v]scale={base_w}:{base_h}:force_original_aspect_ratio=increase,"
+                f"crop={base_w}:{base_h},setsar=1,"
                 f"fps={base_fps},format=yuv420p[v{i}]")
         fc = ";".join(chains) + ";" + \
             "".join(f"[v{i}]" for i in range(len(segs))) + \
