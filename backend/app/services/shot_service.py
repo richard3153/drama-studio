@@ -4702,6 +4702,76 @@ def _decimate_glb(path: Path, target_faces: int = 120000) -> dict:
     except Exception:
         pass
     return _glb_stats(path)
+# 人物设计板版式（提示词固定）：中上一条「正 / 侧 / 背」三视图，左服装分层、右随身
+# 道具、正下方面部特写、最底一排表情头。
+_DESIGN_TRI_BAND = (0.275, 0.045, 0.685, 0.395)
+
+
+def _design_front_fullbody(im, band=_DESIGN_TRI_BAND):
+    """从角色设计板裁出「三视图正面整身」，取不到返回 None。
+
+    在这之前这里固定裁中列（0.29..0.74 × 0.005..0.985）——那是给旧版「左面部特写 +
+    右三视图」横幅写的坐标。版式改成人物设计板之后，整条中列从上到下依次是三视图侧面、
+    面部特写、一个表情头，喂给 Hunyuan3D 自然只重建出一颗头肩：陈默那版「全身白模」
+    实测就是半身，根因在这里。
+    """
+    import numpy as np
+
+    w, h = im.size
+    x0, y0 = int(band[0] * w), int(band[1] * h)
+    x1, y1 = int(band[2] * w), int(band[3] * h)
+    if x1 - x0 < 32 or y1 - y0 < 32:
+        return None
+    region = im.crop((x0, y0, x1, y1))
+    gray = np.array(region.convert("L"))
+    cw = region.width // 3                     # 三格等分，第一格是正面
+    cell = gray[:, 0:cw] < 170                 # 只认描边与深色服装；浅灰底/米色纸底不算
+
+    rows = cell.sum(axis=1) >= 1
+    segs, start = [], None
+    for y in range(len(rows)):
+        if rows[y] and start is None:
+            start = y
+        elif not rows[y] and start is not None:
+            segs.append([start, y - 1])
+            start = None
+    if start is not None:
+        segs.append([start, len(rows) - 1])
+    if not segs:
+        return None
+    merged = [segs[0]]
+    for s in segs[1:]:
+        if s[0] - merged[-1][1] <= 25:          # 白衬衫会把行切成数段，gap 内先合并
+            merged[-1][1] = s[1]
+        else:
+            merged.append(s)
+    # 取最高的一整段＝人物本体，下面「正面」那行标签自然被隔开
+    top, bot = max(merged, key=lambda r: r[1] - r[0])
+    if bot - top < region.height * 0.30:
+        return None
+
+    cols = np.where(cell[top:bot + 1, :].sum(axis=0) >= 1)[0]
+    if not len(cols):
+        return None
+    left, right = int(cols[0]), int(cols[-1])
+    pad_x = max(3, int((right - left) * 0.08))
+    pad_y = max(3, int((bot - top) * 0.02))
+    box = (x0 + max(0, left - pad_x), y0 + max(0, top - pad_y),
+           x0 + min(cw, right + pad_x), y0 + min(region.height, bot + pad_y))
+    return im.crop(box)
+
+
+def _design_body_source(im, character):
+    """白模 / 素体的重建输入：三视图正面整身优先，取不到退回旧中列裁切（不退化）。"""
+    if (character.portrait_mode or "sheet") != "sheet":
+        return im
+    front = _design_front_fullbody(im)
+    if front is not None and front.height >= 96 and front.width >= 48:
+        return front
+    w, h = im.size
+    return im.crop((int(w * 0.29), int(h * 0.005), int(w * 0.74), int(h * 0.985)))
+
+
 async def generate_character_white_mesh(db, task, params: dict) -> dict:
     """角色级全身 3D 白模：从角色设计板中间那一整身重建，不依赖某个镜头。
 
@@ -4726,13 +4796,9 @@ async def generate_character_white_mesh(db, task, params: dict) -> dict:
     if not Path(src).is_file():
         raise RuntimeError("角色设计图文件丢失，请重新渲染")
 
-    update_progress(db, task, 0.08, "从设计板中间裁出整身、去纸纹背景")
+    update_progress(db, task, 0.08, "从设计板裁出三视图正面整身、去纸纹背景")
     with Image.open(src) as im0:
-        im = im0.convert("RGB")
-        w, h = im.size
-        if (character.portrait_mode or "sheet") == "sheet":
-            # 设计板是「左细节 / 中整身 / 右头部」的版式，只取中列；单人立绘则用整张
-            im = im.crop((int(w * 0.29), int(h * 0.005), int(w * 0.74), int(h * 0.985)))
+        im = _design_body_source(im0.convert("RGB"), character)
         alpha = _u2net_mask(im)
         if alpha is not None:
             white = Image.new("RGB", im.size, (255, 255, 255))
@@ -4863,12 +4929,9 @@ async def generate_character_body_base(db, task, params: dict) -> dict:
     if not Path(src).is_file():
         raise RuntimeError("角色设计图文件丢失，请重新渲染")
 
-    update_progress(db, task, 0.08, "裁出设计板中间整身、去纸纹背景")
+    update_progress(db, task, 0.08, "裁出三视图正面整身、去纸纹背景")
     with Image.open(src) as im0:
-        im = im0.convert("RGB")
-        w, h = im.size
-        if (character.portrait_mode or "sheet") == "sheet":
-            im = im.crop((int(w * 0.29), int(h * 0.005), int(w * 0.74), int(h * 0.985)))
+        im = _design_body_source(im0.convert("RGB"), character)
         alpha = _u2net_mask(im)
         if alpha is not None:
             white = Image.new("RGB", im.size, (255, 255, 255))
