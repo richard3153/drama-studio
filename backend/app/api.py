@@ -2762,7 +2762,8 @@ class ShotGenBody(BaseModel):
     scene_init: bool | None = None       # False = 关掉，退回纯文生图
     scene_denoise: float | None = None   # 默认 0.62；人物进不来可提到 0.8 以上
     # 物件镜"道具资产图 init"（2026-12-09）：纸类/物件特写（本镜无人物）以道具
-    # 资产主图当 img2img 底图，纸的占比与朝向固定，生成后再由程序贴中文。
+    # 资产主图当 img2img 底图，纸的占比与朝向固定；纸面文字由模型按道具描述直出
+    # （#196 起程序贴字已删除，勿再以为后面还有一道贴图层）。
     prop_init: bool | None = None        # False = 关掉
     prop_denoise: float | None = None    # 默认 0.62
     # 复现性：seed 给具体值即复现该构图；fixed_seed=true 用 shot.id 派生定值

@@ -4223,7 +4223,7 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
     if _still:
         # 固定版没有"生成误差"，质检没有意义；直接记 pass 并在页面说明原因
         shot.qc_status = "pass"
-        shot.qc_note = "定格镜：道具静态图程序合成（文字由程序绘制），跳过视觉质检"
+        shot.qc_note = "定格镜：直接采用道具静态图（纸面文字来自道具图本身，不经过视频模型），跳过视觉质检"
         db.commit()
         return result
 

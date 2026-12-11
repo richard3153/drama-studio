@@ -376,8 +376,10 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             items.append({"k": "text", "ok": False, "why": "有字但不规范（乱码/伪字/非中文）"})
             issues.append("画面里有带字物体，但字不规范（乱码或伪字）")
     elif want_paper and has_text:
+        # 【#204】文案跟上实现：纸面文字自 #196 起就由模型按提示词里的中文原文直出，
+        # 程序贴字那套已经删掉。这里再说"由程序贴合"会让排查的人以为还有贴图层。
         items.append({"k": "text", "ok": True,
-                      "why": f"纸上文字由程序贴合（VL 在缩略分辨率下读不清属正常）"})
+                      "why": "纸面文字由模型按原文直出（缩略分辨率下 VL 读不清属正常）"})
     elif has_text:
         items.append({"k": "text", "ok": True, "why": f"有字：{carrier or '规范中文'}"})
     else:
