@@ -5500,6 +5500,30 @@ const MPFB_POSE_PRESETS = {
   step: { 'thigh.L': [-35, 0, 0], 'shin.L': [25, 0, 0], 'thigh.R': [25, 0, 0], 'shin.R': [-15, 0, 0],
     'upper_arm.L': [15, 0, 0], 'upper_arm.R': [-15, 0, 0] },
   wave: { 'upper_arm.R': [55, 0, 0], 'forearm.R': [60, 0, 0], 'hand.R': [10, 0, 0] },
+  // 以下四档是「常用起始位」，用户在拍板时点名要的"几个默认方便切换"。
+  // 坐姿的数值是拿 GLB 骨架在 Python 里跑过一遍 FK 校准出来的（不是肉眼试出来的）：
+  // 大腿 -90° = 水平前伸、小腿 +90° = 垂直向下、整体下沉 0.42m，实测髋 0.48 / 膝 0.49 / 脚踝 0.074
+  // —— 脚落在地面高度（站姿脚踝 0.07），大腿水平、小腿垂直，是标准落座。
+  // 注意这个骨架的轴向：髋关节在 pelvis.L（不是 hips），thigh 正角=向后踢、负角=向前抬。
+  sit: { __drop: 0.42,
+    'thigh.L': [-90, 0, 3], 'shin.L': [90, 0, 0], 'foot.L': [0, 0, 0],
+    'thigh.R': [-90, 0, -3], 'shin.R': [90, 0, 0], 'foot.R': [0, 0, 0],
+    // 手落在大腿上（FK 搜出来的最近点：手到 (0.19,0.56,0.29)）
+    'upper_arm.L': [10, 0, -40], 'forearm.L': [0, 0, 0],
+    'upper_arm.R': [10, 0, 40], 'forearm.R': [0, 0, 0] },
+  lean: { spine: [9, 0, 0], chest: [4, 0, 0],
+    'upper_arm.L': [72, 0, 12], 'forearm.L': [38, 0, 0],
+    'upper_arm.R': [72, 0, -12], 'forearm.R': [38, 0, 0] },
+  look: { neck: [20, 0, 0], head: [14, 0, 0],
+    'upper_arm.R': [38, 0, 0], 'forearm.R': [66, 0, 0], 'hand.R': [8, 0, 0] },
+  talk: { head: [0, 0, -7], neck: [0, 0, -4],
+    'upper_arm.R': [24, 0, 0], 'forearm.R': [46, 0, 0], 'hand.R': [0, 0, -14] },
+}
+
+/* 姿势按钮文案：加一个键就在这儿补一条，没补的落回键名 */
+const POSE_LABELS = {
+  rest: '🧍 站姿', turn: '↩ 转头', step: '🚶 迈步', wave: '🙋 抬手',
+  sit: '🪑 坐姿', lean: '🚏 扶杆', look: '📱 低头看', talk: '💬 说话',
 }
 
 /* 骨骼名归一化：GLTFLoader 用 PropertyBinding.sanitizeNodeName 清洗节点名，
@@ -5726,6 +5750,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
           // 建索引，setPose 里用同一套规则查，才不会全都取不到。
           bones[boneKey(o.name)] = o
           if (!o.userData.restQ) o.userData.restQ = o.quaternion.clone()
+          // 位移也要存：坐姿档会临时把 hips 往下压，复位时得能还原回去
+          if (!o.userData.restP) o.userData.restP = o.position.clone()
         }
         if (o.isMesh) {
           // GLB 只有 POSITION（无 NORMAL）：不补算法线，MeshStandardMaterial 会全黑
@@ -5806,13 +5832,13 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
           h.renderOrder = 20
           h.userData.bone = b
           h.userData.boneName = nm
+          h.userData.jrWorld = jrWorld
           b.add(h)
           joints.push(h)
         })
       }
       setLoading(false)
       setBonesFound(Object.keys(bones).length > 0)
-      // GLB 刚就绪时补一次当前姿势：进视口前若已选过姿势，按钮点过的状态才不会丢
       apiRef.current?.setPose?.(poseRef.current)
       apiRef.current?.setJoints?.(jointsOnRef.current)
     }, undefined, e => {
@@ -5846,9 +5872,35 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
     // 每次都从起始态重算（不逐帧累乘），只会漂不会歪；单关节硬压 70° 内，超了自动权重会拉丝。
     const raycaster = new THREE.Raycaster()
     const ndc = new THREE.Vector2()
-    const MAX_DRAG = THREE.MathUtils.degToRad(70)
-    const drag = { on: false, bone: null, name: '', startDir: null, startWorldQ: null,
+    // 45° 是"手调"的安全上限：关节只用于小幅度修形，大幅度交给上面的姿势预设。
+    // 旧值 70° 在自动权重下已经能看到腋下/胯部拉丝，就是用户说的"人搞得畸形"。
+    const MAX_DRAG = THREE.MathUtils.degToRad(45)
+    const WARN_DRAG = THREE.MathUtils.degToRad(32)
+    const drag = { on: false, bone: null, name: '', handle: null, startDir: null, startWorldQ: null,
       parentWorldQInv: null, head: null, plane: new THREE.Plane() }
+
+    // ---- 调整球面（拖动时出现的半透明球 + 三环）----
+    // 只给一个 3px 橙点的话，鼠标一拖就飞出屏幕、转到哪儿全靠猜，很容易一把拧过 70° 把人拽变形。
+    // 按下时在关节处开一个半径 = 把手 ×5 的半透明球，拖出球面即为到极限；双击关节复位。
+    const gizmo = new THREE.Group()
+    gizmo.visible = false
+    gizmo.renderOrder = 24
+    {
+      const gzSphere = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16),
+        new THREE.MeshBasicMaterial({ color: 0x5aa9ff, transparent: true, opacity: 0.10,
+          depthWrite: false, depthTest: false, side: THREE.DoubleSide }))
+      gzSphere.renderOrder = 24
+      gizmo.add(gzSphere)
+      const ringMat = new THREE.MeshBasicMaterial({ color: 0x8ccbff, transparent: true,
+        opacity: 0.42, depthTest: false, depthWrite: false })
+      ;[[0, 0, 0], [Math.PI / 2, 0, 0], [0, Math.PI / 2, 0]].forEach(rot => {
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(1, 0.008, 6, 64), ringMat)
+        ring.rotation.set(rot[0], rot[1], rot[2])
+        ring.renderOrder = 25
+        gizmo.add(ring)
+      })
+      scene.add(gizmo)
+    }
 
     const hitAt = ev => {
       if (!joints.length || !jointsOnRef.current) return null
@@ -5882,6 +5934,14 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       // OrbitControls 的 onPointerMove 会先看 enabled，这里关掉就等于取消这次环绕
       controls.enabled = false
       renderer.domElement.style.cursor = 'grabbing'
+      // 高亮被抓的关节 + 张开调整球面（球面朝相机，环面就是当前拖拽所在的平面）
+      drag.handle = h
+      h.scale.setScalar(1.9)
+      gizmo.position.copy(drag.head)
+      gizmo.scale.setScalar((h.userData.jrWorld || 0.03) * 5)
+      gizmo.quaternion.identity()
+      gizmo.lookAt(camera.position)
+      gizmo.visible = true
     }
     const onMove = ev => {
       if (!drag.on) {
@@ -5906,16 +5966,31 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       }
       drag.bone.quaternion.copy(drag.parentWorldQInv.clone().multiply(q.multiply(drag.startWorldQ)))
       drag.bone.updateMatrixWorld(true)
-      setDragInfo(`${drag.name} ${Math.round(THREE.MathUtils.radToDeg(ang))}°`)
+      const deg = Math.round(THREE.MathUtils.radToDeg(ang))
+      setDragInfo(deg >= Math.round(THREE.MathUtils.radToDeg(MAX_DRAG))
+        ? `${drag.name} ${deg}° · 已到小幅度上限（再大交给姿势档）`
+        : `${drag.name} ${deg}°${ang > WARN_DRAG ? ' · 接近上限' : ''}`)
     }
     const onUp = () => {
       if (!drag.on) return
       drag.on = false
+      if (drag.handle) { drag.handle.scale.setScalar(1); drag.handle = null }
+      gizmo.visible = false
       controls.enabled = true
       renderer.domElement.style.cursor = 'default'
     }
+    // 双击关节 = 单关节复位（回到 bind 姿态），改完一处不用整身重来
+    const onDbl = ev => {
+      const h = hitAt(ev)
+      if (!h) return
+      const b = h.userData.bone
+      if (b?.userData?.restQ) b.quaternion.copy(b.userData.restQ)
+      b?.updateMatrixWorld(true)
+      setDragInfo(`${h.userData.boneName} 已复位（双击）`)
+    }
     const dom = renderer.domElement
     dom.addEventListener('pointerdown', onDown)
+    dom.addEventListener('dblclick', onDbl)
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
@@ -5950,14 +6025,29 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         const preset = POSE_TABLE[name] || {}
         Object.values(bones).forEach(b => {
           if (b.userData.restQ) b.quaternion.copy(b.userData.restQ)
+          if (b.userData.restP) b.position.copy(b.userData.restP)
         })
         Object.entries(preset).forEach(([bn, deg]) => {
+          if (bn === '__drop') return
           const b = bones[boneKey(bn)]
           if (!b) return
           const e = new THREE.Euler(deg[0] * Math.PI / 180, deg[1] * Math.PI / 180,
             deg[2] * Math.PI / 180, 'XYZ')
           b.quaternion.multiply(new THREE.Quaternion().setFromEuler(e))
         })
+        // 坐姿/落座这类姿势光转关节不够——骨盆不下降就成了"悬空半蹲"。
+        // 下沉必须压"骨架根"（root）：这套 MPFB 骨架里叫 hips 的那根其实是链尾的上段脊柱，
+        // 压它会只把上半身塞进骨盆（实测头从 1.57 掉到 1.15、腿一步没动，看着像人塌了）。
+        // 父节点可能带 Z-up→Y-up 旋转和归一化缩放，所以按世界坐标算、再用父矩阵反算回局部。
+        const drop = preset.__drop
+        const dropB = bones[boneKey('root')] || bones[boneKey('hips')]
+        if (drop && dropB?.parent) {
+          root.updateMatrixWorld(true)
+          const w = dropB.getWorldPosition(new THREE.Vector3())
+          // drop 按"模型米"写（0.42m ≈ 公交车座高度），场景被归一化过，乘 root.scale 换回视口单位
+          w.y -= drop * (root?.scale?.x || 1)
+          dropB.position.copy(w.applyMatrix4(dropB.parent.matrixWorld.clone().invert()))
+        }
         root.updateMatrixWorld(true)
       },
       boneCount: () => Object.keys(bones).length,
@@ -5966,6 +6056,16 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         joints.forEach(j => { j.visible = !!v })
       },
       jointCount: () => joints.length,
+      // 全关节复位：把所有骨还原到 bind，再重放当前姿势档（= 撤掉所有手调，不动预设）
+      resetJoints: () => {
+        if (!root) return
+        Object.values(bones).forEach(b => {
+          if (b.userData.restQ) b.quaternion.copy(b.userData.restQ)
+        })
+        root.updateMatrixWorld(true)
+        apiRef.current?.setPose?.(poseRef.current)
+        setDragInfo('全部关节已复位（回到当前姿势档）')
+      },
     }
 
     return () => {
@@ -5992,6 +6092,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       renderer.dispose()
       renderer.domElement.remove()
       dom.removeEventListener('pointerdown', onDown)
+      dom.removeEventListener('dblclick', onDbl)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
@@ -6035,13 +6136,19 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
               title="显示/隐藏关节把手：橙色小球可以直接用鼠标拖动摆姿势">
               {showJoints ? '🖐 关节' : '🖐 关节关'}
             </button>}
-            {rigged && Object.keys(POSE_TABLE).map(k => (
-              <button key={k} className="small ghost" onClick={() => { setPose(k); setShowPosePng(false); setDragInfo('') }}
-                style={pose === k ? { background: 'var(--accent2)', color: '#fff', borderColor: 'var(--accent2)' } : undefined}
-                title={k === 'rest' ? '回到绑定姿态' : `骨骼摆姿：${k}（幅度压在 60° 内，再大网格会拉丝）`}>
-                {{ rest: '🧍 站姿', turn: '↩ 转头', step: '🚶 迈步', wave: '🙋 抬手' }[k] || k}
-              </button>
-            ))}
+            {rigged && (
+              <select value={pose} onChange={e => { setPose(e.target.value); setShowPosePng(false); setDragInfo('') }}
+                className="small" style={{ background: '#171b22', color: '#e8ecf3', borderColor: '#2a303a' }}
+                title="默认姿势档：先选一个起手位，再用手拖关节做小幅度修形（单骨 45° 内）">
+                {Object.keys(POSE_TABLE).map(k => (
+                  <option key={k} value={k}>{POSE_LABELS[k] || k}</option>
+                ))}
+              </select>
+            )}
+            {rigged && <button className="small ghost" onClick={() => apiRef.current.resetJoints?.()}
+              title="所有关节回到当前姿势档（撤掉手调）；只改一处时，双击那个关节即可单骨复位">
+              ↺ 关节复位
+            </button>}
             {(isBlender || isMpfb) && <button className="small ghost" onClick={() => setShowPosePng(v => !v)}
               title="对照一下 Blender 离线渲的同名姿势图（同一套骨骼角度）">
               {showPosePng ? '🖼 关对照' : '🖼 对照'}
@@ -6090,10 +6197,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
               ? '左键拖拽环绕 · 滚轮缩放 · 按层染色：衬衫/西裤/皮鞋（MPFB 衣库资产，按角色槽位自动匹配），可单独隐藏素体'
               : (characterId
                 ? (isBlender
-                  ? '左键拖拽环绕 · 滚轮缩放 · 抓住橙球直接拖关节摆姿势（单骨压 70° 内）· 姿势按钮只当快捷起手'
+                  ? '左键拖拽环绕 · 滚轮缩放 · 拖关节时张开半透明球面（单骨 45° 内，拖出球面即到上限）· 双击关节单骨复位 · 大幅度改姿势用左上「🧍 姿势」档'
                   : '左键拖拽环绕 · 滚轮缩放 · 抓住橙球直接拖关节摆姿势 · MakeHuman 标准骨架，手指与表情骨都在')
                 : (bonesFound
-                  ? '左键拖拽环绕 · 滚轮缩放 · 🔧 车厢/座椅是 previz 体块，人是角色真身（MPFB 着衣）· 抓住橙球可直接拖关节 · 右上「🎛 线控运镜」设机位轨迹'
+                  ? '左键拖拽环绕 · 滚轮缩放 · 🔧 车厢/座椅是 previz 体块，人是角色真身（MPFB 着衣）· 左上下拉选姿势档，拖关节张开调整球面（单骨 45° 内），双击关节单骨复位 · 右上「🎛 线控运镜」设机位轨迹'
                   : '左键拖拽环绕 · 滚轮缩放 · 右键平移 · 这是 previz 场景体块（车厢 / 座椅 / 人形替身），用来核对机位与站位，不是最终画面'))}</div>}
         </div>
       </div>
