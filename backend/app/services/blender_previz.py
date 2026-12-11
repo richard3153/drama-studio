@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -63,10 +64,54 @@ def _scene_kind(scene_name: str) -> str:
     return "room"
 
 
-def _people(shot) -> list[dict]:
-    """从 characters_json + blocking 推每个人的站位（x, y）与朝向。
+# posture 硬字段 / blocking 里的姿势词 → 姿势档名（键与前端 MPFB_POSE_PRESETS 一致）
+_POSTURE_ALIAS = {
+    "sit": "sit", "sitting": "sit", "seated": "sit", "sitdown": "sit",
+    "坐": "sit", "坐姿": "sit", "落座": "sit",
+    "stand": "rest", "standing": "rest", "standup": "rest", "站": "rest", "站姿": "rest",
+    "lean": "lean", "leaning": "lean", "靠": "lean", "扶": "lean", "倚": "lean",
+    "look": "look", "lookdown": "look", "低头": "look", "看手机": "look",
+    "talk": "talk", "speaking": "talk", "speak": "talk", "说话": "talk",
+    "walk": "step", "walking": "step", "走": "step", "迈步": "step",
+    "wave": "wave", "挥手": "wave", "抬手": "wave",
+}
 
-    站位解析只认四个最硬的中文方位词，判不出来就按"人数均匀铺开"——
+# blocking 里的短语级判据（单个"坐"字会误伤"空座椅"这种名词，必须按短语匹配）
+_POSE_PHRASES = (
+    ("sit", ("坐在", "坐着", "坐姿", "落座", "坐下", "入座", "坐到", "seated", "sitting")),
+    ("lean", ("靠在", "靠着", "倚在", "扶着", "扶住", "扶杆", "撑着", "leaning")),
+    ("look", ("低头", "看手机", "看报", "翻看", "翻阅", "looking down")),
+    ("talk", ("说话", "开口", "交谈", "低声", "耳语", "talking", "speaking")),
+    ("step", ("后退", "逼近", "走向", "迈步", "walking")),
+)
+
+# 公交车座椅：座面中心 x=±0.93、座面顶 z=0.80，六排座位的 y 坐标（与 _SCRIPT_SCENE 对齐）
+BUS_SEAT_X = 0.86
+BUS_SEAT_YS = [-2.6 + i * 1.05 for i in range(6)]
+
+
+def _pose_for(name: str, posture: dict, seg: str) -> str:
+    """这个人这一镜该用哪一档姿势。
+
+    优先级：posture 硬字段（拆解层写死的 sit/stand/…）> blocking 里的短语 > 站姿。
+    单独看 blocking 不够：站着的镜头里常出现"空座椅""靠窗"这种名词，
+    单纯匹配"坐/靠"会把站着的人摆成坐姿（P10 s2 就是这样）。
+    """
+    raw = str(posture.get(name) or "").strip().lower()
+    if raw:
+        key = "".join(ch for ch in raw if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+        if key in _POSTURE_ALIAS:
+            return _POSTURE_ALIAS[key]
+    for pose, words in _POSE_PHRASES:
+        if any(w in seg for w in words):
+            return pose
+    return "rest"
+
+
+def _people(shot) -> list[dict]:
+    """从 characters_json + posture_json + blocking 推每个人的站位（x, y）与姿势档。
+
+    站位解析只认几个最硬的中文方位词，判不出来就按"人数均匀铺开"——
     previz 的用途是检机位，不是还原表演，站位错半米不影响判断。
     """
     try:
@@ -74,22 +119,30 @@ def _people(shot) -> list[dict]:
                  if str(x).strip()]
     except Exception:
         names = []
+    try:
+        posture = json.loads(getattr(shot, "posture_json", "") or "{}")
+        if not isinstance(posture, dict):
+            posture = {}
+    except Exception:
+        posture = {}
     blk = str(getattr(shot, "blocking", "") or "")
+    kind = _scene_kind(str(getattr(shot, "scene_name", "") or ""))
     out: list[dict] = []
     n = len(names)
     for i, nm in enumerate(names):
         x, y = 0.0, 2.0
-        # 按"这个名字附近"的方位词判左右，而不是按出场序号硬分 ±0.75：
+        # 按"这个名字所在的那一小句"判左右，而不是按出场序号硬分 ±0.75：
         # s9 的 blocking 是「陈默位于右侧前景，林晚位于左侧背景」，按序号分会把两个人
         # 摆成反的，渲出来前景那个人贴在左边、和镜头卡写的画面完全对不上。
-        pos = blk.find(nm) if nm else -1
-        seg = blk[pos:pos + len(nm) + 12] if pos >= 0 else blk
+        # 也不能用"名字后 12 个字"的窗口：s3 写「左侧林晚（右肩入画），右侧老陈」，
+        # 窗口会跨进下一个人的"右"，把林晚摆到右边（实测就是这么错的）。
+        clauses = [c for c in re.split(r"[，,；;。、]", blk) if c.strip()]
+        seg = next((c for c in clauses if nm and nm in c), blk)
         # ±0.55 是走道两侧：座椅块占 |x| 0.68~1.18，站到 0.75 会被座椅靠背整块挡住。
-        # 换成真人替身后肩宽 0.45m，"埋进座椅"比圆柱体块时代更明显，所以统一收到走道边。
-        if "右" in seg:
-            x = 0.55
-        elif "左" in seg:
-            x = -0.55
+        # 左右按"先出现哪个字"判：句首通常就是方位（「左侧林晚（右肩入画）」→ 左）。
+        li, ri = seg.find("左"), seg.find("右")
+        if li >= 0 or ri >= 0:
+            x = 0.55 if (ri >= 0 and (li < 0 or ri < li)) else -0.55
         elif n > 1:
             x = -0.55 if i == 0 else 0.55
         if "前景" in seg and n > 1:
@@ -101,10 +154,45 @@ def _people(shot) -> list[dict]:
         if "驾驶" in blk:
             y = -3.0
             x = -0.55 if ("左" in blk) else (0.55 if ("右" in blk) else 0.0)
-        out.append({"name": nm, "x": x, "y": y})
+        pose = _pose_for(nm, posture, seg)
+        # 坐姿要真的"落到座位上"：座面中心 x=±0.86，y 吸附到最近一排座位。
+        # 不这么做，坐姿的人会悬在过道里屈膝，看着像蹲着——正是用户说的"违背人体常态"。
+        if pose == "sit":
+            if kind == "bus":
+                x = BUS_SEAT_X if x >= 0 else -BUS_SEAT_X
+                y = min(BUS_SEAT_YS, key=lambda sy: abs(sy - y))
+            else:
+                y = min(y, 1.2)
+        out.append({"name": nm, "x": x, "y": y, "pose": pose})
     if not out:
-        out = [{"name": "", "x": 0.0, "y": 2.0}]
+        out = [{"name": "", "x": 0.0, "y": 2.0, "pose": "rest"}]
     return out
+
+
+# 姿势档：与前端 MPFB_POSE_PRESETS 逐字一致（单位=度，键=MPFB 骨名，__ 开头是控制键）。
+# previz 渲图时按这个把人摆成"坐着/靠着/看手机"，导出 GLB 前会复位成 bind 姿态——
+# GLB 里必须保持站姿，否则前端视口里"站姿"档会变成第二个坐姿（rest 已经被烘成坐姿了）。
+POSE_PRESETS = {
+    "rest": {},
+    "turn": {"spine": [0, 0, 10], "neck": [0, 0, 14], "head": [0, 0, 26]},
+    "step": {"thigh.L": [-35, 0, 0], "shin.L": [25, 0, 0],
+             "thigh.R": [25, 0, 0], "shin.R": [-15, 0, 0],
+             "upper_arm.L": [15, 0, 0], "upper_arm.R": [-15, 0, 0]},
+    "wave": {"upper_arm.R": [55, 0, 0], "forearm.R": [60, 0, 0], "hand.R": [10, 0, 0]},
+    "sit": {"__drop": 0.42,
+            "spine": [0, 0, 0], "chest": [0, 0, 0], "neck": [0, 0, 0], "head": [0, 0, 0],
+            "thigh.L": [-90, 0, 3], "shin.L": [90, 0, 0], "foot.L": [0, 0, 0],
+            "thigh.R": [-90, 0, -3], "shin.R": [90, 0, 0], "foot.R": [0, 0, 0],
+            "upper_arm.L": [10, 0, -40], "forearm.L": [0, 0, 0],
+            "upper_arm.R": [10, 0, 40], "forearm.R": [0, 0, 0]},
+    "lean": {"spine": [9, 0, 0], "chest": [4, 0, 0],
+             "upper_arm.L": [72, 0, 12], "forearm.L": [38, 0, 0],
+             "upper_arm.R": [72, 0, -12], "forearm.R": [38, 0, 0]},
+    "look": {"neck": [20, 0, 0], "head": [14, 0, 0],
+             "upper_arm.R": [38, 0, 0], "forearm.R": [66, 0, 0], "hand.R": [8, 0, 0]},
+    "talk": {"head": [0, 0, -7], "neck": [0, 0, -4],
+             "upper_arm.R": [24, 0, 0], "forearm.R": [46, 0, 0], "hand.R": [0, 0, -14]},
+}
 
 
 def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
@@ -132,10 +220,15 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
         aim_z = 1.05
     elif "中景" in size:
         aim_z = 1.20
+    # 坐姿的人矮一截（头顶 1.14m）：还按站姿的 1.5m 瞄，人整块沉在画面下沿，
+    # 上半张全是空墙。取"坐姿占比过半"就压到 1.05。
+    if people and sum(1 for p in people if p.get("pose") == "sit") * 2 > len(people):
+        aim_z = min(aim_z, 1.05)
     return {
         "w": int(w), "h": int(h), "out": str(out_png), "glb": glb or "",
         "scene_kind": _scene_kind(str(getattr(shot, "scene_name", "") or "")),
         "people": people, "aim_z": aim_z,
+        "poses": POSE_PRESETS,
         "dist": dist, "lens": lens, "cam_dz": dz, "pitch": pitch,
         "wide": any(k in size for k in ("全景", "远景")),
     }
@@ -229,8 +322,11 @@ if kind == "bus":
     for i in range(6):
         y = -2.6 + i * 1.05
         for sx in (-0.93, 0.93):
-            box("seat", (0.50, 0.50, 0.80), (sx, y, 0.40))
-            box("seatback", (0.50, 0.11, 0.62), (sx, y + 0.24, 0.86))
+            # 座面 0.46 高（原来 0.80 是把"座垫+靠背"叠成一块，等于吧凳）。
+            # 坐姿的人髋关节在 0.49，座面 0.80 会让他半截身子埋进座椅体块里；
+            # 0.46 才和 MPFB 坐姿的髋高对齐，也是真实公交座椅的高度。
+            box("seat", (0.50, 0.50, 0.46), (sx, y, 0.23))
+            box("seatback", (0.50, 0.11, 0.55), (sx, y + 0.24, 0.735))
     for i in range(5):
         y = -2.0 + i * 1.9
         for sx in (-0.62, 0.62):
@@ -255,9 +351,38 @@ else:
 _SCRIPT_PEOPLE = r'''
 BODY_H = float(P.get("body_h") or 1.72)   # MPFB 人体默认 1.72m，缩放只为跟车体、座椅对齐
 BODY_YAW = float(P.get("body_yaw") if P.get("body_yaw") is not None else math.pi)
+POSES = P.get("poses") or {}
+# 摆过姿势的骨架/根物体要记下来：渲完图导 GLB 之前必须复位成 bind 姿态，
+# 否则前端视口里"站姿"档会变成第二个坐姿（rest 已经被烘成坐姿了）。
+POSED_ARMS = []
+POSED_ROOTS = []
 
 
-def place_human(nm, x, y, gp):
+def apply_pose(arms, preset, nm):
+    """把姿势档按骨骼局部欧拉角打上去（与前端 setPose 同一套数值/顺序）。"""
+    if not preset:
+        return
+    for arm in arms:
+        for pb in arm.pose.bones:
+            pb.rotation_mode = 'XYZ'
+        miss = []
+        for bn, deg in preset.items():
+            if str(bn).startswith("__"):
+                continue
+            pb = arm.pose.bones.get(bn)
+            if not pb:
+                miss.append(bn)
+                continue
+            try:
+                pb.rotation_euler = tuple(math.radians(float(a)) for a in deg)
+            except Exception:
+                pass
+        if miss:
+            print("POSE_MISS", nm, "bones", miss)
+    bpy.context.view_layer.update()
+
+
+def place_human(nm, x, y, gp, pose=""):
     """导入角色 GLB，缩到 BODY_H、脚底落地、正面转向相机侧（+Y）。失败返回 False。"""
     before = set(o.name for o in bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=gp)
@@ -304,7 +429,34 @@ def place_human(nm, x, y, gp):
     zmin = min((o.matrix_world @ Vector(c)).z for o in bags for c in o.bound_box)
     root.location.z -= zmin
     bpy.context.view_layer.update()
+    # 姿势：先摆骨，再按 __drop 把整个人往下压（坐姿落座；压的是根物体，
+    # 压骨骼会把上半身塞进骨盆——前端踩过这个坑，这里同一套结论）。
+    pset = POSES.get(pose) or {}
+    if pset:
+        apply_pose(arms, pset, nm)
+        drop = pset.get("__drop")
+        if drop:
+            # drop 按模型米写（0.42m ≈ 公交座高）。root 已按 BODY_H/s 缩放过，
+            # 它的 location 是世界单位，所以直接减 drop 就是真实米的沉降。
+            root.location.z -= float(drop)
+            bpy.context.view_layer.update()
+        POSED_ARMS.extend(arms)
+        POSED_ROOTS.append((root, root.location.z + float(drop or 0)))
+        print("POSE", nm, pose, "drop", drop)
     return True
+
+
+def clear_poses():
+    """导出前复位：骨回到 bind、根物体回到"摆姿势前"的高度。"""
+    for arm in POSED_ARMS:
+        for pb in arm.pose.bones:
+            pb.rotation_euler = (0.0, 0.0, 0.0)
+            pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            pb.location = (0.0, 0.0, 0.0)
+            pb.scale = (1.0, 1.0, 1.0)
+    for root, z in POSED_ROOTS:
+        root.location.z = z
+    bpy.context.view_layer.update()
 
 
 for p in P["people"]:
@@ -314,7 +466,7 @@ for p in P["people"]:
     done = False
     if gp:
         try:
-            done = place_human(nm, x, y, gp)
+            done = place_human(nm, x, y, gp, p.get("pose") or "")
         except Exception as _e:
             print("HUMAN_IMPORT_FAILED", nm, _e)
             done = False
@@ -359,12 +511,21 @@ if P["scene_kind"] == "bus":
     cy = min(cy, 5.2)
 elif P["scene_kind"] == "tunnel":
     cy = min(cy, 34.0)
-cam.location = (tx, cy, cz)
 # 车厢只有 11 米，全景想要的 6.2 米机位根本退不到——相机被墙夹住后按实际距离
 # 反算焦距补偿（广角补距离），构图密度才不会一进车厢就从"全景"变成"半身"。
 _actual = abs(cy - ty)
 if _actual > 0.05 and _actual < dist:
     camp.lens = round(P["lens"] * _actual / dist, 1)
+# 横向必须装得下所有人：竖屏的水平视野只有垂直的一半多一点，两个人往走道两侧一站
+# （间距 1.4m）就会被切到画框外——s3 渲出来一个人都没有，就是这个原因。
+# 装不下时只能压焦距（广角补），因为车厢里退不动了。
+_sw = 24.0 * (float(P["w"]) / float(P["h"]))   # sensor_fit=VERTICAL 下的等效横向片幅
+_half_w = max([abs(p["x"] - tx) for p in P["people"]] + [0.0]) + 0.32
+if _half_w > 0.05 and _actual > 0.05:
+    _lens_fit = _sw * 0.5 * _actual / _half_w
+    if _lens_fit < camp.lens:
+        camp.lens = round(max(10.0, _lens_fit), 1)
+cam.location = (tx, cy, cz)
 con = cam.constraints.new('TRACK_TO')
 con.target = tgt
 con.track_axis = 'TRACK_NEGATIVE_Z'
@@ -376,6 +537,10 @@ bpy.ops.render.render(write_still=True)
 
 # 顺带导出场景 GLB：画布的 3D 环绕视口以前靠"2D 白模 → Hunyuan3D 单图重建"，
 # 这堆体块本来就是程序生成的，直接导真几何既准又快（不会把圆柱和球体重新猜一遍）。
+# GLB 要导出"站姿的 bind 姿态"：2D 图里的人是坐着的，但 3D 视口里姿势由前端按
+# 每个人的 pose 实时套（还能切档/改姿势）。把坐姿烘进 GLB，视口的"站姿"档就废了。
+clear_poses()
+
 if P.get("glb"):
     try:
         # export_apply 必须关：真身模型带 armature + 蒙皮，开"应用修改器"会把骨架形变

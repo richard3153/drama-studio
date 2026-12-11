@@ -5575,6 +5575,15 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
   const [showPart, setShowPart] = useState('both')       // both | person | scene
   const [hasScenePart, setHasScenePart] = useState(false)
   const partRef = useRef('both')
+  // 多人 previz：一个镜头里可能两三个人，各自身位/姿势要能分开调。
+  // 以前所有骨往同一个 bones 表里塞，同名的 head/hips 后导入的会把先导入的覆盖掉，
+  // 拖一个关节会把另一个人也拽动——多人镜根本没法用。
+  const [chips, setChips] = useState([])                 // [{key,label,pose}]
+  const [activeKey, setActiveKey] = useState('')
+  const [activeBones, setActiveBones] = useState(0)       // 当前人物有几根骨（0 = 体块替身）
+  const [hasMulti, setHasMulti] = useState(false)
+  const activeRef = useRef('')
+  const labelHostRef = useRef(null)
   const [dragInfo, setDragInfo] = useState('')
   const [hoverJoint, setHoverJoint] = useState(null)
   const hoverRef = useRef(null)
@@ -5742,6 +5751,11 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
     const meshes = []
     const bones = {}
     const joints = []
+    // 角色分组：key → { key, label, node, bones, meshes }。多人 previz 里每个人一套骨架，
+    // 骨名完全一样（head/hips/thigh.L…），不分堆就只能有一份生效。
+    const charGroups = new Map()
+    const charByKey = new Map()   // 渲染/交互用：key → { node, bones, meshes, moveHandle }
+    const moves = []              // 站位环（可拖）
     let root = null
     const layerColor = nm => {
       // ⚠ 顺序：所有衣层都是 body_skin.rig 的子节点，父名里必然带 body_skin。
@@ -5815,6 +5829,32 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
           }
           if (isSkin) o.visible = skinRef.current
           meshes.push(o)
+          // 这个人属于谁：蒙皮网格往上爬到 root 的直接子节点（Blender 端每个角色是
+          // 一个 human_<名字> 空物体，骨/衣层都挂在它下面）；体块替身（body_老陈 /
+          // head_老陈 / shoulder_老陈 三个平级网格）按名字后缀归堆。
+          if (o.userData.isPerson) {
+            let top = o
+            while (top.parent && top.parent !== root) top = top.parent
+            let ck = '', label = ''
+            if (top !== o && top.name) {
+              ck = 'n:' + top.name
+              label = String(top.name).replace(/^human_/i, '')
+            } else {
+              const m2 = /^(?:body|head|shoulder)_(.+)$/.exec(o.name || '')
+              if (m2) { ck = 'p:' + m2[1]; label = m2[1] }
+            }
+            if (ck) {
+              if (!charGroups.has(ck)) {
+                charGroups.set(ck, { key: ck, label: label || ck,
+                  node: (top !== o && top.name) ? top : null, bones: {}, meshes: [] })
+              }
+              const g = charGroups.get(ck)
+              g.meshes.push(o)
+              if (o.isSkinnedMesh && o.skeleton) {
+                o.skeleton.bones.forEach(b => { g.bones[boneKey(b.name)] = b })
+              }
+            }
+          }
         }
       })
       if (!isLayered) mat.wireframe = wireRef.current
@@ -5849,6 +5889,9 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         focusR = Math.max(0.45, hipHead * 3.0)
       }
       focusRef.current = { center: focus3, radius: focusR }
+      // 记下开局那条"从车厢一端沿过道看进去"的机位方向：后面点谁切谁都用它，
+      // 于是每次换人都是同一个轴、同样的透视，不会出现"这次从车外看、那次从头顶看"。
+      homeDir.copy(camera.position).sub(controls.target).normalize()
       frameRef.current = focus3.clone()
       sceneRef.current = { center: c3.clone(), radius: 2.9 * viewScale }
       controls.target.copy(focus3)
@@ -5858,17 +5901,49 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       camera.updateProjectionMatrix()
       controls.update()
 
-      // 关节把手：直接把小球挂在骨骼上（骨骼原点就是关节头），模型一动球跟着动。
-      // 半径按世界尺度给（模型长边已归一化成 2），所以要先拿归一化系数 s 反算回骨骼局部。
-      if (isBlender || isMpfb || Object.keys(bones).length) {
-        // previz 场景里人被整条车厢压小了（1.72m → 约 0.3 个单位），固定 0.02 的世界半径
-        // 等于把球做成人的三分之二身高，19 个球叠成一坨把真人整颗盖住 —— 有骨架就按髋头距给半径。
-        const jrWorld = hipHead
-          ? Math.min(0.02, Math.max(0.004, hipHead * 0.09))
-          : (shotId && !characterId ? 0.02 : 0.032)
+      // ---- 角色分组落地：补名字、包一层可拖的组、建把手与标签 ----
+      // meta.people 是 Blender 摆人时写下的名单（name/pose/x/y），标签与默认姿势都按它来；
+      // 老 GLB 没有这份数据时退化成节点名/序号。
+      const peopleMeta = Array.isArray(meta?.meta?.people) ? meta.meta.people : []
+      chars.length = 0
+      charGroups.forEach(g => {
+        if (!g.meshes.some(m => m.userData.isPerson)) return
+        if (!g.node) {
+          // 体块替身没有共同父节点：包一个组，后续平移/虚化才有统一入口。
+          // attach 会保留世界变换，不会把圆柱和球挪位置。
+          const grp = new THREE.Group()
+          grp.name = 'grp_' + g.label
+          root.add(grp)
+          g.meshes.forEach(m => grp.attach(m))
+          g.node = grp
+        }
+        if (peopleMeta.length) {
+          const hit = peopleMeta.find(p => p.name && String(g.label).includes(String(p.name)))
+            || peopleMeta[chars.length]
+          if (hit?.name) g.label = hit.name
+          g.pose = hit?.pose || 'rest'
+        } else {
+          g.pose = 'rest'
+        }
+        g.jrWorld = 0
+        const hb = g.bones[boneKey('hips')], hd = g.bones[boneKey('head')]
+        if (hb && hd) {
+          g.jrWorld = Math.min(0.02, Math.max(0.004,
+            hb.getWorldPosition(new THREE.Vector3()).distanceTo(hd.getWorldPosition(new THREE.Vector3())) * 0.09))
+        }
+        chars.push(g)
+        charByKey.set(g.key, g)
+      })
+
+      // 关节把手：每人一套，标签上记住属于谁。只显示当前选中那个人的，
+      // 否则两个人叠在一起时 38 个球会混成一团，拖谁都可能拖到另一个人身上。
+      chars.forEach(g => {
+        if (!Object.keys(g.bones).length) return
+        const jrWorld = g.jrWorld || (shotId && !characterId ? 0.02 : 0.032)
+        if (!jrWorld) return
         const jGeo = new THREE.SphereGeometry(jrWorld / s, 12, 8)
         DRAG_JOINTS.forEach(nm => {
-          const b = bones[boneKey(nm)]
+          const b = g.bones[boneKey(nm)]
           if (!b) return
           const h = new THREE.Mesh(jGeo, new THREE.MeshBasicMaterial({
             color: 0xffb02e, depthTest: false, transparent: true, opacity: 0.86 }))
@@ -5876,15 +5951,69 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
           h.userData.bone = b
           h.userData.boneName = nm
           h.userData.jrWorld = jrWorld
+          h.userData.charKey = g.key
           b.add(h)
           joints.push(h)
         })
+      })
+
+      // 站位把手：脚下一圈青色环，拖它整人平移（关节只修形，站位靠这个）。
+      chars.forEach(g => {
+        const bb = new THREE.Box3().setFromObject(g.node)
+        if (!bb.isEmpty()) {
+          const cc = bb.getCenter(new THREE.Vector3())
+          g.footLocal = g.node.worldToLocal(new THREE.Vector3(cc.x, bb.min.y + 0.004, cc.z))
+        } else {
+          g.footLocal = new THREE.Vector3(0, 0, 0)
+        }
+        const rad = Math.max(0.03, (g.jrWorld || 0.02) * 3.2)
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(rad * 0.55, rad, 24),
+          new THREE.MeshBasicMaterial({ color: 0x4fc3f7, transparent: true, opacity: 0.85,
+            depthTest: false, side: THREE.DoubleSide }))
+        ring.rotation.x = -Math.PI / 2
+        ring.position.copy(g.footLocal)
+        ring.renderOrder = 19
+        ring.userData.moveKey = g.key
+        g.moveHandle = ring
+        g.node.add(ring)
+        moves.push(ring)
+      })
+
+      // 头顶名字标签：直接操作 DOM（每帧写 transform），不走 React 状态，
+      // 否则 60fps 的 setState 会把整个视口重渲染一遍。
+      labelEls.clear()
+      if (labelHostRef.current) {
+        labelHostRef.current.innerHTML = ''
+        chars.forEach(g => {
+          const el = document.createElement('div')
+          el.textContent = g.label
+          el.style.cssText = 'position:absolute;left:0;top:0;transform:translate(-50%,-100%);'
+            + 'padding:1px 6px;border-radius:5px;font-size:11px;line-height:16px;white-space:nowrap;'
+            + 'background:rgba(14,18,24,.78);border:1px solid #3a4a63;color:#cfe3ff;'
+            + 'pointer-events:auto;cursor:pointer;user-select:none;transition:opacity .15s'
+          el.onclick = ev => { ev.stopPropagation(); apiRef.current.setActive?.(g.key) }
+          labelHostRef.current.appendChild(el)
+          labelEls.set(g.key, el)
+        })
       }
+
+      setChips(chars.map(g => ({ key: g.key, label: g.label, pose: g.pose || 'rest' })))
+      setHasMulti(chars.length > 1)
+      // 顶栏姿势下拉跟第一个人对齐（多人时下拉作用在"当前选中的人"上）
+      if (chars[0]?.pose) setPose(chars[0].pose)
+      const firstKey = chars[0]?.key || ''
+      activeRef.current = firstKey
+      setActiveKey(firstKey)
+
       setLoading(false)
       setBonesFound(Object.keys(bones).length > 0)
       setHasScenePart(meshes.some(m => !m.userData.isPerson))
       apiRef.current?.setPart?.(partRef.current)
-      apiRef.current?.setPose?.(poseRef.current)
+      // 默认姿势：Blender 渲图时摆的是这套（坐/扶/看手机…），视口开局跟它对上，
+      // 否则 2D 图里坐着、3D 里站着，核对机位时会对不上。
+      chars.forEach(g => apiRef.current?.setPoseOf?.(g.key, g.pose || 'rest', true))
+      apiRef.current?.setActive?.(firstKey)
       apiRef.current?.setJoints?.(jointsOnRef.current)
     }, undefined, e => {
       if (disposed) return
@@ -5903,11 +6032,43 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
     const ro = new ResizeObserver(resize)
     ro.observe(host)
 
+    const chars = []
+    const homeDir = new THREE.Vector3(0, 0.3, 1)
+    const labelEls = new Map()
+    const _proj = new THREE.Vector3()
+    const _anchor = new THREE.Vector3()
     const loop = () => {
       if (disposed) return
       raf = requestAnimationFrame(loop)
       controls.update()
       renderer.render(scene, camera)
+      // 名字标签跟着头部走：每帧把骨头世界坐标投到屏幕上，直接写 DOM 的 transform。
+      if (labelEls.size) {
+        const r = renderer.domElement.getBoundingClientRect()
+        chars.forEach(c => {
+          const el = labelEls.get(c.key)
+          if (!el) return
+          if (c.hidden) { el.style.display = 'none'; return }
+          const hd = c.bones[boneKey('head')]
+          if (hd) hd.getWorldPosition(_anchor)
+          else {
+            const bb = new THREE.Box3().setFromObject(c.node)
+            if (bb.isEmpty()) { el.style.display = 'none'; return }
+            _anchor.set((bb.min.x + bb.max.x) / 2, bb.max.y + (c.jrWorld || 0.02) * 2,
+              (bb.min.z + bb.max.z) / 2)
+          }
+          _proj.copy(_anchor).project(camera)
+          const vis = _proj.z < 1 && Math.abs(_proj.x) < 1.35 && Math.abs(_proj.y) < 1.35
+          el.style.display = vis ? 'block' : 'none'
+          if (!vis) return
+          const x = (_proj.x * 0.5 + 0.5) * r.width
+          const y = (-_proj.y * 0.5 + 0.5) * r.height - 8
+          el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -100%)`
+          const act = !activeRef.current || activeRef.current === c.key
+          el.style.opacity = act ? '1' : '0.45'
+          el.style.borderColor = act ? '#3a4a63' : '#2a303a'
+        })
+      }
     }
     loop()
 
@@ -5952,7 +6113,21 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       const r = renderer.domElement.getBoundingClientRect()
       ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1)
       raycaster.setFromCamera(ndc, camera)
-      const hits = raycaster.intersectObjects(joints, false)
+      // 只认"当前选中那个人"的把手：多人镜里两个人的球可能前后重叠，
+      // 不筛的话拖谁都会先命中离相机更近的那一颗（往往是另一个人的）。
+      const live = joints.filter(j => j.visible
+        && (!activeRef.current || j.userData.charKey === activeRef.current))
+      const hits = raycaster.intersectObjects(live, false)
+      return hits.length ? hits[0].object : null
+    }
+    const hitMove = ev => {
+      if (!moves.length) return null
+      const r = renderer.domElement.getBoundingClientRect()
+      ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1)
+      raycaster.setFromCamera(ndc, camera)
+      const live = moves.filter(m => m.visible
+        && (!activeRef.current || m.userData.moveKey === activeRef.current))
+      const hits = raycaster.intersectObjects(live, false)
       return hits.length ? hits[0].object : null
     }
     const boneDir = b => {
@@ -5962,6 +6137,22 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       return new THREE.Vector3(0, 1, 0).applyQuaternion(b.getWorldQuaternion(new THREE.Quaternion())).normalize()
     }
     const onDown = ev => {
+      // 站位环优先：它画在脚下，和踝关节球离得近，先判它更符合直觉
+      const mv = hitMove(ev)
+      if (mv) {
+        clearHover()
+        drag.on = true
+        drag.mode = 'move'
+        drag.moveHandle = mv
+        drag.moveChar = charByKey.get(mv.userData.moveKey)
+        drag.head = mv.getWorldPosition(new THREE.Vector3())
+        drag.plane.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, 1, 0), drag.head)
+        drag.lastPt = drag.head.clone()
+        controls.enabled = false
+        renderer.domElement.style.cursor = 'move'
+        setDragInfo(`${drag.moveChar?.label || ''} 站位：拖动整人平移`)
+        return
+      }
       const h = hitAt(ev)
       if (!h) return
       root?.updateMatrixWorld(true)
@@ -5969,6 +6160,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       // 抓起来先撤掉悬停高亮（球要换成拖拽用的 1.9 倍 + 球面），否则两套 scale 打架
       clearHover()
       drag.on = true
+      drag.mode = 'joint'
       drag.bone = b
       drag.name = h.userData.boneName
       drag.head = b.getWorldPosition(new THREE.Vector3())
@@ -6020,6 +6212,14 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
     }
     const onMove = ev => {
       if (!drag.on) {
+        const mv = hitMove(ev)
+        if (mv) {
+          renderer.domElement.style.cursor = 'move'
+          const c = charByKey.get(mv.userData.moveKey)
+          setHoverJoint({ x: ev.clientX, y: ev.clientY,
+            name: `${c?.label || ''} 站位环`, bone: '拖动=整人平移 · 只改站位不改姿势' })
+          return
+        }
         const h = hitAt(ev)
         renderer.domElement.style.cursor = h ? 'grab' : 'default'
         markHover(h, ev)
@@ -6031,6 +6231,21 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       raycaster.setFromCamera(ndc, camera)
       const p = new THREE.Vector3()
       if (!raycaster.ray.intersectPlane(drag.plane, p)) return
+      // 站位环：整人在地面上平移（只改 X/Z，不碰关节角度）
+      if (drag.mode === 'move') {
+        const d = p.clone().sub(drag.lastPt)
+        drag.lastPt.copy(p)
+        const c = drag.moveChar
+        if (!c?.node) return
+        // 世界位移换回父节点局部：root 上有归一化缩放，直接加世界差值会把位移放大 5 倍
+        const pm = new THREE.Matrix4().copy(c.node.parent.matrixWorld).invert()
+        const a = c.node.getWorldPosition(new THREE.Vector3()).applyMatrix4(pm)
+        const b2 = c.node.getWorldPosition(new THREE.Vector3()).add(d).applyMatrix4(pm)
+        c.node.position.add(b2.sub(a))
+        c.node.updateMatrixWorld(true)
+        setDragInfo(`${c.label} 站位 · 拖动中（关节角度不动）`)
+        return
+      }
       const target = p.sub(drag.head)
       if (target.lengthSq() < 1e-8) return
       target.normalize()
@@ -6052,6 +6267,9 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
     const onUp = () => {
       if (!drag.on) return
       drag.on = false
+      drag.mode = ''
+      drag.moveHandle = null
+      drag.moveChar = null
       if (drag.handle) { drag.handle.scale.setScalar(1); drag.handle = null }
       gizmo.visible = false
       controls.enabled = true
@@ -6095,7 +6313,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         }
         const box = new THREE.Box3()
         let got = false
-        meshes.forEach(m => {
+        // 多人镜只按"当前选中的人"取景，否则会把旁边的人也框进来，人变小一半
+        const pool = activeRef.current && charByKey.get(activeRef.current)?.meshes.length
+          ? charByKey.get(activeRef.current).meshes : meshes
+        pool.forEach(m => {
           if (!m.visible) return
           if (m.isSkinnedMesh && m.computeBoundingBox) {
             m.computeBoundingBox()
@@ -6159,6 +6380,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         })
         // 只看场景时把手没意义（会浮在车厢里），跟着一起收；切回来按用户原来的开关还原
         joints.forEach(j => { j.visible = keepPerson && jointsOnRef.current })
+        moves.forEach(m => { m.visible = keepPerson })
+        // 切完可见性再把"谁是当前角色/谁虚化"重放一遍，否则「只场景 → 人+景」回来后
+        // 虚化状态会丢（ownMat 的透明/穿透是按 setActive 设的）
+        if (keepPerson) apiRef.current.setActive?.(activeRef.current)
         // 换了主体就换取景：只场景 → 整条车厢；只人物 → 按身体包围盒；人+景 → 回到默认三分之四
         const dir = camera.position.clone().sub(controls.target)
         const len = dir.length() || 1
@@ -6187,17 +6412,20 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       },
       // 骨骼驱动：先把所有骨还原到 bind 姿态，再在每条骨上叠加预设欧拉角。
       // glTF 保留骨骼局部轴（Y 沿骨），所以这里的角度和 Blender 侧同一套参数等价。
-      setPose: name => {
+      // 多人 previz：只动"当前选中那个人"的骨；单角色视口（characterId）下等价于原来的全量。
+      setPoseOf: (key, name, quiet) => {
         // GLB 还在下载时 root 为 null：直接返回，等加载完由 effect 再触发一次。
         if (!root) return
+        const g = key ? charByKey.get(key) : null
+        const set = g ? g.bones : bones
         const preset = POSE_TABLE[name] || {}
-        Object.values(bones).forEach(b => {
+        Object.values(set).forEach(b => {
           if (b.userData.restQ) b.quaternion.copy(b.userData.restQ)
           if (b.userData.restP) b.position.copy(b.userData.restP)
         })
         Object.entries(preset).forEach(([bn, deg]) => {
           if (bn === '__drop') return
-          const b = bones[boneKey(bn)]
+          const b = set[boneKey(bn)]
           if (!b) return
           const e = new THREE.Euler(deg[0] * Math.PI / 180, deg[1] * Math.PI / 180,
             deg[2] * Math.PI / 180, 'XYZ')
@@ -6208,7 +6436,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         // 压它会只把上半身塞进骨盆（实测头从 1.57 掉到 1.15、腿一步没动，看着像人塌了）。
         // 父节点可能带 Z-up→Y-up 旋转和归一化缩放，所以按世界坐标算、再用父矩阵反算回局部。
         const drop = preset.__drop
-        const dropB = bones[boneKey('root')] || bones[boneKey('hips')]
+        const dropB = set[boneKey('root')] || set[boneKey('hips')]
         if (drop && dropB?.parent) {
           root.updateMatrixWorld(true)
           const w = dropB.getWorldPosition(new THREE.Vector3())
@@ -6217,9 +6445,11 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
           dropB.position.copy(w.applyMatrix4(dropB.parent.matrixWorld.clone().invert()))
         }
         root.updateMatrixWorld(true)
+        if (g) g.pose = name
+        if (quiet) return
         // 换姿势后把人重新框进画面：只平移机位/目标点，不动用户当前的环绕角度。
-        const hb = bones[boneKey('hips')]
-        const hd = bones[boneKey('head')]
+        const hb = set[boneKey('hips')]
+        const hd = set[boneKey('head')]
         if (hb && hd) {
           const mid = hb.getWorldPosition(new THREE.Vector3()).lerp(hd.getWorldPosition(new THREE.Vector3()), 0.5)
           const prev = frameRef.current
@@ -6232,23 +6462,129 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
           frameRef.current = mid
         }
       },
+      setPose: name => {
+        // 单角色视口 / 只有一个角色时按老行为；多人镜的顶栏下拉作用在"当前选中的人"上
+        const k = activeRef.current
+        apiRef.current.setPoseOf?.(chars.length > 1 && k ? k : '', name)
+        setChips(cs => cs.map(c => (c.key === k ? { ...c, pose: name } : c)))
+      },
+      // 选人：其余角色虚化（半透明、把手收走），只留当前这个人的形体与关节可操作。
+      // 不虚化的话两个人贴在一起时，橙球和身体会互相挡住，拖关节完全看不出在调谁。
+      setActive: key => {
+        activeRef.current = key || ''
+        setActiveKey(key || '')
+        // 体块替身（老陈这种没有人体资产的）没有骨，关节和姿势档都无处可施，
+        // UI 要据此提示"只能调站位"，否则用户会以为按钮坏了。
+        setActiveBones(key ? Object.keys(charByKey.get(key)?.bones || {}).length : 0)
+        chars.forEach(c => {
+          const isAct = !key || c.key === key
+          // 只人物模式下直接藏掉别人（摆姿势的场景就是要清场）：虚化到 0.14 在深色底上
+          // 仍然是一块灰影，跟当前这个人的轮廓混在一起，坐姿的腿和旁边人的圆柱分不清。
+          const solo = partRef.current === 'person'
+          c.hidden = !isAct && solo     // 标签也跟着藏（否则"只人物"里还飘着一个空名字）
+          c.meshes.forEach(m => {
+            if (!isAct && solo) { m.visible = false; return }
+            m.visible = true
+            const mm = m.userData.ownMat || m.material
+            if (!mm) return
+            if (isAct) {
+              mm.transparent = false
+              mm.opacity = 1
+              mm.depthWrite = true
+            } else {
+              mm.transparent = true
+              // 0.22：0.14 在深色背景上几乎看不见，"别人在哪"这个信息就丢了；
+              // 再高又会跟当前这个人的轮廓打架，0.2 左右是能看见位置又不干扰调整的折中。
+              mm.opacity = 0.22
+              mm.depthWrite = false
+            }
+            mm.needsUpdate = true
+          })
+          if (c.moveHandle) c.moveHandle.visible = isAct && partRef.current !== 'scene'
+          // 复位/正视/侧视都按"当前这个人"的髋-头中点算
+          if (isAct) {
+            const hb = c.bones[boneKey('hips')], hd = c.bones[boneKey('head')]
+            if (hb && hd) {
+              frameRef.current = hb.getWorldPosition(new THREE.Vector3())
+                .lerp(hd.getWorldPosition(new THREE.Vector3()), 0.5)
+            }
+          }
+        })
+        joints.forEach(j => {
+          j.visible = !!jointsOnRef.current && partRef.current !== 'scene'
+            && (!key || j.userData.charKey === key)
+        })
+      },
+      // 站位微调（0.05 视口单位 ≈ 十几厘米）：与拖站位环等价，键盘/按钮好用
+      nudge: (key, dx, dz) => {
+        const c = charByKey.get(key || activeRef.current)
+        if (!c?.node) return
+        const d = new THREE.Vector3(dx, 0, dz)
+        const pm = new THREE.Matrix4().copy(c.node.parent.matrixWorld).invert()
+        const a = c.node.getWorldPosition(new THREE.Vector3()).applyMatrix4(pm)
+        const b2 = c.node.getWorldPosition(new THREE.Vector3()).add(d).applyMatrix4(pm)
+        c.node.position.add(b2.sub(a))
+        c.node.updateMatrixWorld(true)
+        setDragInfo(`${c.label} 站位微调`)
+      },
+      // 把人拉到画面中间：点名字 chip 时用。保持当前视角方向，只换目标点和机距，
+      // 不这么做的话多人镜默认是"整条车厢"的远景，一个人只有几十像素高，关节球根本点不准。
+      focus: key => {
+        const c = charByKey.get(key || activeRef.current)
+        if (!c?.node) return
+        root.updateMatrixWorld(true)
+        const hb = c.bones[boneKey('hips')], hd = c.bones[boneKey('head')]
+        const mid = hb && hd
+          ? hb.getWorldPosition(new THREE.Vector3()).lerp(hd.getWorldPosition(new THREE.Vector3()), 0.5)
+          : c.node.getWorldPosition(new THREE.Vector3())
+        const bodyH = hb && hd
+          ? hb.getWorldPosition(new THREE.Vector3()).distanceTo(hd.getWorldPosition(new THREE.Vector3()))
+          : 0
+        // 机位：沿"开局那条过道机位"过去，保证每次切人都是同一根轴、同一套透视。
+        // 曾经试过固定 +Z 前方 / 从车厢中轴往外看，两种都会在人贴着车壁时把相机送进墙里，
+        // 切过去只剩一块车皮（老陈站在右侧座椅旁实测如此）。
+        let dir = homeDir.clone()
+        // 只人物是拿来"对姿势"的：从角色自己的正面看过去（空物体的本地 +Z 就是他的朝向，
+        // MPFB 摆人时会把人朝过道/对家转过去）。不这么做常常从背后看，头和手的相位根本判不出来。
+        if (partRef.current === 'person') {
+          const fwd = new THREE.Vector3(0, 0, 1)
+            .applyQuaternion(c.node.getWorldQuaternion(new THREE.Quaternion()))
+          fwd.y = 0
+          if (fwd.lengthSq() > 1e-6) dir = fwd.normalize().setY(0.22).normalize()
+        }
+        if (dir.lengthSq() < 1e-6) dir.set(0.45, 0.3, 1)
+        dir.normalize()
+        const dist = bodyH > 0 ? Math.max(bodyH * 4.2, 0.45) : 2.0
+        controls.target.copy(mid)
+        camera.position.copy(mid).add(dir.multiplyScalar(dist))
+        controls.update()
+        frameRef.current = mid
+        setDragInfo(`已切到「${c.label}」，其他人虚化`)
+      },
       boneCount: () => Object.keys(bones).length,
       setJoints: v => {
         jointsOnRef.current = !!v
-        joints.forEach(j => { j.visible = !!v })
+        joints.forEach(j => {
+          j.visible = !!v && partRef.current !== 'scene'
+            && (!activeRef.current || j.userData.charKey === activeRef.current)
+        })
+        moves.forEach(m => { m.visible = !!v && partRef.current !== 'scene'
+          && (!activeRef.current || m.userData.moveKey === activeRef.current) })
         // 关掉把手时悬停气泡也要撤，否则球没了气泡还挂在画面上
         if (!v) clearHover()
       },
       jointCount: () => joints.length,
-      // 全关节复位：把所有骨还原到 bind，再重放当前姿势档（= 撤掉所有手调，不动预设）
+      // 全关节复位：把当前选中那个人的骨还原到 bind，再重放他的姿势档（= 撤掉手调，不动预设）
       resetJoints: () => {
         if (!root) return
-        Object.values(bones).forEach(b => {
+        const g = charByKey.get(activeRef.current)
+        const set = g ? g.bones : bones
+        Object.values(set).forEach(b => {
           if (b.userData.restQ) b.quaternion.copy(b.userData.restQ)
         })
         root.updateMatrixWorld(true)
-        apiRef.current?.setPose?.(poseRef.current)
-        setDragInfo('全部关节已复位（回到当前姿势档）')
+        apiRef.current?.setPoseOf?.(g ? g.key : '', (g?.pose) || poseRef.current)
+        setDragInfo(`${g?.label || ''} 关节已复位（回到当前姿势档）`)
       },
     }
 
@@ -6285,6 +6621,12 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
   }, [meta])
 
   useEffect(() => { wireRef.current = wire; apiRef.current.setWire?.(wire) }, [wire])
+  // 切换人物时把顶栏的姿势下拉同步成"这个人"的档位，否则下拉还停在上一个人的姿势，
+  // 一改就会把当前这个人改成别人的姿势。
+  useEffect(() => {
+    const c = chips.find(x => x.key === activeKey)
+    if (c && c.pose && c.pose !== poseRef.current) { setPose(c.pose); poseRef.current = c.pose }
+  }, [activeKey, chips])
   useEffect(() => { apiRef.current.setAuto?.(auto) }, [auto])
   useEffect(() => { skinRef.current = showSkin; apiRef.current.setSkin?.(showSkin) }, [showSkin])
   useEffect(() => { jointsOnRef.current = showJoints; apiRef.current.setJoints?.(showJoints) }, [showJoints, meta])
@@ -6358,6 +6700,53 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         </div>
         <div style={{ position: 'relative', flex: '1 1 auto', minHeight: 0 }}>
           <div ref={hostRef} style={{ position: 'absolute', inset: 0 }} />
+          {/* 名字标签层：每帧由渲染循环写 transform，不吃 React 渲染 */}
+          <div ref={labelHostRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none',
+            overflow: 'hidden' }} />
+          {/* 角色条：多人镜里点名字切换"当前在调谁"，其他人自动虚化。
+              放在人物/场景开关下面一行——顶栏已经塞满了。 */}
+          {chips.length > 0 && (
+            <div style={{ position: 'absolute', left: 12, top: (rigged && hasScenePart) ? 46 : 10,
+              display: 'flex', gap: 6, flexWrap: 'wrap', maxWidth: '78%' }}>
+              {chips.map(c => (
+                <button key={c.key} className="small ghost"
+                  onClick={() => {
+                    activeRef.current = c.key; setActiveKey(c.key)
+                    apiRef.current.setActive?.(c.key)
+                    if (partRef.current !== 'scene') apiRef.current.focus?.(c.key)
+                  }}
+                  title={`切到「${c.label}」：只显示他的关节和站位环，其他人虚化，互不干扰`}
+                  style={{
+                    border: '1px solid ' + (activeKey === c.key ? '#5aa9ff' : '#2a303a'),
+                    background: activeKey === c.key ? 'rgba(90,169,255,.24)' : 'rgba(16,20,26,.86)',
+                    color: activeKey === c.key ? '#d7e9ff' : '#98a4b6',
+                    fontWeight: activeKey === c.key ? 600 : 400, padding: '4px 9px', borderRadius: 6,
+                  }}>{c.label}
+                  <span style={{ opacity: .62, marginLeft: 4, fontSize: 11 }}>
+                    {(POSE_LABELS[c.pose] || c.pose || '').replace(/^\S+\s*/, '')}
+                  </span>
+                </button>
+              ))}
+              {activeKey && activeBones === 0 && (
+                <span style={{ fontSize: 10.5, color: '#c9a227', background: 'rgba(16,20,26,.9)',
+                  border: '1px solid #3a3320', borderRadius: 6, padding: '3px 7px' }}>
+                  体块替身 · 只能调站位（要关节得先有 MPFB 人体）
+                </span>
+              )}
+              {activeKey && (
+                <span style={{ display: 'inline-flex', gap: 2, alignItems: 'center',
+                  background: 'rgba(16,20,26,.86)', border: '1px solid #2a303a', borderRadius: 6,
+                  padding: '2px 4px' }}>
+                  <span style={{ fontSize: 10.5, color: '#6f7b8c', padding: '0 3px' }}>站位</span>
+                  {[['←', -0.05, 0], ['→', 0.05, 0], ['↑', 0, -0.05], ['↓', 0, 0.05]].map(([t, dx, dz]) => (
+                    <button key={t} className="small ghost" title={`${activeKey ? '' : ''}当前角色平移 ${t}`}
+                      onClick={() => apiRef.current.nudge?.(activeKey, dx, dz)}
+                      style={{ border: 'none', padding: '1px 4px', borderRadius: 4, fontSize: 12 }}>{t}</button>
+                  ))}
+                </span>
+              )}
+            </div>
+          )}
           {/* 人物/场景分离开关：贴在画布左上角。放进顶栏会被 8 个姿势/机位按钮挤到滚动区外面去，
               而它恰恰是"场景挡人时"最需要随手点到的按钮。 */}
           {rigged && hasScenePart && (

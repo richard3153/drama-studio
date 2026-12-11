@@ -4606,6 +4606,10 @@ async def generate_previz3d(db, task, params: dict) -> dict:
                            meta_json=json.dumps({"shot_id": shot.id, "shot_idx": shot.idx,
                                                  "episode_id": params.get("episode_id"),
                                                  "bytes": glb_path.stat().st_size,
+                                                 # 多角色 previz：视口按这份名单建"带名字的标签 +
+                                                 # 逐人姿势/站位"，名字与 pose 是 Blender 摆人时
+                                                 # 用的同一份，两边不会对不上。
+                                                 "people": side.get("people") or [],
                                                  "previz": True}, ensure_ascii=False))
             db.add(m)
             db.commit()
