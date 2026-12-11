@@ -92,14 +92,26 @@ def guess_gender(description: str) -> str | None:
     return None
 
 
-def pick_free_voice(db, project_id: int, description: str = "") -> str | None:
+def pick_free_voice(db, project_id: int, description: str = "",
+                    exclude_character_id: int | None = None) -> str | None:
     """给新角色自动分配一个未被占用、且与性别匹配的音色。
 
     性别优先：描述能判性别 → 只在该性别组内找（该组耗尽再换另一组兜底）；
-    猜不出性别 → 女→男 顺序。全库耗尽返回 None（允许手动重复）。
+    **猜不出性别 → 返回 None，不分配**。
+
+    为什么不再"猜不出就默认男声"（2026-12-11 真机事故）：拆解自动发现的角色
+    描述永远是占位文案「剧本新角色（拆解自动发现，需补全槽位）」，一个性别词都没有，
+    旧逻辑按"女→男"兜底其实走的是 else 分支（男组优先），于是 P9 的两个角色
+    陈默/林晚**都被锁成男声**——林晚是 25 岁女性，配音页显示「云希 · 阳光青年（男主常用）」。
+    错锁比空着更坏：空着会被 `_missing_voices` 拦下来提醒用户选，错锁则一路念到成片里。
+    真正的性别信息要等「资产槽位补全」拿到 identity，那条路径会走 `reconcile_voice()` 纠偏。
     """
-    taken = set(taken_voices(db, project_id))
     g = guess_gender(description)
+    if not g:
+        return None
+    taken = taken_voices(db, project_id, exclude_character_id).keys() if exclude_character_id is not None \
+        else taken_voices(db, project_id).keys()
+    taken = set(taken)
     menu = voice_menu()
     female_groups = [grp for grp in menu if grp["group"].endswith("女") or "女" in grp["group"]]
     male_groups = [grp for grp in menu if grp not in female_groups]
@@ -108,6 +120,25 @@ def pick_free_voice(db, project_id: int, description: str = "") -> str | None:
         if item["voice"] not in taken:
             return item["voice"]
     return None
+
+
+def reconcile_voice(db, project_id: int, char, text: str = "") -> str:
+    """按新拿到的性别信息复核角色音色，返回 "" / 新音色。
+
+    只在**明确判出性别、且与现锁音色相反**时换（占位行当初没性别信息，锁的可能是错的）。
+    同性别、判不出性别、或换不到空闲音色 → 一律不动，绝不把用户手动锁过的音色改掉。
+    """
+    g = guess_gender(text)
+    cur = (getattr(char, "voice", "") or "").strip()
+    if not g:
+        return ""
+    if cur and voice_gender(cur) == g:
+        return ""
+    new = pick_free_voice(db, project_id, text, exclude_character_id=char.id)
+    if not new or new == cur:
+        return ""
+    char.voice = new
+    return new
 
 
 def _missing_voices(db, project_id: int, dialogue_names: set[str]) -> list[str]:
@@ -293,6 +324,22 @@ async def tts_episode(db, t: TaskRecord, params: dict) -> dict:
     if missing:
         raise RuntimeError("以下说话人还没有锁定音色，请先试听并选择：" +
                            "、".join(sorted(set(missing))))
+
+    # 性别冲突防护（2026-12-11 P9 事故）：音色「锁死」不等于「锁对」——拆解占位行没有
+    # 性别信息时曾被一律锁成男声（林晚 = 25 岁女性，却被锁了「云希 · 男主常用」）。
+    # 这里在出配音前复核一遍：判得出性别且与音色相反，直接拦下，别让它一路念进成片。
+    bad = []
+    for c in db.scalars(select(Character).where(Character.project_id == pid)).all():
+        v = (c.voice or "").strip()
+        if not v or c.name not in {n for n in voices}:
+            continue
+        want = guess_gender(f"{c.description or ''} {getattr(c, 'prompt_json', '') or ''}")
+        vg = voice_gender(v)
+        if want and vg and want != vg:
+            bad.append(f"{c.name}（当前 {v}，应为{'女声' if want == 'f' else '男声'}）")
+    if bad:
+        raise RuntimeError("以下角色音色性别与角色身份不符，请先在配音页改成对应性别：" +
+                           "、".join(sorted(set(bad))))
 
     done = 0
     for sh, seq, tone, text, voice in jobs:

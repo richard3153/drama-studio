@@ -1397,6 +1397,13 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                     row.base_prompt = assemble_character_design_prompt(
                         slots, preset, lifelike,
                         fallback_subject=_fb(c.name, c.description))
+                    # 音色纠偏：这行当初是拆解自动发现的占位（描述里没有任何性别词），
+                    # 旧逻辑男女都落男声（P9 林晚被锁成云希男声）。现在 identity 到手了，
+                    # 判出性别与现锁音色相反就换成同性别空闲音色。
+                    _fixed = voice_service.reconcile_voice(
+                        db, pid, row, f"{c.description} {slots.get('identity', '')}")
+                    if _fixed:
+                        created.setdefault("voice_fixed", []).append(f"{c.name}→{_fixed}")
                     db.commit()
                     created["filled_slots"].append(f"character:{c.name}(回填)")
                 elif (row.base_prompt or "").strip():
