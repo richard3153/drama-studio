@@ -5157,7 +5157,137 @@ def latest_character_blender_mesh(db, cid: int) -> AssetImage | None:
     for r in rows:
         meta = json.loads(r.meta_json or "{}")
         if meta.get("entity_type") == "character" and meta.get("entity_id") == cid \
-                and meta.get("blender_rigged"):
+                and meta.get("blender_rigged") and not meta.get("mpfb_body"):
+            return r
+    return None
+
+
+# ---------- MPFB 参数化人体替身（#211） ----------
+_ETH_ASIAN = ("chinese", "korean", "japanese", "southeast asian", "asian")
+_ETH_CAUC = ("russian", "european", "american", "british", "german", "french")
+
+
+def mpfb_params_for(character) -> dict:
+    """把角色槽位翻成 MPFB 的 MHM 宏参数。
+
+    能翻的只有"类型级"信息：性别、年龄、壮瘦、人种。翻不了的是这个人的脸——
+    MPFB 出的是通用脸，这一点在使用侧必须说清楚（它只是身体替身）。
+    """
+    import re
+    from . import blender_mpfb_body as bmb
+
+    try:
+        slots = json.loads(character.prompt_json or "{}")
+    except Exception:
+        slots = {}
+    text = " ".join(str(v) for v in slots.values()).lower() + " " + (character.description or "").lower()
+
+    p = dict(bmb.DEFAULT_PARAMS)
+
+    female = any(w in text for w in ("female", "woman", "girl", "她", "女"))
+    male = any(w in text for w in ("male", "man", "boy", "他", "男"))
+    if female and not male:
+        p["gender"] = 0.06
+    elif male and not female:
+        p["gender"] = 0.94
+
+    m = re.search(r"(\d{1,2})\s*(?:years? old|岁)", text)
+    if m:
+        years = int(m.group(1))
+        # MakeHuman 的 age 是 0..1 的宏观值，成年段大约 0.4~0.75
+        p["age"] = max(0.35, min(0.85, 0.35 + (years - 18) * 0.012))
+
+    if any(w in text for w in ("muscular", "strong", "athletic", "健壮", "壮")):
+        p["muscle"] = 0.72
+    if any(w in text for w in ("thin", "slim", "瘦")):
+        p["weight"] = 0.38
+        p["muscle"] = 0.45
+    if any(w in text for w in ("heavy", "fat", "胖")):
+        p["weight"] = 0.75
+
+    eth = (slots.get("ethnicity") or "").strip().lower()
+    if eth in _ETH_ASIAN:
+        p["asian"], p["caucasian"] = 0.88, 0.12
+    elif eth in _ETH_CAUC:
+        p["asian"], p["caucasian"] = 0.08, 0.92
+    elif eth:
+        p["asian"], p["caucasian"] = 0.35, 0.55
+    return p
+
+
+async def generate_character_mpfb_body(db, task, params: dict) -> dict:
+    """MPFB 参数化人体：干净四边面 + 137 骨标准骨架（含手指/表情骨）+ 姿势预览。
+
+    与 `generate_character_blender_mesh` 的区别是"不拟合这张图"：那边拿 SAM3D /
+    Hunyuan3D 的网格做后处理，表面是重采样壳；这边直接生成人体拓扑，没有台阶、
+    不需要自动权重、肢体根部不会因为权重糊在一起。代价是脸是通用脸。
+    """
+    from . import blender_mpfb_body as bmb
+
+    cid = int(params["character_id"])
+    character = db.get(Character, cid)
+    if not character:
+        raise RuntimeError("角色不存在")
+
+    out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tag = random.randint(0, 99999)
+    glb = out_dir / f"p{character.project_id}_c{cid}_mpfb_{tag:05d}_.glb"
+    meta_path = out_dir / f"p{character.project_id}_c{cid}_mpfb_{tag:05d}_.json"
+
+    body = mpfb_params_for(character)
+    if params.get("gender") is not None:
+        body["gender"] = float(params["gender"])
+    for k in ("muscle", "weight", "age", "target_height"):
+        if params.get(k) is not None:
+            body[k] = float(params[k])
+
+    update_progress(db, task, 0.15, "MPFB 生成人体（四边面，约 1.9 万顶点）")
+    stats = await asyncio.to_thread(
+        bmb.build, str(glb), str(meta_path),
+        preview_dir=str(out_dir),
+        prefix=f"p{character.project_id}_c{cid}_mpfb_pose_{tag:05d}",
+        timeout=900, **body)
+    update_progress(db, task, 0.9, "标准骨架已就位，导出带 skin 的 GLB")
+    if not glb.is_file():
+        raise RuntimeError("MPFB 没有导出 GLB")
+
+    previews = {}
+    for p_tag in (stats.get("previews") or []):
+        if p_tag.endswith(":MISSING"):
+            continue
+        p = out_dir / f"p{character.project_id}_c{cid}_mpfb_pose_{tag:05d}_{p_tag}.png"
+        if p.is_file():
+            previews[p_tag] = str(p)
+
+    meta = {"entity_type": "character", "entity_id": cid,
+            "character_name": character.name,
+            "mpfb_body": True, "blender_rigged": True, "mesh_source": "mpfb",
+            "body_params": body,
+            "poses": list(previews.keys()), "pose_previews": previews,
+            "bones": stats.get("bones"), "bone_count": stats.get("bones_raw") or len(stats.get("bones") or []),
+            "rig": "mpfb_standard", "renamed": stats.get("renamed"),
+            "faces": stats.get("faces"), "vertices": stats.get("vertices"),
+            "height": stats.get("height_after"),
+            "thumbnail": previews.get("rest")}
+    row_new = AssetImage(project_id=character.project_id, kind="white_mesh",
+                         file_path=str(glb),
+                         prompt="MPFB parametric human body (quad topology, standard rig)",
+                         meta_json=json.dumps(meta, ensure_ascii=False))
+    db.add(row_new)
+    db.commit()
+    db.refresh(row_new)
+    return {"asset_id": row_new.id, "character_id": cid,
+            "path": str(glb), "bones": len(stats.get("bones") or []),
+            "faces": stats.get("faces"), "poses": list(previews.keys())}
+
+
+def latest_character_mpfb_body(db, cid: int) -> AssetImage | None:
+    rows = _char_mesh_rows(db, cid)
+    for r in rows:
+        meta = json.loads(r.meta_json or "{}")
+        if meta.get("entity_type") == "character" and meta.get("entity_id") == cid \
+                and meta.get("mpfb_body"):
             return r
     return None
 

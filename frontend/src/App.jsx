@@ -2257,6 +2257,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [bodyMeshOpen, setBodyMeshOpen] = useState(false)
   const [layeredMeshOpen, setLayeredMeshOpen] = useState(false)
   const [blenderMeshOpen, setBlenderMeshOpen] = useState(false)
+  const [mpfbBodyOpen, setMpfbBodyOpen] = useState(false)
   const [meshMsg, setMeshMsg] = useState('')
   const defaultDims = () => (role === 'portrait'
     ? [768, 1024]   // 【硬性要求】角色走"人物设计图"竖版稿（Qwen-Image 768×1024，约 40 秒）
@@ -2344,6 +2345,16 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
       refreshTasks && refreshTasks()
       const label = { body: '人体素体', layered: '分层白模', white: '全身白模' }[source]
       onClose(true, `Blender 后处理 + 绑骨任务 #${r.task_id} 已入队（按${label}处理，约 40 秒）；完成后重新打开角色卡，点「🦴 环绕绑骨网格」`)
+    } catch (e) { setMeshMsg('入队失败：' + e.message) }
+    finally { setBusy(false) }
+  }
+  const characterMpfbBody = async () => {
+    if (asset.mpfb_mesh_id) { setMpfbBodyOpen(true); return }
+    setBusy(true)
+    try {
+      const r = await post(`/characters/${asset.id}/mpfb-body`, {})
+      refreshTasks && refreshTasks()
+      onClose(true, `MPFB 参数化人体任务 #${r.task_id} 已入队（约 20 秒）；完成后重新打开角色卡，点「🧬 环绕 MPFB 人体」`)
     } catch (e) { setMeshMsg('入队失败：' + e.message) }
     finally { setBusy(false) }
   }
@@ -2559,6 +2570,10 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
                 title="Blender 后处理：归一 1.72m → 体素 4mm → 平滑 3 次 → 15 万面，再建 19 骨人形骨架自动权重，导出带骨骼的 GLB + 4 张姿势预览">
                 🦴 {asset.blender_mesh_id ? '环绕绑骨网格' : 'Blender 绑骨'}
               </button>}
+              {asset._etype === 'character' && <button className="small ghost" onClick={characterMpfbBody} disabled={busy}
+                title="MPFB（MakeHuman 参数化人体，Blender 内）：按性别/年龄/肌肉/身高生成干净四边面人体 + 137 骨标准骨架（含手指与表情骨），导出带蒙皮的 GLB，可直接拖关节摆姿势">
+                🧬 {asset.mpfb_mesh_id ? '环绕 MPFB 人体' : 'MPFB 人体'}
+              </button>}
               {isScene && <button className="small ghost" onClick={genIso} disabled={busy} title="生成 45° 等距空间布局全景图：俯瞰整个场景的结构与陈设排布，作为场景缩略图与锚点候选（镜头首帧 img2img 以此锁环境）">📐 布局图</button>}
               {!Object.keys(slots).length && <button className="small ghost" onClick={rebuild} disabled={busy} style={!prompt.trim() ? { background: 'var(--accent2)', color: '#fff', borderColor: 'var(--accent2)' } : undefined} title="本地 LLM 按方法论模板从描述反推结构化槽位；描述为占位文案时自动从剧本正文抽取该实体出场片段补上下文">🪄 从描述重铸槽位</button>}
             </div>
@@ -2580,6 +2595,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
       {bodyMeshOpen && <MeshViewer characterId={asset.id} meshKind="body" title={`${asset.name} · 人体基础网格`} onClose={() => setBodyMeshOpen(false)} />}
       {layeredMeshOpen && <MeshViewer characterId={asset.id} meshKind="layered" title={`${asset.name} · 分层服装白模`} onClose={() => setLayeredMeshOpen(false)} />}
       {blenderMeshOpen && <MeshViewer characterId={asset.id} meshKind="blender" title={`${asset.name} · Blender 绑骨网格`} onClose={() => setBlenderMeshOpen(false)} />}
+      {mpfbBodyOpen && <MeshViewer characterId={asset.id} meshKind="mpfb" title={`${asset.name} · MPFB 参数化人体`} onClose={() => setMpfbBodyOpen(false)} />}
     </div>
   )
 }
@@ -5292,6 +5308,17 @@ const MESH_POSE_PRESETS = {
   wave: { 'upper_arm.R': [0, 0, 55], 'forearm.R': [0, 0, 20], head: [0, -8, 0] },
 }
 
+/* MPFB 骨架（MakeHuman 137 骨）的姿势方向跟 SAM3D 19 骨不一样：
+   绕 X 正角 = 手臂/大腿向前抬，绕 Z 正角 = 左右转。
+   第二段骨（upperarm02 等）会自动跟随，不要叠角度，否则拧成麻花。 */
+const MPFB_POSE_PRESETS = {
+  rest: {},
+  turn: { spine: [0, 0, 10], neck: [0, 0, 14], head: [0, 0, 26] },
+  step: { 'thigh.L': [-35, 0, 0], 'shin.L': [25, 0, 0], 'thigh.R': [25, 0, 0], 'shin.R': [-15, 0, 0],
+    'upper_arm.L': [15, 0, 0], 'upper_arm.R': [-15, 0, 0] },
+  wave: { 'upper_arm.R': [55, 0, 0], 'forearm.R': [60, 0, 0], 'hand.R': [10, 0, 0] },
+}
+
 /* 骨骼名归一化：GLTFLoader 用 PropertyBinding.sanitizeNodeName 清洗节点名，
    空白换下划线、点号直接删掉（"upper_arm.R" → "upper_armR"）。
    预设里写的是 Blender 原名，两边都用这套规则抹平才能对上。 */
@@ -5324,6 +5351,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
   const apiRef = useRef({})
   const isLayered = !!characterId && meshKind === 'layered'
   const isBlender = !!characterId && meshKind === 'blender'
+  const isMpfb = !!characterId && meshKind === 'mpfb'
+  const POSE_TABLE = isMpfb ? MPFB_POSE_PRESETS : MESH_POSE_PRESETS
 
   // 分层白模换过生成逻辑后，旧资产不会自动更新：这里给一个显式重算入口，
   // 不用再靠删历史版本（以前只能在角色卡里点，且已有资产时按钮只开视口）。
@@ -5346,9 +5375,11 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
     const isBody = characterId && meshKind === 'body'
     const isLayered = characterId && meshKind === 'layered'
     const isBlender = characterId && meshKind === 'blender'
+    const isMpfb = characterId && meshKind === 'mpfb'
     const url = characterId
       ? `/characters/${characterId}/${isBody ? 'body-mesh'
-        : (isLayered ? 'layered-mesh' : (isBlender ? 'blender-mesh' : 'white-mesh'))}`
+        : (isLayered ? 'layered-mesh'
+          : (isMpfb ? 'mpfb-body' : (isBlender ? 'blender-mesh' : 'white-mesh')))}`
       : `/shots/${shotId}/previz-mesh`
     setMeta(null); setErr(''); setLoading(true)
     get(url).then(m => {
@@ -5359,9 +5390,11 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           ? '该角色还没有人体基础网格：先在角色卡点「🧍 人体基础网格」生成一版'
           : (isLayered
             ? '该角色还没有分层服装白模：先在角色卡点「👕 分层服装白模」生成一版'
-            : (isBlender
-              ? '该角色还没有 Blender 绑骨网格：先在角色卡点「🦴 Blender 绑骨」跑一次'
-              : '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版')))
+            : (isMpfb
+              ? '该角色还没有 MPFB 参数化人体：先在角色卡点「🧬 MPFB 人体」跑一次（约 20 秒）'
+              : (isBlender
+                ? '该角色还没有 Blender 绑骨网格：先在角色卡点「🦴 Blender 绑骨」跑一次'
+                : '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版'))))
         : '本镜 previz 还没有导出场景 GLB：在分镜页点「🧱 重出」跑一次，就会连 3D 场景一起导出来')
     }).catch(e => { if (live) setErr('取 3D 场景失败：' + e.message) })
     return () => { live = false }
@@ -5545,7 +5578,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
 
       // 关节把手：直接把小球挂在骨骼上（骨骼原点就是关节头），模型一动球跟着动。
       // 半径按世界尺度给（模型长边已归一化成 2），所以要先拿归一化系数 s 反算回骨骼局部。
-      if (isBlender) {
+      if (isBlender || isMpfb) {
         const jGeo = new THREE.SphereGeometry(0.032 / s, 14, 10)
         DRAG_JOINTS.forEach(nm => {
           const b = bones[boneKey(nm)]
@@ -5694,7 +5727,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       setPose: name => {
         // GLB 还在下载时 root 为 null：直接返回，等加载完由 effect 再触发一次。
         if (!root) return
-        const preset = MESH_POSE_PRESETS[name] || {}
+        const preset = POSE_TABLE[name] || {}
         Object.values(bones).forEach(b => {
           if (b.userData.restQ) b.quaternion.copy(b.userData.restQ)
         })
@@ -5764,6 +5797,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
             {meta?.bytes ? ` · ${(meta.bytes / 1024 / 1024).toFixed(1)}MB` : ''}
             {isLayered && meta?.layer_count ? ` · ${meta.layer_count} 层` : ''}
             {isBlender && meta?.bones ? ` · ${meta.bones} 骨` : ''}
+            {isMpfb && meta?.bones ? ` · ${meta.bones} 骨（MakeHuman 标准骨架）` : ''}
           </span>
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'nowrap',
             overflowX: 'auto', paddingBottom: 2 }}>
@@ -5781,14 +5815,18 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
               title="显示/隐藏关节把手：橙色小球可以直接用鼠标拖动摆姿势">
               {showJoints ? '🖐 关节' : '🖐 关节关'}
             </button>}
-            {isBlender && Object.keys(MESH_POSE_PRESETS).map(k => (
+            {isMpfb && <button className="small ghost" onClick={() => setShowJoints(v => !v)}
+              title="显示/隐藏关节把手：橙色小球可以直接用鼠标拖动摆姿势">
+              {showJoints ? '🖐 关节' : '🖐 关节关'}
+            </button>}
+            {(isBlender || isMpfb) && Object.keys(POSE_TABLE).map(k => (
               <button key={k} className="small ghost" onClick={() => { setPose(k); setShowPosePng(false); setDragInfo('') }}
                 style={pose === k ? { background: 'var(--accent2)', color: '#fff', borderColor: 'var(--accent2)' } : undefined}
                 title={k === 'rest' ? '回到绑定姿态' : `骨骼摆姿：${k}（幅度压在 60° 内，再大网格会拉丝）`}>
                 {{ rest: '🧍 站姿', turn: '↩ 转头', step: '🚶 迈步', wave: '🙋 抬手' }[k] || k}
               </button>
             ))}
-            {isBlender && <button className="small ghost" onClick={() => setShowPosePng(v => !v)}
+            {(isBlender || isMpfb) && <button className="small ghost" onClick={() => setShowPosePng(v => !v)}
               title="对照一下 Blender 离线渲的同名姿势图（同一套骨骼角度）">
               {showPosePng ? '🖼 关对照' : '🖼 对照'}
             </button>}
@@ -5810,11 +5848,11 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           {!regen && meta?.warning && <div style={{ position: 'absolute', left: 12, right: 12, top: 10,
             fontSize: 12, color: '#e8cf8a', background: 'rgba(46,38,18,.9)', border: '1px solid #5a4a22',
             padding: '6px 10px', borderRadius: 6 }}>⚠ {meta.warning}</div>}
-          {isBlender && showPosePng && meta?.pose_urls?.[pose] && (
+          {(isBlender || isMpfb) && showPosePng && meta?.pose_urls?.[pose] && (
             <img src={meta.pose_urls[pose]} alt={`Blender 渲染 · ${pose}`}
               style={{ position: 'absolute', inset: 0, width: '100%', height: '100%',
                 objectFit: 'contain', background: '#d9dbdf' }} />)}
-          {isBlender && showPosePng && (
+          {(isBlender || isMpfb) && showPosePng && (
             <div style={{ position: 'absolute', left: 12, bottom: 12, fontSize: 11.5, color: '#111',
               background: 'rgba(255,255,255,.86)', padding: '4px 8px', borderRadius: 4 }}>
               Blender Workbench 离线渲染 · {pose}
@@ -5826,13 +5864,18 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           {isBlender && dragInfo && <div style={{ position: 'absolute', right: 12, top: 10, fontSize: 12,
             color: '#ffd48a', background: 'rgba(30,24,12,.9)', border: '1px solid #5a4520',
             padding: '5px 9px', borderRadius: 6, pointerEvents: 'none' }}>🖐 {dragInfo}</div>}
+          {isMpfb && dragInfo && <div style={{ position: 'absolute', right: 12, top: 10, fontSize: 12,
+            color: '#ffd48a', background: 'rgba(30,24,12,.9)', border: '1px solid #5a4520',
+            padding: '5px 9px', borderRadius: 6, pointerEvents: 'none' }}>🖐 {dragInfo}</div>}
           {!err && !loading && <div style={{ position: 'absolute', left: 12, bottom: 10, fontSize: 11,
             color: '#8b95a3', background: 'rgba(15,17,21,.72)', padding: '4px 8px', borderRadius: 6,
             pointerEvents: 'none' }}>{isLayered
               ? '左键拖拽环绕 · 滚轮缩放 · 按层染色：白衬衫/蓝围裙/白鞋/深棕短发，可单独隐藏素体'
               : (isBlender
                 ? '左键拖拽环绕 · 滚轮缩放 · 抓住橙球直接拖关节摆姿势（单骨压 70° 内）· 姿势按钮只当快捷起手'
-                : '左键拖拽环绕 · 滚轮缩放 · 右键平移 · 这是 previz 场景体块（车厢 / 座椅 / 人形替身），用来核对机位与站位，不是最终画面')}</div>}
+                : (isMpfb
+                  ? '左键拖拽环绕 · 滚轮缩放 · 抓住橙球直接拖关节摆姿势 · MakeHuman 标准骨架，手指与表情骨都在'
+                  : '左键拖拽环绕 · 滚轮缩放 · 右键平移 · 这是 previz 场景体块（车厢 / 座椅 / 人形替身），用来核对机位与站位，不是最终画面'))}</div>}
         </div>
       </div>
     </div>

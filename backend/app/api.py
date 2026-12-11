@@ -758,6 +758,7 @@ async def _run_task(task_id: int):
             "character_body_base": lambda: shot_service.generate_character_body_base(db, t, params),
             "character_layered_mesh": lambda: shot_service.generate_character_layered_mesh(db, t, params),
             "character_blender_mesh": lambda: shot_service.generate_character_blender_mesh(db, t, params),
+            "character_mpfb_body": lambda: shot_service.generate_character_mpfb_body(db, t, params),
             "shot_video": lambda: shot_service.generate_shot_video(db, t, params),
             "shot_talk": lambda: shot_service.generate_shot_talk(db, t, params),
             "shot_chain": lambda: shot_service.chain_shot_frame(db, t, params),
@@ -1673,7 +1674,10 @@ def project_assets(pid: int):
                             "layered_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
                                                    if json.loads(i.meta_json or "{}").get("layered_mesh")), None),
                             "blender_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
-                                                   if json.loads(i.meta_json or "{}").get("blender_rigged")), None),
+                                                   if json.loads(i.meta_json or "{}").get("blender_rigged")
+                                                   and not json.loads(i.meta_json or "{}").get("mpfb_body")), None),
+                            "mpfb_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
+                                                   if json.loads(i.meta_json or "{}").get("mpfb_body")), None),
                             "render_count": _render_count(img_by_entity.get(("character", c.id, "base_look"), []))}
                            for c in chars],
             "scenes": [{"id": s.id, "name": s.name, "description": s.description,
@@ -3214,6 +3218,95 @@ def character_layered_mesh_file(cid: int):
     p = Path(row.file_path or "")
     if not p.is_file():
         raise HTTPException(404, "角色分层服装白模文件已丢失，请重新生成")
+    return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
+
+
+@router.post("/characters/{cid}/mpfb-body")
+async def gen_character_mpfb_body_api(cid: int, body: ShotGenBody | None = None):
+    """MPFB 参数化人体替身（#211）：干净四边面 + 标准骨架（含手指/表情骨）。
+
+    这不是"照这张图拟合"，脸是通用脸——定位是走位 / 构图 / 动作预演。
+    """
+    b = body or ShotGenBody()
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404, "角色不存在")
+        active = _active_character_mesh_task(db, "character_mpfb_body", cid)
+        if active:
+            return {"task_id": active.id, "task_type": "character_mpfb_body", "dedup": True}
+        params = {"character_id": cid}
+        for k in ("gender", "muscle", "weight", "age", "target_height"):
+            v = getattr(b, k, None)
+            if v is not None:
+                params[k] = float(v)
+        if getattr(b, "gender", None) is None and (getattr(b, "mpfb_gender", None) is not None):
+            params["gender"] = float(b.mpfb_gender)
+        t = TaskRecord(type="character_mpfb_body", status="pending", project_id=c.project_id,
+                       params_json=json.dumps(params, ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "character_mpfb_body"}
+
+
+@router.get("/characters/{cid}/mpfb-body")
+def character_mpfb_body_meta(cid: int):
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404, "角色不存在")
+        row = shot_service.latest_character_mpfb_body(db, cid)
+        if not row:
+            return {"has": False, "character_id": cid, "kind": "mpfb"}
+        if not Path(row.file_path or "").is_file():
+            return {"has": False, "character_id": cid, "kind": "mpfb",
+                    "reason": "asset_file_missing"}
+        meta = json.loads(row.meta_json or "{}")
+    return {"has": True, "character_id": cid, "kind": "mpfb", "asset_id": row.id,
+            "url": f"/api/characters/{cid}/mpfb-body-file?v={row.id}",
+            "faces": meta.get("faces"), "vertices": meta.get("vertices"),
+            "bones": meta.get("bone_count") or len(meta.get("bones") or []),
+            "bone_names": meta.get("bones"), "rig": meta.get("rig"),
+            "body_params": meta.get("body_params"), "height": meta.get("height"),
+            "poses": meta.get("poses") or [],
+            "pose_previews": meta.get("pose_previews") or {},
+            "pose_urls": {k: f"/api/characters/{cid}/mpfb-pose/{k}?v={row.id}"
+                          for k in (meta.get("pose_previews") or {})},
+            "name": c.name,
+            "created_at": row.created_at.isoformat() if row.created_at else None}
+
+
+@router.get("/characters/{cid}/mpfb-pose/{pose}")
+def character_mpfb_pose(cid: int, pose: str):
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404)
+        row = shot_service.latest_character_mpfb_body(db, cid)
+    if not row:
+        raise HTTPException(404, "角色的 MPFB 人体尚未生成")
+    meta = json.loads(row.meta_json or "{}")
+    p = Path(((meta.get("pose_previews") or {}).get(pose)) or "")
+    if not p.is_file():
+        raise HTTPException(404, f"姿势 {pose} 的预览图不存在")
+    return FileResponse(p, media_type="image/png", headers=_NO_STORE)
+
+
+@router.get("/characters/{cid}/mpfb-body-file")
+def character_mpfb_body_file(cid: int):
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404)
+        row = shot_service.latest_character_mpfb_body(db, cid)
+    if not row:
+        raise HTTPException(404, "角色的 MPFB 人体尚未生成")
+    p = Path(row.file_path or "")
+    if not p.is_file():
+        raise HTTPException(404, "MPFB 人体文件已丢失，请重新生成")
     return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
 
 

@@ -466,6 +466,7 @@ def task_desc(type_: str, params: dict) -> str:
         "character_body_base": lambda: "角色人体基础网格（SAM3D Body）",
         "character_layered_mesh": lambda: "角色分层服装白模（素体+衣层）",
         "character_blender_mesh": lambda: "角色 Blender 后处理 + 绑骨",
+        "character_mpfb_body": lambda: "MPFB 参数化人体 + 标准骨架",
         "shot_video": lambda: f"{shot_lbl} i2v 视频",
         "shot_talk": lambda: f"{shot_lbl} 口型说话（InfiniteTalk，耗时较长）",
         "shot_chain": lambda: "末帧接力首帧（承上一镜）",

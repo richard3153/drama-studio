@@ -2,6 +2,19 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **角色白模从 SAM3D 换 MPFB：参数化基座 + 137 骨标准骨架（#211，2026-12-11 夜）**：用户"换成 MPFB"，指的就是 Blender 里的 MakeHuman 参数化人体生成器——不再拿设计板图去拟合体块，而是按性别/年龄/肌肉/体重/身高直接参数化生成，代价是通用脸、服装要另做（用户已接受）。
+  - **环境**：MPFB 2.0.18 装进 Blender 4.2.23（`bl_ext.user_default.mpfb`），新服务 `blender_mpfb_body.py` 内嵌脚本调 `HumanService.create_human` / `add_builtin_rig`，只用 Blender 自带能力，不加模型、不占显存。
+  - **四个坑（每个都表现为"看着像没生效"）**：
+    1. **性别反了**：原实现写 `.mhm` 再 `human_from_mhm`，那条路只认 MakeHuman 的文本行（`macrodetails/Gender male-0.500`），不认简单 JSON，于是永远拿到默认中性体型。改成 `create_human(macro_detail_dict=macro)` 才真正落参数。**gender 语义：0.5 中性，>0.5 偏男，<0.5 偏女**。
+    2. **摆姿落到错误骨架**：`human_from_mhm` 会自带一副 163 骨骨架，我们又 `add_standard_rig` 建了第二副 137 骨的，`next(o for o in bpy.data.objects if o.type=='ARMATURE')` 拿到的是错的那副，改名和摆姿全落空（四张预览字节数几乎相同）。改成用 `add_builtin_rig(...)` 的**返回值**当骨架，其余 armature 全删；rig 名必须用 UI 默认档 `default_no_toes`。
+    3. **手臂撕成膜 / 多出一条胳膊**：真凶是**先删顶点再导权重**——MPFB 按**顶点索引**对齐权重文件，先删 5,778 个 helper 顶点（`HelperGeometry` / `JointCubes` 组）导致索引整体错位，权重绑到邻居身上。改成**先绑骨 → 再删 helper 顶点 → 再删非最大连通块 → 再删 MASK 修改器**。
+    4. **姿势角度方向**：`pb.matrix` 直接左乘世界旋转会把骨头甩到远处（拉成龙），绕世界轴四元数大概率变成绕骨轴扭转（手臂压成带子）。回到**骨骼局部 XYZ 欧拉角**：X 正角 = 抬肢向前，Z 正角 = 左右转；第二段骨（`upperarm02` 等）自动跟随，不要叠角度。
+  - **高度归一**：`arm.scale` 后再按实测高度补一次（bound_box 有缓存，1.72 会落到 1.7144），最后 `location.z -= zmin` 落地；人体是骨架子物体时**只缩骨架**，两边都缩会变 k²。
+  - **产物**（陈默，任务 1094 → 资产 793）：13,380 顶点 / 13,378 面 / 137 骨 / 1.72m，`rig: mpfb_standard`，GLB 4.86MB + 四张 Workbench 姿势图（站姿 / 转头 / 迈步 / 抬手，抬手是右臂抬起屈肘、手到耳侧，解剖正确无撕裂）。**遗留小瑕**：胸肌处仍有轻微隆起（cupsize 0 的残余）、脸是通用脸。
+  - **接口**：任务类型 `character_mpfb_body`，`POST/GET /characters/{cid}/mpfb-body`（body 可带 gender/muscle/weight/age/target_height）、`GET /characters/{cid}/mpfb-body-file`、`GET /characters/{cid}/mpfb-pose/{pose}`；资产列表多一个 `mpfb_mesh_id`，`latest_character_blender_mesh` 加 `not mpfb_body` 防两版串号。
+  - **前端**：角色卡加「🧬 MPFB 人体」（有资产时显示「环绕 MPFB 人体」），`MeshViewer` 支持 `meshKind='mpfb'`——四档姿势改走 `MPFB_POSE_PRESETS`（X 轴抬肢、Z 轴转身），关节把手与「🖐 关节」「🖼 对照」一并放开给 MPFB，header 显示「137 骨（MakeHuman 标准骨架）」。
+  - 真机验证（内置浏览器 1383×1243）：视口正常出人体、19 个橙色把手挂在骨骼上；点「🙋 抬手」右臂抬到位；拖关节命中 `neck` 显示 `neck 70°`、网格连续无撕裂。
+
 - **摆姿从"四档预设"改成"鼠标直接拖关节"（#210，2026-12-11 傍晚）**：用户口径"动作能不能直接拖动关节节点调整，而不是以几个姿态来决定"，答案是能，且不做 IK 也能相当好用。
   - 实现：给 `DRAG_JOINTS` 里的 19 个关节各挂一个橙色小球（球体挂在骨骼原点，模型一动球跟着动，`depthTest:false` 保证不被身体挡住）。按下时记住该骨的世界朝向、父骨世界朝向、骨头当前指向和一块正对相机的平面；拖动时把"骨头指向 → 指针指向"的旋转乘到起始朝向上，再换算回父骨局部空间。**每次都从起始态重算**，不逐帧累乘，所以拖多久都不会积漂移。
   - 为什么不用 IK：这套网格是 voxel 重采样 + 自动权重的素体，没有手/脚的控制骨，IK 链要先改骨架（加 pole、加末端控制器），改完还得重新验权重。FK 单关节旋转在这个用途（摆一个姿势给首帧当构图参考）上够用，且不会出现"腿拉直的中间态把网格扯坏"。
