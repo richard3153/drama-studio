@@ -757,6 +757,7 @@ async def _run_task(task_id: int):
             "character_white_mesh": lambda: shot_service.generate_character_white_mesh(db, t, params),
             "character_body_base": lambda: shot_service.generate_character_body_base(db, t, params),
             "character_layered_mesh": lambda: shot_service.generate_character_layered_mesh(db, t, params),
+            "character_blender_mesh": lambda: shot_service.generate_character_blender_mesh(db, t, params),
             "shot_video": lambda: shot_service.generate_shot_video(db, t, params),
             "shot_talk": lambda: shot_service.generate_shot_talk(db, t, params),
             "shot_chain": lambda: shot_service.chain_shot_frame(db, t, params),
@@ -1661,13 +1662,18 @@ def project_assets(pid: int):
                             "portrait_mode": c.portrait_mode,
                             "has_prompt": bool((c.base_prompt or "").strip()) or bool(json.loads(c.prompt_json or "{}")),
                             "image_ids": [i.id for i in img_by_entity.get(("character", c.id, "base_look"), [])],
-                            "white_mesh_id": next((i.id for i in img_by_entity.get(("character", c.id, "white_mesh"), [])
+                            # 取 id 最大的那条：同一角色跑过多版白模时，最新版本才是用户点开想看的那个
+                            # （早期按 img_by_entity 原顺序取 next，拿到的是 786 那颗头肩错误版）。
+                            "white_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
                                                    if not json.loads(i.meta_json or "{}").get("body_base")
-                                                   and not json.loads(i.meta_json or "{}").get("layered_mesh")), None),
-                            "body_mesh_id": next((i.id for i in img_by_entity.get(("character", c.id, "white_mesh"), [])
+                                                   and not json.loads(i.meta_json or "{}").get("layered_mesh")
+                                                   and not json.loads(i.meta_json or "{}").get("blender_rigged")), None),
+                            "body_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
                                                    if json.loads(i.meta_json or "{}").get("body_base")), None),
-                            "layered_mesh_id": next((i.id for i in img_by_entity.get(("character", c.id, "white_mesh"), [])
+                            "layered_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
                                                    if json.loads(i.meta_json or "{}").get("layered_mesh")), None),
+                            "blender_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
+                                                   if json.loads(i.meta_json or "{}").get("blender_rigged")), None),
                             "render_count": _render_count(img_by_entity.get(("character", c.id, "base_look"), []))}
                            for c in chars],
             "scenes": [{"id": s.id, "name": s.name, "description": s.description,
@@ -2754,6 +2760,7 @@ class ShotGenBody(BaseModel):
     cn_mode: str | None = None           # both | depth | pose | off
     cn_depth: float | None = None        # depth 强度，默认 0.75
     cn_pose: float | None = None         # openpose 强度，默认 0.55
+    mesh_source: str | None = None       # Blender 后处理的网格来源：white | body | layered
     cn_hint: str | None = None           # 显式构图 hint 图（默认自动挑：首帧>白模>场景锚）
     cn_from_first: bool | None = None    # False = 不用上一版首帧当 hint
     # 全景镜"场景资产图 init"（2026-12-08）：以场景设计图当 img2img 底图，
@@ -3207,6 +3214,93 @@ def character_layered_mesh_file(cid: int):
     p = Path(row.file_path or "")
     if not p.is_file():
         raise HTTPException(404, "角色分层服装白模文件已丢失，请重新生成")
+    return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
+
+
+@router.post("/characters/{cid}/blender-mesh")
+async def gen_character_blender_mesh_api(cid: int, body: ShotGenBody | None = None):
+    """角色网格进 Blender：保守档后处理 + 19 骨绑骨 + 姿势预览（#209）。
+
+    source: white（外壳）/ body（素体，默认）/ layered（分层）。素体的绑定质量明显最好。
+    """
+    b = body or ShotGenBody()
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404, "角色不存在")
+        active = _active_character_mesh_task(db, "character_blender_mesh", cid)
+        if active:
+            return {"task_id": active.id, "task_type": "character_blender_mesh", "dedup": True}
+        source = (getattr(b, "mesh_source", None) or "body").lower()
+        if source not in ("white", "body", "layered"):
+            source = "body"
+        t = TaskRecord(type="character_blender_mesh", status="pending", project_id=c.project_id,
+                       params_json=json.dumps({"character_id": cid, "source": source},
+                                              ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "character_blender_mesh"}
+
+
+@router.get("/characters/{cid}/blender-mesh")
+def character_blender_mesh_meta(cid: int):
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404, "角色不存在")
+        row = shot_service.latest_character_blender_mesh(db, cid)
+        if not row:
+            return {"has": False, "character_id": cid, "kind": "blender"}
+        if not Path(row.file_path or "").is_file():
+            return {"has": False, "character_id": cid, "kind": "blender",
+                    "reason": "asset_file_missing"}
+        meta = json.loads(row.meta_json or "{}")
+    return {"has": True, "character_id": cid, "kind": "blender", "asset_id": row.id,
+            "url": f"/api/characters/{cid}/blender-mesh-file?v={row.id}",
+            "faces": meta.get("faces"), "vertices": meta.get("vertices"),
+            "bones": meta.get("bones"), "rig": meta.get("rig"),
+            "mesh_source": meta.get("mesh_source"),
+            "poses": meta.get("poses") or [],
+            "pose_previews": meta.get("pose_previews") or {},
+            "pose_urls": {k: f"/api/characters/{cid}/blender-pose/{k}?v={row.id}"
+                          for k in (meta.get("pose_previews") or {})},
+            "post_params": meta.get("post_params"),
+            "name": c.name,
+            "created_at": row.created_at.isoformat() if row.created_at else None}
+
+
+@router.get("/characters/{cid}/blender-pose/{pose}")
+def character_blender_pose(cid: int, pose: str):
+    """Blender 离线渲的姿势图：前端 3D 视口里拿它当"骨骼驱动效果"的对照。"""
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404)
+        row = shot_service.latest_character_blender_mesh(db, cid)
+    if not row:
+        raise HTTPException(404, "角色的 Blender 网格尚未生成")
+    meta = json.loads(row.meta_json or "{}")
+    p = Path(((meta.get("pose_previews") or {}).get(pose)) or "")
+    if not p.is_file():
+        raise HTTPException(404, f"姿势 {pose} 的预览图不存在")
+    return FileResponse(p, media_type="image/png", headers=_NO_STORE)
+
+
+@router.get("/characters/{cid}/blender-mesh-file")
+def character_blender_mesh_file(cid: int):
+    with SessionLocal() as db:
+        c = db.get(Character, cid)
+        if not c:
+            raise HTTPException(404)
+        row = shot_service.latest_character_blender_mesh(db, cid)
+    if not row:
+        raise HTTPException(404, "角色的 Blender 网格尚未生成")
+    p = Path(row.file_path or "")
+    if not p.is_file():
+        raise HTTPException(404, "角色的 Blender 网格文件已丢失，请重新生成")
     return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
 
 

@@ -2256,6 +2256,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [meshOpen, setMeshOpen] = useState(false)
   const [bodyMeshOpen, setBodyMeshOpen] = useState(false)
   const [layeredMeshOpen, setLayeredMeshOpen] = useState(false)
+  const [blenderMeshOpen, setBlenderMeshOpen] = useState(false)
   const [meshMsg, setMeshMsg] = useState('')
   const defaultDims = () => (role === 'portrait'
     ? [768, 1024]   // 【硬性要求】角色走"人物设计图"竖版稿（Qwen-Image 768×1024，约 40 秒）
@@ -2330,6 +2331,19 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
       const r = await post(`/characters/${asset.id}/body-mesh`, {})
       refreshTasks && refreshTasks()
       onClose(true, `人体基础网格任务 #${r.task_id} 已入队（约 1 分钟）；完成后重新打开角色卡，点「🧍 环绕人体网格」`)
+    } catch (e) { setMeshMsg('入队失败：' + e.message) }
+    finally { setBusy(false) }
+  }
+  const characterBlenderMesh = async () => {
+    if (asset.blender_mesh_id) { setBlenderMeshOpen(true); return }
+    // 素体是唯一可靠的绑定基底：外壳双臂贴着躯干，自动权重会把手和肩拉成面条。
+    const source = asset.body_mesh_id ? 'body' : (asset.layered_mesh_id ? 'layered' : 'white')
+    setBusy(true)
+    try {
+      const r = await post(`/characters/${asset.id}/blender-mesh`, { mesh_source: source })
+      refreshTasks && refreshTasks()
+      const label = { body: '人体素体', layered: '分层白模', white: '全身白模' }[source]
+      onClose(true, `Blender 后处理 + 绑骨任务 #${r.task_id} 已入队（按${label}处理，约 40 秒）；完成后重新打开角色卡，点「🦴 环绕绑骨网格」`)
     } catch (e) { setMeshMsg('入队失败：' + e.message) }
     finally { setBusy(false) }
   }
@@ -2541,7 +2555,10 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
                 title="人体素体 + 服装分层：白衣/蓝围裙/白鞋/短发各为独立节点，可单独显隐；干净闭合、可进 Blender 拆分">
                 👕 {asset.layered_mesh_id ? '环绕分层白模' : '分层服装白模'}
               </button>}
-              {asset._etype !== 'character' && <button className="small ghost" onClick={redrawFromRef} disabled={busy} title="粘贴网上找的真实物品/场景照片，img2img 重绘：结构、比例、屏幕与键帽文字保真，只换画风">📷 参考图重绘</button>}
+              {asset._etype === 'character' && <button className="small ghost" onClick={characterBlenderMesh} disabled={busy}
+                title="Blender 后处理：归一 1.72m → 体素 4mm → 平滑 3 次 → 15 万面，再建 19 骨人形骨架自动权重，导出带骨骼的 GLB + 4 张姿势预览">
+                🦴 {asset.blender_mesh_id ? '环绕绑骨网格' : 'Blender 绑骨'}
+              </button>}
               {isScene && <button className="small ghost" onClick={genIso} disabled={busy} title="生成 45° 等距空间布局全景图：俯瞰整个场景的结构与陈设排布，作为场景缩略图与锚点候选（镜头首帧 img2img 以此锁环境）">📐 布局图</button>}
               {!Object.keys(slots).length && <button className="small ghost" onClick={rebuild} disabled={busy} style={!prompt.trim() ? { background: 'var(--accent2)', color: '#fff', borderColor: 'var(--accent2)' } : undefined} title="本地 LLM 按方法论模板从描述反推结构化槽位；描述为占位文案时自动从剧本正文抽取该实体出场片段补上下文">🪄 从描述重铸槽位</button>}
             </div>
@@ -2562,6 +2579,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
       {meshOpen && <MeshViewer characterId={asset.id} title={`${asset.name} · 全身 3D 白模`} onClose={() => setMeshOpen(false)} />}
       {bodyMeshOpen && <MeshViewer characterId={asset.id} meshKind="body" title={`${asset.name} · 人体基础网格`} onClose={() => setBodyMeshOpen(false)} />}
       {layeredMeshOpen && <MeshViewer characterId={asset.id} meshKind="layered" title={`${asset.name} · 分层服装白模`} onClose={() => setLayeredMeshOpen(false)} />}
+      {blenderMeshOpen && <MeshViewer characterId={asset.id} meshKind="blender" title={`${asset.name} · Blender 绑骨网格`} onClose={() => setBlenderMeshOpen(false)} />}
     </div>
   )
 }
@@ -5262,6 +5280,23 @@ function CanvasPage({ project }) {
 /* ===== 真 3D 白模视口：Hunyuan3D 重建出的 GLB，可环绕/缩放/平移 =====
    镜头级 previz：模型本身无贴图，这里统一覆盖成中性灰白材质，
    灯光只保留一主一辅一轮廓 + 地面接影，方便看体块/站位，不追求渲染质感。 */
+/* 骨骼姿势预设：与后端 blender_character_mesh.POSE_PRESETS 对齐（角度单位：度）。
+   绕骨骼局部 Z 轴才是"摆动"（绕 Y 是扭转）；.R 在 -X 侧，外展用正角度。
+   幅度都压在 60° 以内——超过这个范围，自动权重在这个体素人形上会开始拉丝。 */
+const MESH_POSE_PRESETS = {
+  rest: {},
+  // 转头是"扭"不是"摆"：绕局部 Y（骨轴）转，绕 Z 会变成整个脖子往肩上折
+  turn: { head: [0, 32, 0], neck: [0, 10, 0] },
+  step: { 'thigh.L': [26, 0, 0], 'shin.L': [-16, 0, 0], 'thigh.R': [-20, 0, 0], 'shin.R': [22, 0, 0],
+    'upper_arm.L': [-14, 0, 0], 'upper_arm.R': [14, 0, 0] },
+  wave: { 'upper_arm.R': [0, 0, 55], 'forearm.R': [0, 0, 20], head: [0, -8, 0] },
+}
+
+/* 骨骼名归一化：GLTFLoader 用 PropertyBinding.sanitizeNodeName 清洗节点名，
+   空白换下划线、点号直接删掉（"upper_arm.R" → "upper_armR"）。
+   预设里写的是 Blender 原名，两边都用这套规则抹平才能对上。 */
+const boneKey = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+
 function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose }) {
   const hostRef = useRef(null)
   const [meta, setMeta] = useState(null)
@@ -5272,10 +5307,14 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
   const [showSkin, setShowSkin] = useState(true)
   const [regen, setRegen] = useState('')
   const [regenBusy, setRegenBusy] = useState(false)
+  const [pose, setPose] = useState('rest')
+  const [showPosePng, setShowPosePng] = useState(false)
   const wireRef = useRef(false)
   const skinRef = useRef(true)
+  const poseRef = useRef('rest')
   const apiRef = useRef({})
   const isLayered = !!characterId && meshKind === 'layered'
+  const isBlender = !!characterId && meshKind === 'blender'
 
   // 分层白模换过生成逻辑后，旧资产不会自动更新：这里给一个显式重算入口，
   // 不用再靠删历史版本（以前只能在角色卡里点，且已有资产时按钮只开视口）。
@@ -5297,8 +5336,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
     let live = true
     const isBody = characterId && meshKind === 'body'
     const isLayered = characterId && meshKind === 'layered'
+    const isBlender = characterId && meshKind === 'blender'
     const url = characterId
-      ? `/characters/${characterId}/${isBody ? 'body-mesh' : (isLayered ? 'layered-mesh' : 'white-mesh')}`
+      ? `/characters/${characterId}/${isBody ? 'body-mesh'
+        : (isLayered ? 'layered-mesh' : (isBlender ? 'blender-mesh' : 'white-mesh'))}`
       : `/shots/${shotId}/previz-mesh`
     setMeta(null); setErr(''); setLoading(true)
     get(url).then(m => {
@@ -5309,7 +5350,9 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           ? '该角色还没有人体基础网格：先在角色卡点「🧍 人体基础网格」生成一版'
           : (isLayered
             ? '该角色还没有分层服装白模：先在角色卡点「👕 分层服装白模」生成一版'
-            : '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版'))
+            : (isBlender
+              ? '该角色还没有 Blender 绑骨网格：先在角色卡点「🦴 Blender 绑骨」跑一次'
+              : '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版')))
         : '本镜 previz 还没有导出场景 GLB：在分镜页点「🧱 重出」跑一次，就会连 3D 场景一起导出来')
     }).catch(e => { if (live) setErr('取 3D 场景失败：' + e.message) })
     return () => { live = false }
@@ -5416,6 +5459,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       matcap: matcapTex, color: 0xffffff, side: THREE.DoubleSide,
     })
     const meshes = []
+    const bones = {}
+    let root = null
     const layerColor = nm => {
       if (nm.includes('body_skin')) return 0xd8c6b2
       if (nm.includes('shirt_pocket')) return 0xe2e0d8
@@ -5433,9 +5478,16 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
     const loader = new GLTFLoader()
     loader.load(meta.url, gltf => {
       if (disposed) return
-      const root = gltf.scene || gltf.scenes?.[0]
+      root = gltf.scene || gltf.scenes?.[0]
       if (!root) { setErr('GLB 里没有场景'); setLoading(false); return }
       root.traverse(o => {
+        if (o.isBone) {
+          // GLTFLoader 会用 PropertyBinding.sanitizeNodeName 清洗节点名：Blender 的
+          // "upper_arm.R" 到这儿把点直接删掉，变成 "upper_armR"。所以统一按“去符号小写”
+          // 建索引，setPose 里用同一套规则查，才不会全都取不到。
+          bones[boneKey(o.name)] = o
+          if (!o.userData.restQ) o.userData.restQ = o.quaternion.clone()
+        }
         if (o.isMesh) {
           // GLB 只有 POSITION（无 NORMAL）：不补算法线，MeshStandardMaterial 会全黑
           if (!o.geometry?.attributes?.normal) o.geometry?.computeVertexNormals?.()
@@ -5481,6 +5533,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       camera.updateProjectionMatrix()
       controls.update()
       setLoading(false)
+      // GLB 刚就绪时补一次当前姿势：进视口前若已选过姿势，按钮点过的状态才不会丢
+      apiRef.current?.setPose?.(poseRef.current)
     }, undefined, e => {
       if (disposed) return
       setErr('GLB 加载失败：' + (e?.message || e || '文件可能损坏'))
@@ -5527,6 +5581,25 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
         skinRef.current = !!v
         meshes.forEach(m => { if (m.userData.isSkin) m.visible = !!v })
       },
+      // 骨骼驱动：先把所有骨还原到 bind 姿态，再在每条骨上叠加预设欧拉角。
+      // glTF 保留骨骼局部轴（Y 沿骨），所以这里的角度和 Blender 侧同一套参数等价。
+      setPose: name => {
+        // GLB 还在下载时 root 为 null：直接返回，等加载完由 effect 再触发一次。
+        if (!root) return
+        const preset = MESH_POSE_PRESETS[name] || {}
+        Object.values(bones).forEach(b => {
+          if (b.userData.restQ) b.quaternion.copy(b.userData.restQ)
+        })
+        Object.entries(preset).forEach(([bn, deg]) => {
+          const b = bones[boneKey(bn)]
+          if (!b) return
+          const e = new THREE.Euler(deg[0] * Math.PI / 180, deg[1] * Math.PI / 180,
+            deg[2] * Math.PI / 180, 'XYZ')
+          b.quaternion.multiply(new THREE.Quaternion().setFromEuler(e))
+        })
+        root.updateMatrixWorld(true)
+      },
+      boneCount: () => Object.keys(bones).length,
     }
 
     return () => {
@@ -5558,6 +5631,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
   useEffect(() => { wireRef.current = wire; apiRef.current.setWire?.(wire) }, [wire])
   useEffect(() => { apiRef.current.setAuto?.(auto) }, [auto])
   useEffect(() => { skinRef.current = showSkin; apiRef.current.setSkin?.(showSkin) }, [showSkin])
+  useEffect(() => { poseRef.current = pose; apiRef.current.setPose?.(pose) }, [pose, meta])
 
   return (
     <div className="modal-mask" style={{ zIndex: 90 }} onClick={onClose}>
@@ -5571,6 +5645,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
             {meta?.has && (meta.faces ? `${meta.faces.toLocaleString()} 面 / ${(meta.vertices || 0).toLocaleString()} 顶点` : 'GLB 网格')}
             {meta?.bytes ? ` · ${(meta.bytes / 1024 / 1024).toFixed(1)}MB` : ''}
             {isLayered && meta?.layer_count ? ` · ${meta.layer_count} 层` : ''}
+            {isBlender && meta?.bones ? ` · ${meta.bones} 骨` : ''}
           </span>
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button className="small ghost" onClick={() => setWire(v => !v)} title="只显示三角网格线">
@@ -5582,6 +5657,17 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
             {isLayered && <button className="small ghost" disabled={regenBusy} onClick={regenLayered}
               title="按当前素体与衣层参数重算一版分层白模（换过生成逻辑后用这个刷新）">
               {regenBusy ? '↻ 重算中' : '↻ 重算'}
+            </button>}
+            {isBlender && Object.keys(MESH_POSE_PRESETS).map(k => (
+              <button key={k} className="small ghost" onClick={() => { setPose(k); setShowPosePng(false) }}
+                style={pose === k ? { background: 'var(--accent2)', color: '#fff', borderColor: 'var(--accent2)' } : undefined}
+                title={k === 'rest' ? '回到绑定姿态' : `骨骼摆姿：${k}（幅度压在 60° 内，再大网格会拉丝）`}>
+                {{ rest: '🧍 站姿', turn: '↩ 转头', step: '🚶 迈步', wave: '🙋 抬手' }[k] || k}
+              </button>
+            ))}
+            {isBlender && <button className="small ghost" onClick={() => setShowPosePng(v => !v)}
+              title="对照一下 Blender 离线渲的同名姿势图（同一套骨骼角度）">
+              {showPosePng ? '🖼 关对照' : '🖼 对照'}
             </button>}
             <button className="small ghost" onClick={() => setAuto(v => !v)} title="视口自转，方便看背面">
               {auto ? '⏸ 停转' : '▶ 自转'}
@@ -5601,6 +5687,15 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           {!regen && meta?.warning && <div style={{ position: 'absolute', left: 12, right: 12, top: 10,
             fontSize: 12, color: '#e8cf8a', background: 'rgba(46,38,18,.9)', border: '1px solid #5a4a22',
             padding: '6px 10px', borderRadius: 6 }}>⚠ {meta.warning}</div>}
+          {isBlender && showPosePng && meta?.pose_urls?.[pose] && (
+            <img src={meta.pose_urls[pose]} alt={`Blender 渲染 · ${pose}`}
+              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%',
+                objectFit: 'contain', background: '#d9dbdf' }} />)}
+          {isBlender && showPosePng && (
+            <div style={{ position: 'absolute', left: 12, bottom: 12, fontSize: 11.5, color: '#111',
+              background: 'rgba(255,255,255,.86)', padding: '4px 8px', borderRadius: 4 }}>
+              Blender Workbench 离线渲染 · {pose}
+            </div>)}
           {loading && !err && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center',
             justifyContent: 'center', color: '#9aa4b2', fontSize: 13, pointerEvents: 'none' }}>加载 GLB…</div>}
           {err && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center',
@@ -5609,7 +5704,9 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
             color: '#8b95a3', background: 'rgba(15,17,21,.72)', padding: '4px 8px', borderRadius: 6,
             pointerEvents: 'none' }}>{isLayered
               ? '左键拖拽环绕 · 滚轮缩放 · 按层染色：白衬衫/蓝围裙/白鞋/深棕短发，可单独隐藏素体'
-              : '左键拖拽环绕 · 滚轮缩放 · 右键平移 · 这是 previz 场景体块（车厢 / 座椅 / 人形替身），用来核对机位与站位，不是最终画面'}</div>}
+              : (isBlender
+                ? '左键拖拽环绕 · 滚轮缩放 · 右键平移 · Blender 后处理并绑骨的真比例网格：19 骨可摆姿，点上方姿势按钮切换'
+                : '左键拖拽环绕 · 滚轮缩放 · 右键平移 · 这是 previz 场景体块（车厢 / 座椅 / 人形替身），用来核对机位与站位，不是最终画面')}</div>}
         </div>
       </div>
     </div>

@@ -4879,7 +4879,7 @@ def latest_character_white_mesh(db, cid: int) -> AssetImage | None:
     for r in rows:
         meta = json.loads(r.meta_json or "{}")
         if (meta.get("entity_type") == "character" and meta.get("entity_id") == cid
-                and not meta.get("body_base")):
+                and not meta.get("body_base") and not meta.get("blender_rigged")):
             return r
     return None
 
@@ -5072,6 +5072,94 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
     return {"asset_id": row.id, "character_id": cid, "path": str(glb),
             "faces": meta.get("faces"), "vertices": meta.get("vertices"),
             "layer_count": meta.get("layer_count")}
+
+
+async def generate_character_blender_mesh(db, task, params: dict) -> dict:
+    """角色网格进 Blender：保守档后处理 + 19 骨绑骨 + 姿势预览（#209）。
+
+    三种来源（`source` 参数）：
+      · white   —— Hunyuan3D 全身外壳。跑 voxel 重采样（台阶是它的固有缺陷）。
+      · body    —— SAM3D/MHR 素体。跳过体素重采样，保住指节和体块。
+      · layered —— 分层服装白模，同 white 处理。
+
+    产物是**带 skin 的 GLB**（前端 MeshViewer 能直接按骨骼名摆姿）+ 四张姿势预览图
+    （rest / turn / step / wave）。绑在外壳上的效果要打折：外壳双臂贴在躯干上，
+    抬到 62° 就会拉丝；素体才是可靠的绑定基底，这一点在服务模块开头写清了。
+    """
+    from . import blender_character_mesh as bcm
+
+    cid = int(params["character_id"])
+    character = db.get(Character, cid)
+    if not character:
+        raise RuntimeError("角色不存在")
+    source = (params.get("source") or "body").strip().lower()
+    getter = {"white": latest_character_white_mesh,
+              "body": latest_character_body_base,
+              "layered": latest_character_layered_mesh}.get(source)
+    if getter is None:
+        raise RuntimeError(f"未知的网格来源：{source}")
+    row = getter(db, cid)
+    if not row or not Path(row.file_path or "").is_file():
+        raise RuntimeError("该角色还没有对应网格：先点「全身白模 / 人体基础网格 / 分层白模」生成一版")
+
+    out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tag = random.randint(0, 99999)
+    glb = out_dir / f"p{character.project_id}_c{cid}_{source}_blender_{tag:05d}_.glb"
+    meta_path = out_dir / f"p{character.project_id}_c{cid}_{source}_blender_{tag:05d}_.json"
+    preview_dir = ASSETS_ROOT / str(character.project_id) / "shots"
+
+    update_progress(db, task, 0.15,
+                    f"Blender 后处理（体素 {bcm.DEFAULT_PARAMS['voxel'] * 1000:.0f}mm / "
+                    f"平滑 {bcm.DEFAULT_PARAMS['smooth_iter']} 次）")
+    # 素体有干净拓扑，别拿体素把它重采样成台阶
+    stats = await asyncio.to_thread(
+        bcm.postprocess, row.file_path, str(glb), str(meta_path),
+        preview_dir=str(preview_dir),
+        prefix=f"p{character.project_id}_c{cid}_{source}_pose_{tag:05d}",
+        # 素体也走体素重采样：实测跳过 remesh 时 Bone Heat 求解失败，手臂骨权重为 0，
+        # 摆姿时肢体纹丝不动（rigbody2 那一版就是这样）。重采样后求解才稳定。
+        remesh=True, timeout=1800)
+    update_progress(db, task, 0.88, "建 19 骨人形骨架、自动权重、导出带 skin 的 GLB")
+    if not glb.is_file():
+        raise RuntimeError("Blender 没有导出 GLB")
+
+    previews = {}
+    for p_tag in (stats.get("previews") or []):
+        p = preview_dir / f"p{character.project_id}_c{cid}_{source}_pose_{tag:05d}_{p_tag}.png"
+        if p.is_file():
+            previews[p_tag] = str(p)
+    meta = {"entity_type": "character", "entity_id": cid,
+            "character_name": character.name,
+            "blender_post": True, "blender_rigged": True,
+            "mesh_source": source, "source_asset_id": row.id,
+            "source_glb": row.file_path,
+            "post_params": {k: bcm.DEFAULT_PARAMS[k] for k in
+                            ("height", "voxel", "smooth_factor", "smooth_iter", "target_faces")},
+            "poses": list(bcm.POSE_PRESETS.keys()), "pose_previews": previews,
+            "bones": stats.get("bones"), "rig": stats.get("rig"),
+            "faces": stats.get("faces"), "vertices": stats.get("verts"),
+            "thumbnail": previews.get("rest") or (json.loads(row.meta_json or "{}").get("thumbnail"))}
+    row_new = AssetImage(project_id=character.project_id, kind="white_mesh",
+                         file_path=str(glb),
+                         prompt=f"blender post-processed + rigged character mesh ({source})",
+                         meta_json=json.dumps(meta, ensure_ascii=False))
+    db.add(row_new)
+    db.commit()
+    db.refresh(row_new)
+    return {"asset_id": row_new.id, "character_id": cid, "source": source,
+            "path": str(glb), "bones": stats.get("bones"),
+            "faces": stats.get("faces"), "poses": list(previews.keys())}
+
+
+def latest_character_blender_mesh(db, cid: int) -> AssetImage | None:
+    rows = _char_mesh_rows(db, cid)
+    for r in rows:
+        meta = json.loads(r.meta_json or "{}")
+        if meta.get("entity_type") == "character" and meta.get("entity_id") == cid \
+                and meta.get("blender_rigged"):
+            return r
+    return None
 
 
 def impact_plan(shot, fx_cfg: dict) -> dict | None:

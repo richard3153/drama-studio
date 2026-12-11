@@ -2,6 +2,17 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **角色白模接 Blender 第二步：后处理参数固化 + 绑骨 + 前端摆姿（#209，2026-12-11 傍晚）**：用户"现在做"之后的第二步三项，全部真机跑通。
+  - **新服务 `blender_character_mesh.py`**：内嵌脚本走「导入 → 归一 1.72m → Voxel Remesh → Smooth → Decimate → shade smooth → 建 19 骨 → `ARMATURE_AUTO` 自动权重 → 权重和检测（不足则 ENVELOPE 兜底）→ 导 skin GLB → 渲四张姿势图」。`DEFAULT_PARAMS` 就是第一步选出来的保守档（体素 4mm / 平滑 3 次 0.30 / 目标 15 万面）。
+  - **为什么素体也要 voxel remesh**：跳过重采样直接绑，Blender 报 `Bone Heat Weighting: failed to find solution for one or more bones`，手臂骨权重接近 0，摆姿势纹丝不动。重采样后抬臂 55° 干净、无拉丝。
+  - **为什么只绑素体不绑外壳**：Hunyuan3D 的衣服体块双臂贴躯干、腋下与袖子连成一片，自动权重分不开——抬臂 62° 直接变面条、肩袖缺口；换"素体绑骨 + 外壳 DataTransfer 继承顶点组权重"（19 组权重成功转移、9.6 秒）同样崩。结论写进文件头注释：外壳只做 previz 体块与外观参考，不做可动角色。
+  - **旋转轴口径**：绕骨骼局部 Z 是"摆动"、绕 Y 是"扭转"；`.R` 在 -X 侧，**外展要用正角度**，负角度是内收、手会插进躯干（第一版 wave 用 -45°/-62° 全是内收，误读成"抬起来了"）。幅度压 60° 内。
+  - **任务/接口**：任务类型 `character_blender_mesh`，`POST/GET /characters/{cid}/blender-mesh`（`mesh_source` 三选 white/body/layered，默认 body）、`GET /characters/{cid}/blender-mesh-file`、`GET /characters/{cid}/blender-pose/{pose}`。产物登记为 `white_mesh` 资产并打 `blender_post` / `blender_rigged` / `mesh_source` / `pose_previews` / `bones` / `rig`，`latest_character_white_mesh` 加排除 `blender_rigged` 防两版串号。资产列表四个 mesh id 一并改成按 id 倒序——之前取最早版本，白模 id 停在错误版的 786。
+  - **真机**：任务 1091 done，资产 791，299,998 面 / 149,996 顶点 / 19 骨 / `rig: auto_weights`，GLB 5.3MB，四张姿势图落 `data/projects/9/shots/p9_c9_body_pose_89130_*.png`。
+  - **前端**：角色卡加「🦴 Blender 绑骨」（有资产时显示「环绕绑骨网格」），`MeshViewer` 支持 `meshKind='blender'`——四档姿势（🧍站姿 / ↩转头 / 🚶迈步 / 🙋抬手）、「🖼 对照」叠加 Blender 离线渲图、header 显示「19 骨」。
+  - **踩的三个前端坑**（都是"看着像没生效"）：①`setPose` 在 GLB 还没加载时动 `root`，白屏；②GLTFLoader 的 `PropertyBinding.sanitizeNodeName` 不是把点换下划线，而是**直接把点删掉**（`upper_arm.R` → `upper_armR`），按 `_` 归一还是查不到，最后统一用"去符号转小写"的 `boneKey()` 建索引；③GLB 就绪前选过的姿势不会补，加 `poseRef` 在加载完成时补放一次。
+  - 另外修「转头」预设：原先绕 Z 转，渲染出来是整个脖子往肩上折，改成绕 Y 扭转（头 32° / 颈 10°）才像回头；迈步幅度从 18° 提到 26°/20° 才在 3/4 机位看得出来。
+
 - **修「全身 3D 白模」其实只出了半身：设计板裁切坐标还停在旧版式（#208，2026-12-11 下午）**：用户让拿陈默跑一次 Blender 后处理对比，结果一跑就露馅——所谓"全身白模"打开是**头肩**，没有腿。
   - 根因：`generate_character_white_mesh` / `generate_character_body_base` 里的裁切写死成中列 `(0.29..0.74) × (0.005..0.985)`，那是给旧版「左面部特写 + 右三视图」横幅算的。版式 2026-11-27 改成人物设计板之后，整条中列从上到下是三视图侧面、面部特写、一个表情头，**Hunyuan3D 拿到的根本不是一个人的全身**，只能重建出一颗头肩。坐标换了、用的人没跟着换。
   - 修法：新增 `_design_front_fullbody()`——在固定版式带 `(0.275, 0.045, 0.685, 0.395)` 内按三格等分，第一格取正面；格内只认 `灰度 < 170` 的描边与深色服装（浅灰底和米色纸底都不算），行投影按 `gap ≤ 25` 合并后取**最高的一整段**作为人物本体，「正面」那行标签刚好被隔开落在段外；列投影在该行范围内收紧左右边界。`_design_body_source()` 包一层兜底：检测失败就退回旧中列裁切，版式万一换回去也不会崩。
