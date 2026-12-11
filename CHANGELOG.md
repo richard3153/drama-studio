@@ -2,6 +2,18 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **previz 换成角色真身 + 视口内直接摆关节（#214，2026-12-11 深夜）**：用户先问"之前给我看的人物模型都是第一张图，为什么实际的变成了第二张"，随后拍板"previz 里换人（推荐）"，并要求**在 previz 的 3D 视口窗口里就能看到关节拖拽把手和线控运镜入口**，不用回导演台。
+  - **两套子系统的区别要讲清**：第一张是**角色资产**（MPFB 素体 / 着衣 GLB，P9 陈默 = 素体 794 `p9_c9_mpfb_60696_.glb` / 着衣 796 `p9_c9_dressed_06177_.glb` 7.98MB）；第二张是**镜头级 previz**里的体块替身（`primitive_cylinder_add` 圆柱身 + 方肩 + 球头）。上一轮按用户要求"用 Blender previz 替换白模"后，分镜页 3D 视口读的是 previz 场景 GLB，所以看到的是替身——此前拿 MPFB 产品图当"对比图"却没说明两者不是同一物件，表述有问题。
+  - **后端塞真人**：`build_params(..., bodies=None)` 新增 `bodies`（角色名→GLB 路径，Blender 端不查库）；新增 `aim_z` 按景别给（特写/近景 1.50、中景 1.20、全景/远景 1.05）——真人 1.72m，特写还瞄 1.05 整颗头出框。`_SCRIPT_PEOPLE` 重写：`place_human()` 走 `bpy.ops.import_scene.gltf`，只认骨架下的网格、缩放到 1.72m、脚底落地、统一 `TONE["body"]`，导入失败自动退回圆柱+球体替身（previz 绝不因缺资产渲不出来）；`BODY_YAW=math.pi` 才是正脸（0 是后脑勺）。新函数 `shot_service.previz_bodies()`：从 `characters_json` 取名 → 优先着衣 GLB 再退 MPFB 素体，只接受真实存在的文件。
+  - **GLB 导出必须 `export_apply=False`**：打开"应用修改器"会把骨架形变烘进网格，视口的关节把手整根消失。
+  - **站位从 ±0.75 收窄到 ±0.55**：座椅块占 |x| 0.68~1.18，原来人是埋在座椅里的（块状替身时代被圆柱形状掩盖，换真人后 0.45m 肩宽就整块被挡）。
+  - **两个真机坑**：①着衣 GLB 里混着一个遗留 `Icosphere`（半径 1m），按全部网格算包围盒 → 高度 2.0 → 人缩到 0.86 倍且被拉偏；改成只认 armature 底下的网格，杂物体 `hide_render/hide_viewport=True` 且不进包围盒，修后实测 `H=1.737 / S=0.99`。②`tgt.location = (tx, ty, P.get("aim_z") or 1.05) + P["cam_dz"]` 元组加浮点 → `TypeError`，把 `+ cam_dz` 括进去。
+  - **前端视口内摆姿势**：`MeshViewer` 新增 `onOpenRig`、`bonesFound`；把手与姿势按钮的开关从"看是不是角色视口"改成 `rigged = isBlender || isMpfb || bonesFound`，previz 里只要 GLB 带骨就自动出现，`POSE_TABLE` 对 previz 复用 `MPFB_POSE_PRESETS`（同一套 137 骨）；头部最右多一个「🎛 线控运镜」，点一下关 previz 视口直接打开该镜导演台。底部提示按"有人在/没人在"分三档。
+  - **视口取景改成按人取景（不这么改等于白换人）**：previz 场景要把 11m 车厢归一化到长边 2 个单位，真人只剩约 0.31 个单位；原来按"整个场景"取景，人就是中间一小撮，19 个固定 0.02 世界半径的橙球叠成一坨把真人整颗盖住。改为有骨架时中心取髋-头中点、机位距离按髋头距 ×3.0 反算，把手半径也按髋头距给（×0.09）而不是写死——改完四镜（s11~s14）在真机上都是"全身入画 + 关节球可辨"。
+  - **机位方向是试出来的**：`+z` 是车厢内走道侧，`+x` 一大就穿到外墙外（此时 body 被墙挡住、只有 `depthTest:false` 的把手还亮着，看着像"人没了"）。定版偏移 `(0.45R, 0.42R, 1.0R)`。
+  - **真机**：API 重出 s11~s14（任务 1102~1105 全 done），`p9_s14_previz_00004_.png` 为正脸特写、`p9_s14_previz_00004_.glb` 8,102,416 B（meshes 47 / skins 1 / joints 137）；内置浏览器实测第 14 镜视口「GLB 网格 · 7.7MB」+「🖐 关节 / 🧍 站姿 / ↩ 转头 / 🚶 迈步 / 🙋 抬手 / ▶ 自转 / ⟲ 复位 / 🎛 线控运镜 / ⬇ GLB / 关闭」全套按钮，橙色关节球落在真人身上。
+  - **遗留**：s11 的角色「林晚」没有任何 MPFB 人体/着衣资产，`previz_bodies` 返回空，该镜仍走块状替身。
+
 - **线控运镜：运镜从形容词升级成可执行机位轨迹（#213，2026-12-11 夜）**：用户「增加线控运镜模块」——原来 `camera_move=推` 只是个词，模型自己发挥；现在每镜可以挂一份数值化 spec（起/落距离、机位高度、横移、环绕角、焦距、时长、缓动、手持抖动），先在 Blender 里渲一条逐帧机位预览片验走位，确认后再把精确数值写进提示词。
   - **新模块 `camera_rig.py`**：12 个预设（`track_in` / `track_out` / `lateral_left` / `lateral_right` / `crane_up` / `crane_down` / `orbit_left` / `orbit_right` / `push_zoom` / `hold_push` / `handheld_follow` / `whip_pan`），数值按车厢 2.55m 宽标定、横移只给 ±1.2m（再多就穿墙）。`normalize()` 做夹取，`duration=0` 表示跟随镜头卡时长（1–8s）。
   - **预览片不是"大概很像"，是逐帧算的**：`render_preview()` 拼 `HEAD+SCENE+PEOPLE+_ANIM` 跑 Blender headless，位置在 Python 里按帧算再写关键帧——不交给 F 曲线，保证片子里的缓动和提示词里写的是同一套数学。5 种缓动（含 `hold_then_move` 前 45% 静止），手持抖动用双频正弦，AA 降到 `'5'` 提速。

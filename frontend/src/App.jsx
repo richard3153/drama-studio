@@ -1443,7 +1443,8 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
       )})}
       {genMsg ? <div className="page-sub">{genMsg}</div> : null}
       {meshFor && <MeshViewer shotId={meshFor.id} title={`第 ${meshFor.idx} 镜 · previz 3D 场景`}
-        onClose={() => setMeshFor(null)} />}
+        onClose={() => setMeshFor(null)}
+        onOpenRig={() => { const s = meshFor; setMeshFor(null); setDirectorFor(s) }} />}
       {/* 参考溯源窗口：本镜生成用了哪些资产图 + 手动换 */}
       {refsFor && refsData && (
         <div className="modal-mask" onClick={() => { setRefsFor(null); load() }}>
@@ -5512,7 +5513,7 @@ const DRAG_JOINTS = ['hips', 'spine', 'chest', 'neck', 'head',
   'shoulder.L', 'shoulder.R', 'upper_arm.L', 'upper_arm.R', 'forearm.L', 'forearm.R',
   'hand.L', 'hand.R', 'thigh.L', 'thigh.R', 'shin.L', 'shin.R', 'foot.L', 'foot.R']
 
-function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose }) {
+function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, onOpenRig }) {
   const hostRef = useRef(null)
   const [meta, setMeta] = useState(null)
   const [err, setErr] = useState('')
@@ -5525,16 +5526,21 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
   const [pose, setPose] = useState('rest')
   const [showPosePng, setShowPosePng] = useState(false)
   const [showJoints, setShowJoints] = useState(true)
+  const [bonesFound, setBonesFound] = useState(false)
   const [dragInfo, setDragInfo] = useState('')
   const wireRef = useRef(false)
   const skinRef = useRef(true)
   const poseRef = useRef('rest')
   const jointsOnRef = useRef(true)
   const apiRef = useRef({})
+  const focusRef = useRef(null)
   const isLayered = !!characterId && meshKind === 'layered'
   const isBlender = !!characterId && meshKind === 'blender'
   const isMpfb = !!characterId && meshKind === 'mpfb'
-  const POSE_TABLE = isMpfb ? MPFB_POSE_PRESETS : MESH_POSE_PRESETS
+  // previz 场景从 #214 起导入了角色真身（MPFB 着衣），骨架也跟着进来——
+  // 关节把手不能再按"是角色视口"来开关，得按 GLB 里到底有没有骨来判断。
+  const rigged = isBlender || isMpfb || bonesFound
+  const POSE_TABLE = (isMpfb || (!!shotId && !characterId)) ? MPFB_POSE_PRESETS : MESH_POSE_PRESETS
 
   // 着衣白模换过生成逻辑后，旧资产不会自动更新：这里给一个显式重算入口，
   // 不用再靠删历史版本（以前只能在角色卡里点，且已有资产时按钮只开视口）。
@@ -5761,9 +5767,23 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       // 相机按最终尺寸复位：镜头级是整条车厢（长边已归一化到 2），比单人模型退得近一点才看得清体块
       const box3 = new THREE.Box3().setFromObject(root)
       const c3 = box3.getCenter(new THREE.Vector3())
-      const camDist = characterId ? 3.9 : 2.9
-      controls.target.copy(c3)
-      camera.position.set(c3.x + 1.2 * viewScale, c3.y + 1.6 * viewScale, c3.z + camDist * viewScale)
+      // previz 里现在有真人（MPFB 着衣）：整条车厢归一化后长边 2 个单位，人只有 0.3 个单位，
+      // 按"整个场景"取景人就是中间一小撮挤在一起的橙球——看不清，也拖不动关节。
+      // 有骨架就按人取景：中心取髋-头中点，机位距离按髋头距反算。
+      const hipsB = bones[boneKey('hips')]
+      const headB = bones[boneKey('head')]
+      let focus3 = c3.clone(), focusR = characterId ? 3.9 * viewScale : 2.9 * viewScale
+      let hipHead = 0
+      if (hipsB && headB) {
+        const hp = hipsB.getWorldPosition(new THREE.Vector3())
+        const hd = headB.getWorldPosition(new THREE.Vector3())
+        hipHead = hp.distanceTo(hd)
+        focus3 = hp.clone().lerp(hd, 0.5)
+        focusR = Math.max(0.45, hipHead * 3.0)
+      }
+      focusRef.current = { center: focus3, radius: focusR }
+      controls.target.copy(focus3)
+      camera.position.set(focus3.x + 0.45 * focusR, focus3.y + 0.42 * focusR, focus3.z + 1.0 * focusR)
       camera.near = 0.02
       camera.far = 40
       camera.updateProjectionMatrix()
@@ -5771,8 +5791,13 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
 
       // 关节把手：直接把小球挂在骨骼上（骨骼原点就是关节头），模型一动球跟着动。
       // 半径按世界尺度给（模型长边已归一化成 2），所以要先拿归一化系数 s 反算回骨骼局部。
-      if (isBlender || isMpfb) {
-        const jGeo = new THREE.SphereGeometry(0.032 / s, 14, 10)
+      if (isBlender || isMpfb || Object.keys(bones).length) {
+        // previz 场景里人被整条车厢压小了（1.72m → 约 0.3 个单位），固定 0.02 的世界半径
+        // 等于把球做成人的三分之二身高，19 个球叠成一坨把真人整颗盖住 —— 有骨架就按髋头距给半径。
+        const jrWorld = hipHead
+          ? Math.min(0.02, Math.max(0.004, hipHead * 0.09))
+          : (shotId && !characterId ? 0.02 : 0.032)
+        const jGeo = new THREE.SphereGeometry(jrWorld / s, 12, 8)
         DRAG_JOINTS.forEach(nm => {
           const b = bones[boneKey(nm)]
           if (!b) return
@@ -5786,6 +5811,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
         })
       }
       setLoading(false)
+      setBonesFound(Object.keys(bones).length > 0)
       // GLB 刚就绪时补一次当前姿势：进视口前若已选过姿势，按钮点过的状态才不会丢
       apiRef.current?.setPose?.(poseRef.current)
       apiRef.current?.setJoints?.(jointsOnRef.current)
@@ -5896,9 +5922,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
 
     apiRef.current = {
       reset: () => {
-        const c = controls.target
-        const cd = characterId ? 3.9 : 2.9
-        camera.position.set(c.x + 1.2 * viewScale, c.y + 1.6 * viewScale, c.z + cd * viewScale)
+        const f = focusRef.current
+        const c = f ? f.center : controls.target
+        const cd = f ? f.radius : (characterId ? 3.9 : 2.9)
+        camera.position.set(c.x + 0.45 * cd, c.y + 0.42 * cd, c.z + 1.0 * cd)
         controls.update()
       },
       setWire: v => {
@@ -6004,15 +6031,11 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
               title="按当前角色槽位重算一版着衣白模（换过生成逻辑或改了服装槽位后用这个刷新）">
               {regenBusy ? '↻ 重算中' : '↻ 重算'}
             </button>}
-            {isBlender && <button className="small ghost" onClick={() => setShowJoints(v => !v)}
+            {rigged && <button className="small ghost" onClick={() => setShowJoints(v => !v)}
               title="显示/隐藏关节把手：橙色小球可以直接用鼠标拖动摆姿势">
               {showJoints ? '🖐 关节' : '🖐 关节关'}
             </button>}
-            {isMpfb && <button className="small ghost" onClick={() => setShowJoints(v => !v)}
-              title="显示/隐藏关节把手：橙色小球可以直接用鼠标拖动摆姿势">
-              {showJoints ? '🖐 关节' : '🖐 关节关'}
-            </button>}
-            {(isBlender || isMpfb) && Object.keys(POSE_TABLE).map(k => (
+            {rigged && Object.keys(POSE_TABLE).map(k => (
               <button key={k} className="small ghost" onClick={() => { setPose(k); setShowPosePng(false); setDragInfo('') }}
                 style={pose === k ? { background: 'var(--accent2)', color: '#fff', borderColor: 'var(--accent2)' } : undefined}
                 title={k === 'rest' ? '回到绑定姿态' : `骨骼摆姿：${k}（幅度压在 60° 内，再大网格会拉丝）`}>
@@ -6027,6 +6050,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
               {auto ? '⏸ 停转' : '▶ 自转'}
             </button>
             <button className="small ghost" onClick={() => apiRef.current.reset?.()} title="回到默认三分之四视角">⟲ 复位</button>
+            {onOpenRig && <button className="small" onClick={onOpenRig}
+              title="打开本镜导演台的线控运镜：起落距离/机位高度/横移/环绕角一次设完，先渲一条预览片再写进提示词">
+              🎛 线控运镜
+            </button>}
             {meta?.url && <a className="small ghost" href={meta.url} download={`${characterId ? `character_${characterId}` : `shot_${shotId}_previz`}_${meshKind}.glb`}
               style={{ textDecoration: 'none', padding: '4px 10px', border: '1px solid var(--border-strong)', borderRadius: 6 }}
               title="下载 GLB，可拖进 Blender / 三维软件继续用">⬇ GLB</a>}
@@ -6054,20 +6081,19 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
             justifyContent: 'center', color: '#9aa4b2', fontSize: 13, pointerEvents: 'none' }}>加载 GLB…</div>}
           {err && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center',
             justifyContent: 'center', color: '#e88', fontSize: 13, padding: 24, textAlign: 'center' }}>{err}</div>}
-          {isBlender && dragInfo && <div style={{ position: 'absolute', right: 12, top: 10, fontSize: 12,
-            color: '#ffd48a', background: 'rgba(30,24,12,.9)', border: '1px solid #5a4520',
-            padding: '5px 9px', borderRadius: 6, pointerEvents: 'none' }}>🖐 {dragInfo}</div>}
-          {isMpfb && dragInfo && <div style={{ position: 'absolute', right: 12, top: 10, fontSize: 12,
+          {rigged && dragInfo && <div style={{ position: 'absolute', right: 12, top: 10, fontSize: 12,
             color: '#ffd48a', background: 'rgba(30,24,12,.9)', border: '1px solid #5a4520',
             padding: '5px 9px', borderRadius: 6, pointerEvents: 'none' }}>🖐 {dragInfo}</div>}
           {!err && !loading && <div style={{ position: 'absolute', left: 12, bottom: 10, fontSize: 11,
             color: '#8b95a3', background: 'rgba(15,17,21,.72)', padding: '4px 8px', borderRadius: 6,
             pointerEvents: 'none' }}>{isLayered
               ? '左键拖拽环绕 · 滚轮缩放 · 按层染色：衬衫/西裤/皮鞋（MPFB 衣库资产，按角色槽位自动匹配），可单独隐藏素体'
-              : (isBlender
-                ? '左键拖拽环绕 · 滚轮缩放 · 抓住橙球直接拖关节摆姿势（单骨压 70° 内）· 姿势按钮只当快捷起手'
-                : (isMpfb
-                  ? '左键拖拽环绕 · 滚轮缩放 · 抓住橙球直接拖关节摆姿势 · MakeHuman 标准骨架，手指与表情骨都在'
+              : (characterId
+                ? (isBlender
+                  ? '左键拖拽环绕 · 滚轮缩放 · 抓住橙球直接拖关节摆姿势（单骨压 70° 内）· 姿势按钮只当快捷起手'
+                  : '左键拖拽环绕 · 滚轮缩放 · 抓住橙球直接拖关节摆姿势 · MakeHuman 标准骨架，手指与表情骨都在')
+                : (bonesFound
+                  ? '左键拖拽环绕 · 滚轮缩放 · 🔧 车厢/座椅是 previz 体块，人是角色真身（MPFB 着衣）· 抓住橙球可直接拖关节 · 右上「🎛 线控运镜」设机位轨迹'
                   : '左键拖拽环绕 · 滚轮缩放 · 右键平移 · 这是 previz 场景体块（车厢 / 座椅 / 人形替身），用来核对机位与站位，不是最终画面'))}</div>}
         </div>
       </div>

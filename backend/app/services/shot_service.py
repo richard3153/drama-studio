@@ -4570,8 +4570,9 @@ async def generate_previz3d(db, task, params: dict) -> dict:
     glb_path = out_path.with_suffix(".glb")
 
     update_progress(db, task, 0.15, f"Blender 搭景（{getattr(shot, 'shot_size', '') or '中景'}）")
+    bodies = previz_bodies(db, shot)
     out = await asyncio.to_thread(blender_previz.render_previz, shot, str(out_path), w, h,
-                                  glb=str(glb_path))
+                                  glb=str(glb_path), bodies=bodies)
     out = Path(out)
     if not out.is_file():
         raise RuntimeError("Blender 没有输出图片")
@@ -4618,6 +4619,34 @@ async def generate_previz3d(db, task, params: dict) -> dict:
             "size": [w, h], "camera": side}
 
 
+def previz_bodies(db, shot) -> dict[str, str]:
+    """镜头里的角色名 → 该角色的人体/着衣 GLB，供 Blender previz 摆真人。
+
+    优先着衣（有袖子领子，量特写肩线最准），没有着衣就退素体；都没有就留空，
+    Blender 端自动退回圆柱+球体替身——previz 绝不能因为缺资产而渲不出来。
+    """
+    try:
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")
+                 if str(x).strip()]
+    except Exception:
+        names = []
+    if not names:
+        return {}
+    rows = db.execute(select(Character).where(
+        Character.project_id == shot.project_id)).scalars().all()
+    by_name = {c.name: c for c in rows}
+    out: dict[str, str] = {}
+    for nm in names:
+        c = by_name.get(nm)
+        if not c:
+            continue
+        row = latest_character_layered_mesh(db, c.id) or latest_character_mpfb_body(db, c.id)
+        p = str(getattr(row, "file_path", "") or "") if row else ""
+        if p and Path(p).is_file():
+            out[nm] = p
+    return out
+
+
 def shot_rig(shot) -> dict:
     """读镜头上的线控 spec（没有就返回 None，前端据此显示"未设置"）。"""
     raw = getattr(shot, "camera_rig_json", "") or ""
@@ -4652,7 +4681,9 @@ async def generate_camera_rig(db, task, params: dict) -> dict:
 
     update_progress(db, task, 0.1,
                     f"线控运镜 {rig.get('preset', '')} · {rig.get('duration', 0)}s")
-    got = await asyncio.to_thread(camera_rig.render_preview, shot, rig, out_path, w, h)
+    bodies = previz_bodies(db, shot)
+    got = await asyncio.to_thread(camera_rig.render_preview, shot, rig, out_path, w, h,
+                                  bodies=bodies)
     if not Path(got).is_file():
         raise RuntimeError("Blender 没有输出预览片")
     shot.camera_rig_video = str(got)

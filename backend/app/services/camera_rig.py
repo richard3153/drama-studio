@@ -387,9 +387,11 @@ with open(P["out"] + ".path.json", "w", encoding="utf-8") as f:
 
 
 def render_preview(shot, rig: dict, out_mp4: str | Path, w: int, h: int,
-                   fps: int = 24, timeout: int = 900) -> Path:
+                   fps: int = 24, timeout: int = 900,
+                   bodies: dict | None = None) -> Path:
     """线控运镜预览片：同一套 previz 几何 + 逐帧驱动的相机 → mp4。
 
+    bodies：角色名 → 人体/着衣 GLB；与静帧 previz 共用同一套"真人替身"逻辑。
     失败抛 RuntimeError；成功返回 mp4 路径（Blender 会自己补扩展名，这里按 glob 兜底）。
     """
     exe = blender_previz.blender_exe()
@@ -398,7 +400,8 @@ def render_preview(shot, rig: dict, out_mp4: str | Path, w: int, h: int,
     out = Path(out_mp4)
     out.parent.mkdir(parents=True, exist_ok=True)
     # 先复用静帧那套参数（场景类型/人物站位/机位高度），再覆盖成动画需要的字段
-    params = blender_previz.build_params(shot, str(out.with_suffix(".mov")), w, h, glb="")
+    params = blender_previz.build_params(shot, str(out.with_suffix(".mov")), w, h,
+                                         glb="", bodies=bodies)
     params.pop("glb", None)
     params.update({
         "out": str(out.with_suffix("")),      # 不带扩展名，交给 Blender 按容器补 .mp4

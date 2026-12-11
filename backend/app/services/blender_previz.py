@@ -84,12 +84,14 @@ def _people(shot) -> list[dict]:
         # 摆成反的，渲出来前景那个人贴在左边、和镜头卡写的画面完全对不上。
         pos = blk.find(nm) if nm else -1
         seg = blk[pos:pos + len(nm) + 12] if pos >= 0 else blk
+        # ±0.55 是走道两侧：座椅块占 |x| 0.68~1.18，站到 0.75 会被座椅靠背整块挡住。
+        # 换成真人替身后肩宽 0.45m，"埋进座椅"比圆柱体块时代更明显，所以统一收到走道边。
         if "右" in seg:
-            x = 0.75
+            x = 0.55
         elif "左" in seg:
-            x = -0.75
+            x = -0.55
         elif n > 1:
-            x = -0.75 if i == 0 else 0.75
+            x = -0.55 if i == 0 else 0.55
         if "前景" in seg and n > 1:
             y += 1.2
         elif "背景" in seg:
@@ -105,7 +107,8 @@ def _people(shot) -> list[dict]:
     return out
 
 
-def build_params(shot, out_png: str, w: int, h: int, glb: str = "") -> dict:
+def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
+                 bodies: dict | None = None) -> dict:
     size = str(getattr(shot, "shot_size", "") or "")
     dist, lens, dz = 2.2, 50.0, 0.0
     for k, v in _SIZE_CAM.items():
@@ -119,10 +122,20 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "") -> dict:
     elif any(k in angle for k in ("仰", "up", "low")):
         pitch = -0.45
     people = _people(shot)
+    bodies = bodies or {}
+    for p in people:
+        # 每个人的 GLB 在参数里就定好，Blender 端不查库（脚本要保持无依赖）
+        p["glb"] = str(bodies.get(p["name"]) or "")
+    # 瞄准高度跟着景别走：真人 1.72m，特写还按 1.05m 瞄胸口会把人头整颗切出框
+    aim_z = 1.50
+    if any(k in size for k in ("全景", "远景")):
+        aim_z = 1.05
+    elif "中景" in size:
+        aim_z = 1.20
     return {
         "w": int(w), "h": int(h), "out": str(out_png), "glb": glb or "",
         "scene_kind": _scene_kind(str(getattr(shot, "scene_name", "") or "")),
-        "people": people,
+        "people": people, "aim_z": aim_z,
         "dist": dist, "lens": lens, "cam_dz": dz, "pitch": pitch,
         "wide": any(k in size for k in ("全景", "远景")),
     }
@@ -138,6 +151,7 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "") -> dict:
 # 拼接顺序不变，老调用方（render_previz）行为完全一致；相机模块只取前三段再挂自己的动画相机。
 _SCRIPT_HEAD = r'''
 import bpy, json, sys, math
+from mathutils import Vector
 
 argv = sys.argv
 P = json.load(open(argv[argv.index("--") + 1], encoding="utf-8"))
@@ -235,18 +249,86 @@ else:
     box("table", (1.6, 0.8, 0.75), (0.0, 1.6, 0.37))
 '''
 
-# 人形替身 + aim 空物体（相机模块靠 tx/ty/tgt 三个变量对准主体）
+# 人形：优先导入角色真身（MPFB 人体 / 着衣 GLB），拿不到才退回圆柱+球体替身。
+# 真身的价值：景别与遮挡是按真人肩宽/头身比算的，圆柱 0.17m 半径既量不准特写的头肩，
+# 也看不出"这个人会不会挡到那个人"；但 import 失败（没生成过人体、文件坏了）时必须还能出图。
 _SCRIPT_PEOPLE = r'''
+BODY_H = float(P.get("body_h") or 1.72)   # MPFB 人体默认 1.72m，缩放只为跟车体、座椅对齐
+BODY_YAW = float(P.get("body_yaw") if P.get("body_yaw") is not None else math.pi)
+
+
+def place_human(nm, x, y, gp):
+    """导入角色 GLB，缩到 BODY_H、脚底落地、正面转向相机侧（+Y）。失败返回 False。"""
+    before = set(o.name for o in bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=gp)
+    new = [o for o in bpy.data.objects if o.name not in before]
+    if not new:
+        return False
+    # 只认骨架底下的网格。着衣 GLB 里混着生成时留下的杂物体（实测有一个半径 1m 的
+    # Icosphere），拿它一起算包围盒会把人体缩到 1.09m、位置还被拉偏，人看着像悬在座椅里。
+    arms = [o for o in new if o.type == 'ARMATURE']
+
+    def under_arm(o):
+        p = o.parent
+        while p:
+            if p in arms:
+                return True
+            p = p.parent
+        return False
+
+    bags = [o for o in new if o.type == 'MESH' and len(o.data.polygons)
+            and not o.hide_render]
+    rigged = [o for o in bags if under_arm(o)] if arms else []
+    stray = [o for o in bags if rigged and o not in rigged]
+    for o in stray:      # 杂物体不进包围盒，也别出现在导出的 GLB 里
+        o.hide_render = True
+        o.hide_viewport = True
+    bags = rigged or bags
+    if not bags:
+        return False
+    root = bpy.data.objects.new("human_" + (nm or "x"), None)
+    sc.collection.objects.link(root)
+    for o in new:
+        if o.parent is None:
+            o.parent = root
+        o.color = TONE["body"]
+    bpy.context.view_layer.update()
+    zs = [(o.matrix_world @ Vector(c)).z for o in bags for c in o.bound_box]
+    h = max(zs) - min(zs)
+    s = BODY_H / h if h > 0.05 else 1.0
+    root.scale = (s, s, s)
+    root.rotation_euler = (0, 0, BODY_YAW)
+    root.location = (x, y, 0)
+    bpy.context.view_layer.update()
+    print("HUMAN", nm, "bags", [o.name for o in bags], "H", round(h, 3), "S", round(s, 3))
+    zmin = min((o.matrix_world @ Vector(c)).z for o in bags for c in o.bound_box)
+    root.location.z -= zmin
+    bpy.context.view_layer.update()
+    return True
+
+
 for p in P["people"]:
     x, y = p["x"], p["y"]
+    nm = p["name"] or "x"
+    gp = p.get("glb") or ""
+    done = False
+    if gp:
+        try:
+            done = place_human(nm, x, y, gp)
+        except Exception as _e:
+            print("HUMAN_IMPORT_FAILED", nm, _e)
+            done = False
+    if done:
+        continue
+    # 退化路径：圆柱躯干 + 方肩 + 球头（老 previz 体块，保证没人体资产时仍能验机位）
     bpy.ops.mesh.primitive_cylinder_add(radius=0.17, depth=1.45, location=(x, y, 0.75))
     o = bpy.context.object
-    o.name = "body_" + (p["name"] or "x")
+    o.name = "body_" + nm
     o.color = TONE["body"]
-    box("shoulder_" + (p["name"] or "x"), (0.44, 0.22, 0.22), (x, y, 1.40)).color = TONE["body"]
+    box("shoulder_" + nm, (0.44, 0.22, 0.22), (x, y, 1.40)).color = TONE["body"]
     bpy.ops.mesh.primitive_uv_sphere_add(radius=0.13, location=(x, y, 1.60))
     h = bpy.context.object
-    h.name = "head_" + (p["name"] or "x")
+    h.name = "head_" + nm
     h.color = (0.88, 0.88, 0.90, 1)
 
 pts = P["people"]
@@ -254,7 +336,7 @@ tx = sum(p["x"] for p in pts) / len(pts)
 ty = sum(p["y"] for p in pts) / len(pts)
 tgt = bpy.data.objects.new("aim", None)
 sc.collection.objects.link(tgt)
-tgt.location = (tx, ty, 1.05 + P["cam_dz"])
+tgt.location = (tx, ty, (P.get("aim_z") or 1.05) + P["cam_dz"])
 '''
 
 # 固定机位静帧：原 previz 行为（车厢退不到位的焦距补偿也留在这里）
@@ -269,7 +351,7 @@ sc.collection.objects.link(cam)
 # 会各自顶到画框边（s9 就是这样把人头切掉的），拉远一半才装得下。
 _n = max(1, len(P["people"]))
 dist = P["dist"] * (1.0 + 0.5 * (_n - 1))
-cz = 1.05 + P["cam_dz"] + P["pitch"] * dist
+cz = (P.get("aim_z") or 1.05) + P["cam_dz"] + P["pitch"] * dist
 # 相机永远站在人物的 +Y 侧朝 -Y 看（车厢里就是"从车尾看向车头"）。
 # 早期版本站在 -Y 侧，结果整台相机嵌进了驾驶台里，渲染出一张纯灰。
 cy = ty + dist
@@ -296,15 +378,17 @@ bpy.ops.render.render(write_still=True)
 # 这堆体块本来就是程序生成的，直接导真几何既准又快（不会把圆柱和球体重新猜一遍）。
 if P.get("glb"):
     try:
+        # export_apply 必须关：真身模型带 armature + 蒙皮，开"应用修改器"会把骨架形变
+        # 烘进网格、3D 视口里关节把手（拖骨骼摆姿势）就整根消失了。体块本身没有修改器。
         bpy.ops.export_scene.gltf(filepath=P["glb"], export_format='GLB',
-                                  use_selection=False, export_apply=True)
+                                  use_selection=False, export_apply=False)
     except Exception as _e:  # 导出失败不该连带丢掉已经渲好的 2D 图
         print("GLB_EXPORT_FAILED", _e)
 
 # 附带一份机位元数据，便于事后核对（不参与出图）
 with open(P["out"].rsplit(".", 1)[0] + ".json", "w", encoding="utf-8") as f:
     json.dump({"camera": [round(c, 3) for c in cam.location],
-               "aim": [round(tx, 3), round(ty, 3), round(1.05 + P["cam_dz"], 3)],
+               "aim": [round(tx, 3), round(ty, 3), round((P.get("aim_z") or 1.05) + P["cam_dz"], 3)],
                "lens_mm": P["lens"], "pitch": P["pitch"], "people": pts}, f, ensure_ascii=False)
 '''
 
@@ -313,15 +397,19 @@ _SCRIPT = _SCRIPT_HEAD + _SCRIPT_SCENE + _SCRIPT_PEOPLE + _SCRIPT_STILL
 
 
 def render_previz(shot, out_png: str | Path, w: int, h: int,
-                  timeout: int = 180, glb: str | Path | None = None) -> Path:
-    """搭场景 → 渲染 →（可选）导 GLB → 返回 PNG 路径。失败抛 RuntimeError。"""
+                  timeout: int = 180, glb: str | Path | None = None,
+                  bodies: dict | None = None) -> Path:
+    """搭场景 → 渲染 →（可选）导 GLB → 返回 PNG 路径。失败抛 RuntimeError。
+
+    bodies：角色名 → 该角色的人体/着衣 GLB，previz 里用真人替身；缺省时退回体块替身。
+    """
     exe = blender_exe()
     if not exe:
         raise RuntimeError("没有找到 Blender：请在 设置 → blender_exe 填可执行文件路径")
     out = Path(out_png)
     out.parent.mkdir(parents=True, exist_ok=True)
     glb_s = str(glb) if glb else str(out.with_suffix(".glb"))
-    params = build_params(shot, str(out), w, h, glb_s)
+    params = build_params(shot, str(out), w, h, glb_s, bodies=bodies)
     with tempfile.TemporaryDirectory(prefix="previz_") as td:
         pj = Path(td) / "p.json"
         pj.write_text(json.dumps(params, ensure_ascii=False), encoding="utf-8")
