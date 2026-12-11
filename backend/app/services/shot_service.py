@@ -4618,6 +4618,50 @@ async def generate_previz3d(db, task, params: dict) -> dict:
             "size": [w, h], "camera": side}
 
 
+def shot_rig(shot) -> dict:
+    """读镜头上的线控 spec（没有就返回 None，前端据此显示"未设置"）。"""
+    raw = getattr(shot, "camera_rig_json", "") or ""
+    if not raw.strip():
+        return None
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return None
+    return d if isinstance(d, dict) and d else None
+
+
+async def generate_camera_rig(db, task, params: dict) -> dict:
+    """线控运镜预览片：按镜头上的 spec 渲一条 Blender 动画（不花一分钱云端算力）。
+
+    为什么不直接出视频：视频按秒计费、一镜几分钟，而"这个机位走到那个落点会不会
+    把人切出画"在灰模里 40 秒就能看清。预览片是给导演看走位的，不是给观众看的。
+    """
+    from . import camera_rig
+    shot = db.get(Shot, params["shot_id"])
+    if not shot:
+        raise RuntimeError("镜头不存在")
+    rig = shot_rig(shot)
+    if not rig:
+        raise RuntimeError("本镜还没有线控运镜参数：先在导演台「线控运镜」里选一个预设并保存")
+    project = db.get(Project, shot.project_id)
+    w, h = _PREVIZ_SIZE.get((getattr(project, "aspect_ratio", "") or "9:16").strip(), (544, 960))
+    out_dir = ASSETS_ROOT / str(shot.project_id) / "rigs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = len(list(out_dir.glob(f"p{shot.project_id}_s{shot.idx}_rig_*.mp4"))) + 1
+    out_path = out_dir / f"p{shot.project_id}_s{shot.idx}_rig_{n:05d}_.mp4"
+
+    update_progress(db, task, 0.1,
+                    f"线控运镜 {rig.get('preset', '')} · {rig.get('duration', 0)}s")
+    got = await asyncio.to_thread(camera_rig.render_preview, shot, rig, out_path, w, h)
+    if not Path(got).is_file():
+        raise RuntimeError("Blender 没有输出预览片")
+    shot.camera_rig_video = str(got)
+    db.commit()
+    return {"shot_id": shot.id, "path": str(got), "duration": rig.get("duration"),
+            "size": [w, h], "preset": rig.get("preset", ""),
+            "bytes": Path(got).stat().st_size}
+
+
 _U2NET_SESSION = None
 
 

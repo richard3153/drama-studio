@@ -223,6 +223,12 @@ class Shot(Base):
     # light / impact / contact。程序层的增强默认全开，但有些镜头就是不该有——
     # 硬给"安静的对视镜"加震屏、给"静态空镜"加光影抖动，是帮倒忙。
     fx_off: Mapped[str] = mapped_column(Text, default="")
+    # #213 线控运镜：本镜机位轨迹的物理参数（距离/高度/横移/环绕角/焦距/缓动/抖动）。
+    # 空 {} 表示这一镜没有线控 spec，走 camera_move 那种形容词档。
+    # 与 camera_move 并存但不同层：camera_move 是给模板/前端看的归类，
+    # 这里是给 Blender 和视频提示词用的真实数值。
+    camera_rig_json: Mapped[str] = mapped_column(Text, default="{}")
+    camera_rig_video: Mapped[str] = mapped_column(Text, default="")   # 预览片路径（最近一次）
     first_frame_path: Mapped[str] = mapped_column(Text, default="")
     end_frame_path: Mapped[str] = mapped_column(Text, default="")
     video_path: Mapped[str] = mapped_column(Text, default="")
@@ -416,6 +422,8 @@ def _migrate():
             ("contact_at", "FLOAT DEFAULT 0"),
         ("flare", "TEXT DEFAULT ''"),
         ("fx_off", "TEXT DEFAULT ''"),
+        ("camera_rig_json", "TEXT DEFAULT '{}'"),
+        ("camera_rig_video", "TEXT DEFAULT ''"),
         ],
     }
     with engine.connect() as conn:
@@ -462,6 +470,7 @@ def task_desc(type_: str, params: dict) -> str:
         "text_edit": lambda: "图片文字局部重绘（框内改字，框外不动）",
         "shot_frame": lambda: f"{shot_lbl} {p.get('frame_type', 'first')} 帧",
         "previz3d": lambda: f"{shot_lbl} Blender 3D previz（真机位体块）",
+        "camera_rig": lambda: f"{shot_lbl} 线控运镜预览片（Blender 逐帧机位）",
         "character_white_mesh": lambda: "角色全身 3D 白模（Blender 式黏土）",
         "character_layered_mesh": lambda: "角色 MPFB 着衣（衣库衬衫/裤/鞋/发）",
         "character_blender_mesh": lambda: "角色 Blender 后处理 + 绑骨",

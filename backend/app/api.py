@@ -754,6 +754,7 @@ async def _run_task(task_id: int):
             "shot_qc": lambda: shot_service.generate_shot_qc(db, t, params),
             "episode_qc": lambda: shot_service.qc_episode_frames(db, t, params),
             "previz3d": lambda: shot_service.generate_previz3d(db, t, params),
+            "camera_rig": lambda: shot_service.generate_camera_rig(db, t, params),
             "character_white_mesh": lambda: shot_service.generate_character_white_mesh(db, t, params),
             "character_layered_mesh": lambda: shot_service.generate_character_layered_mesh(db, t, params),
             "character_blender_mesh": lambda: shot_service.generate_character_blender_mesh(db, t, params),
@@ -2435,6 +2436,10 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "qc_status": getattr(s, "qc_status", "") or "",
         "qc_note": getattr(s, "qc_note", "") or "",
         "qc": json.loads(getattr(s, "qc_json", "") or "{}"),
+        # #213 线控运镜：卡片上标「🎛」用，spec 细节由 /camera-rig 单取
+        "camera_rig": json.loads(getattr(s, "camera_rig_json", "") or "{}"),
+        "camera_rig_video": (getattr(s, "camera_rig_video", "") or "")
+                            if Path(getattr(s, "camera_rig_video", "") or "").is_file() else "",
     }
 
 
@@ -3009,6 +3014,136 @@ async def gen_episode_previz3d(eid: int, only_missing: int = 1, need_mesh_only: 
     head = tids[-1] if tids else None
     return {"task_id": head, "task_ids": tids, "queued": len(tids),
             "skipped": skipped, "task_type": "previz3d"}
+
+
+# ---------- #213 线控运镜（camera rig） ----------
+class CameraRigBody(BaseModel):
+    spec: dict = {}          # 完整 spec；缺项由 camera_rig.normalize 补默认
+    preset: str = ""         # 只传 preset 时按预设铺一份 spec（前端"点一下就套"）
+
+
+def _rig_response(db, s) -> dict:
+    from .services import camera_rig
+    raw = shot_service.shot_rig(s)
+    spec = camera_rig.normalize(raw, s.duration) if raw else None
+    video = getattr(s, "camera_rig_video", "") or ""
+    has_video = bool(video) and Path(video).is_file()
+    return {
+        "shot_id": s.id, "has": bool(spec), "spec": spec,
+        "presets": camera_rig.PRESETS, "eases": sorted(camera_rig.EASES),
+        "description": camera_rig.describe_zh(spec) if spec else "",
+        "prompt": camera_rig.prompt_en(spec, s.framing_start or "", s.framing_end or "") if spec else "",
+        "fields": camera_rig.apply_fields(spec) if spec else {},
+        "has_video": has_video,
+        "video_url": f"/api/shots/{s.id}/camera-rig-file?v={int(Path(video).stat().st_mtime)}"
+                     if has_video else "",
+        "duration": s.duration,
+    }
+
+
+@router.get("/shots/{sid}/camera-rig")
+def get_camera_rig(sid: int):
+    """本镜线控运镜 spec + 全部预设（前端导演台渲染滑块与路径图用）。"""
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        return _rig_response(db, s)
+
+
+@router.put("/shots/{sid}/camera-rig")
+def put_camera_rig(sid: int, body: CameraRigBody):
+    """保存线控 spec（不动提示词）。写提示词走下面的 /apply。"""
+    from .services import camera_rig
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        spec = body.spec or {}
+        if body.preset and not spec:
+            spec = camera_rig.preset_spec(body.preset, s.duration)
+        rig = camera_rig.normalize(spec, s.duration)
+        s.camera_rig_json = json.dumps(rig, ensure_ascii=False)
+        db.commit()
+        db.refresh(s)
+        return _rig_response(db, s)
+
+
+@router.post("/shots/{sid}/camera-rig/apply")
+def apply_camera_rig(sid: int):
+    """把线控 spec 落到运镜字段并重算本集提示词（零 LLM，秒级）。
+
+    为什么要两步（保存 / 应用）：滑块拖动过程会连发 PUT，但"写提示词"要重算整集，
+    不能跟着每一次拖动跑。用户调完点「写入运镜」才走这里。
+    """
+    from .services import camera_rig
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        rig = shot_service.shot_rig(s)
+        if not rig:
+            raise HTTPException(400, "本镜还没有线控运镜参数")
+        rig = camera_rig.normalize(rig, s.duration)
+        fields = camera_rig.apply_fields(rig)
+        for k, v in fields.items():
+            setattr(s, k, v)
+        s.camera_rig_json = json.dumps(rig, ensure_ascii=False)
+        # 位移型运镜要尾帧：起终景别不同、或机位真的在动，都等于"画面会变"，尾帧必须出
+        s.needs_end_frame = 1 if (s.framing_start != s.framing_end
+                                  or fields["camera_move"] != "固定") else 0
+        db.commit()
+        ep = db.get(Episode, s.episode_id) if s.episode_id else None
+        n = 0
+        if ep:
+            project = db.get(Project, s.project_id)
+            try:
+                n = script_service.reassemble_episode_prompts(
+                    db, ep.id, s.project_id, getattr(project, "style_preset", "anime_2d") or "anime_2d",
+                    bool(getattr(project, "lifelike", 1)),
+                    bool(getattr(project, "lifelike_full", 0)))
+            except Exception as e:
+                # 提示词重算失败不该把已经写好的字段回滚（用户能在提示词页手动补）
+                return {"ok": True, "fields": fields, "reassembled": 0,
+                        "warning": f"字段已写入，但提示词重算失败：{e}"}
+        return {"ok": True, "fields": fields, "reassembled": n}
+
+
+@router.post("/shots/{sid}/camera-rig/preview")
+async def gen_camera_rig_preview(sid: int):
+    """渲一条线控运镜预览片（Blender 逐帧机位，本地算力，不调云端）。"""
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        if not shot_service.shot_rig(s):
+            raise HTTPException(400, "先保存线控运镜参数，再出预览片")
+        ep_idx = None
+        if s.episode_id:
+            ep = db.get(Episode, s.episode_id)
+            ep_idx = ep.idx if ep else None
+        t = TaskRecord(type="camera_rig", status="pending", project_id=s.project_id,
+                       params_json=json.dumps({"shot_id": sid, "shot_idx": s.idx,
+                                               "episode_id": s.episode_id, "episode_idx": ep_idx},
+                                              ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "camera_rig"}
+
+
+@router.get("/shots/{sid}/camera-rig-file")
+def shot_camera_rig_file(sid: int):
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404)
+        path = getattr(s, "camera_rig_video", "") or ""
+    if not path or not Path(path).is_file():
+        raise HTTPException(404, "线控运镜预览片尚未生成")
+    return FileResponse(Path(path), media_type="video/mp4", headers=_NO_STORE)
 
 
 def _active_character_mesh_task(db, task_type: str, cid: int):

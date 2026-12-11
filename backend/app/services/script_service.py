@@ -247,14 +247,25 @@ def _motion_video_tokens(motion: dict) -> str:
 
 def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
                        framing_start: str = "", framing_end: str = "",
-                       motivation: str = "") -> str:
+                       motivation: str = "", rig: dict | None = None) -> str:
     """运镜向量 → 英文段（统一版，两处组装共用）。
 
     环绕默认限幅 <45°（全环绕必甩出参照系）、手持带 subtle drift（手持≠乱晃）。
     #172 起多带一个"动机"：告诉模型**是什么在带动镜头**。扩散模型对
     "dolly in" 这种纯参数指令只当装饰，给上由头（他的手抬起来 / 她转头看向门）
     之后，运镜才会和画面里的动作咬合，而不是自顾自地推。
+
+    #213：本镜挂了线控 spec 时**整段让位**——spec 里已经有距离/高度/缓动/时长，
+    再叠一句 "dolly in" 就是同一件事说两遍，而且"推"这种归类词比数值更含糊，
+    模型通常只会抓住它、把精确参数当装饰。动机仍保留（它解释因果，不与参数重复）。
     """
+    if rig:
+        from . import camera_rig as _cr
+        seg = _cr.prompt_en(rig, framing_start=_en_size(framing_start) if framing_start else "",
+                            framing_end=_en_size(framing_end) if framing_end else "")
+        if motivation:
+            seg += f", the move is triggered by {motivation}"
+        return seg
     if not move or move == "固定":
         return ""
     d = {"推": "dolly in / push in", "拉": "dolly out / pull back",
@@ -4207,6 +4218,22 @@ def _en_of(shot: dict, field: str, fallback: str = "") -> str:
     return v or (fallback or "")
 
 
+def _rig_of_row(row) -> dict | None:
+    """镜头行上的线控运镜 spec（#213）。
+
+    空串/坏 JSON/空字典一律返回 None —— 组装时就退回 camera_move 那套形容词，
+    不能让一条脏 spec 把整镜视频提示词的运镜段变成空。
+    """
+    raw = getattr(row, "camera_rig_json", "") or ""
+    if not raw.strip():
+        return None
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return None
+    return d if isinstance(d, dict) and d else None
+
+
 async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
                                  new_chars: list[dict], new_scenes: list[dict],
                                  lifelike: bool = True, lifelike_full: bool = False):
@@ -4512,7 +4539,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                                      shot.get("camera_speed", ""), shot.get("framing_start", ""),
                                      shot.get("framing_end", ""),
                                      _en_of(shot, "camera_motivation",
-                                            shot.get("camera_motivation", "")))
+                                            shot.get("camera_motivation", "")),
+                                     rig=shot.get("camera_rig") or None)
         vars_vd = dict(common)
         vfamily = predict_video_family()
         vars_vd.update({
@@ -4932,7 +4960,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                                      r.camera_speed or "", r.framing_start or "",
                                      r.framing_end or "",
                                      _en_of(d, "camera_motivation",
-                                            r.camera_motivation or ""))
+                                            r.camera_motivation or ""),
+                                     rig=_rig_of_row(r))
         v4 = dict(common)
         vfamily = predict_video_family()
         v4.update({

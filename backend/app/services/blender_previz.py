@@ -128,8 +128,15 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "") -> dict:
     }
 
 
-# Blender 端脚本：只做"搭空间 → 摆人 → 架相机 → 渲一张"，刻意保持无依赖
-_SCRIPT = r'''
+# Blender 端脚本：只做"搭空间 → 摆人 → 架相机 → 渲一张"，刻意保持无依赖。
+#
+# 2026-12-12 拆成四段（#213 线控运镜要复用同一套几何）：
+#   _SCRIPT_HEAD    渲染器/着色/世界/体块工具      —— 与镜头无关
+#   _SCRIPT_SCENE   按场景类型搭空间（bus/tunnel/room）
+#   _SCRIPT_PEOPLE  摆人形替身 + 建 aim 空物体
+#   _SCRIPT_STILL   固定机位渲静帧（原 previz 行为，一字节不动）
+# 拼接顺序不变，老调用方（render_previz）行为完全一致；相机模块只取前三段再挂自己的动画相机。
+_SCRIPT_HEAD = r'''
 import bpy, json, sys, math
 
 argv = sys.argv
@@ -186,7 +193,10 @@ def box(name, dims, loc):
             o.color = c
             break
     return o
+'''
 
+# 场景体块：bus / tunnel / room 三选一（几何与相机无关，动画相机共用）
+_SCRIPT_SCENE = r'''
 
 kind = P["scene_kind"]
 if kind == "bus":
@@ -223,7 +233,10 @@ else:
     box("wall_l", (0.12, 8.0, 3.0), (-4.0, 0, 1.5))
     box("wall_r", (0.12, 8.0, 3.0), (4.0, 0, 1.5))
     box("table", (1.6, 0.8, 0.75), (0.0, 1.6, 0.37))
+'''
 
+# 人形替身 + aim 空物体（相机模块靠 tx/ty/tgt 三个变量对准主体）
+_SCRIPT_PEOPLE = r'''
 for p in P["people"]:
     x, y = p["x"], p["y"]
     bpy.ops.mesh.primitive_cylinder_add(radius=0.17, depth=1.45, location=(x, y, 0.75))
@@ -242,7 +255,10 @@ ty = sum(p["y"] for p in pts) / len(pts)
 tgt = bpy.data.objects.new("aim", None)
 sc.collection.objects.link(tgt)
 tgt.location = (tx, ty, 1.05 + P["cam_dz"])
+'''
 
+# 固定机位静帧：原 previz 行为（车厢退不到位的焦距补偿也留在这里）
+_SCRIPT_STILL = r'''
 camp = bpy.data.cameras.new("cam")
 camp.lens = P["lens"]
 camp.sensor_fit = 'VERTICAL'
@@ -291,6 +307,9 @@ with open(P["out"].rsplit(".", 1)[0] + ".json", "w", encoding="utf-8") as f:
                "aim": [round(tx, 3), round(ty, 3), round(1.05 + P["cam_dz"], 3)],
                "lens_mm": P["lens"], "pitch": P["pitch"], "people": pts}, f, ensure_ascii=False)
 '''
+
+# 老入口保持原样：四段拼回去，等价于拆分前的单块脚本
+_SCRIPT = _SCRIPT_HEAD + _SCRIPT_SCENE + _SCRIPT_PEOPLE + _SCRIPT_STILL
 
 
 def render_previz(shot, out_png: str | Path, w: int, h: int,

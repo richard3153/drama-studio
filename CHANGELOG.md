@@ -2,7 +2,16 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
-- **胸肌压平定版 + 着衣改走 MPFB 衣库 + SAM3D 通道彻底下线（#212，2026-12-11 深夜）**：用户四条口径一次落地——①胸肌再压一层；②206 骨值不值得；③服装走 MPFB 自带衣库；④SAM3D 素体彻底下线。
+- **线控运镜：运镜从形容词升级成可执行机位轨迹（#213，2026-12-11 夜）**：用户「增加线控运镜模块」——原来 `camera_move=推` 只是个词，模型自己发挥；现在每镜可以挂一份数值化 spec（起/落距离、机位高度、横移、环绕角、焦距、时长、缓动、手持抖动），先在 Blender 里渲一条逐帧机位预览片验走位，确认后再把精确数值写进提示词。
+  - **新模块 `camera_rig.py`**：12 个预设（`track_in` / `track_out` / `lateral_left` / `lateral_right` / `crane_up` / `crane_down` / `orbit_left` / `orbit_right` / `push_zoom` / `hold_push` / `handheld_follow` / `whip_pan`），数值按车厢 2.55m 宽标定、横移只给 ±1.2m（再多就穿墙）。`normalize()` 做夹取，`duration=0` 表示跟随镜头卡时长（1–8s）。
+  - **预览片不是"大概很像"，是逐帧算的**：`render_preview()` 拼 `HEAD+SCENE+PEOPLE+_ANIM` 跑 Blender headless，位置在 Python 里按帧算再写关键帧——不交给 F 曲线，保证片子里的缓动和提示词里写的是同一套数学。5 种缓动（含 `hold_then_move` 前 45% 静止），手持抖动用双频正弦，AA 降到 `'5'` 提速。
+  - **前置重构（关键，别把老 previz 改坏）**：`blender_previz._SCRIPT` 拆成 `_SCRIPT_HEAD` / `_SCRIPT_SCENE` / `_SCRIPT_PEOPLE` / `_SCRIPT_STILL` 四段再拼接。用 AST 比对 `git show HEAD:` 的原文，确认拼接结果与拆分前**逐字节相等**（中途差一个空行，补上才放过）。
+  - **提示词侧整段让位**：`script_service._camera_motion_seg(..., rig=)` 有 spec 时整段替换成 `camera_rig.prompt_en()`，避免 "dolly in" 和精确数值重复；动机句仍追加。拆解与重组装两个入口都接了。
+  - **字段回写要条件化**（真机踩出来的）：把 spec 套到镜头上时，**只有距离真变才回写 framing、只有变焦才回写 focal_length**。第一版无条件回写，一条纯环绕（距离 3.2m 不动）把 s2 原本的「特写」改成「中景」、把写死的 50mm 覆盖掉。
+  - **另外两个真机 bug**：①Blender FFMPEG 把 filepath 当基名并**追加帧范围**（`..._00001_0001-0096.mp4`），按 `.mp4` 精确名 glob 找不到，改成 `glob(base + "*.mp4")` 再改名，错误信息改 stdout+stderr 合并（原先前置 TBBmalloc 警告会把真堆栈挤掉）；②`_rig_response` 把中文景别直接塞进英文提示词，出现 "start framed as 特写"，模块内加 `_FRAMING_EN` 自行归一。
+  - **DB / API**：`shots.camera_rig_json` / `camera_rig_video` 两列；`GET/PUT /shots/{sid}/camera-rig`、`POST …/preview`（建 `camera_rig` 任务）、`POST …/apply`（写字段 + `needs_end_frame` + 整集 reassemble，重算失败只回 warning 不回滚字段）、`GET …/camera-rig-file`；任务类型 `camera_rig`，产物落 `data/projects/{pid}/rigs/`。
+  - **前端**：导演台「运镜」下面挂 `CameraRigPanel`——12 个预设 chips、俯视路径图、12 个滑块、缓动下拉、保存 / 预览走位 / 写入运镜三个按钮、任务轮询与 `<video>` 回放；镜头卡 header 多一个「· 🎛 线控」标记。俯视图改成**按轨迹最大半径自适应缩放**并采样 24 点画弧线，原来固定 6.2px/米时 3.2m 环绕的两个点几乎叠在一起看不清。
+  - **真机**：s1 `track_in` 4s（261,898 B）、s2 `orbit_right` 55° 4s（184,442 B）各跑通一条；内置浏览器实测导演台面板渲染、s2 header 出现 🎛 标记、俯视图起/落分明（1 米 ≈ 9.0px）。冒烟对 s1 的字段改动已还原并重算 22 镜提示词。：用户四条口径一次落地——①胸肌再压一层；②206 骨值不值得；③服装走 MPFB 自带衣库；④SAM3D 素体彻底下线。
   - **胸肌压平（1b 段）**：`create_human` 之后、`add_builtin_rig` 之前，用 `TargetService.target_full_path` + `load_target(human, tp, weight=w, name=tname)` 叠负向 target，最后 `bake_targets(human)` 烘进网格。**必须先 bake**：留 shape key 导出会变成 GLTF morph target，权重和姿势都不稳。
     - 第一版（0.7，四条约 target 含 `nipple-point-decr` / `nipple-size-decr`）胸是平了，但乳晕周围留一圈明显的"圆盘 / 垫圈"边；缩乳头那两条就是元凶，**不要用**。
     - 对比后定版：`breast-volume-vert-down`×1.0 + `breast-dist-decr`×0.6（体积 + 收外扩，不缩乳头），胸廓平、乳头自然凸起、没有垫圈边。`DEFAULT_PARAMS.chest_flatten = 0.8`。

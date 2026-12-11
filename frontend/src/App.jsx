@@ -1173,6 +1173,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
             <span className={`shot-idx ${st}`}>#{s.idx}</span>
             <span className="shot-spec">{Number(s.duration) || 5}s · {s.shot_size}
               {s.framing_end && s.framing_end !== s.shot_size ? ` → ${s.framing_end}` : ''} · {s.camera_move || '固定'}/{s.camera_speed || 'normal'}
+              {s.camera_rig && Object.keys(s.camera_rig).length ? <span style={{ color: 'var(--accent-strong)' }} title="线控运镜：本镜机位有数值化轨迹（导演台 🎛 里改）"> · 🎛 线控</span> : null}
               {s.camera_motivation ? <span style={{ color: 'var(--dim)' }} title="运镜动机"> · 动机：{s.camera_motivation}</span> : null}
               {s.axis_left ? <span style={{ color: 'var(--dim)' }} title="180 度轴线：本场固定的左右站位"> · 轴线：左{s.axis_left}{s.axis_right ? ` / 右${s.axis_right}` : ''}{s.axis_cross ? `（越轴：${s.axis_cross}）` : ''}</span> : null}
               {s.light_baseline ? <span style={{ color: 'var(--dim)' }} title="光影连续性：本场主光基线（整场不变）"> · 光：{s.light_baseline}</span> : null}
@@ -2619,6 +2620,202 @@ function BtnRow({ title, hint, items, value, onPick, disabled }) {
   )
 }
 
+// ---------- #213 线控运镜：把运镜从形容词变成机位轨迹 ----------
+// 与「运镜」按钮的分工：按钮写的是归类（推/拉/环绕），这里写的是数值
+// （几米、几度、几秒、怎么缓）。有 spec 的镜头，视频提示词里那段运镜会被
+// 精确描述整段替换，按钮档只在没有 spec 时生效。
+const RIG_SLIDERS = [
+  { k: 'duration', zh: '时长', min: 1, max: 8, step: 0.1, unit: 's' },
+  { k: 'dist_start', zh: '起距', min: 1, max: 12, step: 0.1, unit: 'm', hint: '相机到主体的起始距离' },
+  { k: 'dist_end', zh: '落距', min: 1, max: 12, step: 0.1, unit: 'm', hint: '结束时离主体多远' },
+  { k: 'height_start', zh: '起高', min: 0.4, max: 3.2, step: 0.05, unit: 'm' },
+  { k: 'height_end', zh: '落高', min: 0.4, max: 3.2, step: 0.05, unit: 'm' },
+  { k: 'offset_start', zh: '起横移', min: -2, max: 2, step: 0.1, unit: 'm' },
+  { k: 'offset_end', zh: '落横移', min: -2, max: 2, step: 0.1, unit: 'm' },
+  { k: 'yaw_start', zh: '起环绕', min: -180, max: 180, step: 5, unit: '°' },
+  { k: 'yaw_end', zh: '落环绕', min: -180, max: 180, step: 5, unit: '°' },
+  { k: 'lens_start', zh: '起焦', min: 18, max: 135, step: 1, unit: 'mm' },
+  { k: 'lens_end', zh: '落焦', min: 18, max: 135, step: 1, unit: 'mm' },
+  { k: 'shake', zh: '抖动', min: 0, max: 1, step: 0.05, unit: '' },
+]
+
+function rigFromPreset(p, duration) {
+  const out = { preset: p.id, duration: duration || 4, ease: 'ease_in_out', shake: 0,
+    dist_start: 4.6, dist_end: 2.2, height_start: 1.15, height_end: 1.05,
+    offset_start: 0, offset_end: 0, yaw_start: 0, yaw_end: 0,
+    lens_start: 35, lens_end: 50, lock: 'face' }
+  for (const [k, v] of Object.entries(p)) {
+    if (['id', 'zh', 'hint'].includes(k)) continue
+    out[k] = v
+  }
+  return out
+}
+
+function CameraRigPanel({ shot, onApplied }) {
+  const [meta, setMeta] = useState(null)
+  const [spec, setSpec] = useState(null)
+  const [busy, setBusy] = useState('')
+  const [msg, setMsg] = useState('')
+  const [video, setVideo] = useState('')
+  const load = async () => {
+    try {
+      const r = await get(`/shots/${shot.id}/camera-rig`)
+      setMeta(r)
+      if (r.spec) setSpec(r.spec)
+      else if (r.presets && r.presets[0]) setSpec(rigFromPreset(r.presets[0], shot.duration))
+      setVideo(r.video_url || '')
+    } catch (e) { setMsg('线控运镜数据加载失败：' + e.message) }
+  }
+  useEffect(() => { load() }, [shot.id])
+  if (!spec) return <div className="page-sub">线控运镜加载中…{msg}</div>
+  const set = (k, v) => setSpec(s => ({ ...s, [k]: v, preset: 'custom' }))
+  const pickPreset = (p) => { setSpec(rigFromPreset(p, shot.duration)); setMsg(`已套用「${p.zh}」，可继续拖滑块微调`) }
+  const save = async (quiet) => {
+    setBusy('save')
+    try {
+      const r = await put(`/shots/${shot.id}/camera-rig`, { spec })
+      setMeta(r); setSpec(r.spec)
+      if (!quiet) setMsg('✔ 已保存到镜头（还没写进提示词，点「写入运镜」才会重算）')
+      return r
+    } catch (e) { setMsg('保存失败：' + e.message); return null }
+    finally { setBusy('') }
+  }
+  const preview = async () => {
+    setBusy('preview'); setMsg('保存参数并排队渲染预览片…')
+    try {
+      const saved = await save(true)
+      if (!saved) return
+      const r = await post(`/shots/${shot.id}/camera-rig/preview`, {})
+      setMsg(`第 ${shot.idx} 镜线控运镜入队：Blender 逐帧驱动相机渲染（${spec.duration.toFixed(1)} 秒 / 24fps，约 1 分钟）`)
+      for (let i = 0; i < 200; i++) {
+        await new Promise(res => setTimeout(res, 2000))
+        let t
+        try { t = await getTask(r.task_id) } catch (e) { continue }
+        if (t.status === 'done') {
+          const m = await get(`/shots/${shot.id}/camera-rig`).catch(() => null)
+          setVideo((m && m.video_url) || '')
+          setMsg('✔ 预览片已就绪：先看走位与落幅，再决定要不要按这套出视频')
+          return
+        }
+        if (TASK_FINAL.includes(t.status) && t.status !== 'paused') { setMsg(`预览片失败：${t.error || t.status}`); return }
+        if (t.stage) setMsg(`第 ${shot.idx} 镜：${t.stage}`)
+      }
+      setMsg('预览片等待超时：任务可能仍在跑，稍后回到这个面板会看到成片')
+    } catch (e) { setMsg('预览提交失败：' + e.message) }
+    finally { setBusy('') }
+  }
+  const apply = async () => {
+    setBusy('apply')
+    try {
+      const saved = await save(true)
+      if (!saved) return
+      const r = await post(`/shots/${shot.id}/camera-rig/apply`, {})
+      setMsg(r.warning ? ('⚠ ' + r.warning)
+        : `✔ 已写入运镜字段（${r.fields.camera_move}${r.fields.camera_dir ? '/' + r.fields.camera_dir : ''}，`
+          + `${r.fields.framing_start}→${r.fields.framing_end}），本集 ${r.reassembled} 镜提示词已重算`)
+      onApplied && onApplied()
+    } catch (e) { setMsg('写入失败：' + e.message) }
+    finally { setBusy('') }
+  }
+  // 俯视路径图：主体在画面中心，+Y 向上（相机一般在 +Y 侧），单位米
+  // 缩放自适应：按本次轨迹的最大半径把图撑满，3.2m 环绕也能看清弧线
+  const RMAX = Math.max(2.5,
+    Math.abs(Number(spec.dist_start) || 0), Math.abs(Number(spec.dist_end) || 0),
+    Math.abs(Number(spec.offset_start) || 0), Math.abs(Number(spec.offset_end) || 0))
+  const K = Math.min(9, 84 / RMAX)
+  const cx = 108, cy = 96
+  const pt = (dist, off, yaw) => {
+    const a = (yaw || 0) * Math.PI / 180
+    return [cx + (off + Math.sin(a) * dist) * K, cy - Math.cos(a) * dist * K]
+  }
+  const [sx, sy] = pt(spec.dist_start, spec.offset_start, spec.yaw_start)
+  const [ex, ey] = pt(spec.dist_end, spec.offset_end, spec.yaw_end)
+  const pathPts = Array.from({ length: 25 }, (_, i) => {
+    const t = i / 24
+    const lerp = (a, b) => (Number(a) || 0) + ((Number(b) || 0) - (Number(a) || 0)) * t
+    return pt(lerp(spec.dist_start, spec.dist_end), lerp(spec.offset_start, spec.offset_end),
+      lerp(spec.yaw_start, spec.yaw_end))
+  })
+  const pathD = pathPts.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
+  return (
+    <div style={{ border: '1px solid var(--line)', borderRadius: 10, padding: 12, marginTop: 6 }}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 6 }}>
+        <span style={{ fontSize: 12, color: 'var(--accent-strong)', fontWeight: 600 }}>🎛 线控运镜</span>
+        <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+          数值化机位轨迹：先渲灰模预览片验走位，确认后再写入提示词（不花云端算力）
+        </span>
+      </div>
+      <div className="dir-presets" style={{ marginBottom: 8 }}>
+        {(meta?.presets || []).map(p => (
+          <button key={p.id} className={`dir-preset ${spec.preset === p.id ? 'on' : ''}`}
+            disabled={!!busy} onClick={() => pickPreset(p)}>
+            <b>{p.zh}</b><em>{p.hint}</em>
+          </button>
+        ))}
+      </div>
+      <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+        <svg width="216" height="170" style={{ flex: '0 0 auto', background: 'var(--bg-2, #0e1014)', borderRadius: 8 }}>
+          <circle cx={cx} cy={cy} r="13" fill="none" stroke="var(--dim)" strokeDasharray="3 3" />
+          <circle cx={cx} cy={cy} r="3" fill="var(--text-soft)" />
+          <text x={cx} y={cy + 26} fill="var(--dim)" fontSize="9" textAnchor="middle">主体</text>
+          <path d={pathD} fill="none" stroke="var(--accent-strong)" strokeWidth="1.4" strokeDasharray="4 3" />
+          <circle cx={sx} cy={sy} r="5" fill="#4ade80" />
+          <circle cx={ex} cy={ey} r="5" fill="#fbbf24" />
+          <text x={sx} y={sy - 8} fill="#4ade80" fontSize="9" textAnchor="middle">起</text>
+          <text x={ex} y={ey - 8} fill="#fbbf24" fontSize="9" textAnchor="middle">落</text>
+          <text x="8" y="14" fill="var(--dim)" fontSize="9">俯视 · 1 米 ≈ {K.toFixed(1)}px</text>
+        </svg>
+        <div style={{ flex: '1 1 320px', minWidth: 280 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(148px, 1fr))', gap: '6px 12px' }}>
+            {RIG_SLIDERS.map(sl => (
+              <label key={sl.k} style={{ fontSize: 11, color: 'var(--dim)' }} title={sl.hint || ''}>
+                <span style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span>{sl.zh}</span>
+                  <b style={{ color: 'var(--text-soft)' }}>
+                    {Number(spec[sl.k] || 0).toFixed(sl.step < 0.2 ? 2 : (sl.step < 1 ? 1 : 0))}{sl.unit}
+                  </b>
+                </span>
+                <input type="range" min={sl.min} max={sl.max} step={sl.step} value={spec[sl.k] ?? 0}
+                  style={{ width: '100%' }} disabled={!!busy}
+                  onChange={e => set(sl.k, Number(e.target.value))} />
+              </label>
+            ))}
+            <label style={{ fontSize: 11, color: 'var(--dim)' }}>
+              <span>缓动</span>
+              <select value={spec.ease} disabled={!!busy} style={{ width: '100%', fontSize: 12 }}
+                onChange={e => setSpec(s => ({ ...s, ease: e.target.value }))}>
+                <option value="ease_in_out">两端缓（默认）</option>
+                <option value="linear">匀速</option>
+                <option value="ease_in">缓起急停</option>
+                <option value="ease_out">急起缓停</option>
+                <option value="hold_then_move">先静后动</option>
+              </select>
+            </label>
+          </div>
+          <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+            <button className="ghost" style={{ fontSize: 12 }} disabled={!!busy} onClick={() => save(false)}>
+              {busy === 'save' ? '保存中…' : '💾 保存'}
+            </button>
+            <button className="ghost" style={{ fontSize: 12 }} disabled={!!busy} onClick={preview}>
+              {busy === 'preview' ? '渲染中…' : '🎬 预览走位（约 1 分钟）'}
+            </button>
+            <button className="ghost" style={{ fontSize: 12 }} disabled={!!busy} onClick={apply}
+              title="把距离/高度/环绕角换算成 cam 字段并重算本集提示词">
+              {busy === 'apply' ? '写入中…' : '↩ 写入运镜 + 重算提示词'}
+            </button>
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 6, lineHeight: 1.5 }}>{meta?.description}</div>
+        </div>
+      </div>
+      {msg && <div className="card" style={{ borderColor: 'var(--ok)', margin: '8px 0 0', fontSize: 12 }}>{msg}</div>}
+      {video && (
+        <video src={video} controls loop muted playsInline
+          style={{ width: '100%', maxWidth: 360, marginTop: 8, borderRadius: 8, background: '#000' }} />
+      )}
+    </div>
+  )
+}
+
 function DirectorPanel({ shot, onClose, onApplied }) {
   const [meta, setMeta] = useState(null)
   const [s, setS] = useState(shot)
@@ -2694,6 +2891,7 @@ function DirectorPanel({ shot, onClose, onApplied }) {
                 const it = c.move.find(x => x.v === v)
                 apply({ camera_move: v, camera_dir: (it && it.dir) || '' }, `运镜=${v}`)
               }} />
+            <CameraRigPanel shot={s} onApplied={onApplied} />
             <BtnRow title="速度" hint="动得多快" items={c.speed} value={cur.camera_speed}
               disabled={busy} onPick={v => apply({ camera_speed: v }, `速度=${v}`)} />
             <BtnRow title="焦段" hint="决定空间压缩与透视" items={c.lens} value={cur.focal_length}
