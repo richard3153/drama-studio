@@ -2,6 +2,18 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **用 previz 顶掉白模：删掉两条假 3D 通道，3D 视口改读 previz 场景 GLB（#206，2026-12-11 午）**：用户口径"用 Blender previz 替换白模，然后把白模去掉，有影响告知由我决定"，看过影响面后选了「previz 直接导 GLB 顶替」。
+  - 影响面先盘清楚：`asset_images` 里 `white_model` 0 张、`white_mesh`（镜头级）0 张、相关任务 0 条、磁盘 0 MB——这条通道写了三周，**从来没被真正用过**，所以删它没有存量数据迁移，也没有画布死链。
+  - **previz 顺带导 GLB**：`blender_previz.py` 的 `_SCRIPT` 末尾加 `bpy.ops.export_scene.gltf`，包在 try/except 里（失败只 `print("GLB_EXPORT_FAILED", e)`，不连带丢 2D 图）。产物除了 `p9_sNN_previz_0000n_.png` 还多一个同名 `.glb`，`render_previz(..., glb=)` 缺省就取 `out.with_suffix('.glb')`。GLB 单独登记成 `AssetImage(kind='previz_mesh')`：图片资产要继续给"看大图"用，GLB 是给 3D 视口和下载用的，两者解耦。
+  - **删掉的东西**（`shot_service.py` 摘 10 个函数，共约 340 行）：`generate_white_model` / `white_model_prompt` / `_whitewash` / `white_model_index` / `latest_white_model` / `_shot_white_assets` / `generate_white_mesh`（Hunyuan3D 单图重建）/ `_mesh_input_image` / `white_mesh_index` / `_white_mesh_assets` / `latest_white_mesh`，以及 `WHITE_DENOISE_DEFAULT` / `WHITE_POS_BASE` / `WHITE_NEG` 常量区。**保留** `_u2net_mask` / `_decimate_glb` / `_glb_stats`——角色的全身白模还在用。
+  - **API 删 10 个端点**：`/shots/{sid}/white-model`(POST/GET)、`/shots/{sid}/white-file`、`/episodes/{eid}/white-models`(GET/POST)、`/shots/{sid}/white-mesh`(POST/GET)、`/shots/{sid}/white-mesh-file`、`/episodes/{eid}/white-meshes`(GET/POST)，以及 `_run_task` 里 `white_model` / `white_mesh` 两条分发、`db.py` 两条任务中文描述。
+  - **新增 API**：`GET /shots/{sid}/previz-mesh`（meta：bytes / url / created_at）、`GET /shots/{sid}/previz-mesh-file`（`model/gltf-binary`，`Cache-Control: no-store`）。`previz3d_index` 每项多带 `glb` 和 `has_mesh`，前端一次拉索引就知道哪些镜能开 3D 视口。
+  - **批量端点加两档筛选**：`POST /episodes/{eid}/previz3d?only_missing=1&need_mesh_only=1`。`only_missing` 只排没有 previz 的镜（原来是无脑全量重跑）；`need_mesh_only` 把"有 previz 图但没有 GLB"的旧镜也算进来——GLB 是后加的能力，存量老图必须重跑一次才带 3D 场景。返回值补 `skipped` 列表（带原因）。
+  - **前端**（画布 `white` 节点保留 kind 名，语义整体转成 previz，避免历史画布文档失联）：`whiteSrc` 指向 `previz3d-file`、节点标签「白模」→「Previz」、连线标签「转白模」→「previz 体块」、节点内 ↻ 按钮改为派 `previz3d`、「✨ 铺满素材 / 🔗 自动连线 / 🧹 整理布局」的列序与文案全部改 previz、顶部「🧊 补白模」→「🧱 补 Previz」、分镜页与画布侧栏的「🧊 白模」按钮删除、「🌐 3D」变成"打开本镜 previz 场景 GLB"（没有就提示先跑 previz，不再入队重建）。
+  - `MeshViewer` 镜头分支请求 `/shots/{sid}/previz-mesh`，GLB 下载名改 `shot_N_previz_*.glb`。角色的「🗿 全身白模」「👕 分层服装白模」「🧍 人体基础网格」三条**完全不动**（它们走 SAM3D / 角色设计板，与镜头白模不是一条链）。
+  - 迁移实测：给 P9 跑一次 `need_mesh_only=1`，21 条任务串行约 1 分 40 秒跑完（s22 因昨天已重跑带 GLB 被 skip），**22/22 镜都有 previz 图 + 场景 GLB**，`/previz-mesh-file` 下载 196 KB、`Content-Type: model/gltf-binary`，旧 `white-file` 正确 404。
+  - 中途踩的坑：一次性摘除脚本按"顶层 def 块"切，把 `latest_white_mesh` 的函数体尾巴和 `_previz_assets` 定义一起吞了，`pyflakes` 报 `undefined name '_previz_assets'`、`undefined name 'sid'`；改成按函数名 + 向上只吃紧邻 decorator 的方式重跑（先回滚 `.bak_white`）才干净。
+
 - **Blender 真 3D previz 接入（#205，2026-12-11 上午）**：装本机 Blender 4.2.23 LTS 便携版，写成第三个 previz 通道，跑通端到端。
   - 与老「白模」的本质区别：`white-model` 是首帧洗灰的**假 3D**（几何照旧是画里的），`previz3d` 是**真几何**——Blender 里按镜头卡（景别 / 机位角 / blocking / 场景名）凭空搭一个粗略车厢、摆灰模人形、用真相机渲一张，**不需要先有首帧**。所以它能在开跑首帧之前就回答"这个机位装不装得下这两个人"。
   - 为什么选 Blender 不选 UE5：写实粒子和 `anime_2d` 画风不搭，8G 卡跑 Lumen 吃力，而 previz 只要体块、遮挡和站位。Workbench 引擎 + studio 光 + cavity，单张 1.2 秒，不跟 ComfyUI 抢显存。

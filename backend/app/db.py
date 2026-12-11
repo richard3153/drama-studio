@@ -461,8 +461,6 @@ def task_desc(type_: str, params: dict) -> str:
         # 任务栏里显示裸类型名 "text_edit"，用户不知道这是什么任务
         "text_edit": lambda: "图片文字局部重绘（框内改字，框外不动）",
         "shot_frame": lambda: f"{shot_lbl} {p.get('frame_type', 'first')} 帧",
-        "white_model": lambda: f"{shot_lbl} 3D 白模（previz）",
-        "white_mesh": lambda: f"{shot_lbl} 真 3D 白模（可环绕 GLB）",
         "previz3d": lambda: f"{shot_lbl} Blender 3D previz（真机位体块）",
         "character_white_mesh": lambda: "角色全身 3D 白模（Blender 式黏土）",
         "character_body_base": lambda: "角色人体基础网格（SAM3D Body）",

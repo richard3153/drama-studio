@@ -753,9 +753,7 @@ async def _run_task(task_id: int):
             "shot_frame": lambda: shot_service.generate_shot_frame(db, t, params),
             "shot_qc": lambda: shot_service.generate_shot_qc(db, t, params),
             "episode_qc": lambda: shot_service.qc_episode_frames(db, t, params),
-            "white_model": lambda: shot_service.generate_white_model(db, t, params),
             "previz3d": lambda: shot_service.generate_previz3d(db, t, params),
-            "white_mesh": lambda: shot_service.generate_white_mesh(db, t, params),
             "character_white_mesh": lambda: shot_service.generate_character_white_mesh(db, t, params),
             "character_body_base": lambda: shot_service.generate_character_body_base(db, t, params),
             "character_layered_mesh": lambda: shot_service.generate_character_layered_mesh(db, t, params),
@@ -2864,110 +2862,6 @@ async def qc_episode(eid: int, body: QcBody | None = None):
     return {"task_id": tid, "task_type": "episode_qc"}
 
 
-@router.post("/shots/{sid}/white-model")
-async def gen_white_model_api(sid: int, body: ShotGenBody | None = None):
-    """镜头级 3D 白模（previz）：首帧 img2img → 无贴图灰白体块，检机位/构图/站位。"""
-    b = body or ShotGenBody()
-    with SessionLocal() as db:
-        s = db.get(Shot, sid)
-        if not s:
-            raise HTTPException(404, "镜头不存在")
-        if not (s.first_frame_path or "").strip() or not Path(s.first_frame_path).is_file():
-            raise HTTPException(400, "本镜还没有首帧：白模以首帧为结构底图，先出首帧再转白模")
-        ep_idx = None
-        if s.episode_id:
-            ep = db.get(Episode, s.episode_id)
-            ep_idx = ep.idx if ep else None
-        t = TaskRecord(type="white_model", status="pending",
-                       params_json=json.dumps({"shot_id": sid, "shot_idx": s.idx,
-                                               "episode_id": s.episode_id, "episode_idx": ep_idx,
-                                               "strength": b.strength, "source": b.source},
-                                              ensure_ascii=False))
-        db.add(t)
-        db.commit()
-        db.refresh(t)
-        tid = t.id
-    task_queue.spawn_bg(_run_bg(tid))
-    return {"task_id": tid, "task_type": "white_model"}
-
-
-@router.get("/shots/{sid}/white-model")
-def white_model_meta(sid: int):
-    """本镜最新白模（无则 has=false，不报错，前端按钮按此显隐）。"""
-    with SessionLocal() as db:
-        s = db.get(Shot, sid)
-        if not s:
-            raise HTTPException(404, "镜头不存在")
-        img = shot_service.latest_white_model(db, sid)
-    if not img:
-        return {"has": False, "shot_id": sid}
-    return {"has": True, "shot_id": sid, "asset_id": img.id,
-            "url": f"/api/assets/{img.id}/file?p={s.project_id}",
-            "created_at": img.created_at.isoformat() if img.created_at else None}
-
-
-@router.get("/shots/{sid}/white-file")
-def shot_white_file(sid: int):
-    with SessionLocal() as db:
-        s = db.get(Shot, sid)
-        if not s:
-            raise HTTPException(404)
-        img = shot_service.latest_white_model(db, sid)
-    if not img:
-        raise HTTPException(404, "白模尚未生成")
-    return FileResponse(Path(img.file_path), headers=_NO_STORE)
-
-
-@router.get("/episodes/{eid}/white-models")
-def episode_white_models(eid: int):
-    """整集白模索引：画布/分镜一次拉全（shot_id → 最新白模 asset_id）。"""
-    with SessionLocal() as db:
-        rows = shot_service.white_model_index(db, eid)
-    return {"episode_id": eid, "count": len(rows), "items": rows}
-
-
-@router.post("/episodes/{eid}/white-models")
-async def gen_episode_white_models(eid: int, body: ShotGenBody | None = None):
-    """批量补白模：给所有已有首帧、但还没有白模的镜头排队。
-
-    已跳过：没有首帧（无结构底图）、已有白模（不重复烧卡）。
-    """
-    b = body or ShotGenBody()
-    with SessionLocal() as db:
-        ep = db.get(Episode, eid)
-        if not ep:
-            raise HTTPException(404, "分集不存在")
-        shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
-                           .order_by(Shot.idx)).all()
-        have = {it["shot_id"] for it in shot_service.white_model_index(db, eid)}
-        todo, skipped = [], []
-        for s in shots:
-            if s.id in have:
-                skipped.append({"shot_id": s.id, "why": "已有白模"})
-            elif not (s.first_frame_path or "").strip() or not Path(s.first_frame_path).is_file():
-                skipped.append({"shot_id": s.id, "why": "没有首帧"})
-            else:
-                todo.append(s)
-        tids = []
-        for s in todo:
-            t = TaskRecord(type="white_model", status="pending",
-                           params_json=json.dumps({"shot_id": s.id, "shot_idx": s.idx,
-                                                   "episode_id": eid, "episode_idx": ep.idx,
-                                                   "strength": b.strength, "source": None},
-                                                  ensure_ascii=False))
-            db.add(t)
-            db.commit()
-            db.refresh(t)
-            tids.append(t.id)
-    for tid in tids:
-        task_queue.spawn_bg(_run_bg(tid))
-    # 批量任务按入队顺序串行执行：把最后一条回给前端轮询，等它 done 时前面都已落库，
-    # 避免只盯第一条、前面刚完就解锁按钮又重复入队。
-    head = tids[-1] if tids else None
-    return {"task_id": head, "task_ids": tids, "queued": len(tids),
-            "skipped": skipped, "task_type": "white_model"}
-
-
 @router.post("/shots/{sid}/previz3d")
 async def gen_previz3d_api(sid: int, body: ShotGenBody | None = None):
     """真 3D previz（Blender）：按镜头卡参数搭空间出体块图。
@@ -3028,17 +2922,69 @@ def episode_previz3d(eid: int):
     return {"episode_id": eid, "count": len(rows), "items": rows}
 
 
+@router.get("/shots/{sid}/previz-mesh")
+def previz_mesh_meta(sid: int):
+    """本镜 previz 场景 GLB 的元信息（画布 3D 环绕视口读它，取代原白模 mesh）。"""
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        row = shot_service.latest_previz_mesh(db, sid)
+    if not row:
+        return {"has": False, "shot_id": sid}
+    meta = {}
+    try:
+        meta = json.loads(row.meta_json or "{}")
+    except Exception:
+        meta = {}
+    size = None
+    try:
+        size = Path(row.file_path).stat().st_size
+    except Exception:
+        size = None
+    return {"has": True, "shot_id": sid, "asset_id": row.id, "bytes": size,
+            "url": f"/api/shots/{sid}/previz-mesh-file?v={row.id}",
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "meta": meta}
+
+
+@router.get("/shots/{sid}/previz-mesh-file")
+def shot_previz_mesh_file(sid: int):
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404)
+        row = shot_service.latest_previz_mesh(db, sid)
+    if not row:
+        raise HTTPException(404, "previz 场景 GLB 尚未生成")
+    return FileResponse(Path(row.file_path), media_type="model/gltf-binary", headers=_NO_STORE)
+
+
 @router.post("/episodes/{eid}/previz3d")
-async def gen_episode_previz3d(eid: int):
-    """整集批量 previz：全部镜头入队（不需要首帧，所以是"全量"）。"""
+async def gen_episode_previz3d(eid: int, only_missing: int = 1, need_mesh_only: int = 0):
+    """整集批量 previz。
+
+    only_missing=1（默认）只排还没有 previz 的镜；need_mesh_only=1 时把
+    "有 previz 图但没有场景 GLB"的旧镜也算进来（GLB 是后加的能力，存量
+    老图重跑一次才会带上 3D 场景）。only_missing=0 则全量重跑。
+    """
     with SessionLocal() as db:
         ep = db.get(Episode, eid)
         if not ep:
             raise HTTPException(404, "分集不存在")
         shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
                            .order_by(Shot.idx)).all()
-        tids = []
+        have = {}
+        if only_missing:
+            for it in shot_service.previz3d_index(db, eid):
+                have[it["shot_id"]] = it
+        tids, skipped = [], []
         for s in shots:
+            if only_missing and s.id in have:
+                if not need_mesh_only or have[s.id].get("has_mesh"):
+                    skipped.append({"shot_id": s.id, "shot_idx": s.idx,
+                                    "why": "已有 previz" if not need_mesh_only else "已有 previz + GLB"})
+                    continue
             t = TaskRecord(type="previz3d", status="pending",
                            params_json=json.dumps({"shot_id": s.id, "shot_idx": s.idx,
                                                    "episode_id": eid, "episode_idx": ep.idx},
@@ -3050,76 +2996,8 @@ async def gen_episode_previz3d(eid: int):
     for tid in tids:
         task_queue.spawn_bg(_run_bg(tid))
     head = tids[-1] if tids else None
-    return {"task_id": head, "task_ids": tids, "queued": len(tids), "task_type": "previz3d"}
-
-
-@router.post("/shots/{sid}/white-mesh")
-async def gen_white_mesh_api(sid: int, body: ShotGenBody | None = None):
-    """真 3D 白模：2D 白模（没有就先转）→ Hunyuan3D 单图重建 → 无贴图 GLB。"""
-    b = body or ShotGenBody()
-    with SessionLocal() as db:
-        s = db.get(Shot, sid)
-        if not s:
-            raise HTTPException(404, "镜头不存在")
-        has_white = shot_service.latest_white_model(db, sid) is not None
-        if not has_white and (not (s.first_frame_path or "").strip()
-                              or not Path(s.first_frame_path).is_file()):
-            raise HTTPException(400, "本镜还没有首帧：3D 白模需要首帧或 2D 白模作输入")
-        ep_idx = None
-        if s.episode_id:
-            ep = db.get(Episode, s.episode_id)
-            ep_idx = ep.idx if ep else None
-        t = TaskRecord(type="white_mesh", status="pending",
-                       params_json=json.dumps({"shot_id": sid, "shot_idx": s.idx,
-                                               "episode_id": s.episode_id, "episode_idx": ep_idx,
-                                               "strength": b.strength, "auto_white": True,
-                                               "resolution": b.resolution, "octree": b.octree,
-                                               "steps": b.steps, "max_faces": b.max_faces},
-                                              ensure_ascii=False))
-        db.add(t)
-        db.commit()
-        db.refresh(t)
-        tid = t.id
-    task_queue.spawn_bg(_run_bg(tid))
-    return {"task_id": tid, "task_type": "white_mesh"}
-
-
-@router.get("/shots/{sid}/white-mesh")
-def white_mesh_meta(sid: int):
-    """本镜最新 3D 白模（GLB）；无则 has=false。"""
-    with SessionLocal() as db:
-        s = db.get(Shot, sid)
-        if not s:
-            raise HTTPException(404, "镜头不存在")
-        row = shot_service.latest_white_mesh(db, sid)
-        white = shot_service.latest_white_model(db, sid)
-        if not row:
-            return {"has": False, "shot_id": sid}
-        try:
-            meta = json.loads(row.meta_json or "{}")
-        except Exception:
-            meta = {}
-    return {"has": True, "shot_id": sid, "asset_id": row.id,
-            "url": f"/api/shots/{sid}/white-mesh-file?v={row.id}",
-            "thumb_url": f"/api/assets/{white.id}/file?p={s.project_id}" if white else None,
-            "faces": meta.get("faces"), "vertices": meta.get("vertices"),
-            "bytes": meta.get("bytes"),
-            "created_at": row.created_at.isoformat() if row.created_at else None}
-
-
-@router.get("/shots/{sid}/white-mesh-file")
-def shot_white_mesh_file(sid: int):
-    with SessionLocal() as db:
-        s = db.get(Shot, sid)
-        if not s:
-            raise HTTPException(404)
-        row = shot_service.latest_white_mesh(db, sid)
-    if not row:
-        raise HTTPException(404, "3D 白模尚未生成")
-    p = Path(row.file_path or "")
-    if not p.is_file():
-        raise HTTPException(404, "3D 白模文件已丢失，请重新生成")
-    return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
+    return {"task_id": head, "task_ids": tids, "queued": len(tids),
+            "skipped": skipped, "task_type": "previz3d"}
 
 
 def _active_character_mesh_task(db, task_type: str, cid: int):
@@ -3330,52 +3208,6 @@ def character_layered_mesh_file(cid: int):
     if not p.is_file():
         raise HTTPException(404, "角色分层服装白模文件已丢失，请重新生成")
     return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
-
-
-@router.get("/episodes/{eid}/white-meshes")
-def episode_white_meshes(eid: int):
-    with SessionLocal() as db:
-        rows = shot_service.white_mesh_index(db, eid)
-    return {"episode_id": eid, "count": len(rows), "items": rows}
-
-
-@router.post("/episodes/{eid}/white-meshes")
-async def gen_episode_white_meshes(eid: int, body: ShotGenBody | None = None):
-    """批量补真 3D 白模：没有网格但已有首帧的镜头全部排队（缺 2D 白模会自动补）。"""
-    b = body or ShotGenBody()
-    with SessionLocal() as db:
-        ep = db.get(Episode, eid)
-        if not ep:
-            raise HTTPException(404, "分集不存在")
-        shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
-                           .order_by(Shot.idx)).all()
-        have = {it["shot_id"] for it in shot_service.white_mesh_index(db, eid)}
-        todo, skipped = [], []
-        for s in shots:
-            if s.id in have:
-                skipped.append({"shot_id": s.id, "why": "已有 3D 白模"})
-            elif not (s.first_frame_path or "").strip() or not Path(s.first_frame_path).is_file():
-                skipped.append({"shot_id": s.id, "why": "没有首帧"})
-            else:
-                todo.append(s)
-        tids = []
-        for s in todo:
-            t = TaskRecord(type="white_mesh", status="pending",
-                           params_json=json.dumps({"shot_id": s.id, "shot_idx": s.idx,
-                                                   "episode_id": eid, "episode_idx": ep.idx,
-                                                   "strength": b.strength, "auto_white": True,
-                                                   "resolution": b.resolution, "octree": b.octree,
-                                                   "steps": b.steps, "max_faces": b.max_faces},
-                                                  ensure_ascii=False))
-            db.add(t)
-            db.commit()
-            db.refresh(t)
-            tids.append(t.id)
-    for tid in tids:
-        task_queue.spawn_bg(_run_bg(tid))
-    head = tids[-1] if tids else None
-    return {"task_id": head, "task_ids": tids, "queued": len(tids),
-            "skipped": skipped, "task_type": "white_mesh"}
 
 
 @router.post("/shots/{sid}/video")

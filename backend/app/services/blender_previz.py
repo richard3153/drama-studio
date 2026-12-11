@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
 """真 3D previz 后端（Blender headless）。
 
-与 #123 的 `white_model` 的区别：
-  · `white_model` 是**假 3D** —— 把首帧用 img2img 洗成灰模观感，几何没变，机位/站位还是画里的。
+历史：#123 曾有过一条 `white_model` 通道（把首帧 img2img 洗成灰模观感，几何没变），
+#206 起已整体删除 —— 镜头级体块只保留这一条真几何通道，并且它同时导出场景 GLB，
+画布的 3D 环绕视口直接读这个 GLB（原 `white_mesh` 单图重建通道一并下线）。
+
+与那条旧通道的区别：
+  · 旧通道是**假 3D** —— 首帧洗灰，机位/站位还是画里的。
   · 这里是**真几何** —— Blender 里按镜头卡参数（景别/机位角/blocking/场景类型）搭一个粗略
     空间，摆上灰模人形替身，用真相机渲一张。它能回答"这个机位到底能不能装下这两个人"，
-    也能作为下游视频的深度/构图参考。
+    也能作为下游视频的深度/构图参考；`glb=` 参数还会把同一套几何导成 glTF 供 3D 视口用。
 
 为什么用 Workbench 而不是 EEVEE/Cycles：
   previz 要的是"体块 + 遮挡 + 站位"，不要材质和光。Workbench 的 studio 光 + cavity
@@ -101,7 +105,7 @@ def _people(shot) -> list[dict]:
     return out
 
 
-def build_params(shot, out_png: str, w: int, h: int) -> dict:
+def build_params(shot, out_png: str, w: int, h: int, glb: str = "") -> dict:
     size = str(getattr(shot, "shot_size", "") or "")
     dist, lens, dz = 2.2, 50.0, 0.0
     for k, v in _SIZE_CAM.items():
@@ -116,7 +120,7 @@ def build_params(shot, out_png: str, w: int, h: int) -> dict:
         pitch = -0.45
     people = _people(shot)
     return {
-        "w": int(w), "h": int(h), "out": str(out_png),
+        "w": int(w), "h": int(h), "out": str(out_png), "glb": glb or "",
         "scene_kind": _scene_kind(str(getattr(shot, "scene_name", "") or "")),
         "people": people,
         "dist": dist, "lens": lens, "cam_dz": dz, "pitch": pitch,
@@ -272,6 +276,15 @@ sc.camera = cam
 sc.render.filepath = P["out"]
 bpy.ops.render.render(write_still=True)
 
+# 顺带导出场景 GLB：画布的 3D 环绕视口以前靠"2D 白模 → Hunyuan3D 单图重建"，
+# 这堆体块本来就是程序生成的，直接导真几何既准又快（不会把圆柱和球体重新猜一遍）。
+if P.get("glb"):
+    try:
+        bpy.ops.export_scene.gltf(filepath=P["glb"], export_format='GLB',
+                                  use_selection=False, export_apply=True)
+    except Exception as _e:  # 导出失败不该连带丢掉已经渲好的 2D 图
+        print("GLB_EXPORT_FAILED", _e)
+
 # 附带一份机位元数据，便于事后核对（不参与出图）
 with open(P["out"].rsplit(".", 1)[0] + ".json", "w", encoding="utf-8") as f:
     json.dump({"camera": [round(c, 3) for c in cam.location],
@@ -281,14 +294,15 @@ with open(P["out"].rsplit(".", 1)[0] + ".json", "w", encoding="utf-8") as f:
 
 
 def render_previz(shot, out_png: str | Path, w: int, h: int,
-                  timeout: int = 180) -> Path:
-    """搭场景 → 渲染 → 返回 PNG 路径。失败抛 RuntimeError（调用方写任务错误）。"""
+                  timeout: int = 180, glb: str | Path | None = None) -> Path:
+    """搭场景 → 渲染 →（可选）导 GLB → 返回 PNG 路径。失败抛 RuntimeError。"""
     exe = blender_exe()
     if not exe:
         raise RuntimeError("没有找到 Blender：请在 设置 → blender_exe 填可执行文件路径")
     out = Path(out_png)
     out.parent.mkdir(parents=True, exist_ok=True)
-    params = build_params(shot, str(out), w, h)
+    glb_s = str(glb) if glb else str(out.with_suffix(".glb"))
+    params = build_params(shot, str(out), w, h, glb_s)
     with tempfile.TemporaryDirectory(prefix="previz_") as td:
         pj = Path(td) / "p.json"
         pj.write_text(json.dumps(params, ensure_ascii=False), encoding="utf-8")

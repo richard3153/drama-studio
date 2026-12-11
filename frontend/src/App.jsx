@@ -313,8 +313,8 @@ function BatchBar({ episodeId, onDone }) {
         <span className="batch-label">批量补缺</span>
         <button className="small ghost" disabled={!!busy} title="为所有缺首帧的镜头批量生成首帧" onClick={() => go('batch-frames', '批量首帧')}>🖼 补首帧</button>
         <button className="small ghost" disabled={!!busy} title="为所有已出首帧、缺视频的镜头批量生成视频" onClick={() => go('batch-videos', '批量视频')}>🎥 补视频</button>
-        <button className="small ghost" disabled={!!busy} title="为所有已有首帧、还没有白模的镜头批量生成 3D 白模 previz（灰白体块，检机位/构图/站位；不覆盖原首帧）"
-          onClick={() => go('white-models', '批量白模')}>🧊 补白模</button>
+        <button className="small ghost" disabled={!!busy} title="为所有还没有 previz 的镜头批量跑 Blender 3D previz（真机位体块，顺带导出场景 GLB 供 3D 视口环绕；不覆盖原首帧）"
+          onClick={() => go('previz-all', '批量 Previz')}>🧱 补 Previz</button>
         <button className="small ghost" disabled={!!busy} title="场景切换边界：上镜末帧+下镜首帧双帧 i2v 生成 1-2s 过渡镜（需两侧产物齐全，成片拼接时自动插入）"
           onClick={() => go('batch-transitions', '转场镜')}>🪄 转场镜</button>
         <button className="small ghost" disabled={!!busy} title="同场景里尺度跳得狠、又标了 match_cut 的边界也补 1-2s 双帧过渡镜：一场戏内部不再从头硬切到尾"
@@ -944,8 +944,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   const [openId, setOpenId] = useState(null)
   const [genMsg, setGenMsg] = useState('')
   const [grids, setGrids] = useState({})     // shotId -> cells[]
-  const [whites, setWhites] = useState({})   // shotId -> 白模 asset_id
-  const [meshes, setMeshes] = useState({})   // shotId -> 3D 白模 asset_id
+  const [meshes, setMeshes] = useState({})   // shotId -> true（本镜 previz 已导出 GLB，可开 3D 视口）
   const [previz, setPreviz] = useState({})   // shotId -> Blender previz asset_id
   const [meshFor, setMeshFor] = useState(null)   // 正在 3D 视口里看的镜头
   const [meshBusy, setMeshBusy] = useState({})   // shotId -> true
@@ -995,48 +994,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
       setGenMsg(`向后重链任务 #${r.task_id} 已入队（以第 ${fromIdx - 1} 镜为锚点，从第 ${fromIdx} 镜起：末帧→接力首帧→视频 连锁，断链即停），进度见底部任务栏`)
     } catch (e) { setGenMsg('重链失败：' + e.message) }
   }
-  const genWhite = async (s) => {
-    if (whites[s.id]) { window.open(`${API}/shots/${s.id}/white-file`, '_blank'); return }
-    if (!s.first_frame_path) { setGenMsg('本镜还没有首帧：先出首帧，白模才有结构底图'); return }
-    const r = await gen(s.id, 'white-model')
-    if (r) setGenMsg(`白模任务 #${r.task_id} 已入队（首帧→无贴图灰白 previz，用于检机位/构图/站位），完成后点「刷新」再点「🧊 白模」看大图`)
-  }
-  // 真 3D：已有 GLB 直接开环绕视口；没有就入队重建（缺 2D 白模时后端自动先补）
+  // 真 3D：直接开本镜 previz 导出的场景 GLB 环绕视口；没有就先生成 previz
   const genMesh = async (s) => {
     if (meshes[s.id]) { setMeshFor(s); return }
-    if (!s.first_frame_path) { setGenMsg('本镜还没有首帧：3D 白模需要首帧或 2D 白模作输入'); return }
-    setMeshBusy(b => ({ ...b, [s.id]: true }))
-    setGenMsg(`第 ${s.idx} 镜 3D 白模重建中：2D 白模→裁主体→Hunyuan3D 单图重建（8G 卡约数分钟，完成后自动打视口）`)
-    try {
-      const r = await post(`/shots/${s.id}/white-mesh`, {})
-      if (!r || !r.task_id) { setGenMsg('3D 白模没有返回任务，请重试'); return }
-      for (let i = 0; i < 600; i++) {
-        await new Promise(res => setTimeout(res, 3000))
-        let t
-        try { t = await getTask(r.task_id) } catch (e) { continue }
-        if (t.status === 'done') {
-          const idx = await get(`/episodes/${episodeId}/white-meshes`).catch(() => null)
-          if (idx) {
-            const m = {}
-            ;(idx.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
-            setMeshes(m)
-          }
-          setMeshFor(s)
-          setGenMsg(`第 ${s.idx} 镜 3D 白模已生成：拖拽即可环绕查看，也可下载 GLB`)
-          return
-        }
-        if (TASK_FINAL.includes(t.status)) {
-          setGenMsg(`3D 白模失败：${t.error || t.status}`)
-          return
-        }
-        if (t.stage) setGenMsg(`第 ${s.idx} 镜 3D 白模：${t.stage}${t.progress ? `（${Math.round(t.progress * 100)}%）` : ''}`)
-      }
-      setGenMsg('3D 白模等待超时：任务可能仍在跑，稍后点「🌐 3D」再看')
-    } catch (e) {
-      setGenMsg('3D 白模提交失败：' + e.message)
-    } finally {
-      setMeshBusy(b => { const n = { ...b }; delete n[s.id]; return n })
-    }
+    if (!previz[s.id]) { setGenMsg('本镜还没有 previz：点「🧱 Previz」生成，它会顺带导出 3D 场景 GLB'); return }
+    setGenMsg('本镜 previz 还没有导出 GLB（旧版本只出了 2D 图）：重跑一次「🧱 重出」即可带上 3D 场景')
   }
   // Blender 真 3D previz：不依赖首帧，按镜头卡参数搭空间渲体块图（1-2 秒/张）
   const genPreviz = async (s) => {
@@ -1144,21 +1106,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
       const rows = await get(`/episodes/${episodeId}/shots`)
       setShots(rows)
       loadGrids(rows)
-      get(`/episodes/${episodeId}/white-models`).then(r => {
-        const m = {}
-        ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
-        setWhites(m)
-      }).catch(() => setWhites({}))
-      get(`/episodes/${episodeId}/white-meshes`).then(r => {
-        const m = {}
-        ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
-        setMeshes(m)
-      }).catch(() => setMeshes({}))
       get(`/episodes/${episodeId}/previz3d`).then(r => {
-        const m = {}
-        ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
-        setPreviz(m)
-      }).catch(() => setPreviz({}))
+        const m = {}, g = {}
+        ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id; if (it.has_mesh) g[it.shot_id] = true })
+        setPreviz(m); setMeshes(g)
+      }).catch(() => { setPreviz({}); setMeshes({}) })
     } catch (e) { setShots([]) }
   }
   const loadGrids = async (rows) => {
@@ -1316,18 +1268,13 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                 {!!s.needs_end_frame &&
                   <button className="small ghost" disabled={!!busy[s.id]}
                     onClick={() => gen(s.id, 'frame', { frame_type: 'end' })}>尾帧</button>}
-                <button className="small ghost" disabled={!!busy[s.id] || !s.first_frame_path}
-                  title={whites[s.id] ? '已有白模：点击看大图（再点「重出」可换一版）' : '首帧 → 无贴图灰白 3D previz，检查机位/构图/人物站位'}
-                  onClick={() => genWhite(s)}>
-                  {busy[s.id] === 'white-model' ? '提交中…' : (whites[s.id] ? '🧊 白模 ✓' : '🧊 白模')}
-                </button>
                 <button className="small ghost" disabled={!!busy[s.id]}
                   title={previz[s.id] ? '已有 Blender previz：点击看大图（重出会加一版）' : 'Blender 真 3D previz：按景别/机位/blocking 搭体块渲一张，不需要首帧，用来验机位装不装得下人和遮挡'}
                   onClick={() => genPreviz(s)}>
                   {busy[s.id] === 'previz3d' ? '搭建中…' : (previz[s.id] ? '🧱 Previz ✓' : '🧱 Previz')}
                 </button>
-                <button className="small ghost" disabled={!!busy[s.id] || meshBusy[s.id] || !s.first_frame_path}
-                  title={meshes[s.id] ? '已有可环绕 3D 白模：点开视口（左键环绕/滚轮缩放/右键平移）' : '2D 白模 → Hunyuan3D 单图重建 → 无贴图 GLB，可在 3D 视口里环绕检查体块与站位'}
+                <button className="small ghost" disabled={!!busy[s.id] || meshBusy[s.id]}
+                  title={meshes[s.id] ? '本镜 previz 已导出场景 GLB：点开 3D 视口（左键环绕/滚轮缩放/右键平移）' : '本镜 previz 还没导出 GLB：先跑「🧱 Previz」，它会把整个场景（车厢/座椅/人形体块/机位）一起导出'}
                   onClick={() => genMesh(s)}>
                   {meshBusy[s.id] ? '重建中…' : (meshes[s.id] ? '🌐 3D ✓' : '🌐 3D')}
                 </button>
@@ -1494,7 +1441,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
         </div>
       )})}
       {genMsg ? <div className="page-sub">{genMsg}</div> : null}
-      {meshFor && <MeshViewer shotId={meshFor.id} title={`第 ${meshFor.idx} 镜 · 真 3D 白模`}
+      {meshFor && <MeshViewer shotId={meshFor.id} title={`第 ${meshFor.idx} 镜 · previz 3D 场景`}
         onClose={() => setMeshFor(null)} />}
       {/* 参考溯源窗口：本镜生成用了哪些资产图 + 手动换 */}
       {refsFor && refsData && (
@@ -4156,7 +4103,7 @@ function SettingsModal({ open, onClose }) {
 const CV_META = {
   asset: { tag: '资产', w: 288, h: 268 },
   frame: { tag: '首帧', w: 306, h: 370 },
-  white: { tag: '白模', w: 268, h: 400 },
+  white: { tag: 'Previz', w: 268, h: 400 },
   video: { tag: '视频', w: 306, h: 370 },
   final: { tag: '成片', w: 336, h: 268 },
   note:  { tag: '便签', w: 288, h: 200 },
@@ -4180,7 +4127,7 @@ const CV_EDGE = {
   prop:   { lbl: '道具参考', cls: 'ref' },
   drive:  { lbl: '首帧驱动', cls: 'drive' },
   previz: { lbl: 'previz 驱动', cls: 'drive' },
-  white:  { lbl: '转白模', cls: 'drive' },
+  white:  { lbl: 'previz 体块', cls: 'drive' },
   chain:  { lbl: '接力 / 承接', cls: 'seq' },
   seq:    { lbl: '续接', cls: 'seq' },
   misc:   { lbl: '关联', cls: 'misc' },
@@ -4289,8 +4236,8 @@ function CanvasPage({ project }) {
   const [episodes, setEpisodes] = useState([])
   const [eid, setEid] = useState(null)
   const [shots, setShots] = useState([])
-  const [whites, setWhites] = useState({})      // shotId -> white model asset_id
-  const [meshes, setMeshes] = useState({})      // shotId -> 3D 白模 asset_id
+  const [whites, setWhites] = useState({})      // shotId -> previz asset_id（白模已并入 previz）
+  const [meshes, setMeshes] = useState({})      // shotId -> true（previz 已导出场景 GLB）
   const [meshFor, setMeshFor] = useState(null)  // 正在 3D 视口里看的镜头
   const [meshBusy, setMeshBusy] = useState({})
   const [exStatus, setExStatus] = useState(null)
@@ -4317,7 +4264,7 @@ function CanvasPage({ project }) {
 
   const assetSrc = id => `${API}/assets/${id}/file?p=${pid}&t=${tick}`
   const frameSrc = sid => `${API}/shots/${sid}/frame-file?which=first&t=${tick}`
-  const whiteSrc = sid => `${API}/shots/${sid}/white-file?t=${tick}`
+  const whiteSrc = sid => `${API}/shots/${sid}/previz3d-file?t=${tick}`
   const videoSrc = sid => `${API}/shots/${sid}/video-file?t=${tick}`
   const finalSrc = e => `${API}/episodes/${e}/final-file?t=${tick}`
 
@@ -4358,19 +4305,13 @@ function CanvasPage({ project }) {
   }, [eid])
 
   useEffect(() => {
-    if (!eid) { setWhites({}); return }
+    if (!eid) { setWhites({}); setMeshes({}); return }
     let live = true
-    get(`/episodes/${eid}/white-models`).then(r => {
+    get(`/episodes/${eid}/previz3d`).then(r => {
       if (!live) return
-      const m = {}
-      ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
-      setWhites(m)
-    }).catch(() => {})
-    get(`/episodes/${eid}/white-meshes`).then(r => {
-      if (!live) return
-      const m = {}
-      ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id })
-      setMeshes(m)
+      const m = {}, g = {}
+      ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id; if (it.has_mesh) g[it.shot_id] = true })
+      setWhites(m); setMeshes(g)
     }).catch(() => {})
     return () => { live = false }
   }, [eid, tick])
@@ -4748,7 +4689,7 @@ function CanvasPage({ project }) {
     }
     ;(shots || []).forEach(s => {
       if (s.first_frame_path) items.push({ kind: 'frame', title: `s${s.idx} 首帧`, shotId: s.id, episodeId: eid })
-      if (whites[s.id]) items.push({ kind: 'white', title: `s${s.idx} 白模`, shotId: s.id, episodeId: eid })
+      if (whites[s.id]) items.push({ kind: 'white', title: `s${s.idx} Previz`, shotId: s.id, episodeId: eid })
       if (s.video_path) items.push({ kind: 'video', title: `s${s.idx} 视频`, shotId: s.id, episodeId: eid })
     })
     if (exStatus && (exStatus.final_ready || exStatus.final)) items.push({ kind: 'final', title: '本集成片', episodeId: eid })
@@ -4801,9 +4742,9 @@ function CanvasPage({ project }) {
   const regenWhite = async n => {
     setBusy('w' + n.id)
     try {
-      const r = await post(`/shots/${n.shotId}/white-model`, {})
-      setMsg(`已派白模任务 #${r.task_id}（首帧→无贴图灰白 previz，完成后点 ↻ 刷新缩略图）`)
-    } catch (e) { setMsg('白模任务失败：' + e.message) }
+      const r = await post(`/shots/${n.shotId}/previz3d`, {})
+      setMsg(`已派 Blender previz 任务 #${r.task_id}（重搭体块 + 顺带导出场景 GLB，完成后点 ↻ 刷新缩略图）`)
+    } catch (e) { setMsg('previz 任务失败：' + e.message) }
     setBusy(null)
   }
   const regenGrid = async n => {
@@ -4825,46 +4766,25 @@ function CanvasPage({ project }) {
   const genEpisodeWhites = async () => {
     setBusy('wm-all')
     try {
-      const r = await post(`/episodes/${eid}/white-models`, {})
-      setMsg(r.queued ? `已派 ${r.queued} 条白模任务（跳过 ${(r.skipped || []).length} 镜：已有白模或无首帧），进度见右下任务栏`
-        : '没有需要补白模的镜头（都已有白模或还没有首帧）')
-    } catch (e) { setMsg('批量白模失败：' + e.message) }
+      const r = await post(`/episodes/${eid}/previz3d?only_missing=1`, {})
+      setMsg(r.queued ? `已派 ${r.queued} 条 Blender previz 任务（串行跑，各自顺带导出场景 GLB），进度见右下任务栏`
+        : '没有需要补 previz 的镜头（都已有 previz）')
+    } catch (e) { setMsg('批量 previz 失败：' + e.message) }
     setBusy(null)
   }
   const genMeshCanvas = async n => {
     const s = shots.find(x => x.id === n.shotId) || { id: n.shotId, idx: n.shotId }
     if (meshes[n.shotId]) { setMeshFor(s); return }
-    setBusy('m' + n.id)
-    setMsg(`第 ${s.idx} 镜 3D 白模重建中：2D 白模→裁主体→Hunyuan3D 重建（约数分钟），完成后自动开视口`)
-    try {
-      const r = await post(`/shots/${n.shotId}/white-mesh`, {})
-      if (!r || !r.task_id) { setMsg('3D 白模没有返回任务'); return }
-      for (let i = 0; i < 600; i++) {
-        await new Promise(res => setTimeout(res, 3000))
-        let t
-        try { t = await getTask(r.task_id) } catch (e) { continue }
-        if (t.status === 'done') {
-          const m = {}
-          const idx = await get(`/episodes/${eid}/white-meshes`).catch(() => null)
-          ;((idx && idx.items) || []).forEach(it => { m[it.shot_id] = it.asset_id })
-          setMeshes(m); setTick(x => x + 1); setMeshFor(s)
-          setMsg(`第 ${s.idx} 镜 3D 白模已生成：左键环绕，可下载 GLB`)
-          return
-        }
-        if (TASK_FINAL.includes(t.status)) { setMsg(`3D 白模失败：${t.error || t.status}`); return }
-        if (t.stage) setMsg(`第 ${s.idx} 镜 3D 白模：${t.stage}`)
-      }
-      setMsg('3D 白模仍在队列/采样中，稍后双击白模节点再看')
-    } catch (e) { setMsg('3D 白模失败：' + e.message) }
-    finally { setBusy(null) }
+    setMsg(whites[n.shotId]
+      ? `第 ${s.idx} 镜的 previz 是旧版（没带 GLB）：在分镜页点「🧱 重出」重跑一次就会导出现场 GLB`
+      : `第 ${s.idx} 镜还没有 previz：先在分镜页点「🧱 Previz」生成`)
   }
   const genEpisodeMeshes = async () => {
     setBusy('mesh-all')
     try {
-      const r = await post(`/episodes/${eid}/white-meshes`, {})
-      setMsg(r.queued ? `已派 ${r.queued} 条 3D 白模任务（跳过 ${(r.skipped || []).length} 镜：已有 3D 或没有首帧），串行跑，进度见任务栏`
-        : '没有需要补 3D 白模的镜头（都已有 3D 或没有首帧）')
-    } catch (e) { setMsg('批量 3D 失败：' + e.message) }
+      const r = await post(`/episodes/${eid}/previz3d?only_missing=1&need_mesh_only=1`, {})
+      setMsg(r.queued ? `已派 ${r.queued} 条 previz 任务（给还没有场景 GLB 的旧镜补跑，串行；跑完 3D 视口即可用）` : '所有镜头的 previz 都已带 3D 场景 GLB')
+    } catch (e) { setMsg('批量 previz 失败：' + e.message) }
     setBusy(null)
   }
 
@@ -5022,10 +4942,10 @@ function CanvasPage({ project }) {
                     <button className="small" disabled={!s.first_frame_path}
                       onClick={() => addNode({ kind: 'frame', title: `s${s.idx} 首帧`, shotId: s.id, episodeId: eid })}>首帧</button>
                     <button className="small" disabled={!whites[s.id]}
-                      title={whites[s.id] ? '放到画布（3D 白模 previz）' : '还没有白模：点上方「补白模」或画布 ↻ 生成'}
-                      onClick={() => whites[s.id] && addNode({ kind: 'white', title: `s${s.idx} 白模`, shotId: s.id, episodeId: eid })}>白模</button>
-                    <button className="small" disabled={!s.first_frame_path || !!busy}
-                      title={meshes[s.id] ? '打开可环绕 3D 视口' : '生成真 3D 白模（Hunyuan3D 单图重建）'}
+                      title={whites[s.id] ? '放到画布（Blender previz 真机位体块）' : '还没有 previz：点上方「补 Previz」或画布 ↻ 生成'}
+                      onClick={() => whites[s.id] && addNode({ kind: 'white', title: `s${s.idx} Previz`, shotId: s.id, episodeId: eid })}>Previz</button>
+                    <button className="small" disabled={!whites[s.id] || !!busy}
+                      title={meshes[s.id] ? '打开可环绕 3D 视口（previz 场景 GLB）' : '本镜 previz 还没导出 GLB：先跑一次 previz'}
                       onClick={() => meshes[s.id] ? setMeshFor(s) : genMeshCanvas({ id: 'shot' + s.id, shotId: s.id })}>3D</button>
                     <button className="small" disabled={!s.video_path}
                       onClick={() => addNode({ kind: 'video', title: `s${s.idx} 视频`, shotId: s.id, episodeId: eid })}>视频</button>
@@ -5050,14 +4970,14 @@ function CanvasPage({ project }) {
             <button className="ghost" onClick={() => setDoc(old => (old ? { ...old, view: { ...old.view, z: 1 } } : old))}>100%</button>
             <button className="ghost" onClick={autoFill}>✨ 铺满素材</button>
             <button className={`ghost${pendingLinks ? ' cv-need-link' : ''}`} onClick={autoLink}
-              title="按镜头链（首帧→白模→视频→下一镜）+ 角色/场景/道具出场关系补齐连线">
+              title="按镜头链（首帧→previz→视频→下一镜）+ 角色/场景/道具出场关系补齐连线">
               🔗 自动连线{pendingLinks ? `（还差 ${pendingLinks} 条）` : ''}
             </button>
-            <button className="ghost" onClick={layoutAll} title="按 资产→首帧→白模→视频→成片 分列重排，解决节点互相压住">🧹 整理布局</button>
+            <button className="ghost" onClick={layoutAll} title="按 资产→首帧→previz→视频→成片 分列重排，解决节点互相压住">🧹 整理布局</button>
             <button className="ghost" disabled={!eid || !!busy} onClick={genEpisodeWhites}
-              title="给本集所有已有首帧、还没有白模的镜头排队（首帧→无贴图灰白 previz）">🧊 补白模</button>
+              title="给本集所有还没有 previz 的镜头排队（Blender 按镜头卡搭体块，顺带导出场景 GLB；串行跑，很快）">🧱 补 Previz</button>
             <button className="ghost" disabled={!eid || !!busy} onClick={genEpisodeMeshes}
-              title="给本集所有已有首帧、还没有 3D 网格的镜头排队（Hunyuan3D 单图重建 → 可环绕 GLB，串行跑，较慢）">🌐 补 3D</button>
+              title="给本集所有还没有 previz 的镜头排队（跑完即可在 3D 视口里环绕本镜场景 GLB）">🌐 补 3D</button>
             <button className="ghost" disabled={!sel.length} onClick={delSel}>删除选中{sel.length ? `（${sel.length}）` : ''}</button>
             <button className={armedClear ? 'danger' : 'ghost'} onClick={clearCanvas}>
               {armedClear ? '再点一次确认清空' : '清空画布'}
@@ -5155,7 +5075,7 @@ function CanvasPage({ project }) {
                         : <span className="cv-node-title" onDoubleClick={e => { e.stopPropagation(); setEditTitle(n.id) }} title="双击改名">{n.title}</span>}
                       {n.shotId && shot && <span className="cv-node-shot">s{shot.idx}</span>}
                       {n.kind === 'white' && n.shotId && (
-                        <button className="cv-mini" title={meshes[n.shotId] ? '打开可环绕 3D 视口' : '生成真 3D 白模（Hunyuan3D 重建）'}
+                        <button className="cv-mini" title={meshes[n.shotId] ? '打开可环绕 3D 视口（previz 场景 GLB）' : '本镜 previz 还没有 GLB：先重出 previz'}
                           disabled={!!busy} onPointerDown={e => e.stopPropagation()}
                           onClick={e => { e.stopPropagation(); genMeshCanvas(n) }}>{meshes[n.shotId] ? '🌐' : '3D'}</button>
                       )}
@@ -5182,7 +5102,7 @@ function CanvasPage({ project }) {
                             🎭 参考{shot && (shot.characters || []).length ? ` ${shot.characters.length}` : ''}
                           </button>
                           <button className="cv-chip" title="重出首帧" disabled={!!busy} onClick={() => regenFrame(n)}>↻ 首帧</button>
-                          <button className="cv-chip" title="首帧 → 灰白体块 previz" disabled={!!busy} onClick={() => regenWhite(n)}>🧊 白模</button>
+                          <button className="cv-chip" title="Blender previz 重搭体块（真机位，顺带导出 3D 场景 GLB）" disabled={!!busy} onClick={() => regenWhite(n)}>🧱 Previz</button>
                           <button className="cv-chip" title="生成九宫格候选（分镜页选格）" disabled={!!busy} onClick={() => regenGrid(n)}>⊞ 九宫</button>
                         </div>
                       </div>
@@ -5215,7 +5135,7 @@ function CanvasPage({ project }) {
 
                     {(n.kind === 'white' || n.kind === 'asset' || n.kind === 'final') && (
                       <div className="cv-node-foot">
-                        {n.kind === 'white' ? (meshes[n.shotId] ? '双击开 3D 视口 · 右侧圆点连到视频' : '双击看大图 · 🌐 转真 3D')
+                        {n.kind === 'white' ? (meshes[n.shotId] ? '双击开 3D 视口 · 右侧圆点连到视频' : '双击看大图 · 重出 previz 才会带 GLB')
                           : n.kind === 'asset' ? '拖右侧圆点 → 镜头（参考关系）'
                             : '成片终点（接收镜头链）'}
                       </div>
@@ -5245,7 +5165,7 @@ function CanvasPage({ project }) {
         </div>
       </div>
 
-      {meshFor && <MeshViewer shotId={meshFor.id} title={`第 ${meshFor.idx} 镜 · 真 3D 白模`}
+      {meshFor && <MeshViewer shotId={meshFor.id} title={`第 ${meshFor.idx} 镜 · previz 3D 场景`}
         onClose={() => setMeshFor(null)} />}
       {refPanel && (
         <div className="cv-ref-mask" onPointerDown={() => setRefPanel(null)}>
@@ -5379,7 +5299,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
     const isLayered = characterId && meshKind === 'layered'
     const url = characterId
       ? `/characters/${characterId}/${isBody ? 'body-mesh' : (isLayered ? 'layered-mesh' : 'white-mesh')}`
-      : `/shots/${shotId}/white-mesh`
+      : `/shots/${shotId}/previz-mesh`
     setMeta(null); setErr(''); setLoading(true)
     get(url).then(m => {
       if (!live) return
@@ -5390,8 +5310,8 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           : (isLayered
             ? '该角色还没有分层服装白模：先在角色卡点「👕 分层服装白模」生成一版'
             : '该角色还没有全身 3D 白模：先在角色卡点「🗿 全身白模」生成一版'))
-        : '本镜还没有 3D 白模：先点「🌐 3D」重建一版')
-    }).catch(e => { if (live) setErr('取 3D 白模失败：' + e.message) })
+        : '本镜 previz 还没有导出场景 GLB：在分镜页点「🧱 重出」跑一次，就会连 3D 场景一起导出来')
+    }).catch(e => { if (live) setErr('取 3D 场景失败：' + e.message) })
     return () => { live = false }
   }, [shotId, characterId, meshKind])
 
@@ -5665,7 +5585,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
               {auto ? '⏸ 停转' : '▶ 自转'}
             </button>
             <button className="small ghost" onClick={() => apiRef.current.reset?.()} title="回到默认三分之四视角">⟲ 复位</button>
-            {meta?.url && <a className="small ghost" href={meta.url} download={`${characterId ? `character_${characterId}` : `shot_${shotId}`}_${meshKind}.glb`}
+            {meta?.url && <a className="small ghost" href={meta.url} download={`${characterId ? `character_${characterId}` : `shot_${shotId}_previz`}_${meshKind}.glb`}
               style={{ textDecoration: 'none', padding: '4px 10px', border: '1px solid var(--border-strong)', borderRadius: 6 }}
               title="下载 GLB，可拖进 Blender / 三维软件继续用">⬇ GLB</a>}
             <button className="small" onClick={onClose}>关闭</button>

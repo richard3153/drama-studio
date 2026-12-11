@@ -4460,207 +4460,6 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
     return result
 
 
-# ============================================================
-# 2026-12-01 #123 镜头级 3D 白模（previz）
-# 以本镜首帧为底图走 SDXL img2img：洗掉贴图/色彩/材质，只留体块、机位、构图、
-# 人物站位，用于检查场面调度与机位，也给下游视频/美术一个结构参考。
-# 口径：denoise 太低 → 原画残色残纹理；太高 → 构图/机位漂移。实测 0.72–0.80。
-# ============================================================
-WHITE_DENOISE_DEFAULT = 0.74
-WHITE_POS_BASE = (
-    "3D previz white model render, untextured matte clay, uniform light grey surfaces, "
-    "simplified blocky massing, clean architectural geometry, soft ambient occlusion, "
-    "neutral studio lighting, monochrome grey clay look"
-)
-WHITE_NEG = (
-    "color, colorful, saturated, painted texture, skin texture, hair strands, fabric pattern, "
-    "wood grain, wallpaper print, photorealistic, anime, cel shading, illustration, screentone, "
-    "dramatic lighting, lens flare, depth of field, bokeh, motion blur, blurry, lowres, jpeg artifacts, "
-    "text, letters, chinese characters, watermark, signature, logo, arrows, labels, annotations, "
-    "callout lines, color swatch, design sheet, multiple panels, comic layout, frame border, letterbox, "
-    "nsfw, deformed, bad anatomy, extra limbs"
-)
-
-
-def white_model_prompt(db, shot: Shot) -> str:
-    """白模提示词：只保留英文的景别/机位/场景环境/人物占位，中文描述一律不进 SDXL。"""
-    from .script_service import _en_size, _en_angle
-    parts = [WHITE_POS_BASE]
-    try:
-        size = (_en_size(shot.shot_size or "") or "").split(",")[0].strip()
-    except Exception:
-        size = ""
-    try:
-        angle = (_en_angle(shot.camera_angle or "") or "").split(",")[0].strip()
-    except Exception:
-        angle = ""
-    if size:
-        parts.append(size)
-    if angle:
-        parts.append(angle)
-    parts.append("same camera position, framing and perspective as the reference image")
-    try:
-        chars = json.loads(shot.characters_json or "[]")
-    except Exception:
-        chars = []
-    if chars:
-        parts.append("characters as featureless grey mannequin stand-ins, keep their blocking and spacing")
-    env = _scene_env_tokens(db, shot)
-    if env:
-        parts.append(env)
-    # 去重但保序（size/angle 有时和基础词重合）
-    seen, out = set(), []
-    for p in parts:
-        k = p.strip().lower()
-        if k and k not in seen:
-            seen.add(k)
-            out.append(p.strip())
-    return ", ".join(out)
-
-
-def _whitewash(path: str | Path) -> Path:
-    """把出图压成"白模"观感：去色 → 冷灰双色映射，保留明暗体块。
-
-    img2img 即便提示词写了 no color，也常残留底色/贴图色；这一步是最后一道保险，
-    保证产物在画布/分镜里一眼就是白模而不是原画。
-    """
-    p = Path(path)
-    try:
-        from PIL import Image, ImageOps
-        with Image.open(p) as im:
-            g = im.convert("L")
-            g = ImageOps.autocontrast(g, cutoff=1)
-            rgb = ImageOps.colorize(g, black="#22252b", white="#f3f4f6").convert("RGB")
-            rgb.save(p)
-    except Exception:
-        pass
-    return p
-
-
-def _shot_white_assets(db, shot_id: int, project_id: int | None = None) -> list[AssetImage]:
-    """本镜所有白模（按新→旧）。
-
-    #187：`asset_images.id` 在 SQLite 上会复用，只按 `meta.shot_id` 匹配会在删项目后
-    取到新项目同号镜头的白模。SQL 里先按 project_id 收口。
-    """
-    q = select(AssetImage).where(AssetImage.kind == "white_model")
-    if project_id is not None:
-        q = q.where(AssetImage.project_id == project_id)
-    rows = db.scalars(q.order_by(AssetImage.id.desc())).all()
-    out = []
-    for r in rows:
-        try:
-            meta = json.loads(r.meta_json or "{}")
-        except Exception:
-            meta = {}
-        if meta.get("shot_id") == shot_id:
-            out.append(r)
-    return out
-
-
-def latest_white_model(db, shot_id: int) -> AssetImage | None:
-    shot = db.get(Shot, shot_id)
-    rows = _shot_white_assets(db, shot_id, getattr(shot, "project_id", None))
-    for r in rows:
-        if Path(r.file_path).is_file():
-            return r
-    return None
-
-
-def white_model_index(db, episode_id: int) -> list[dict]:
-    """整集白模索引：shot_id → 最新一张（画布/分镜一次拉全，避免 N 次请求）。"""
-    from ..db import Episode
-    ep = db.get(Episode, episode_id)
-    if not ep:
-        return []
-    rows = db.scalars(select(AssetImage).where(
-        AssetImage.project_id == ep.project_id,
-        AssetImage.kind == "white_model").order_by(AssetImage.id.desc())).all()
-    latest: dict[int, dict] = {}
-    for r in rows:
-        try:
-            meta = json.loads(r.meta_json or "{}")
-        except Exception:
-            meta = {}
-        sid = meta.get("shot_id")
-        if not sid or sid in latest or not Path(r.file_path).is_file():
-            continue
-        if meta.get("episode_id") not in (None, episode_id):
-            continue
-        latest[sid] = {"shot_id": sid, "asset_id": r.id, "created_at": r.created_at.isoformat() if getattr(r, "created_at", None) else None}
-    return list(latest.values())
-
-
-async def generate_white_model(db, task, params: dict) -> dict:
-    """params: shot_id, strength?(0.35–0.95), source?(显式底图，默认本镜首帧)"""
-    shot = db.get(Shot, params["shot_id"])
-    if not shot:
-        raise RuntimeError("镜头不存在")
-    project = db.get(Project, shot.project_id)
-    src = (params.get("source") or shot.first_frame_path or "").strip()
-    if not src or not Path(src).is_file():
-        raise RuntimeError("本镜还没有首帧：白模以首帧为结构底图，先出首帧再转白模")
-    strength = max(0.35, min(0.95, float(params.get("strength") or WHITE_DENOISE_DEFAULT)))
-    prompt = white_model_prompt(db, shot)
-
-    # 白模要中性几何感：写实 SDXL 底模比动漫底模更少画风残留（实测项目风格锁会把
-    # 通用 pick_model 选到 animaginexl，出图带线稿味），优先锁 RealVisXL。
-    try:
-        model_key, model = await pick_model("scene", "low", model_key="img_realvisxl",
-                                            allowed_families={"sdxl"})
-    except Exception:
-        model_key, model = await pick_model("scene", "low", allowed_families={"sdxl"})
-    task.model_key = model_key
-    task.vram_gb = model["vram_gb"]
-    comfy = ComfyUIAdapter()
-    wf = comfy.load_template("refine_img2img.json")
-    update_progress(db, task, 0.08, "上传首帧作结构底图")
-    img_name = await comfy.upload_image(src)
-    try:
-        from PIL import Image
-        with Image.open(src) as im:
-            sw, sh = im.size
-    except Exception:
-        sw, sh = 480, 832
-    overrides = {
-        "CheckpointLoaderSimple.ckpt_name": model["weight"],
-        "LoadImage.image": img_name,
-        "ImageScale.width": sw,
-        "ImageScale.height": sh,
-        "ImageScale.crop": "disabled",
-        "positive_text": prompt,
-        "negative_text": WHITE_NEG,
-        "KSampler.denoise": strength,
-        "KSampler.steps": 26,
-        "KSampler.cfg": 5.5,
-        "KSampler.seed": random.randint(0, 2**31 - 1),
-    }
-    wf = comfy.apply_overrides(wf, overrides)
-    update_progress(db, task, 0.3, f"白模重绘（denoise {strength}，{model_key}）")
-    save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
-    out = await comfy.run(wf,
-                          filename_prefix=f"drama_studio/p{shot.project_id}_s{shot.idx}_white",
-                          save_root=save_root, timeout=900)
-    await comfy.free_memory()
-    if not out:
-        raise ComfyUIError("白模生成没有返回文件")
-    path = _whitewash(out[0])
-    update_progress(db, task, 0.9, "写入白模资产")
-    img = AssetImage(project_id=shot.project_id, kind="white_model",
-                     file_path=str(path), prompt=prompt,
-                     meta_json=json.dumps({"shot_id": shot.id, "shot_idx": shot.idx,
-                                           "episode_id": params.get("episode_id"),
-                                           "source_frame": src,
-                                           "denoise": strength,
-                                           "model_key": model_key,
-                                           "white_model": True},
-                                          ensure_ascii=False))
-    db.add(img)
-    db.commit()
-    db.refresh(img)
-    return {"asset_id": img.id, "shot_id": shot.id, "path": str(path), "denoise": strength}
-
-
 def _previz_assets(db, shot_id: int, project_id: int | None = None) -> list[AssetImage]:
     q = select(AssetImage).where(AssetImage.kind == "previz3d")
     if project_id is not None:
@@ -4675,6 +4474,31 @@ def _previz_assets(db, shot_id: int, project_id: int | None = None) -> list[Asse
         if meta.get("shot_id") == shot_id:
             out.append(r)
     return out
+
+
+def _previz_mesh_assets(db, shot_id: int, project_id: int | None = None) -> list[AssetImage]:
+    q = select(AssetImage).where(AssetImage.kind == "previz_mesh")
+    if project_id is not None:
+        q = q.where(AssetImage.project_id == project_id)
+    rows = db.scalars(q.order_by(AssetImage.id.desc())).all()
+    out = []
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        if meta.get("shot_id") == shot_id:
+            out.append(r)
+    return out
+
+
+def latest_previz_mesh(db, shot_id: int) -> AssetImage | None:
+    """本镜最新的 previz 场景 GLB（画布 3D 环绕视口读它）。"""
+    shot = db.get(Shot, shot_id)
+    for r in _previz_mesh_assets(db, shot_id, getattr(shot, "project_id", None)):
+        if r.file_path and Path(r.file_path).is_file():
+            return r
+    return None
 
 
 def latest_previz3d(db, shot_id: int) -> AssetImage | None:
@@ -4706,7 +4530,11 @@ def previz3d_index(db, episode_id: int) -> list[dict]:
         if meta.get("episode_id") not in (None, episode_id):
             continue
         latest[sid] = {"shot_id": sid, "asset_id": r.id,
+                       "glb": meta.get("glb") or None,
                        "created_at": r.created_at.isoformat() if getattr(r, "created_at", None) else None}
+    # 补 has_mesh：同一镜有没有导出的场景 GLB（3D 视口能不能开）
+    for sid, it in latest.items():
+        it["has_mesh"] = bool(latest_previz_mesh(db, sid))
     return list(latest.values())
 
 
@@ -4717,11 +4545,12 @@ _PREVIZ_SIZE = {
 
 
 async def generate_previz3d(db, task, params: dict) -> dict:
-    """真几何 previz：Blender 按镜头卡参数搭空间 + 摆人形，渲一张体块图。
+    """真几何 previz：Blender 按镜头卡参数搭空间 + 摆人形，渲体块图并导 GLB。
 
-    与 generate_white_model（首帧 img2img 洗灰）的关键差别：**不需要首帧**。
-    它从镜头字段（景别/机位角/blocking/场景名）凭空搭出来，所以可以在出首帧之前
-    就用它验"这个机位装不装得下这两个人"，这是白模做不到的。
+    **不需要首帧** —— 从镜头字段（景别/机位角/blocking/场景名）凭空搭出来，
+    所以可以在出首帧之前就用它验"这个机位装不装得下这两个人"。
+    同一次 Blender 调用顺带导出场景 GLB，画布的 3D 环绕视口直接读它
+    （替代原来"2D 白模 → Hunyuan3D 单图重建"那条通道）。
     """
     from . import blender_previz
     shot = db.get(Shot, params["shot_id"])
@@ -4738,9 +4567,11 @@ async def generate_previz3d(db, task, params: dict) -> dict:
     # 版本号自增，不覆盖上一版（与首帧/视频的 _00001_ 命名习惯一致）
     n = len(list(out_dir.glob(f"p{shot.project_id}_s{shot.idx}_previz_*.png"))) + 1
     out_path = out_dir / f"p{shot.project_id}_s{shot.idx}_previz_{n:05d}_.png"
+    glb_path = out_path.with_suffix(".glb")
 
     update_progress(db, task, 0.15, f"Blender 搭景（{getattr(shot, 'shot_size', '') or '中景'}）")
-    out = await asyncio.to_thread(blender_previz.render_previz, shot, str(out_path), w, h)
+    out = await asyncio.to_thread(blender_previz.render_previz, shot, str(out_path), w, h,
+                                  glb=str(glb_path))
     out = Path(out)
     if not out.is_file():
         raise RuntimeError("Blender 没有输出图片")
@@ -4757,62 +4588,34 @@ async def generate_previz3d(db, task, params: dict) -> dict:
                      prompt=(getattr(shot, "blocking", "") or "")[:400],
                      meta_json=json.dumps({"shot_id": shot.id, "shot_idx": shot.idx,
                                            "episode_id": params.get("episode_id"),
-                                           "camera": side, "previz": True},
+                                           "camera": side, "previz": True,
+                                           "glb": str(glb_path) if glb_path.is_file() else ""},
                                           ensure_ascii=False))
     db.add(img)
     db.commit()
     db.refresh(img)
-    return {"asset_id": img.id, "shot_id": shot.id, "path": str(out),
+    # GLB 单独登记成 previz_mesh：3D 视口按 asset 取文件，跟图片资产解耦
+    # （图片会被"看大图"用，GLB 是给 mesh 视口和下载用的）。
+    mesh_id = None
+    if glb_path.is_file() and glb_path.stat().st_size > 1024:
+        try:
+            m = AssetImage(project_id=shot.project_id, kind="previz_mesh",
+                           file_path=str(glb_path),
+                           prompt=f"previz s{shot.idx}",
+                           meta_json=json.dumps({"shot_id": shot.id, "shot_idx": shot.idx,
+                                                 "episode_id": params.get("episode_id"),
+                                                 "bytes": glb_path.stat().st_size,
+                                                 "previz": True}, ensure_ascii=False))
+            db.add(m)
+            db.commit()
+            db.refresh(m)
+            mesh_id = m.id
+        except Exception:
+            db.rollback()
+            mesh_id = None
+    return {"asset_id": img.id, "mesh_asset_id": mesh_id, "shot_id": shot.id,
+            "path": str(out), "glb": str(glb_path) if mesh_id else None,
             "size": [w, h], "camera": side}
-
-
-def _white_mesh_assets(db, shot_id: int, project_id: int | None = None) -> list[AssetImage]:
-    q = select(AssetImage).where(AssetImage.kind == "white_mesh")
-    if project_id is not None:
-        q = q.where(AssetImage.project_id == project_id)
-    rows = db.scalars(q.order_by(AssetImage.id.desc())).all()
-    out = []
-    for r in rows:
-        try:
-            meta = json.loads(r.meta_json or "{}")
-        except Exception:
-            meta = {}
-        if meta.get("shot_id") == shot_id:
-            out.append(r)
-    return out
-
-
-def latest_white_mesh(db, shot_id: int) -> AssetImage | None:
-    shot = db.get(Shot, shot_id)
-    for r in _white_mesh_assets(db, shot_id, getattr(shot, "project_id", None)):
-        if Path(r.file_path).is_file():
-            return r
-    return None
-
-
-def white_mesh_index(db, episode_id: int) -> list[dict]:
-    from ..db import Episode
-    ep = db.get(Episode, episode_id)
-    if not ep:
-        return []
-    rows = db.scalars(select(AssetImage).where(
-        AssetImage.project_id == ep.project_id,
-        AssetImage.kind == "white_mesh").order_by(AssetImage.id.desc())).all()
-    latest: dict[int, dict] = {}
-    for r in rows:
-        try:
-            meta = json.loads(r.meta_json or "{}")
-        except Exception:
-            meta = {}
-        sid = meta.get("shot_id")
-        if not sid or sid in latest or not Path(r.file_path).is_file():
-            continue
-        if meta.get("episode_id") not in (None, episode_id):
-            continue
-        latest[sid] = {"shot_id": sid, "asset_id": r.id,
-                       "faces": meta.get("faces"),
-                       "created_at": r.created_at.isoformat() if getattr(r, "created_at", None) else None}
-    return list(latest.values())
 
 
 _U2NET_SESSION = None
@@ -4844,53 +4647,6 @@ def _u2net_mask(im):
     if alpha.getbbox() is None:
         return None
     return alpha
-
-
-def _mesh_input_image(src: str, shot) -> Path:
-    """2D 白模 → 单图重建输入：u2net 抠人，背景刷纯白，裁主体补方形。
-
-    为什么必须抠：白模底是浅灰 #f3f4f6（不是纯白），Hunyuan3D 会把整块均匀灰背
-    当成实体，重建出一块带噪点的矩形背板，环绕时非常明显。u2net 去掉背景后
-    只保留头肩/人物，重建出来才是能绕到背面的体积，而不是“浮雕板”。
-    抠图失败（模型缺失/蒙版为空）才退回四角泛洪，至少保住主体。
-    """
-    from PIL import Image, ImageDraw
-    p = Path(src)
-    with Image.open(p) as im0:
-        im = im0.convert("RGB")
-        w, h = im.size
-        alpha = _u2net_mask(im)
-        if alpha is not None:
-            white = Image.new("RGB", im.size, (255, 255, 255))
-            white.paste(im, mask=alpha)
-            im = white
-        else:
-            for xy in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
-                try:
-                    ImageDraw.floodfill(im, xy, (255, 255, 255), thresh=24)
-                except Exception:
-                    pass
-        g = im.convert("L")
-        mask = g.point(lambda v: 255 if v < 250 else 0)
-        bbox = mask.getbbox()
-        if bbox:
-            bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
-            ratio = (bw * bh) / max(1, w * h)
-            if 0.10 < ratio < 0.99:
-                pad = int(max(bw, bh) * 0.04)
-                box = (max(0, bbox[0] - pad), max(0, bbox[1] - pad),
-                       min(w, bbox[2] + pad), min(h, bbox[3] + pad))
-                im = im.crop(box)
-        side = max(im.size)
-        canvas = Image.new("RGB", (side, side), (255, 255, 255))
-        canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
-        out_dir = ASSETS_ROOT / str(shot.project_id) / "shots"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out = out_dir / f"p{shot.project_id}_s{shot.idx}_mesh_in_{random.randint(0, 99999):05d}_.png"
-        canvas.save(out)
-        return out
-
-
 def _glb_stats(path: Path) -> dict:
     """读 GLB 头 + JSON chunk，给前端报面数/顶点数（不引第三方库）。"""
     import struct
@@ -4946,82 +4702,6 @@ def _decimate_glb(path: Path, target_faces: int = 120000) -> dict:
     except Exception:
         pass
     return _glb_stats(path)
-
-
-async def generate_white_mesh(db, task, params: dict) -> dict:
-    """真 3D 白模：首帧/2D 白模 → Hunyuan3D 2.0 单图重建 → 无贴图 GLB。
-
-    params: shot_id, auto_white?(无 2D 白模时先转一张), strength?, steps?, resolution?,
-            octree?, threshold?
-    """
-    shot = db.get(Shot, params["shot_id"])
-    if not shot:
-        raise RuntimeError("镜头不存在")
-    white = latest_white_model(db, shot.id)
-    if white is None:
-        if not shot.first_frame_path or not Path(shot.first_frame_path).is_file():
-            raise RuntimeError("本镜还没有首帧：3D 白模需要首帧或 2D 白模作输入")
-        if params.get("auto_white", True):
-            update_progress(db, task, 0.05, "先生成 2D 白模作 3D 输入")
-            await generate_white_model(db, task, {"shot_id": shot.id,
-                                                  "episode_id": params.get("episode_id"),
-                                                  "strength": params.get("strength")})
-            white = latest_white_model(db, shot.id)
-        if white is None:
-            raise RuntimeError("2D 白模生成失败，无法转 3D")
-    src = white.file_path
-    update_progress(db, task, 0.42, "裁主体、补方形输入")
-    mesh_src = _mesh_input_image(src, shot)
-    comfy = ComfyUIAdapter()
-    update_progress(db, task, 0.48, "上传重建底图")
-    img_name = await comfy.upload_image(mesh_src)
-    wf = comfy.load_template("hunyuan3d_shape.json")
-    res = int(params.get("resolution") or 3072)
-    octree = int(params.get("octree") or 256)
-    overrides = {
-        "ImageOnlyCheckpointLoader.ckpt_name": "hunyuan3d-dit-v2_fp16.safetensors",
-        "LoadImage.image": img_name,
-        "KSampler.seed": random.randint(0, 2**31 - 1),
-        "KSampler.steps": int(params.get("steps") or 20),
-        "KSampler.cfg": float(params.get("cfg") or 8.0),
-        "EmptyLatentHunyuan3Dv2.resolution": res,
-        "VAEDecodeHunyuan3D.octree_resolution": octree,
-        "VoxelToMesh.threshold": float(params.get("threshold") or 0.6),
-        "SaveGLB.filename_prefix": f"drama_studio/p{shot.project_id}_s{shot.idx}_mesh",
-    }
-    wf = comfy.apply_overrides(wf, overrides)
-    update_progress(db, task, 0.55, f"Hunyuan3D 单图重建（{res} / octree {octree}）")
-    save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
-    out = await comfy.run(wf,
-                          filename_prefix=f"drama_studio/p{shot.project_id}_s{shot.idx}_mesh",
-                          save_root=save_root, timeout=2400)
-    await comfy.free_memory()
-    glbs = [p for p in out if p.suffix.lower() == ".glb"]
-    if not glbs:
-        raise ComfyUIError("3D 重建没有返回 GLB")
-    glb = glbs[0]
-    if glb.stat().st_size < 1024:
-        raise ComfyUIError(f"GLB 过小（{glb.stat().st_size}B），重建可能失败")
-    update_progress(db, task, 0.86, "网格减面（保留体块，压到浏览器友好面数）")
-    stats = _decimate_glb(glb, int(params.get("max_faces") or 120000))
-    update_progress(db, task, 0.92, "写入 3D 白模资产")
-    meta = {"shot_id": shot.id, "shot_idx": shot.idx,
-            "episode_id": params.get("episode_id"),
-            "source_white": src, "source_frame": shot.first_frame_path,
-            "white_mesh": True, "resolution": res, "octree": octree,
-            "steps": int(params.get("steps") or 20), "cfg": float(params.get("cfg") or 8.0),
-            "thumbnail": src}
-    meta.update(stats)
-    row = AssetImage(project_id=shot.project_id, kind="white_mesh",
-                     file_path=str(glb), prompt="hunyuan3d v2 image-to-mesh, untextured",
-                     meta_json=json.dumps(meta, ensure_ascii=False))
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return {"asset_id": row.id, "shot_id": shot.id, "path": str(glb),
-            "faces": stats.get("faces"), "vertices": stats.get("vertices")}
-
-
 async def generate_character_white_mesh(db, task, params: dict) -> dict:
     """角色级全身 3D 白模：从角色设计板中间那一整身重建，不依赖某个镜头。
 
