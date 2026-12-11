@@ -2,6 +2,11 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **s22 体位与动作互相矛盾 / LTX 768 定档 / 22 镜音轨补齐（#204d，2026-12-11 下午）**：
+  - **bug：体位字段和动作描述打架。** s22 的 `posture_json` 是 `{"陈默": "sit"}`，`subject_action` 写的是「陈默静止站立在驾驶座上」，组装后首帧提示词里 `wide shot, sitting, Chen Mo stands still in driver seat` 并列出现，模型只能折中——出图既不像坐也不像站。根因是 `posture_json` 来自拆解阶段的硬字段，`subject_action` 是后续细化改的，两者从来没做过对账。修法：`script_service.py` 加 `_POS_STRONG` 明确动词短语表（起身/站起/坐下/落座…）与 `_detect_strong_posture()`，在 `_norm_posture()` 末尾用动作里的**明确**动词短语覆盖字段标注，且只覆盖主角（多人镜各角色体位不同，同一段文字套全员会串味）。单测 `_norm_posture({'陈默':'sit'}, ['陈默'], '…站在驾驶位…', '…静止站立在驾驶座上…')` → `{'陈默': 'stand'}`。修复后 s22 提示词只剩 `standing`，重跑首帧（`p9_s22_first_00002_.png`）人物站在驾驶位，QC pass 100。
+  - **QC 景别文案自相矛盾（体验问题）。** 判据是 `abs(期望档位 - 实测档位) <= 1`（VL 判景别本身有漂移，差两档才算错），但界面只显示「要 全景，画面是 中景」配绿勾，读起来像 bug。差一档时文案补「（相差一档，容差内通过）」。
+  - **LTX 768 对比结论**：同一个 s20 首帧，512 长边（288×512）90 秒、768 长边（448×768）120 秒——**瓶颈是 39G 权重换页而不是像素数，调 768 只多 30 秒**。画质排序 H3（544×960 / 330 秒）> LTX768 > LTX512；LTX512 明显偏软，LTX768 的衬衫褶皱、方向盘纹理、手指结构都回来了。`settings.yaml` 的 `ltx_long_side` 定 768。
+  - **22 镜音轨补齐**：`fx_engine.composite_video` 丢音轨的 bug（#204 已修）当时只验证了 s20 一条，全片扫描后发现 22 条里 21 条无声。用 H3 重跑 s1–s19、s21、s22（21 条，队列串行约 1.5 小时），逐条校验 h264+aac 双流；s20 保留 LTX768 版（已带音轨）。
 - **接入本机 LTX-2.3 22B 为第五个视频档 + 后期重建丢音轨（#204，2026-12-11 上午）**：用户问"我的 ComfyUI 还有 LTX 工作流和模型，能不能也加进程序"。能，而且 8G 卡上实测比预期快得多。
   - **先摸清权重在哪。** ComfyUI 在 `D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI`，模型根由 `extra_paths.yaml` 另指 `ComfyUI-Shared\models`（LTX 不在那儿）。LTX 全在安装目录的 `models\diffusion_models`：transformer_only fp8 23.49G、bf16 39.13G、全包 42.98G、text_projection 2.15G、LTX23 video VAE 1.35G / audio VAE 0.34G、Gemma 3 12B 文本编码器 11.90G、两个 Licon-VBVR I2V LoRA（各 0.52G）。**缺** `ltx-2.3-spatial-upscaler-x2` 与 `distilled-lora-384`，所以官方 blueprint 的两阶段（含 x2 上采样）跑不了，只能做单阶段 distilled i2v。
   - **坑 1：VAE / 编码器 / 投影放错目录。** 它们全躺在 `diffusion_models` 里，而 `VAELoader` 只枚举 `models\vae`、`LTXAVTextEncoderLoader` 只枚举 `text_encoders`+`checkpoints`。用 NTFS 硬链接补齐（不占额外空间、不动原文件）：video/audio VAE → `vae\`，gemma → `text_encoders\`，text_projection → `checkpoints\`。ComfyUI 不需要重启，`/object_info` 立刻能看到。

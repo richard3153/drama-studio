@@ -860,6 +860,28 @@ _POSTURE_EN = {"sit": "sitting", "stand": "standing", "kneel": "kneeling",
                "crouch": "crouching", "lie": "lying down", "run": "running",
                "walk": "walking", "lean": "leaning"}
 
+# 【#204d】"起身/坐下"这类明确动作短语。它们比 LLM 写的 posture 字段可信：
+# 项目 9 s22 拆解给的是 posture=sit，而动作写着「陈默静止站立在驾驶座上」，
+# 组装后提示词里 `sitting` 与 `stands still` 同时出现，模型只能折中画半坐半站。
+# 只在出现明确动词短语时才覆盖（"驾驶座"里的"座"不算），避免误伤真坐着的镜。
+_POS_STRONG = {
+    "stand": ("站起来", "站起身", "起身", "站起", "站立", "站着", "直起身", "立起",
+              "stand up", "stands up", "stood up", "gets up", "get up"),
+    "sit": ("坐下", "坐回", "坐倒", "跌坐", "瘫坐", "落座", "坐着", "坐在",
+            "sits down", "sits back", "sinks into the seat"),
+}
+
+
+def _detect_strong_posture(text: str) -> str:
+    """从文字里认"明确的起身/坐下"动作，未命中返回空串。"""
+    if not text:
+        return ""
+    low = text.lower()
+    for key, words in _POS_STRONG.items():
+        if any(w in low for w in words):
+            return key
+    return ""
+
 
 def _detect_posture(*texts: str) -> str:
     """从一段文字里认出体位（先精确词，再中文）。未命中返回空串。"""
@@ -898,6 +920,12 @@ def _norm_posture(raw, names: list[str], *fallback_texts: str) -> dict[str, str]
     # 缺的用 blocking/action 兜底（同一段文字只能推出一个体位，先给主角）
     if names and not out.get(names[0]):
         out[names[0]] = _detect_posture(*fallback_texts)
+    # 【#204d】动作里的"起身/坐下"压过字段标注：只动主角，只在动词明确时动。
+    # 多人镜里不同角色体位不同，拿同一段文字去改所有人会串味，所以只覆盖第一位。
+    if names:
+        _strong = _detect_strong_posture(" ".join(t for t in fallback_texts if t))
+        if _strong and out.get(names[0]) and out[names[0]] != _strong:
+            out[names[0]] = _strong
     # 【不要默认 stand】未识别时留空。硬塞 "standing" 会把本来就该坐着的镜头
     # （项目 7 s1：坐在座位上捧纸，但 blocking 只写 "at frame center"）改坏，
     # 而 wide 镜需要的正是"别站"——宁可不写，也不能写错。

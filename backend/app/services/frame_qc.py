@@ -318,8 +318,14 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     if b < 0 or a < 0:
         items.append({"k": "size", "ok": True, "why": f"景别无法比对（懂{seen_size or '?'}／要{shot_size}）"})
     else:
-        ok = abs(a - b) <= 1
-        items.append({"k": "size", "ok": ok, "why": f"要 {shot_size}，画面是 {seen_size}"})
+        delta = abs(a - b)
+        ok = delta <= 1
+        # 差一档算通过（VL 判景别本身有漂移，差两档才叫错），但文案要说清，
+        # 否则「要全景，画面是中景，ok=true」看起来像自相矛盾。
+        why = f"要 {shot_size}，画面是 {seen_size}"
+        if ok and delta == 1:
+            why += "（相差一档，容差内通过）"
+        items.append({"k": "size", "ok": ok, "why": why})
         if not ok:
             issues.append(f"景别偏了：要 {shot_size}，画面接近 {seen_size}")
 
