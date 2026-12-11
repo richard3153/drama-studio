@@ -5297,6 +5297,12 @@ const MESH_POSE_PRESETS = {
    预设里写的是 Blender 原名，两边都用这套规则抹平才能对上。 */
 const boneKey = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '')
 
+/* 可以拖的关节把手（写 Blender 原名，查的时候走 boneKey 归一）。
+   手指数、脚趾、脊柱中段这类碎骨不给把手，否则模型上会插满小球，点哪儿都在拖。 */
+const DRAG_JOINTS = ['hips', 'spine', 'chest', 'neck', 'head',
+  'shoulder.L', 'shoulder.R', 'upper_arm.L', 'upper_arm.R', 'forearm.L', 'forearm.R',
+  'hand.L', 'hand.R', 'thigh.L', 'thigh.R', 'shin.L', 'shin.R', 'foot.L', 'foot.R']
+
 function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose }) {
   const hostRef = useRef(null)
   const [meta, setMeta] = useState(null)
@@ -5309,9 +5315,12 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
   const [regenBusy, setRegenBusy] = useState(false)
   const [pose, setPose] = useState('rest')
   const [showPosePng, setShowPosePng] = useState(false)
+  const [showJoints, setShowJoints] = useState(true)
+  const [dragInfo, setDragInfo] = useState('')
   const wireRef = useRef(false)
   const skinRef = useRef(true)
   const poseRef = useRef('rest')
+  const jointsOnRef = useRef(true)
   const apiRef = useRef({})
   const isLayered = !!characterId && meshKind === 'layered'
   const isBlender = !!characterId && meshKind === 'blender'
@@ -5460,6 +5469,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
     })
     const meshes = []
     const bones = {}
+    const joints = []
     let root = null
     const layerColor = nm => {
       if (nm.includes('body_skin')) return 0xd8c6b2
@@ -5532,9 +5542,27 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       camera.far = 40
       camera.updateProjectionMatrix()
       controls.update()
+
+      // 关节把手：直接把小球挂在骨骼上（骨骼原点就是关节头），模型一动球跟着动。
+      // 半径按世界尺度给（模型长边已归一化成 2），所以要先拿归一化系数 s 反算回骨骼局部。
+      if (isBlender) {
+        const jGeo = new THREE.SphereGeometry(0.032 / s, 14, 10)
+        DRAG_JOINTS.forEach(nm => {
+          const b = bones[boneKey(nm)]
+          if (!b) return
+          const h = new THREE.Mesh(jGeo, new THREE.MeshBasicMaterial({
+            color: 0xffb02e, depthTest: false, transparent: true, opacity: 0.86 }))
+          h.renderOrder = 20
+          h.userData.bone = b
+          h.userData.boneName = nm
+          b.add(h)
+          joints.push(h)
+        })
+      }
       setLoading(false)
       // GLB 刚就绪时补一次当前姿势：进视口前若已选过姿势，按钮点过的状态才不会丢
       apiRef.current?.setPose?.(poseRef.current)
+      apiRef.current?.setJoints?.(jointsOnRef.current)
     }, undefined, e => {
       if (disposed) return
       setErr('GLB 加载失败：' + (e?.message || e || '文件可能损坏'))
@@ -5559,6 +5587,86 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       renderer.render(scene, camera)
     }
     loop()
+
+    // ---- 关节拖拽：用鼠标直接抓关节摆，替代"只在几档预设里挑" ----
+    // 按下时记住这根骨的世界朝向、父骨世界朝向、骨头当前指向和一块正对相机的平面；
+    // 拖动时把"骨头指向 → 指针指向"的旋转乘到起始朝向上，再换算回父骨局部空间。
+    // 每次都从起始态重算（不逐帧累乘），只会漂不会歪；单关节硬压 70° 内，超了自动权重会拉丝。
+    const raycaster = new THREE.Raycaster()
+    const ndc = new THREE.Vector2()
+    const MAX_DRAG = THREE.MathUtils.degToRad(70)
+    const drag = { on: false, bone: null, name: '', startDir: null, startWorldQ: null,
+      parentWorldQInv: null, head: null, plane: new THREE.Plane() }
+
+    const hitAt = ev => {
+      if (!joints.length || !jointsOnRef.current) return null
+      const r = renderer.domElement.getBoundingClientRect()
+      ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1)
+      raycaster.setFromCamera(ndc, camera)
+      const hits = raycaster.intersectObjects(joints, false)
+      return hits.length ? hits[0].object : null
+    }
+    const boneDir = b => {
+      const hp = b.getWorldPosition(new THREE.Vector3())
+      const child = b.children.find(c => c.isBone)
+      if (child) return child.getWorldPosition(new THREE.Vector3()).sub(hp).normalize()
+      return new THREE.Vector3(0, 1, 0).applyQuaternion(b.getWorldQuaternion(new THREE.Quaternion())).normalize()
+    }
+    const onDown = ev => {
+      const h = hitAt(ev)
+      if (!h) return
+      root?.updateMatrixWorld(true)
+      const b = h.userData.bone
+      drag.on = true
+      drag.bone = b
+      drag.name = h.userData.boneName
+      drag.head = b.getWorldPosition(new THREE.Vector3())
+      drag.startDir = boneDir(b)
+      drag.startWorldQ = b.getWorldQuaternion(new THREE.Quaternion())
+      drag.parentWorldQInv = b.parent.getWorldQuaternion(new THREE.Quaternion()).invert()
+      const n = new THREE.Vector3()
+      camera.getWorldDirection(n)
+      drag.plane.setFromNormalAndCoplanarPoint(n, drag.head)
+      // OrbitControls 的 onPointerMove 会先看 enabled，这里关掉就等于取消这次环绕
+      controls.enabled = false
+      renderer.domElement.style.cursor = 'grabbing'
+    }
+    const onMove = ev => {
+      if (!drag.on) {
+        renderer.domElement.style.cursor = hitAt(ev) ? 'grab' : 'default'
+        return
+      }
+      const r = renderer.domElement.getBoundingClientRect()
+      ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1)
+      raycaster.setFromCamera(ndc, camera)
+      const p = new THREE.Vector3()
+      if (!raycaster.ray.intersectPlane(drag.plane, p)) return
+      const target = p.sub(drag.head)
+      if (target.lengthSq() < 1e-8) return
+      target.normalize()
+      const q = new THREE.Quaternion().setFromUnitVectors(drag.startDir, target)
+      let ang = 2 * Math.acos(Math.min(1, Math.abs(q.w)))
+      if (ang > MAX_DRAG) {
+        const axis = new THREE.Vector3(q.x, q.y, q.z)
+        if (axis.lengthSq() < 1e-9) axis.copy(target)
+        q.setFromAxisAngle(axis.normalize(), MAX_DRAG)
+        ang = MAX_DRAG
+      }
+      drag.bone.quaternion.copy(drag.parentWorldQInv.clone().multiply(q.multiply(drag.startWorldQ)))
+      drag.bone.updateMatrixWorld(true)
+      setDragInfo(`${drag.name} ${Math.round(THREE.MathUtils.radToDeg(ang))}°`)
+    }
+    const onUp = () => {
+      if (!drag.on) return
+      drag.on = false
+      controls.enabled = true
+      renderer.domElement.style.cursor = 'default'
+    }
+    const dom = renderer.domElement
+    dom.addEventListener('pointerdown', onDown)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
 
     apiRef.current = {
       reset: () => {
@@ -5600,6 +5708,11 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
         root.updateMatrixWorld(true)
       },
       boneCount: () => Object.keys(bones).length,
+      setJoints: v => {
+        jointsOnRef.current = !!v
+        joints.forEach(j => { j.visible = !!v })
+      },
+      jointCount: () => joints.length,
     }
 
     return () => {
@@ -5625,12 +5738,17 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
       roomEnv.dispose?.()
       renderer.dispose()
       renderer.domElement.remove()
+      dom.removeEventListener('pointerdown', onDown)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
     }
   }, [meta])
 
   useEffect(() => { wireRef.current = wire; apiRef.current.setWire?.(wire) }, [wire])
   useEffect(() => { apiRef.current.setAuto?.(auto) }, [auto])
   useEffect(() => { skinRef.current = showSkin; apiRef.current.setSkin?.(showSkin) }, [showSkin])
+  useEffect(() => { jointsOnRef.current = showJoints; apiRef.current.setJoints?.(showJoints) }, [showJoints, meta])
   useEffect(() => { poseRef.current = pose; apiRef.current.setPose?.(pose) }, [pose, meta])
 
   return (
@@ -5640,14 +5758,15 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
           overflow: 'hidden', display: 'flex', flexDirection: 'column', background: '#0f1115' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px',
           borderBottom: '1px solid #2a303a', flex: '0 0 auto' }}>
-          <b style={{ fontSize: 14 }}>🌐 {title || '3D 白模'}</b>
-          <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+          <b style={{ fontSize: 14, whiteSpace: 'nowrap' }}>🌐 {title || '3D 白模'}</b>
+          <span style={{ fontSize: 11, color: 'var(--dim)', whiteSpace: 'nowrap' }}>
             {meta?.has && (meta.faces ? `${meta.faces.toLocaleString()} 面 / ${(meta.vertices || 0).toLocaleString()} 顶点` : 'GLB 网格')}
             {meta?.bytes ? ` · ${(meta.bytes / 1024 / 1024).toFixed(1)}MB` : ''}
             {isLayered && meta?.layer_count ? ` · ${meta.layer_count} 层` : ''}
             {isBlender && meta?.bones ? ` · ${meta.bones} 骨` : ''}
           </span>
-          <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'nowrap',
+            overflowX: 'auto', paddingBottom: 2 }}>
             <button className="small ghost" onClick={() => setWire(v => !v)} title="只显示三角网格线">
               {wire ? '■ 实体' : '△ 线框'}
             </button>
@@ -5658,8 +5777,12 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
               title="按当前素体与衣层参数重算一版分层白模（换过生成逻辑后用这个刷新）">
               {regenBusy ? '↻ 重算中' : '↻ 重算'}
             </button>}
+            {isBlender && <button className="small ghost" onClick={() => setShowJoints(v => !v)}
+              title="显示/隐藏关节把手：橙色小球可以直接用鼠标拖动摆姿势">
+              {showJoints ? '🖐 关节' : '🖐 关节关'}
+            </button>}
             {isBlender && Object.keys(MESH_POSE_PRESETS).map(k => (
-              <button key={k} className="small ghost" onClick={() => { setPose(k); setShowPosePng(false) }}
+              <button key={k} className="small ghost" onClick={() => { setPose(k); setShowPosePng(false); setDragInfo('') }}
                 style={pose === k ? { background: 'var(--accent2)', color: '#fff', borderColor: 'var(--accent2)' } : undefined}
                 title={k === 'rest' ? '回到绑定姿态' : `骨骼摆姿：${k}（幅度压在 60° 内，再大网格会拉丝）`}>
                 {{ rest: '🧍 站姿', turn: '↩ 转头', step: '🚶 迈步', wave: '🙋 抬手' }[k] || k}
@@ -5700,12 +5823,15 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose })
             justifyContent: 'center', color: '#9aa4b2', fontSize: 13, pointerEvents: 'none' }}>加载 GLB…</div>}
           {err && <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center',
             justifyContent: 'center', color: '#e88', fontSize: 13, padding: 24, textAlign: 'center' }}>{err}</div>}
+          {isBlender && dragInfo && <div style={{ position: 'absolute', right: 12, top: 10, fontSize: 12,
+            color: '#ffd48a', background: 'rgba(30,24,12,.9)', border: '1px solid #5a4520',
+            padding: '5px 9px', borderRadius: 6, pointerEvents: 'none' }}>🖐 {dragInfo}</div>}
           {!err && !loading && <div style={{ position: 'absolute', left: 12, bottom: 10, fontSize: 11,
             color: '#8b95a3', background: 'rgba(15,17,21,.72)', padding: '4px 8px', borderRadius: 6,
             pointerEvents: 'none' }}>{isLayered
               ? '左键拖拽环绕 · 滚轮缩放 · 按层染色：白衬衫/蓝围裙/白鞋/深棕短发，可单独隐藏素体'
               : (isBlender
-                ? '左键拖拽环绕 · 滚轮缩放 · 右键平移 · Blender 后处理并绑骨的真比例网格：19 骨可摆姿，点上方姿势按钮切换'
+                ? '左键拖拽环绕 · 滚轮缩放 · 抓住橙球直接拖关节摆姿势（单骨压 70° 内）· 姿势按钮只当快捷起手'
                 : '左键拖拽环绕 · 滚轮缩放 · 右键平移 · 这是 previz 场景体块（车厢 / 座椅 / 人形替身），用来核对机位与站位，不是最终画面')}</div>}
         </div>
       </div>
