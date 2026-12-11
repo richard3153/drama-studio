@@ -2,6 +2,12 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **室内天气闸门改成「按位置判」，不再一刀切（#204g，2026-12-11 夜）**：用户给了明确口径——车窗外/后视镜里的雨、车门被撞开灌进来的风、隧道尽头红灯前的雨幕，都是正常叙事，不该被清洗。
+  - 原来 `weather_gate` 的规则是"室内镜一律摘掉降水与湿身词，包括窗外雨"，理由是模型分不清窗内窗外。这条对 P9 误伤了：s22 的 `rain curtain`（隧道口）、s6 的车门灌风全被当成"车厢里下雨"。
+  - 现在改成**分句粒度判位置**：一句里只要点了车窗/窗外/玻璃上/后视镜/镜中/车门/车外/车顶/隧道口/隧道尽头/远处，或英文里出现 window/windshield/mirror/door/outside/beyond/glass/tunnel/exit/distance，整句原样保留。
+  - 没有遮蔽物的室内降水照旧摘（`rain falling through the whole shot`、`soaked shoulders`、`车厢里飘着雨丝`），那才是"客厅里下雨"的真问题。
+  - 英文词一律带词边界：`indoor` 里的 door、`outdoor` 里的 door 不能被当成"门"。
+  - 副作用修正：`scene_logic` 的 R1 体检复用同一个函数，自动继承新口径；全片审计从 2 镜告警降到 0（s6/s22 不再误报）。
 - **LTX 设为「短镜头优先档」（#204f，2026-12-11 夜）**：用户拍板短镜头交给 LTX。
   - 规则：没有显式 `model_key`、没有 `prefer_tier` 的视频任务，时长 ≤ `models.ltx_short_shot_max`（默认 3 秒）且 `vfx_type` 为空/none 且已有首帧 → 走 `vid_ltx23_distilled`；其余仍走 `default_video`（H3）。
   - 为什么排除特效镜：LTX 是 distilled `cfg=1`，模板里没有负向通道，粒子/光爆这类容易糊成一片，交 H3 更稳。

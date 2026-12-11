@@ -13,9 +13,12 @@
 天气描述。所以"室内不下雨"这条要落在**文本层**：生成前把户外降水/湿身词摘掉。
 
 规则：
-- 室内镜（`int_ext=内`）**一律**摘掉降水与湿身词，包括"窗外雨"——模型分不清
-  窗内窗外，留着 `through rain-streaked windows` 它就往车厢里下。要窗外雨，
-  由程序层的 `rain_glass`（玻璃雨痕）表现。
+- 室内镜（`int_ext=内`）摘掉降水与湿身词，但**带室外语境的整句放行**（#204g）：
+  车窗/车门/后视镜/玻璃上/隧道口/远处 这些位置上的雨雪，是"看得见的室外天气"，
+  不是室内在下雨。用户口径（P9 s6 车门被撞开、风灌入；s22 隧道尽头红灯前的雨幕）
+  明确要求保留——它们是小成本的气氛来源，删了画面反而变棚拍。
+- 没有遮蔽物的室内降水（`rain falling through the whole shot`、`soaked shoulders`）
+  照旧摘掉：模型分不清窗内窗外，这种写法它会直接往车厢里下。
 - 判不出内外景（空值 / INT-EXT 双值）**不动**：宁可漏治一镜，也不要给室外镜
   误删雨（室外下雨是剧情本身）。
 - 英文段按"删掉多少"判：一段里删完之后实词不到原来的 40%，说明整段就是天气
@@ -94,6 +97,16 @@ _ZH_FILLER = re.compile(r"地面|地上|车窗|窗户|玻璃|窗|有|的|在|上
 INDOOR_WEATHER_NEG = ("rain, raindrops, rain streaks, falling rain, wet hair, wet clothes, "
                       "soaked clothes, puddles, wet ground, snow, snowfall, lightning")
 
+# 【#204g 室外语境白名单】雨雪发生在这些位置上是"看得见的室外天气"，整句放行。
+# 判在**分句**粒度：一句里只要点了窗口/车门/镜面/隧道口，就不再当室内降水处理。
+# 英文一律带词边界——`indoor` 的 door、`outdoor` 的 door 不能被误认成门。
+_OUTDOOR_ZH = ("车窗", "窗外", "窗户", "玻璃上", "后视镜", "镜中", "镜子里",
+               "车门", "门口", "车外", "室外", "外面", "车顶", "车篷",
+               "隧道口", "隧道尽头", "隧道外", "洞口", "出口", "远处")
+_OUTDOOR_EN = re.compile(
+    r"\b(?:windows?|windshields?|windscreens?|mirrors?|rear-?view|"
+    r"door(?:s|way|ways)?|outside|beyond|glass|distance|exit|mouth|tunnel)\b", re.I)
+
 _EN_WORD = re.compile(r"[a-z']+")
 _ZH_CHAR = re.compile(r"[\u4e00-\u9fff]")
 
@@ -132,9 +145,17 @@ def _seg_alive(seg: str) -> bool:
     return not all(w in _STOP for w in words)
 
 
-def strip_indoor_weather(text: str) -> tuple[str, list[str]]:
+def _in_outdoor_ctx(seg: str) -> bool:
+    """这句话里的天气是不是发生在窗外/车门/镜面/隧道口这类"室外可及"位置。"""
+    if any(m in seg for m in _OUTDOOR_ZH):
+        return True
+    return bool(_OUTDOOR_EN.search(seg))
+
+
+def strip_indoor_weather(text: str, keep_outdoor: bool = True) -> tuple[str, list[str]]:
     """摘掉室内镜不该有的降水/湿身词。返回 `(新文本, 命中项说明)`。
 
+    `keep_outdoor=True`（默认）时，带室外语境的分句原样保留——见模块顶部的 #204g 口径。
     没命中时原样返回（同一对象），方便调用方判断"是否要记日志"。
     """
     if not text:
@@ -145,6 +166,9 @@ def strip_indoor_weather(text: str) -> tuple[str, list[str]]:
     hits: list[str] = []
     for seg in segs:
         if not seg:
+            continue
+        if keep_outdoor and _in_outdoor_ctx(seg):
+            out.append(seg)     # 窗外雨 / 车门灌风 / 隧道口雨幕：保留
             continue
         new, hit = _apply(seg)
         if hit:
