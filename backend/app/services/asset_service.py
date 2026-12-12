@@ -1,4 +1,5 @@
 """P2 资产服务：资产图生成 + 初图 10% 微调（img2img）、活人感负面约束、低显存串行。"""
+import asyncio
 import json
 import random
 from datetime import datetime
@@ -343,6 +344,39 @@ def _supported_families(role: str) -> frozenset:
     return frozenset(ok)
 
 
+# 拆解自动发现时写进 description 的套话，补槽位时要先剔掉，否则会当成画面内容
+_AUTOSLOT_BOILERPLATE = ("拆解自动发现", "需补全槽位", "剧本新场景", "剧本关键道具",
+                         "自动晋升", "全片出现", "全片计数")
+
+
+def _fallback_slots(role: str, name: str, description: str, slots: dict) -> dict:
+    """给「槽位还没重铸」的场景/道具补一份能进拼版的最小槽位。
+
+    只保证拼版有主语、信息栏有字可写，不代表外观已定稿——用户补完槽位重渲染即覆盖。
+    场景 = 空间名；道具 = 物件名。描述里剩下的实义片段并进主语，套话剔除。
+    """
+    out = dict(slots or {})
+    nm = " ".join((name or "").split())
+    desc = " ".join((description or "").split())
+    for junk in _AUTOSLOT_BOILERPLATE:
+        desc = desc.replace(junk, "")
+    desc = desc.strip(" ·—,，。;；:：()（）[]【】")
+    subject = ", ".join(x for x in (nm, desc) if x) or nm
+    if role == "scene":
+        if not str(out.get("space") or "").strip():
+            out["space"] = subject
+        for k in ("era", "elements", "light", "mood"):
+            out.setdefault(k, "")
+    else:
+        if not str(out.get("subject") or "").strip():
+            out["subject"] = subject
+        for k in ("purpose", "material", "details", "era"):
+            out.setdefault(k, "")
+        if not str(out.get("category") or "").strip():
+            out["category"] = "core"
+    return out
+
+
 async def generate_asset(db, task, params: dict) -> dict:
     """通用资产图生成。params: {project_id, role, base_prompt, entity_id, entity_type,
     prefer_tier?, width?, height?}"""
@@ -350,7 +384,10 @@ async def generate_asset(db, task, params: dict) -> dict:
     role = params["role"]                     # portrait / scene / prop
     # 【守卫】空提示词直接拒绝：拆解自动发现的角色（槽位未补全、base_prompt 空）
     # 一旦放行，提示词只剩风格填充词 → SDXL 出乱线稿垃圾图，浪费 GPU 且误导用户。
-    if not (params.get("base_prompt") or "").strip():
+    # 场景/道具例外：它们下面会补一份最小槽位走拼版（名字就是主语），
+    # 不再因为"还没重铸槽位"就退回单张设计图（伪字来源，2026-12-12）。
+    if not (params.get("base_prompt") or "").strip() and (
+            role == "portrait" or not (params.get("entity_name") or "").strip()):
         raise RuntimeError(
             f"资产的主体提示词为空（拆解自动发现的候选，槽位尚未补全）："
             f"{params.get('entity_type', '')} #{params.get('entity_id', '')}。"
@@ -375,12 +412,25 @@ async def generate_asset(db, task, params: dict) -> dict:
     #   · `design_sheet=False`（iso 布局图等单张成图通道）
     #   · 槽位还没重铸（没有 space/subject 就没有主体词，拆格只会出空画面）
     if role in ("scene", "prop") and params.get("design_sheet", True):
-        _slots = params.get("slots") or {}
+        _slots = dict(params.get("slots") or {})
         _key = "space" if role == "scene" else "subject"
+        if not str(_slots.get(_key) or "").strip():
+            # 【2026-12-12 现场】拆解自动发现的新场景/道具，槽位常常是空的。旧逻辑这时
+            # 静默掉进"单张成图"通道：提示词里塞着设计图版式（多面板+手写标注），
+            # 模型只能自己画版式——出来的就是「一张单图 + 一屏伪字」，用户两张截图正是此状。
+            # 现在先补一份最小槽位（名字当主语、描述当要素），再**一律走拼版**；
+            # 标签、信息栏、色卡仍然只由 PIL 写，模型一个字都不用画。
+            _slots = _fallback_slots(role, params.get("entity_name") or "",
+                                     params.get("description") or "", _slots)
+            params["slots"] = _slots
+            if not (params.get("base_prompt") or "").strip():
+                params["base_prompt"] = str(_slots.get(_key) or "")
         if str(_slots.get(_key) or "").strip():
             if role == "scene":
                 return await generate_scene_board(db, task, params)
             return await generate_prop_board(db, task, params)
+        raise RuntimeError(
+            f"{role} #{params.get('entity_id')} 连名字都没有，无法补槽位出设计板；请先在资产编辑器填名称/描述")
 
     # 自动选档已由 models.yaml defaults.default_models 承担（2026-11-24 全局拍板：
     # 图片=Qwen-Image）。此前的 photo→flux2 / 3d→qwen 自动规则删除——用户显式传
@@ -556,6 +606,10 @@ async def generate_asset(db, task, params: dict) -> dict:
         if is_design:
             meta["design_sheet"] = True
             meta["design_kind"] = role
+        if params.get("iso_layout"):
+            # iso 45° 布局图：不是设计图，也不是分镜要用的环境参考。
+            # 打标记是为了①资产卡封面不拿它冒充"设计图"②自动设锚时能被更好的图覆盖。
+            meta["iso_layout"] = True
         img = AssetImage(project_id=params["project_id"], kind=kind,
                          character_id=params.get("entity_id") if role == "portrait" else None,
                          file_path=str(f), prompt=prompt,
@@ -1569,14 +1623,24 @@ async def _run_board_parts(comfy, model, family, template_name, jobs, save_root:
             "KSampler.seed": seed,
         }
         overrides.update(_model_family_overrides(model, family))
-        try:
-            wf = comfy.apply_overrides(comfy.load_template(template_name), overrides)
-            out = await comfy.run(wf, filename_prefix=f"drama_studio/p{pid}_{fname_tag or tag}_{key}",
-                                  save_root=save_root, timeout=900)
-            if out:
-                got[key] = out[0]
-        except Exception as e:
-            print(f"[{tag}] {key} failed: {e}")
+        # 单格重试一次：ComfyUI 偶尔在换模型/显存碎片时直接报错（实测 "main failed" → 整张板报废），
+        # 隔 3 秒重排一次基本都能过；两次都失败才跳过该格。
+        for attempt in (1, 2):
+            try:
+                wf = comfy.apply_overrides(comfy.load_template(template_name), overrides)
+                out = await comfy.run(wf, filename_prefix=f"drama_studio/p{pid}_{fname_tag or tag}_{key}",
+                                      save_root=save_root, timeout=900)
+                if out:
+                    got[key] = out[0]
+                    break
+            except Exception as e:
+                print(f"[{tag}] {key} failed (attempt {attempt}): {e}")
+                if attempt == 1:
+                    try:
+                        await comfy.free_memory()
+                    except Exception:
+                        pass
+                    await asyncio.sleep(3)
     return got
 
 
@@ -1591,6 +1655,54 @@ def _board_part_negative(role: str, preset: str, extra: str = "", part: str = ""
     from .design_board import part_negative
     return ", ".join(x for x in (_negative_for(role, preset),
                                  part_negative(role, part, flat=flat), extra) if x)
+
+
+def _canon_from_slots(slots: dict) -> str:
+    """把主场景的槽位压成一句「组外观锚」。
+
+    这段文本会原样追加到组内每个场景的每一格提示词里：座椅颜色、扶手材质、地板、
+    灯具这些"一眼认出是不是同一辆车"的特征全部固定，避免每个机位各画一辆新车。
+    """
+    def _g(k):
+        return " ".join(str((slots or {}).get(k) or "").split())[:220]
+    bits = [x for x in (_g("space"), _g("elements"), _g("material"), _g("light")) if x]
+    if not bits:
+        return ""
+    return ("identical physical set as the establishing shot, " + ", ".join(bits)
+            + ", exactly the same vehicle body, livery, seat colour, floor and handrail "
+              "materials, same light fixtures and same colour temperature, no redesign")
+
+
+def _scene_group(db, pid: int, eid) -> dict | None:
+    """取场景所属的「同一物理空间」组（组内共用外观锚 + 同一个 seed）。"""
+    import hashlib
+    from sqlalchemy import select
+    from ..db import Scene
+    if not eid:
+        return None
+    try:
+        me = db.get(Scene, int(eid))
+    except Exception:
+        me = None
+    if me is None:
+        return None
+    key = (getattr(me, "set_key", "") or "").strip()
+    if not key:
+        return None
+    members = db.scalars(select(Scene).where(Scene.project_id == pid,
+                                             Scene.set_key == key)
+                         .order_by(Scene.id)).all()
+    master = members[0] if members else me
+    canon = next((m.set_canon.strip() for m in members if (m.set_canon or "").strip()), "")
+    if not canon:
+        try:
+            canon = _canon_from_slots(json.loads(master.prompt_json or "{}"))
+        except Exception:
+            canon = ""
+    seed = int(hashlib.md5(key.encode("utf-8")).hexdigest()[:8], 16) % (2 ** 31 - 1)
+    return {"key": key, "canon": canon, "seed": seed, "members": members,
+            "master": master, "master_main": _latest_scene_main(db, pid, master.id),
+            "is_master": master.id == me.id}
 
 
 async def generate_scene_board(db, task, params: dict) -> dict:
@@ -1623,7 +1735,14 @@ async def generate_scene_board(db, task, params: dict) -> dict:
     comfy = ComfyUIAdapter()
     save_root = ASSETS_ROOT / str(pid) / "assets"
     save_root.mkdir(parents=True, exist_ok=True)
-    seed = random.randint(0, 2 ** 31 - 1)
+    group = _scene_group(db, pid, eid)
+    # 组内共用同一个 seed：同底模 + 同 seed，配色/材质/线条风格基本锁死，
+    # 各机位只是"换个机位看同一个空间"，而不是各画一辆新车。
+    seed = int(group["seed"]) if group else random.randint(0, 2 ** 31 - 1)
+    canon = (group or {}).get("canon") or ""
+    if group:
+        print(f"[scene board] 场景#{eid} 属于组 {group['key']}（{len(group['members'])} 个机位），"
+              f"共用 seed={seed}，外观锚 {len(canon)} 字")
 
     jobs = [
         # 主/二角度/平面图统一 16:9 横画 —— 拼版的三个位置都接近这个比例
@@ -1632,6 +1751,9 @@ async def generate_scene_board(db, task, params: dict) -> dict:
         ("plan", scene_part_prompt(slots, preset, "plan", lifelike), 1216, 688, ""),
         ("detail", scene_part_prompt(slots, preset, "detail", lifelike), 1024, 768, ""),
     ]
+    # 外观锚追加到三个"画面"格（平面草图是线稿工具图，不吃材质/涂装词）
+    if canon:
+        jobs = [(k, p if k == "plan" else f"{p}, {canon}", w, h, n) for k, p, w, h, n in jobs]
     jobs = [(k, p, w, h, _board_part_negative("scene", preset, n, k)) for k, p, w, h, n in jobs]
     # 分格原图落到 `assets/_parts/`：它们是拼版原料，不是成品资产图。
     # 混在 assets/ 顶层会被人工和脚本当成"第 N 版资产图"，之前已经造成过误选。
@@ -1651,14 +1773,16 @@ async def generate_scene_board(db, task, params: dict) -> dict:
     await comfy.free_memory()
 
     saved = []
+    _gmeta = {"set_key": (group or {}).get("key", ""), "group_seed": seed,
+              "canon_len": len(canon)}
     rows = [(board_path, {"design_sheet": True, "design_kind": "scene", "compose": "board",
                           "parts": list(got.keys()), "seed": seed, "model_key": model_key,
-                          "entity_type": "scene", "entity_id": eid})]
+                          "entity_type": "scene", "entity_id": eid, **_gmeta})]
     if main_path is not None:
         # 主视角纯图单独立一条：分镜场景参考拿它（整张板带 design_sheet，会被跳过）
         rows.append((main_path, {"plain_view": True, "scene_main": True, "seed": seed,
                                  "model_key": model_key, "entity_type": "scene",
-                                 "entity_id": eid, "from_board": True}))
+                                 "entity_id": eid, "from_board": True, **_gmeta}))
     for path, meta in rows:
         img = AssetImage(project_id=pid, kind="scene", file_path=str(path),
                          prompt=params.get("base_prompt") or "",
@@ -1680,11 +1804,32 @@ async def generate_scene_board(db, task, params: dict) -> dict:
             sc = db.get(_Scene, int(eid))
             cur = (getattr(sc, "anchor_path", "") or "").strip() if sc is not None else ""
             board_name_prefix = f"p{pid}_scene{int(eid)}_main_"
-            if sc is not None and (not cur or not Path(cur).exists()
+            # iso 布局图（自动生成的占位锚）也让位给设计板主视角：iso 是"看结构"的
+            # 微缩剖面，拿来当分镜环境参考会把镜头画成玩具模型。
+            cur_is_iso = False
+            if cur:
+                try:
+                    from sqlalchemy import select as _sel
+                    for _r in db.scalars(_sel(AssetImage).where(
+                            AssetImage.project_id == pid,
+                            AssetImage.file_path == cur)).all():
+                        if json.loads(_r.meta_json or "{}").get("iso_layout"):
+                            cur_is_iso = True
+                            break
+                except Exception:
+                    cur_is_iso = False
+            if sc is not None and (not cur or not Path(cur).exists() or cur_is_iso
                                    or Path(cur).name.startswith(board_name_prefix)):
-                sc.anchor_path = str(main_path)
+                # 组内非主场景：锚图统一指向主场景主视角图（同一空间只认一张"定妆照"），
+                # 分镜首帧的环境参考因此天然是同一辆车 → 三个机位拍出来才像同一辆。
+                _use = str(main_path)
+                if group and not group.get("is_master"):
+                    _mm = (group.get("master_main") or "").strip()
+                    if _mm and Path(_mm).exists():
+                        _use = _mm
+                sc.anchor_path = _use
                 db.commit()
-                print(f"[scene board] 场景#{eid} 锚图同步 -> {Path(main_path).name}")
+                print(f"[scene board] 场景#{eid} 锚图同步 -> {Path(_use).name}")
         except Exception as e:
             print(f"[scene board] anchor sync failed: {e}")
     return {"assets": saved, "model_key": model_key, "compose": "board"}
@@ -1890,6 +2035,26 @@ def _scene_iso_image(db, project_id: int, scene_id: int) -> str | None:
     return None
 
 
+def _latest_scene_main(db, pid: int, sid: int) -> str | None:
+    """找场景设计板产出的「主视角纯净图」（无框线无文字，最适合当环境参考/锚图）。"""
+    from sqlalchemy import select
+    rows = db.scalars(select(AssetImage).where(AssetImage.project_id == pid,
+                                              AssetImage.kind == "scene")
+                      .order_by(AssetImage.id.desc())).all()
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        if meta.get("entity_id") != sid:
+            continue
+        if not meta.get("plain_view"):
+            continue
+        if Path(r.file_path).exists():
+            return r.file_path
+    return None
+
+
 async def auto_scene_anchors(db, task, params: dict) -> dict:
     """一键补齐场景锚图（缩略图法落地）。
 
@@ -1915,6 +2080,14 @@ async def auto_scene_anchors(db, task, params: dict) -> dict:
         if sc.anchor_path and Path(sc.anchor_path).exists():
             skipped.append(sc.name)
             continue
+        # 【2026-12-12】已有设计板主视角纯净图时优先用它：iso 剖面图是"看结构"的，
+        # 当分镜环境参考会把镜头画成微缩模型（用户截图里的"单图"就是这个 iso 图占位）。
+        main_img = _latest_scene_main(db, pid, sc.id)
+        if main_img:
+            sc.anchor_path = main_img
+            db.commit()
+            anchored.append(sc.name)
+            continue
         iso = _scene_iso_image(db, pid, sc.id)
         if not iso:
             # 生成 45° iso 布局全景图（与资产页 iso_layout 出图同一提示词结构）
@@ -1929,7 +2102,7 @@ async def auto_scene_anchors(db, task, params: dict) -> dict:
             await generate_asset(db, task, {
                 "project_id": pid, "role": "scene", "entity_type": "scene",
                 "entity_id": sc.id, "base_prompt": iso_prompt,
-                "design_sheet": False,
+                "design_sheet": False, "iso_layout": True,
                 "style_preset": preset})
             iso = _scene_iso_image(db, pid, sc.id)
         if iso:

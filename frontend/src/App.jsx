@@ -3324,6 +3324,30 @@ function AssetsPage({ project, refreshTasks, setStage }) {
     } catch (e) { setNotice(`发起失败：${e.message}`) }
   }
 
+  // 【2026-12-12】同一物理空间的多个机位（深夜公交 / 公交车过道 / 公交车前门）挂成一组：
+  // 组内共用外观锚文本 + 同一个 seed + 同一张锚图，否则每个机位各画一辆新车。
+  const autoSceneGroups = async () => {
+    try {
+      const r = await post(`/projects/${project.id}/auto-scene-groups`, {})
+      setNotice(r.count
+        ? `已按场景名自动分成 ${r.count} 组：${r.groups.map(g => `${g.set_key}（${g.scenes.join(' / ')}）`).join('；')}。同组共用外观锚与 seed，重渲染后外观才会真正对齐。`
+        : '没找到同空间的机位（场景名没有 ≥2 字公共片段）。可在场景卡上点 🔗 手动挂组。')
+      load()
+    } catch (e) { setNotice(`自动分组失败：${e.message}`) }
+  }
+
+  const editSceneGroup = async (a) => {
+    const cur = a.set_key || ''
+    const key = window.prompt(
+      `「${a.name}」挂到哪个场景组？\n\n同一辆公交/同一个房间的不同机位填同一个组名（如 公交车），留空=退出组。\n组内会共用外观锚文本、seed 和锚图。`, cur)
+    if (key === null) return
+    try {
+      await post(`/scenes/${a.id}/set-group`, { set_key: key.trim() })
+      setNotice(key.trim() ? `已挂入场景组「${key.trim()}」` : '已退出场景组')
+      load()
+    } catch (e) { setNotice(`挂组失败：${e.message}`) }
+  }
+
   const wall = (list, etype, landscape) => (
     <>
       <div className="section-head">
@@ -3332,6 +3356,9 @@ function AssetsPage({ project, refreshTasks, setStage }) {
         {etype === 'scene' &&
           <button className="small ghost" style={{ marginLeft: 'auto' }} title="无锚场景自动生成 45° iso 等距剖面布局全景图并设为锚点（缩略图法）：分镜首帧注入此图锁定环境布局一致性；已有锚图的场景跳过"
             onClick={autoAnchors}>⚓ 补齐场景锚图</button>}
+        {etype === 'scene' &&
+          <button className="small ghost" style={{ marginLeft: 6 }} title="把同一辆公交/同一个房间的不同机位按场景名自动挂成一组：组内共用外观锚文本 + 同一个 seed + 同一张锚图，避免三个机位各画一辆新车"
+            onClick={autoSceneGroups}>🔗 自动分组（同一空间）</button>}
       </div>
       <div className="grid">
         {list.map(a => (
@@ -3339,10 +3366,16 @@ function AssetsPage({ project, refreshTasks, setStage }) {
             onClick={() => setEditing({ ...a, _etype: etype, project_id: project.id })}>
             <div className="card-media">
               {a.image_ids.length
-                ? <img src={img(a.image_ids[a.image_ids.length - 1])} />
+                ? <img src={img(a.cover_image_id || a.image_ids[a.image_ids.length - 1])} />
                 : <div className="media-empty">未生成 · 点击配置{etype === 'character' && !a.has_prompt ? '（先补全槽位）' : ''}</div>}
               <button className="asset-del" title="删除资产（含全部生成图，不可恢复）"
                 onClick={e => { e.stopPropagation(); deleteAsset(etype, a) }}>删除</button>
+              {etype === 'scene' &&
+                <button className="small ghost" title={a.set_key
+                  ? `当前场景组：${a.set_key}（组内共享外观锚/seed/锚图）· 点击修改或退出`
+                  : '挂入场景组：同一辆公交/同一个房间的不同机位填同一个组名，外观与 seed 会锁在一起'}
+                  style={{ position: 'absolute', top: 8, left: 8 }}
+                  onClick={e => { e.stopPropagation(); editSceneGroup(a) }}>🔗 同组</button>}
               {a.image_ids.length > 0 &&
                 <button className="small" title={etype === 'scene'
                   ? '在最新一张场景设计图上框住门额/牌匾/招牌文字局部重绘：框外墙面/光影不动，不耗 token、不调云端'
@@ -3358,6 +3391,8 @@ function AssetsPage({ project, refreshTasks, setStage }) {
                 {etype === 'prop' && looksTextualProp(a.name, a.description) &&
                   <span className="tag" title="文字是画面主体 → 生成自动分流：中文走 MOSS-Image、英文走 Ideogram 4（全本地）；错字用「📝 改字」局部重绘（英文档需整图重出）">📝 带文字</span>}
                 {a.render_count > 0 && <span className="tag">渲染 {a.render_count} 次</span>}
+                {etype === 'scene' && a.set_key &&
+                  <span className="tag" title="同一物理空间组：组内共享外观锚文本 + 同一个 seed + 同一张锚图，换机位也不会变成另一辆车">🔗 {a.set_key}</span>}
                 {a.image_ids.length > 1 && <span className="tag" title="含微调/超分等衍生图">{a.image_ids.length} 图</span>}
               </div>
               <div className="desc">{a.description}</div>

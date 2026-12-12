@@ -74,6 +74,10 @@ class Scene(Base):
     base_prompt: Mapped[str] = mapped_column(Text, default="")
     prompt_json: Mapped[str] = mapped_column(Text, default="{}")   # 槽位 {space,era,elements,light,mood}
     anchor_path: Mapped[str] = mapped_column(Text, default="")     # 场景锚定图（缩略图法：镜头首帧注入此图锁环境一致性）
+    # 【2026-12-12】同一物理空间的多个机位（深夜公交 / 公交车过道 / 公交车前门）共用一个组：
+    # 组内共享外观锚文本 set_canon + 同一个 seed，出来的才是"同一辆车"而不是三辆新车。
+    set_key: Mapped[str] = mapped_column(String(80), default="")   # 场景组键（空=独立场景）
+    set_canon: Mapped[str] = mapped_column(Text, default="")       # 组外观锚：涂装/材质/灯具等固定描述
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
@@ -382,7 +386,9 @@ def _migrate():
             ("face_lock_path", "TEXT DEFAULT ''"),   # 角色级默认脸锁：钉死 IPAdapter 参考版本，100% 一致性
         ],
         "scenes": [("prompt_json", "TEXT DEFAULT '{}'"),
-                   ("anchor_path", "TEXT DEFAULT ''")],
+                   ("anchor_path", "TEXT DEFAULT ''"),
+                   ("set_key", "VARCHAR(80) DEFAULT ''"),
+                   ("set_canon", "TEXT DEFAULT ''")],
         "props": [("prompt_json", "TEXT DEFAULT '{}'")],
         "tasks": [("project_id", "INTEGER")],
         "shots": [

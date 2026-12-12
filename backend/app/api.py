@@ -782,6 +782,32 @@ async def _run_task(task_id: int):
         await task_queue.run_task(db, t, fn)
 
 
+def _cover_image_id(items) -> int | None:
+    """资产卡封面：设计板 > 主视角纯净图 > 普通成图 > 衍生（微调/超分），iso 布局图不当封面。
+
+    【2026-12-12 现场】场景卡"又变回单图"的观感来源：一键补锚生成了 iso 剖面图，
+    它 id 最新，卡片就按"最后一张"显示它——设计板明明在库里，用户只看到一张单图。
+    """
+    best, best_score = None, -1.0
+    for i in items:
+        try:
+            meta = json.loads(i.meta_json or "{}")
+        except Exception:
+            meta = {}
+        if meta.get("iso_layout"):
+            continue
+        score = 1.0
+        if meta.get("compose") == "board" or meta.get("design_sheet"):
+            score = 3.0
+        elif meta.get("plain_view") or meta.get("scene_main"):
+            score = 2.0
+        if meta.get("refined_from") or meta.get("upscaled_from"):
+            score = min(score, 0.5)
+        if score >= best_score:          # 同分取更靠后（更新）的一张
+            best, best_score = i, score
+    return best.id if best is not None else None
+
+
 @router.get("/characters")
 def list_characters(project_id: int):
     with SessionLocal() as db:
@@ -1732,6 +1758,10 @@ def project_assets(pid: int):
                         "anchor_image_id": next((i.id for i in img_by_entity.get(("scene", s.id, "scene"), [])
                                                  if i.file_path == getattr(s, "anchor_path", "")), None),
                         "image_ids": [i.id for i in img_by_entity.get(("scene", s.id, "scene"), [])],
+                        "cover_image_id": _cover_image_id(img_by_entity.get(("scene", s.id, "scene"), [])),
+                        # 同一物理空间的机位组（同组共享外观锚 + 同 seed + 同锚图）
+                        "set_key": getattr(s, "set_key", "") or "",
+                        "set_canon": getattr(s, "set_canon", "") or "",
                         "render_count": _render_count(img_by_entity.get(("scene", s.id, "scene"), []))}
                        for s in scenes],
             "props": [{"id": p.id, "name": p.name, "description": p.description,
@@ -1739,6 +1769,7 @@ def project_assets(pid: int):
                        "slots": json.loads(p.prompt_json or "{}"),
                        "has_prompt": bool((p.base_prompt or "").strip()) or bool(json.loads(p.prompt_json or "{}")),
                        "image_ids": [i.id for i in img_by_entity.get(("prop", p.id, "prop"), [])],
+                       "cover_image_id": _cover_image_id(img_by_entity.get(("prop", p.id, "prop"), [])),
                        "render_count": _render_count(img_by_entity.get(("prop", p.id, "prop"), []))}
                       for p in props],
             "total_images": len(imgs),
@@ -2124,6 +2155,106 @@ def clear_scene_anchor(sid: int):
         return {"id": s.id, "anchor_path": ""}
 
 
+class SceneGroupIn(BaseModel):
+    set_key: str = ""               # 组键（场景组名，如 bus_night）；空=退出组
+    set_canon: str | None = None    # 组外观锚（留空=按主场景槽位自动生成）
+
+
+def _scene_group_token(a: str, b: str) -> str:
+    """两个场景名的公共片段（≥2 个汉字/字符），用来判断是不是"同一个空间的另一个机位"。
+
+    「深夜公交」「公交车过道」「公交车前门」→「公交」；「办公室」「办公室走廊」→「办公室」。
+    判不出来的宁可分组失败，也不要硬把无关场景塞进一组（会把别人的涂装带进来）。
+    """
+    a, b = (a or "").strip(), (b or "").strip()
+    if not a or not b:
+        return ""
+    best = ""
+    for i in range(len(a)):
+        for j in range(i + 2, len(a) + 1):
+            seg = a[i:j]
+            if seg in b and len(seg) > len(best):
+                best = seg
+    return best
+
+
+@router.post("/scenes/{sid}/set-group")
+def set_scene_group(sid: int, body: SceneGroupIn):
+    """把场景挂进「同一物理空间」组：组内共用外观锚 + 同 seed + 同锚图。"""
+    from .services.asset_service import _canon_from_slots, _latest_scene_main
+    with SessionLocal() as db:
+        s = db.get(Scene, sid)
+        if not s:
+            raise HTTPException(404, "场景不存在")
+        key = (body.set_key or "").strip()[:80]
+        if key:
+            master = db.scalars(select(Scene).where(Scene.project_id == s.project_id,
+                                                    Scene.set_key == key)
+                                .order_by(Scene.id)).first()
+            canon = (body.set_canon or "").strip()
+            if not canon:
+                src = master if (master is not None and master.id != s.id) else s
+                canon = _canon_from_slots(json.loads(src.prompt_json or "{}"))
+            s.set_key = key
+            if canon:
+                s.set_canon = canon
+                for m in db.scalars(select(Scene).where(Scene.project_id == s.project_id,
+                                                        Scene.set_key == key)).all():
+                    if not (m.set_canon or "").strip():
+                        m.set_canon = canon
+            db.commit()
+            master_main = _latest_scene_main(db, s.project_id, master.id if master else s.id)
+            if master_main and master_main != (s.anchor_path or "") and (
+                    not s.anchor_path or not Path(s.anchor_path).exists()):
+                s.anchor_path = master_main
+                db.commit()
+        else:
+            s.set_key = ""
+            db.commit()
+        return {"id": s.id, "set_key": s.set_key, "set_canon": s.set_canon,
+                "anchor_path": s.anchor_path}
+
+
+@router.post("/projects/{pid}/auto-scene-groups")
+def auto_scene_groups(pid: int):
+    """按场景名自动分组（同一辆公交/同一个房间的不同机位），并回填组外观锚。
+
+    只做"名字里有 ≥2 字公共片段"的分组，判不出来就留独立——宁缺勿错。
+    """
+    from .services.asset_service import _canon_from_slots
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+        rows = db.scalars(select(Scene).where(Scene.project_id == pid)
+                          .order_by(Scene.id)).all()
+        groups: list[list] = []
+        for s in rows:
+            if (s.set_key or "").strip():
+                continue
+            for g in groups:
+                tok = _scene_group_token(g[0].name, s.name)
+                if tok:
+                    g.append(s)
+                    break
+            else:
+                groups.append([s])
+        made = []
+        for g in groups:
+            if len(g) < 2:
+                continue
+            key = _scene_group_token(g[0].name, g[1].name) or g[0].name
+            canon = next((x.set_canon for x in g if (x.set_canon or "").strip()), "")
+            if not canon:
+                canon = _canon_from_slots(json.loads(g[0].prompt_json or "{}"))
+            for s in g:
+                s.set_key = key[:80]
+                if canon:
+                    s.set_canon = canon
+            made.append({"set_key": key, "scenes": [x.name for x in g]})
+        db.commit()
+        return {"groups": made, "count": len(made)}
+
+
 @router.post("/projects/{pid}/auto-scene-anchors")
 async def auto_scene_anchors(pid: int):
     """一键补齐场景锚图：无锚场景自动生成 45° iso 等距剖面布局全景图并设为锚点。
@@ -2352,6 +2483,8 @@ async def regenerate(body: RegenerateIn):
                       "width": width, "height": height, "auto_polish": auto_polish,
                       # iso 布局图是"单张成图"通道，不参与设计图版式/标记
                       "design_sheet": not bool(body.iso_layout),
+                      "iso_layout": bool(body.iso_layout),
+                      "description": getattr(entity, "description", "") or "",
                       "style_preset": preset}
             if body.entity_type == "prop":
                 # 【2026-11-28 用户拍板】带文字道具按语言走本地文字渲染档：
