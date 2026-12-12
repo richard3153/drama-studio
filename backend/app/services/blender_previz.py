@@ -144,11 +144,14 @@ def _people(shot) -> list[dict]:
         seg = next((c for c in clauses if nm and nm in c), blk)
         # ±0.55 是走道两侧：座椅块占 |x| 0.68~1.18，站到 0.75 会被座椅靠背整块挡住。
         # 左右按"先出现哪个字"判：句首通常就是方位（「左侧林晚（右肩入画）」→ 左）。
+        # 左右与世界 X 是反的：相机架在 +Y 朝 -Y 看（cam.y 5.2 → aim.y 1.8），屏幕右 = -X，
+        # 所以 blocking 的"左"要摆到 +X。原先按"左→-0.55"写，两人同框时整条 180 度轴线是镜像的
+        # （P10 s3 实测：卡上写"左林晚/右老陈"，previz 渲成林晚在右、老陈在左）。
         li, ri = seg.find("左"), seg.find("右")
         if li >= 0 or ri >= 0:
-            x = 0.55 if (ri >= 0 and (li < 0 or ri < li)) else -0.55
+            x = -0.55 if (ri >= 0 and (li < 0 or ri < li)) else 0.55
         elif n > 1:
-            x = -0.55 if i == 0 else 0.55
+            x = 0.55 if i == 0 else -0.55
         if "前景" in seg and n > 1:
             y += 1.2
         elif "背景" in seg:
@@ -157,7 +160,7 @@ def _people(shot) -> list[dict]:
         # 渲染出来像站在过道中间，和 blocking 描述对不上。
         if "驾驶" in blk:
             y = -3.0
-            x = -0.55 if ("左" in blk) else (0.55 if ("右" in blk) else 0.0)
+            x = 0.55 if ("左" in blk) else (-0.55 if ("右" in blk) else 0.0)
         pose = _pose_for(nm, posture, seg)
         # 坐姿要真的"落到座位上"：座面中心 x=±0.86，y 吸附到最近一排座位。
         # 不这么做，坐姿的人会悬在过道里屈膝，看着像蹲着——正是用户说的"违背人体常态"。

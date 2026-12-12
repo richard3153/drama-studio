@@ -22,8 +22,11 @@ _VFX_WORDS: dict[str, tuple[str, ...]] = {
         "慢动作", "慢镜", "慢放", "放慢", "子弹时间", "时间放缓",
         "slow motion", "slow-motion", "bullet time", "slowmo",
     ),
+    # 「凝固」不进关键词：中文里「车厢内空气凝固」是气氛比喻（P10 s3 的 atmosphere 就是这句），
+    # 一旦命中就往对话镜里塞「the world freezes … camera slowly orbits the frozen moment」，
+    # 固定机位说话镜会被写成环绕定格。真要时间定格，用「时间静止/定格/freeze frame」。
     "time_freeze": (
-        "时间静止", "时间冻结", "定格", "凝固", "瞬间静止",
+        "时间静止", "时间冻结", "定格", "瞬间静止",
         "time freeze", "frozen in time", "freeze frame", "stands still",
     ),
     "divine_glow": (
