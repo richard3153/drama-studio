@@ -1192,7 +1192,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                 {s.qc_status === 'fail' ? '质检不通过' : '质检异常'}
               </span>}
             {s.qc_status === 'pass' &&
-              <span className="badge done" style={{ marginLeft: 'auto' }} title={s.qc_note || '六项全部通过'}>质检通过</span>}
+              <span className="badge done" style={{ marginLeft: 'auto' }} title={s.qc_note || '七项全部通过'}>质检通过</span>}
             <span className={`badge ${st === 'done' ? 'done' : st === 'half' ? 'paused' : 'pending'}`}
               style={{ marginLeft: s.qc_status ? 6 : 'auto' }}
               title={`内部状态 ${s.status || 'planned'}`}>

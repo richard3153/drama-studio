@@ -2496,7 +2496,24 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         if _pz and Path(_pz.file_path).is_file():
             init, denoise, init_from = _pz.file_path, float(
                 _p.get("previz_denoise") or 0.82), "previz 3D 站位图"
-            print(f"[previz-init] s{shot.idx} 以 previz 当底图：{Path(_pz.file_path).name} "
+            # 【#230】纸面合成镜：previz 里那块纸板要糊掉再当 init。
+            # 不糊的话模型会照着白板画一张大纸，合成纸只能盖住它中间，
+            # 结果就是"两层纸 + 旧标题露在上面"（s4 的 00011/00013/00015/00016 都是这个病）。
+            if _p.get("prop_blank") or getattr(shot, "_prop_blank", False):
+                try:
+                    from . import paper_compose
+                    _side = Path(_pz.file_path).with_suffix(".json")
+                    _sq = (json.loads(_side.read_text(encoding="utf-8"))
+                           .get("prop_quads") or []) if _side.is_file() else []
+                    if _sq and len(_sq[0].get("quad") or []) == 4:
+                        _bp = Path(_pz.file_path).with_name(
+                            Path(_pz.file_path).stem + "_noprop.png")
+                        paper_compose.blank_prop(_pz.file_path, _sq[0]["quad"], _bp)
+                        init, init_from = str(_bp), "previz 3D 站位图（道具已抹）"
+                        print(f"[previz-init] s{shot.idx} 道具体块已抹除：{_bp.name}", flush=True)
+                except Exception as _e:
+                    print(f"[previz-init] 抹除道具失败，用原图：{_e}", flush=True)
+            print(f"[previz-init] s{shot.idx} 以 previz 当底图：{Path(init).name} "
                   f"denoise {denoise}", flush=True)
     if not init and frame_type == "end" and shot.first_frame_path and Path(shot.first_frame_path).exists():
         init, denoise, init_from = shot.first_frame_path, END_FRAME_DENOISE, "本镜首帧"
@@ -3814,6 +3831,33 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
 # 景别不该决定底模家族，底模只该由风格锁决定。
 
 
+_PAPER_WORDS = ("newspaper", "newsprint", "paper", "document", "printed report",
+                "report", "notice", "flyer", "poster", "leaflet", "sheet",
+                "报纸", "通报", "文件", "公文", "传单", "纸张", "告示")
+
+
+def _strip_paper_words(prompt: str, names: list[str] | None = None) -> str:
+    """把提示词里"纸/报纸/通报"那些短句整段摘掉（#230 纸面合成的配套）。
+
+    纸面合成镜要让模型画空手，但镜头卡里的提示词本来就写着"手里拿着一张旧报纸"，
+    只加负面词压不住（模型照样画）。这里按逗号切段、逐段判断，命中的段整段丢，
+    顺序和其余描述保持不变。
+    """
+    hits = [w.lower() for w in _PAPER_WORDS] + [str(n).strip().lower() for n in (names or []) if str(n).strip()]
+    keep = []
+    for seg in [s.strip() for s in (prompt or "").split(",") if s.strip()]:
+        low = seg.lower()
+        if any(h and h in low for h in hits):
+            continue
+        # 纸上的字也别留给模型：带引号/数字/“reads”的短句一律摘掉，
+        # 否则它会把"陈默车祸现场 2014"写到手上、袖口上（s4 的 00021 实测）。
+        if any(ch.isdigit() for ch in seg) or "read" in low or "文字" in seg \
+                or "reads" in low or "\"" in seg or "“" in seg:
+            continue
+        keep.append(seg)
+    return ", ".join(keep)
+
+
 async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
                      params: dict | None = None) -> Path:
     params = params or {}
@@ -3939,6 +3983,30 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 【2026-12-10 #183】室内镜的降水/湿身词在这里摘掉：上面几段兜底注入完才是
     # 最终提示词，再晚就被 77 token 截尾规则压坏顺序，再早则漏掉兜底词里的天气词。
     prompt = _gate_indoor_weather(shot, prompt, where="首帧")
+    # 【#230】纸面合成镜：让扩散模型画**空手**，纸只由合成贴上去。
+    # 原来提示词让模型画"一张对折的报纸"，模型自己画的那张往往比 previz 纸大 20~30%
+    # 且往上偏（把标题栏顶到胸线以上），合成纸只能盖住它中间一块，于是出现
+    # "两层纸 + 旧标题从合成纸上方露出来"（P10 s4 的 00011/00013 都是这个毛病）。
+    # 与其跟检出较劲，不如从源头让画面里根本没有纸：手摆成"捧着"的姿势，纸后贴。
+    if params.get("prop_blank"):
+        # 只加"空手"不够：提示词里原本就写着"她手里拿着一张报纸"，模型会照画。
+        # 所以先把纸/报纸那几个词所在的短句整段摘掉，再补空手描述。
+        _names = []
+        try:
+            _pj = json.loads(shot.props_json or "[]") \
+                if isinstance(shot.props_json, str) else (shot.props_json or [])
+            _names = [str(x.get("name") if isinstance(x, dict) else x) for x in _pj]
+        except Exception:
+            _names = []
+        prompt = _strip_paper_words(prompt, _names)
+        _blank = ("both hands held up in front of the chest, palms together as if holding "
+                  "something, empty hands, no paper, no document, no printed sheet, "
+                  "no newspaper in frame")
+        _parts = [p.strip() for p in prompt.split(",") if p.strip()]
+        if _parts:
+            prompt = ", ".join([_parts[0], _blank] + _parts[1:])
+        else:
+            prompt = _blank
     # 【2026-12-08】这里不再写底模名。上面 `pick_model` 选的是 SDXL 池里的模型，
     # 但真正走哪条通道要到下面 `_qwen_frame_ok` 才定；原来把 {model_key} 写进进度，
     # 于是 Qwen 任务在任务列表里显示"生成首帧（img_animaginexl）"，
@@ -3952,6 +4020,10 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     aneg = _action_tokens(shot, "negative")
     if aneg:
         neg += f", {aneg}"
+    # 【#230】纸面合成镜：画面里不许有纸，纸由合成贴（见上面 prop_blank 段）
+    if params.get("prop_blank"):
+        neg += (", newspaper, paper sheet, sheet of paper, document, printed report, "
+                "flyer, poster, clipboard, book, booklet, paper in hands")
     # #84：镜头本身没有人物（空镜/环境镜）→ 人形词必须走负向硬排除。
     # 判断依据是 characters_json 为空，不是"参考图缺失"（参考图缺失仍是有人的镜头，
     # 加人形负面会把人物抹掉）。正向提示词里的 "no people" 对 SDXL 基本无效。
@@ -4305,15 +4377,13 @@ def _still_prop_video(db, task, shot: Shot, project: Project, spec: dict,
             "still": True}
 
 
-def compose_paper_for_shot(db, shot: Shot, frame_path: str | Path) -> dict | None:
-    """带字纸道具的"纸面合成"：把道具主图的纸面按 previz 投影四边形贴回首帧。
+def paper_target(db, shot: Shot) -> dict | None:
+    """判断本镜要不要"纸面合成"，要的话把贴着要用的四元组一次算好。
 
     只管**道具特写镜**（景别特写/微距，或 blocking 写明"画面中央"是道具）：
     普通中景里桌上的一张报纸只占几十像素，贴上去反而像贴纸。
-    返回 {prop, path, quad} 或 None（不需要/缺四边形/缺纯净主图）。
+    返回 {prop, quad, occl, paper_path, side} 或 None。
     """
-    from . import paper_compose
-
     size = str(getattr(shot, "shot_size", "") or "")
     blk = str(getattr(shot, "blocking", "") or "")
     if not (any(k in size for k in ("特写", "微距")) or "画面中央" in blk):
@@ -4336,20 +4406,36 @@ def compose_paper_for_shot(db, shot: Shot, frame_path: str | Path) -> dict | Non
         paper_path = _prop_plate_image(db, shot, name)
         if not paper_path:
             continue
-        # 留一份"未合成"的原图：合成参数要反复调（字位/色调/遮挡），
-        # 没有原图就只能每次重跑 40 秒的扩散，调不动。
-        try:
-            plain = Path(frame_path).with_name(Path(frame_path).stem + "_plain.png")
-            if not plain.is_file():
-                shutil.copyfile(frame_path, plain)
-        except Exception:
-            pass
         occl = [[o["rect"][0], o["rect"][1], o["rect"][2], o["rect"][3]]
                 for o in (side.get("prop_occluders") or []) if o.get("rect")]
-        res = paper_compose.compose_paper_to_frame(frame_path, paper_path, quad,
-                                                  occluders=occl)
-        return {"prop": name, **res}
+        return {"prop": name, "quad": quad, "occl": occl,
+                "paper_path": paper_path, "side": side,
+                "previz_path": str(_pz.file_path)}
     return None
+
+
+def compose_paper_for_shot(db, shot: Shot, frame_path: str | Path) -> dict | None:
+    """带字纸道具的"纸面合成"：把道具主图的纸面按 previz 投影四边形贴回首帧。
+
+    返回 {prop, path, quad} 或 None（不需要/缺四边形/缺纯净主图）。
+    """
+    from . import paper_compose
+
+    tgt = paper_target(db, shot)
+    if not tgt:
+        return None
+    # 留一份"未合成"的原图：合成参数要反复调（字位/色调/遮挡），
+    # 没有原图就只能每次重跑 40 秒的扩散，调不动。
+    try:
+        plain = Path(frame_path).with_name(Path(frame_path).stem + "_plain.png")
+        if not plain.is_file():
+            shutil.copyfile(frame_path, plain)
+    except Exception:
+        pass
+    res = paper_compose.compose_paper_to_frame(frame_path, tgt["paper_path"], tgt["quad"],
+                                              occluders=tgt["occl"],
+                                              previz_path=tgt.get("previz_path"))
+    return {"prop": tgt["prop"], **res}
 
 
 async def _produce_frame(db, task, shot: Shot, project: Project, frame_type: str,
@@ -4359,6 +4445,17 @@ async def _produce_frame(db, task, shot: Shot, project: Project, frame_type: str
     抽成独立函数是为了首帧质检不合格时能整条重跑（重跑必须重走调色与贴字，
     否则新图是空白纸、亮度也没对齐）。
     """
+    # 【#230】首帧（且要纸面合成）先让模型画空手，纸随后由合成贴上：
+    # "模型自己画纸 + 合成纸"必然出现两层纸，尺寸/字位都对不上。
+    if frame_type == "first" and params.get("paper_compose", True):
+        try:
+            if paper_target(db, shot):
+                params["prop_blank"] = True
+                # `_qwen_frame` 读的是 task.params_json（历史参数），拿不到本次运行时
+                # 往 params 里塞的键，所以在镜头对象上挂一个瞬态标记给它看。
+                shot._prop_blank = True
+        except Exception:
+            pass
     path = await _gen_frame(db, task, shot, project, frame_type=frame_type, params=params)
     # 场景调色：把本帧明暗/色温对齐到场景锚图（解决全片 19~76 的亮度乱跳）
     if params.get("grade", True):
@@ -4519,6 +4616,29 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                 result["qc"] = res
                 if res.get("verdict") != "fail" or attempt >= tries:
                     break
+                # 【#229】"道具像海报"这种错换种子重掷没用——它是机位/体块定死的。
+                # 正确做法是退回去把道具体块按画幅占比调小、重渲 previz，再出图。
+                _bad = [it for it in (res.get("items") or [])
+                        if it.get("k") == "prop_scale" and not it.get("ok")]
+                if _bad and not params.get("prop_scale_fixed"):
+                    try:
+                        _old = blender_previz.prop_cover()
+                        blender_previz.set_prop_cover(round(_old * 0.72, 3))
+                        update_progress(db, task, 0.95,
+                                        f"道具比例失真，缩体块重渲 previz（占比 {_old:.2f}→{_old * 0.72:.2f}）")
+                        try:
+                            await generate_previz3d(db, task, {"shot_id": shot.id, "overrides": []})
+                        finally:
+                            blender_previz.set_prop_cover(_old)
+                        p3 = dict(params)
+                        p3["prop_scale_fixed"] = True
+                        path = await _produce_frame(db, task, shot, project, frame_type, p3)
+                        _record_frame(db, shot, frame_type, path)
+                        result["path"] = str(path)
+                        result["prop_scale_fixed"] = True
+                        continue
+                    except Exception as _e:
+                        print(f"[qc] 比例回退失败：{_e}", flush=True)
                 update_progress(db, task, 0.95,
                                 f"首帧不合格，重跑（{attempt + 1}/{tries}）：{(res.get('note') or '')[:40]}")
                 p2 = dict(params)

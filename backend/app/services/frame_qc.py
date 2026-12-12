@@ -191,6 +191,17 @@ Q4 = (
     ' "extra": [画面里明显突兀、像多余出现的东西，中文；没有就空数组]}'
 )
 
+# 【#229】第 5 问：道具与人的尺寸比例。
+# 为什么必须单独问：六项里没有一项看"尺寸"，于是"一张报纸大得像海报、把人挡到只剩头"
+# 的首帧能满分通过（P10 s4 现场：纸高 428px 对 110px 的头，判 pass 100）。
+# 问法要具体到"能不能一只手拿住"，泛问"比例是否合理"2b 级模型基本都答合理。
+Q5_TMPL = (
+    "看这张图，只输出一个 JSON，不要任何分析过程：\n"
+    '{"item": "画面里的 __PROP__ 是什么，5字内；没有就填 无",'
+    ' "hand_ok": 这样东西的尺寸，是不是一只手或两只手能自然拿住的(true/false),'
+    ' "covers": "它遮住了人物的多少，从 很少/半个上身/整个上身及以上 里选一个；画面没人填 无"}'
+)
+
 
 # 【2026-12-12】合并成一问的尝试已回退：qwen3-vl 的思考通道会随问题变长而拉长，8 个字段
 # 一次问完实测直接超时（比四次分问更慢）。现在的做法是四次分问 + 总预算 + 部分取证。
@@ -283,7 +294,7 @@ def _prop_names(shot) -> list[str]:
 
 
 def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
-          q4: dict | None = None, free_comfy: bool = True) -> dict:
+          q4: dict | None = None, q5: dict | None = None, free_comfy: bool = True) -> dict:
     """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
     items: list[dict] = []
     issues: list[str] = []
@@ -424,16 +435,52 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     else:
         items.append({"k": "action", "ok": True, "why": seen_action or "未取证"})
 
+    # ⑦ 道具与人的尺寸比例（#229 新增）
+    # 判据两条：① 一只手/两只手能不能自然拿住；② 它有没有"遮住半个上身及以上"。
+    # 只在本镜有道具、且画面里有人物时判——空镜/纯道具特写（证件翻拍）没有人的参照物。
+    q5 = q5 if isinstance(q5, dict) else {}
+    _prop5 = str(q5.get("item") or "").strip()
+    # 只差"画面里有没有人"这一条不再当跳过理由：q1 偶尔只回人数以外的东西
+# （seen_people=None），老写法于是把整项判成"无可判比例"，纸像海报也能 100 分过。
+    # 现在只要本镜有道具 + q5 取到了证，就照 q5 判；真取证失败（q5 为空）才跳过。
+    _tmp_props = [p for p in expect_props if p and p not in ("无", "None")]
+    if _tmp_props and seen_people != 0:
+        hand_ok = q5.get("hand_ok")
+        covers = str(q5.get("covers") or "").strip()
+        hand_ok = str(hand_ok).strip().lower() in ("true", "1", "yes", "是")
+        covered = bool(re.search(r"整个上身|全身|一半|多半", covers))
+        if not q5:
+            items.append({"k": "prop_scale", "ok": True, "why": "比例未取证，跳过"})
+        elif not hand_ok or covered:
+            why = f"道具尺寸不合理（{_prop5 or _tmp_props[0]}：" \
+                  + ("一只手拿不住" if not hand_ok else "") \
+                  + ("，" if not hand_ok and covered else "") \
+                  + (f"遮住{covers}" if covered else "") + "）"
+            items.append({"k": "prop_scale", "ok": False, "why": why})
+            issues.append(f"道具比例失真：{_prop5 or _tmp_props[0]} 看着像大尺寸海报"
+                          f"（{covers or '一只手拿不住'}），"
+                          "把道具画成海报的帧在出片之前就该被退回去")
+        else:
+            items.append({"k": "prop_scale", "ok": True,
+                          "why": f"{_prop5 or _tmp_props[0]} 尺寸可手持（遮住：{covers or '很少'}）"})
+    else:
+        items.append({"k": "prop_scale", "ok": True,
+                      "why": "本镜没有可判的「道具与人的比例」（空镜或无指定道具）"})
+
     fails = [it for it in items if not it["ok"]]
     verdict = "fail" if fails else ("pass" if len(items) >= 5 else "error")
-    # 评分：每项 100/6，fail 项按严重度扣（人数/道具扣满，其它扣 8 分）
-    score = 100 - sum(18 if it["k"] in ("people", "props", "extra") else 10 for it in fails)
+    # 评分：fail 项按严重度扣（人数/道具/比例扣满，其它扣 10 分）
+    score = 100 - sum(18 if it["k"] in ("people", "props", "extra", "prop_scale") else 10
+                      for it in fails)
     score = max(30, min(100, score))
     return {"verdict": verdict, "items": items, "issues": issues, "score": score,
-            "note": "；".join(issues[:3]) or "六项全部通过",
+            "note": "；".join(issues[:3]) or "七项全部通过",
             "evidence": {"people": seen_people, "size": seen_size,
                          "props": seen_props, "has_text": has_text, "text_ok": text_ok,
-                         "carrier": carrier, "action": seen_action, "extra": extras}}
+                         "carrier": carrier, "action": seen_action, "extra": extras,
+                         "prop_item": _prop5, "prop_hand_ok": q5.get("hand_ok"),
+                         "prop_covers": covers if _tmp_props and seen_people != 0 else "",
+                         "raw_q5": q5 or None}}
 
 
 # ---------------------------------------------------------------- 主入口
@@ -511,12 +558,14 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         # 【2026-12-12】仍然一问一答地取证（合并成一个大 JSON 会被 qwen3-vl 的思考通道吃掉
         # 预算，实测直接超时），但改成"拿多少算多少"：某一问超预算就停，用已经拿到的证据判，
         # 缺的那几项在 judge 里按"跳过"处理，不再整条判 error。
-        q1 = q2 = q3 = q4 = None
+        q1 = q2 = q3 = q4 = q5 = None
         budget_hit = False
+        _prop5 = _prop_names(shot)
+        _q5 = Q5_TMPL.replace("__PROP__", (_prop5[0] if _prop5 else "道具"))
         async with httpx.AsyncClient(timeout=QC_TIMEOUT) as c:
             for slot, question in (("q1", Q1),
                                    ("q2", Q2_TMPL.replace("__PROPS__", cand)),
-                                   ("q3", Q3), ("q4", Q4)):
+                                   ("q3", Q3), ("q4", Q4), ("q5", _q5)):
                 try:
                     got = await _as_budget(_ask(c, model, b64, question), t0)
                 except Exception:
@@ -528,8 +577,10 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
                     q2 = got
                 elif slot == "q3":
                     q3 = got
-                else:
+                elif slot == "q4":
                     q4 = got
+                else:
+                    q5 = got
     except Exception as e:
         return {"verdict": "error", "note": f"质检模型调用失败：{type(e).__name__} {e}",
                 "issues": [], "items": [], "score": 0, "model": model,
@@ -537,23 +588,23 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
     finally:
         await _unload_model(model)   # 用完即卸，别占着 ComfyUI 要用的显存
 
-    if not any((q1, q2, q3, q4)):
+    if not any((q1, q2, q3, q4, q5)):
         return {"verdict": "error",
                 "note": ("质检模型在总预算内一句话都没答出来（多半被挤到 CPU 推理）"
                          if budget_hit else "质检模型没给出可解析的 JSON"),
                 "issues": [], "items": [], "score": 0, "model": model,
                 "elapsed": round(time.time() - t0, 1)}
 
-    answered = sum(1 for x in (q1, q2, q3, q4) if x)
-    res = judge(shot, q1, q2, q3, q4)
+    answered = sum(1 for x in (q1, q2, q3, q4, q5) if x)
+    res = judge(shot, q1, q2, q3, q4, q5)
     if budget_hit:
         res["note"] = ((res.get("note") or "") +
-                       f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/4 项）").strip("；")
+                       f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/5 项）").strip("；")
         if answered <= 1:
             res["verdict"] = "error"
     res.update({"model": model, "elapsed": round(time.time() - t0, 1), "image": str(image_path),
                 "people_expected": len(_char_names(shot)), "props_expected": _prop_names(shot)})
-    res["evidence"].update({"raw_q1": q1, "raw_q2": q2, "raw_q3": q3, "raw_q4": q4})
+    res["evidence"].update({"raw_q1": q1, "raw_q2": q2, "raw_q3": q3, "raw_q4": q4, "raw_q5": q5})
     return res
 
 
@@ -561,7 +612,7 @@ def qc_summary(res: dict) -> str:
     """给 UI 用的一句话中文结论（分镜卡直接显示，前面不用再加"不合格："）。"""
     v = res.get("verdict")
     if v == "pass":
-        return f"六项通过（{res.get('score', 0)} 分）"
+        return f"七项通过（{res.get('score', 0)} 分）"
     if v == "fail":
         return res.get("note") or "不合格"
     return f"未完成：{res.get('note', '')}"

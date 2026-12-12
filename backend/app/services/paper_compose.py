@@ -119,10 +119,78 @@ def _detect_paper_quad(base, hint):
     return _detect_paper(base, hint)[0]
 
 
+def head_box(img, dark: int = 72) -> tuple[int, int, int, int] | None:
+    """在竖版画面里找"头部"（深色头发块），返回 (x, y, w, h) 像素框。
+
+    【#230】为什么需要它：previz 的纸面四边形是"previz 那张图里的像素"，
+    而首帧经过扩散后景别会漂（previz 是道具特写机位，成片常被拉成中景），
+    直接按 previz 像素铺，纸就会落到腰上、还比头大一圈。
+    头发是画面里最稳的深色块（几乎每帧都在中上偏中），用它当"人头尺子"，
+    把 previz 的像素按两次头高之比换算过来，纸的落点/尺寸就跟着人走了。
+    浅发角色或暗场找不到块时返回 None，调用方自行回退。
+    """
+    import cv2
+    import numpy as np
+
+    H, W = img.shape[:2]
+    x0, x1 = int(0.26 * W), int(0.74 * W)
+    y0, y1 = int(0.02 * H), int(0.52 * H)
+    roi = img[y0:y1, x0:x1]
+    if roi.size == 0:
+        return None
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    m = ((gray < dark).astype(np.uint8)) * 255
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    n, _lab, stats, _c = cv2.connectedComponentsWithStats(m, 8)
+    best = None
+    for i in range(1, n):
+        _x, _y, w, h, area = stats[i]
+        if area < 0.008 * roi.shape[0] * roi.shape[1]:
+            continue
+        if h < 0.10 * roi.shape[0] or w < 0.18 * roi.shape[1]:
+            continue
+        # 头发的长宽比在 0.9~1.9 之间；太扁的是座椅/窗框
+        if not (0.7 <= h / max(w, 1) <= 2.2):
+            continue
+        if best is None or area > best[4]:
+            best = (_x, _y, w, h, area)
+    if best is None:
+        return None
+    return int(x0 + best[0]), int(y0 + best[1]), int(best[2]), int(best[3])
+
+
+def blank_prop(previz_path: str | Path, quad, out_path: str | Path,
+               grow: float = 1.12) -> str:
+    """把 previz 里的道具体块糊掉，做一张"画面里没有道具"的 init。
+
+    【#230】previz 的纸体块是一块又白又平的板，img2img 会照着它画出一张大纸，
+    于是"模型自己画的纸 + 合成纸"叠成两层。先把它 inpaint 掉再当 init，
+    模型就没有可描的板子，只会画空手，纸完全交给合成。
+    """
+    import cv2
+    import numpy as np
+
+    img = cv2.imread(str(previz_path), cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError(f"读不到 previz：{previz_path}")
+    H, W = img.shape[:2]
+    q = np.float32(_order_quad(quad))
+    c = q.mean(axis=0)
+    q = (q - c) * float(grow) + c
+    m = np.zeros((H, W), np.uint8)
+    cv2.fillPoly(m, [np.int32(q)], 255)
+    m = cv2.dilate(m, np.ones((15, 15), np.uint8))
+    fixed = cv2.inpaint(img, m, 8, cv2.INPAINT_TELEA)
+    cv2.imwrite(str(out_path), fixed)
+    return str(out_path)
+
+
 def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
                            quad, *, out_path: str | Path | None = None,
                            feather: float = 2.4, shade: float = 0.94,
                            occluders=None, align: str = "auto", scale: float = 1.0,
+                           max_of_frame: float = 0.34, fit_of_frame: float = 0.30,
+                           previz_path: str | Path | None = None,
                            cool: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> dict:
     """把纸面透视贴到 `quad` 里。成功返回 {ok, quad, path}，失败抛异常。
 
@@ -143,43 +211,62 @@ def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
         raise RuntimeError(f"读不到道具主图：{paper_path}")
     paper = _paper_crop(paper)
     ph, pw = paper.shape[:2]
-    # 尺寸口径：**用 previz 的物理比例做尺子，用画面里那张纸做落点**。
-    # previz 的四边形是按"纸 0.30×0.42 米 + 真实焦距"投出来的，比例可信，
-    # 但它的景别和扩散出来的首帧并不完全一样（首帧更宽、纸在胸口偏上），
-    # 直接按 previz 像素铺，纸会跑到腰上、还比手大一圈。
-    # 所以：先找模型画的那张纸拿到位置和实际高度，把高度夹在 previz 高度的
-    # 0.80–1.15 倍之间（防模型画歪/画大），宽度按道具主图自身的长宽比。
+    H, W = base.shape[:2]
+    # 位置与尺寸都只认 previz 的四边形（#230）：它是按"纸 0.21×0.30 米 + 真实焦距"
+    # 投出来的，又因为首帧现在用 previz 当 init，构图漂移只有 10% 量级。
+    # 之前试过"用画面里那张纸定位置"，但检出在浅灰外套的镜里极不稳（把手臂、衣摆一起
+    # 圈进来，误差比漂移还大），不如直接把 previz 当基准 + 一圈固定宽度的擦除环。
     _hint = _order_quad(quad)
     dst = np.float32(_hint)
     _c = dst.mean(axis=0)
-    dst = ((dst - _c) * float(scale) + _c).astype(np.float32)
-
-    H, W = base.shape[:2]
-    det_mask = None
-    _det = None
-    if align == "auto":
+    # 先按"人头尺子"把 previz 像素换算到这张成片（#230）：
+    # previz 是道具特写机位，成片常被拉成中景，两边像素/米不是一个比例。
+    # 用两次头发块的高度比当换算系数，再把 previz 纸的落点平移到成片的头位置。
+    # 找不到头发块（浅发/暗场）就原样按 previz 铺，至少尺寸/长宽比是对的。
+    used_head = False
+    if previz_path and Path(str(previz_path)).is_file():
         try:
-            _det, det_mask = _detect_paper(base, _hint)
-        except Exception:
-            det_mask = None
-    if _det is not None:
-        dq = np.float32(_det)
-        h_det = float(abs(dq[3][1] - dq[0][1]))
-        h_hint = float(abs(dst[3][1] - dst[0][1]))
-        # 默认就用画面里那张纸的高度（它和画里的手、头是同一套透视，最不容易穿帮），
-        # 只有离谱到 previz 高度的 0.62 倍以下 / 1.15 倍以上才拉回来。
-        ht = min(max(h_det, 0.62 * h_hint), 1.15 * h_hint)
-        # 检出轮廓比纸面本身大一圈（纸边的投影、描边也算进去了），
-        # 收 5% 回来，纸才不会把两只手吃掉。
-        ht *= 0.95
-        wt = ht * (pw / float(ph))
-        cc = dq.mean(axis=0)
-        x0c, x1c = cc[0] - wt / 2.0, cc[0] + wt / 2.0
-        y0c, y1c = cc[1] - ht / 2.0, cc[1] + ht / 2.0
-        dst = np.float32([[x0c, y0c], [x1c, y0c], [x1c, y1c], [x0c, y1c]])
-        used = "det+previz-scale"
-    else:
-        used = "previz"
+            _pv = cv2.imread(str(previz_path), cv2.IMREAD_COLOR)
+            _hb = head_box(base) if _pv is not None else None
+            _hp = head_box(_pv) if _pv is not None else None
+            if _hb and _hp and _hp[3] > 8:
+                _r = float(_hb[3]) / float(_hp[3])
+                _fc = np.float32([_hb[0] + _hb[2] / 2.0, _hb[1] + _hb[3] / 2.0])
+                _pc = np.float32([_hp[0] + _hp[2] / 2.0, _hp[1] + _hp[3] / 2.0])
+                dst = ((dst - _pc) * _r + _fc).astype(np.float32)
+                _c = dst.mean(axis=0)
+                head_scale = _r
+                used_head = True
+        except Exception as _e:
+            print(f"[paper-compose] 头尺换算失败，按 previz 原样铺：{_e}", flush=True)
+    # 硬上限：纸高不超过画幅的 `max_of_frame`（0.34 ≈ 胸上景里一张 A4）。
+    _h0 = float(abs(dst[3][1] - dst[0][1]))
+    _k = min(float(scale), (float(max_of_frame) * H / max(_h0, 1.0)))
+    dst = ((dst - _c) * _k + _c).astype(np.float32)
+    used = "head" if used_head else "previz"
+
+    # 【#230】纸太小就说明"特写"没拍成特写：成片景别被拉宽了，纸只占 0.17 画幅，
+    # 一眼像贴纸、三行字也糊成灰。按"纸要占 fit_of_frame"把画面裁紧到道具特写，
+    # 再把四边形换到裁剪后的坐标 —— 纸因此是从道具主图**按最终尺寸**渲的（字更实），
+    # 人也跟着变大，"一只手拿得住的 A4 + 看得清的字"两件事同时成立。
+    _ph_px = float(abs(dst[3][1] - dst[0][1]))
+    _want = float(fit_of_frame) * H
+    if _ph_px > 4 and _ph_px < 0.92 * _want:
+        _f = _ph_px / _want                        # 裁掉的边长比例
+        _hc = max(64, int(round(H * _f)))
+        _wc = max(64, int(round(W * _f)))
+        _cx, _cy = float(dst[:, 0].mean()), float(dst[:, 1].mean())
+        _top = _cy - _hc / 2.0
+        if used_head and _hb:                      # 顶边至少留出头发 + 一点额头
+            _top = min(_top, _hb[1] - 0.05 * H)
+        _top = max(0.0, min(H - _hc, _top))
+        _left = max(0.0, min(W - _wc, _cx - _wc / 2.0))
+        crop = base[int(_top):int(_top) + _hc, int(_left):int(_left) + _wc]
+        if crop.size:
+            base = cv2.resize(crop, (W, H), interpolation=cv2.INTER_LANCZOS4)
+            dst = ((dst - np.float32([_left, _top])) * (H / float(_hc))).astype(np.float32)
+            _c = dst.mean(axis=0)
+            used += "+crop"
 
     src = np.float32([[0, 0], [pw, 0], [pw, ph], [0, ph]])
     M = cv2.getPerspectiveTransform(src, dst)
@@ -190,39 +277,36 @@ def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
         raise RuntimeError("四边形落在画面外，合成取消")
 
     work = base
-    if det_mask is not None:
-        # 擦纸：只擦"模型画的纸比 previz 多出来的那一圈"。
-        # 纸盖住的地方不用补——底下会被纸面完全盖住，补了反而浪费。
-        # 留着整块去 inpaint，几十像素宽的大洞只会拉出一片白雾。
-        # 保留区要**收进纸面里侧**：模型纸的边缘常常比 previz 纸宽出一圈，
-        # 若按纸边外扩保留，那条边就留在合成纸外面，看起来像隔了块灰玻璃。
-        keep = cv2.erode(mask, np.ones((7, 7), np.uint8))
-        # 再加一圈"紧贴合成纸的擦除环"：不管检出准不准，纸沿外侧 14px 一律清掉，
-        # 否则模型写在纸边的那行字会从合成纸边上露出来。
-        halo = np.zeros((H, W), np.uint8)
-        cv2.fillPoly(halo, [np.int32(dst)], 255)
-        halo = cv2.dilate(halo, np.ones((14, 14), np.uint8))
-        m = cv2.bitwise_and(cv2.bitwise_or(cv2.dilate(det_mask, np.ones((9, 9), np.uint8)), halo),
-                            cv2.bitwise_not(keep))
-        for rc in (occluders or []):
-            try:
-                kx0, ky0, kx1, ky1 = [int(round(float(v))) for v in rc[:4]]
-            except Exception:
-                continue
-            m[max(0, ky0):max(0, ky1), max(0, kx0):max(0, kx1)] = 0
-        if m.max() > 0:
-            _inp = cv2.inpaint(base, m, 6, cv2.INPAINT_TELEA)
-            _rm = cv2.GaussianBlur(cv2.dilate(m, np.ones((7, 7), np.uint8)).astype(np.float32),
-                                   (0, 0), 3)[..., None] / 255.0
-            work = np.clip(base * (1 - _rm) + _inp * _rm, 0, 255).astype(np.uint8)
+    # 擦掉"previz 纸位附近、但合成纸盖不住"的那一圈。
+    # 为什么擦一圈而不是擦整块：模型画的纸常常比 previz 纸宽/高一点（还带它自己写的字），
+    # 只贴合成纸会在四周露出那条旧纸边；而整块擦又会让 inpaint 在大面积上拉出白雾。
+    # 半径 1.22 倍外加 10px，够吃掉 10% 量级的漂移，露在外面的部分也会被纸和阴影压住。
+    keep = cv2.erode(mask, np.ones((7, 7), np.uint8))
+    ring = np.zeros((H, W), np.uint8)
+    # 环宽只留"构图漂移"的余量：首帧改用 prop_blank 让模型画空手后，画面里
+    # 根本不该再有自己的纸，这一圈只是擦掉手/袖口边缘被纸沿压住的地方。
+    _r = np.float32((dst - _c) * 1.16 + _c)
+    cv2.fillPoly(ring, [np.int32(_r)], 255)
+    ring = cv2.dilate(ring, np.ones((9, 9), np.uint8))
+    m = cv2.bitwise_and(ring, cv2.bitwise_not(keep))
+    for rc in (occluders or []):
+        try:
+            kx0, ky0, kx1, ky1 = [int(round(float(v))) for v in rc[:4]]
+        except Exception:
+            continue
+        m[max(0, ky0):max(0, ky1), max(0, kx0):max(0, kx1)] = 0
+    if m.max() > 0:
+        _inp = cv2.inpaint(base, m, 6, cv2.INPAINT_TELEA)
+        _rm = cv2.GaussianBlur(m.astype(np.float32), (0, 0), 3)[..., None] / 255.0
+        work = np.clip(base * (1 - _rm) + _inp * _rm, 0, 255).astype(np.uint8)
 
-    # 色调贴合：把纸面的中位色拉到"画面里那张纸"的中位色（擦之前先采样）。
+    # 色调贴合：把纸面的中位色拉到"画面里那块纸"的中位色（擦之前先采样）。
     # 道具主图是暖米色的棚拍纸，直接贴进夜色车厢就是一块暖黄补丁。
-    tone_src = base if det_mask is None else base
-    sel = (det_mask > 200) if det_mask is not None else (mask > 200)
+    H2, W2 = H, W
+    sel = mask > 200
     ratio = np.ones(3, dtype=np.float32)
     if sel.sum() > 200:
-        base_px = tone_src[sel].astype(np.float32)
+        base_px = base[sel].astype(np.float32)
         lum = base_px.sum(axis=1)
         bright = base_px[lum > np.percentile(lum, 62)] if base_px.shape[0] > 200 else base_px
         base_med = np.median(bright, axis=0)
