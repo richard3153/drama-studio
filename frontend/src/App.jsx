@@ -274,6 +274,30 @@ function BatchBar({ episodeId, onDone }) {
       pollRef.current = timer
     } catch (e) { setBusy(''); setMsg(`${label} 提交失败：` + e.message) }
   }
+  /* 一键超分整集：本集所有已出首帧的镜头依次 2x 像素放大（已超分的自动跳过） */
+  const upscaleAll = async () => {
+    stopPoll()
+    setBusy('upscale-shots')
+    setMsg('超分本集：逐镜像素放大（自动 4x，超 4096 落回 2x；构图/身份不变），进度见底部任务栏…')
+    try {
+      const r = await post(`/episodes/${episodeId}/upscale-shots`, {})
+      if (!r || !r.task_id) { setBusy(''); setMsg('超分本集：后端没有返回任务'); return }
+      const timer = setInterval(async () => {
+        let t
+        try { t = await getTask(r.task_id) } catch (e) { return }
+        if (t.status === 'done') {
+          stopPoll(); setBusy('')
+          const res = t.result || {}
+          setMsg(`超分本集完成：${res.upscaled || 0} 镜（跳过 ${res.skipped || 0}，失败 ${res.failed || 0}）`)
+          onDone && onDone()
+        } else if (TASK_FINAL.includes(t.status)) {
+          stopPoll(); setBusy('')
+          setMsg(`超分本集${t.status === 'failed' ? '失败' : '已停止'}：${(t.error || t.stage || '').slice(0, 160)}`)
+        } else setMsg(`超分本集进行中：${t.stage || '排队'}…`)
+      }, 3000)
+      pollRef.current = timer
+    } catch (e) { setBusy(''); setMsg('超分本集提交失败：' + e.message) }
+  }
   /* 衔接体检（#136）：尺度塌陷 / 硬切过载 / 缺插入镜 / 缺定场 / 节奏平 */
   const checkGrammar = async () => {
     setBusy('grammar')
@@ -315,6 +339,8 @@ function BatchBar({ episodeId, onDone }) {
         <button className="small ghost" disabled={!!busy} title="为所有已出首帧、缺视频的镜头批量生成视频" onClick={() => go('batch-videos', '批量视频')}>🎥 补视频</button>
         <button className="small ghost" disabled={!!busy} title="为所有还没有 previz 的镜头批量跑 Blender 3D previz（真机位体块，顺带导出场景 GLB 供 3D 视口环绕；不覆盖原首帧）"
           onClick={() => go('previz-all', '批量 Previz')}>🧱 补 Previz</button>
+        <button className="small ghost" disabled={!!busy} title="一键超分：本集所有已出首帧的镜头像素级放大（ESRGAN，自动 4x，超 4096 落回 2x；构图/身份/seed 全不变），已超分的自动跳过"
+          onClick={upscaleAll}>⚡ 超分本集</button>
         <button className="small ghost" disabled={!!busy} title="场景切换边界：上镜末帧+下镜首帧双帧 i2v 生成 1-2s 过渡镜（需两侧产物齐全，成片拼接时自动插入）"
           onClick={() => go('batch-transitions', '转场镜')}>🪄 转场镜</button>
         <button className="small ghost" disabled={!!busy} title="同场景里尺度跳得狠、又标了 match_cut 的边界也补 1-2s 双帧过渡镜：一场戏内部不再从头硬切到尾"
@@ -1066,6 +1092,29 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
     } catch (e) { setGenMsg('质检提交失败：' + e.message) }
     finally { setBusy(b => { const n = { ...b }; delete n[s.id]; return n }) }
   }
+  // 一键超分（像素级 2x/4x）：不动构图/身份/seed，只补像素；产物接替首帧
+  const upscaleFrame = async (s, scale = 0) => {
+    if (!s.first_frame_path) { setGenMsg('本镜还没有首帧：先出首帧再超分'); return }
+    setBusy(b => ({ ...b, [s.id]: 'upscale' }))
+    setGenMsg(`第 ${s.idx} 镜超分${scale ? ' ' + scale + 'x' : '（自动：4x 装得进 4096 就 4x）'} 入队：ESRGAN 纯像素放大，构图与身份不变（秒级）`)
+    try {
+      const r = await post('/upscale-shot', { shot_id: s.id, which: 'first', scale })
+      for (let i = 0; i < 60; i++) {
+        await new Promise(res => setTimeout(res, 2000))
+        let t
+        try { t = await getTask(r.task_id) } catch (e) { continue }
+        if (t.stage) setGenMsg(`第 ${s.idx} 镜超分：${t.stage}`)
+        if (t.status === 'done') {
+          const res = t.result || {}
+          setGenMsg(`第 ${s.idx} 镜超分完成：${(res.size || []).join('×')} px（${res.model || 'ESRGAN'}）已接替首帧`)
+          load(); return
+        }
+        if (TASK_FINAL.includes(t.status)) { setGenMsg(`超分失败：${t.error || t.status}`); load(); return }
+      }
+      setGenMsg('超分等待超时：任务可能仍在跑，稍后点「刷新」看结果')
+    } catch (e) { setGenMsg('超分提交失败：' + e.message) }
+    finally { setBusy(b => { const n = { ...b }; delete n[s.id]; return n }) }
+  }
   // 整集体检：一次把本集所有已出首帧的镜头过一遍，回来后一次标红
   const qcAll = async () => {
     if (!confirm('整集体检：把本集所有已出首帧的镜头依次送视觉模型复查（每镜 10~40 秒，首次含模型加载 20 秒）。结果会写回镜头卡，不合格的标红。开始？')) return
@@ -1296,6 +1345,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                   title={s.first_frame_path ? '视觉质检：qwen3-vl 对照镜头卡核人数/景别/道具/伪字/多余元素/动作' : '需先生成首帧'}
                   onClick={() => qcOne(s, 0)}>
                   {busy[s.id] === 'qc' ? '质检中…' : '🔍 质检'}
+                </button>
+                <button className="small ghost" disabled={!!busy[s.id] || !s.first_frame_path}
+                  title={s.first_frame_path ? '一键超分：像素级自动放大（4x 装得进 4096 就 4x，否则 2x；ESRGAN，构图/身份/seed 全不变，秒级），产物接替本镜首帧' : '需先生成首帧'}
+                  onClick={() => upscaleFrame(s, 0)}>
+                  {busy[s.id] === 'upscale' ? '超分中…' : '⚡ 超分'}
                 </button>
                 {s.qc_status === 'fail' &&
                   <button className="small" disabled={!!busy[s.id] || !s.first_frame_path}

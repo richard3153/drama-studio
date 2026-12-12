@@ -2,6 +2,14 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **一键超分：把「成片清晰度」做成低摩擦入口（#235，2026-12-12）**：用户确认「资产图改 8K 对分镜一致性零收益」（同 seed 逐像素 diff=0）后，把 8K 的诉求改成产品功能——「如果目标是成片清晰度，可单独做成片超分」，用户回「做个一键超分」。
+  - **仓库里早有超分，但只在版本弹窗里对 AssetImage 可用**（`POST /api/upscale-image` + `workflows/upscale_image.json`）；镜头首帧没有入口，而且首帧并不必然有 AssetImage 记录。新增按**镜头**维度的两条路径：`POST /api/upscale-shot`（单镜，`{shot_id, which, scale, model}`）与 `POST /api/episodes/{eid}/upscale-shots`（整集），分别落到 `upscale_shot_frame` / `upscale_episode_frames`。
+  - **只走 ESRGAN 像素放大，不走扩散**：`_pixel_upscale_to` 复用 `LoadImage → UpscaleModelLoader → ImageUpscaleWithModel → SaveImage` 四节点，产物写同目录 `<原名>_x{scale}.png`，并把 `shots.first_frame_path` **直接指到高清版**（后续视频/质检/接力自动用高清帧，不加开关），同时登记一条 `kind=shot_first` 的 AssetImage 保留历史（meta 带 `upscaled_from_path`/`upscale_model`/`shot_id`）。历史教训：面部精修 denoise 0.55 都拉不回身份，超分一旦重绘就会改五官与道具。
+  - **倍数改自动**：`_auto_scale(w,h)` = 4x 若 `max*4 ≤ 4096` 否则 2x（`UPSCALE_MAX_SIDE`）。首帧落盘实际只有 480×832，2x 到 960×1664 偏软，4x 到 1920×3328 才有意义；`scale=0` 即 auto，显式传 2/4 仍可覆盖。幂等靠 `_already_upscaled()`（文件名含 `_x2/_x4/_up2x/_up4x` 即跳过），整集可反复点。
+  - **前端两个入口**：镜头卡 ops 行在「🔍 质检」后加 **`⚡ 超分`**（`upscaleFrame(s, 0)`，2 秒轮询，完成提示带产物尺寸与模型名并 `load()` 刷新）；批量条「批量补缺」里加 **`⚡ 超分本集`**（`upscaleAll()`，3 秒轮询，完成文案「N 镜（跳过 S，失败 F）」）。
+  - **实测**：单镜 shot 89 → task 1258 done，`p10_s1_first_00003__x4.png` 1920×3328 / 5.4MB / 4x-ESRGAN；整集 → task 1259 done，`upscaled=3 / skipped=18 / failed=0`（现有 4 个首帧镜里 s1 已单超跳过）；s2/s3/s4 产物 5.1–5.4MB，尺寸同。UI 截图 `docs/screenshots/235_upscale_ui.png`（批量条 + 镜头卡按钮 + 底部「超分完成：3 镜（跳过 18，失败 0）」同屏）；100% 局部对比 `docs/screenshots/234_upscale_cmp.png`（左 Lanczos 2x / 右 ESRGAN 4x）线条、睫毛、发丝明显更锐。
+  - **踩坑**：① 首次实跑 task 1257 报 `interrupted / All connection attempts failed`——不是代码 bug，是当时 ComfyUI（8188）正在重启，等它恢复后 `POST /api/tasks/1257/retry` 即 done；以后跑超分前先探 `/system_stats`。② PowerShell 双引号内联脚本处理含 `${episodeId}` 的 JSX 会被 PS 插值，批量 replace 静默失效——改用 Edit 逐处精确替换。③ 改后端代码必须重启 8766，模块级模型常量会被进程缓存。
+
 - **同脸锚：从"看图读五官"到"带性别年龄的身份句"（#234，2026-12-12）**：用户第二次投诉「角色资产图和分镜的人物还是一点都不像」。查下来不是参考图错了（喂进去的确实是 `p10_portrait11_face`），而是**提示词里没有任何"这张脸长什么样"的具体形状词**——`face` 槽只有 "oval face, pale skin, small mole under left eye"，一个眼睛都没有，Qwen 只能按动漫底模先验画一张通用脸；加上 Qwen-Image 通道没有 IPAdapter，参考图只是弱条件，单靠它压不住。
   - **A/B 实测**（同 shot 89、同 seed 12345、同 refs `[face_ref, board_front]`）：A 原提示词＝细长怒目、尖下巴；B 手写身份句（"the same woman as image_1 and image_2, identical face…, large round eyes, thick upper lashes, blunt straight bangs, soft oval face"）＝**明显贴回资产板**；C 用槽位自动拼＝眼睛变大但下巴仍尖。结论：**文字形状词是主杠杆，参考图只在有文字指向时才生效**；而"round / soft / blunt"这类形容词槽位里根本没有。
   - **改法**：新增 `_vl_face_visual(path)`——让本地 `qwen3-vl:2b` 看**脸锁图**，用 `format=json` 要 6 个字段（eye/iris/brow/bangs/face/mouth），按 `"key": "value"` 正则抠（这个 2b 模型即使 `think=false` 也会把推理写进 content，还会因 `done_reason=length` 把 JSON 截成半句，所以 content 优先、thinking 兜底、失败再发一次），结果写入 `characters.prompt_json["face_visual"]` 缓存。

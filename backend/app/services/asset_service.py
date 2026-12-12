@@ -329,6 +329,183 @@ async def upscale_asset(db, task, params: dict) -> dict:
     return {"assets": saved, "upscale_model": model_name}
 
 
+def _shot_upscale_model(db, project_id: int, scale: int, explicit: str | None = None) -> str:
+    """超分模型：2x 直接用 RealESRGAN_x2plus（原生 2 倍，不浪费算力），
+    4x 按项目风格族选（写实 4xNomos8kSCHAT-L / 动漫 4x-ESRGAN）。"""
+    if explicit:
+        return str(explicit)
+    if scale <= 2:
+        return "RealESRGAN_x2plus.pth"
+    fam = "realistic"
+    try:
+        project = db.get(Project, project_id)
+        fam = style_family(project.style_preset if project else "")
+    except Exception:
+        pass
+    if fam == "realistic":
+        return UPSCALE_MODEL_REAL
+    if fam == "anime":
+        return UPSCALE_MODEL_ANIME
+    return UPSCALE_MODEL_DEFAULT
+
+
+def _auto_scale(sw: int, sh: int) -> int:
+    """按源图尺寸自动选倍数：4x 放得进 4096 就 4x，否则 2x。
+
+    P10 的首帧实际只有 480×832（低显存档），2x 只到 960×1664，成片仍偏软；
+    4x 到 1920×3328 才是"能用的超分"。1344 高的镜像 4x 会超 4096，自动落回 2x。
+    """
+    return 4 if max(sw, sh) * 4 <= UPSCALE_MAX_SIDE else 2
+
+
+async def _pixel_upscale_to(comfy, src_path: str, out_dir: Path, prefix: str,
+                            model_name: str, target_wh: tuple[int, int]) -> list[Path]:
+    """跑一次纯像素超分工作流，并把结果裁到 target_wh（只缩不放）。
+
+    【为什么不调 denoise】超分只允许"补像素"，不允许重画：一旦走扩散重绘，
+    五官/道具会被重新解释（用户最恨的"越修越不像"）。ESRGAN 系放大是确定性的，
+    同一张图同一模型永远出同一结果。
+    """
+    from PIL import Image
+    img_name = await comfy.upload_image(src_path)
+    wf = comfy.load_template("upscale_image.json")
+    wf = comfy.apply_overrides(wf, {
+        "LoadImage.image": img_name,
+        "UpscaleModelLoader.model_name": model_name,
+    })
+    files = await comfy.run(wf, filename_prefix=prefix, save_root=Path(out_dir), timeout=300)
+    if not files:
+        raise RuntimeError("超分工作流没有返回文件")
+    out: list[Path] = []
+    for f in files:
+        try:
+            with Image.open(f) as im:
+                w, h = im.size
+            tw, th = target_wh
+            k = min(1.0, tw / w, th / h)
+            if abs(k - 1.0) > 1e-3:
+                with Image.open(f) as im:
+                    im.resize((max(2, int(w * k)), max(2, int(h * k))),
+                              Image.LANCZOS).save(f)
+            out.append(Path(f))
+        except Exception:
+            out.append(Path(f))
+    return out
+
+
+async def upscale_shot_frame(db, task, params: dict) -> dict:
+    """镜头首帧/尾帧一键超分（像素级，构图与身份零改动）。
+
+    params: {shot_id, which: first|end, scale: 2|4, model?}
+    产物落在同目录 `<原名>_x{scale}.png`，并把 `shots.first_frame_path`
+    指到高清版——后续重跑视频/质检/接力都直接用高清帧，不额外加开关。
+    """
+    from PIL import Image
+    from sqlalchemy import select
+    from ..db import Shot
+    from ..scheduler.queue import update_progress
+
+    shot = db.get(Shot, params["shot_id"])
+    if not shot:
+        raise RuntimeError("镜头不存在")
+    which = "end" if str(params.get("which") or "first") == "end" else "first"
+    src = (shot.end_frame_path if which == "end" else shot.first_frame_path) or ""
+    if not src or not Path(src).exists():
+        raise RuntimeError(f"本镜还没有{'尾帧' if which == 'end' else '首帧'}，先出帧再超分")
+
+    with Image.open(src) as im:
+        sw, sh = im.size
+    # scale=0/缺省 → 自动（4x 装得进 4096 就 4x，否则 2x）
+    scale = int(params.get("scale") or 0)
+    scale = _auto_scale(sw, sh) if scale <= 0 else (4 if scale >= 4 else 2)
+    model_name = _shot_upscale_model(db, shot.project_id, scale, params.get("model"))
+    task.model_key = f"upscale:{model_name}"
+    task.vram_gb = 1.0
+
+    # 目标尺寸：源图 × scale，再用 UPSCALE_MAX_SIDE 兜顶
+    tw, th = sw * scale, sh * scale
+    k = min(1.0, UPSCALE_MAX_SIDE / max(tw, th))
+    target = (max(2, int(tw * k) // 2 * 2), max(2, int(th * k) // 2 * 2))
+
+    out_dir = Path(src).parent
+    update_progress(db, task, 0.15,
+                    f"像素超分 {scale}x（{model_name}，无 UNet）→ {target[0]}×{target[1]}")
+    comfy = ComfyUIAdapter()
+    files = await _pixel_upscale_to(
+        comfy, src, out_dir,
+        f"drama_studio/p{shot.project_id}_s{shot.idx}_{which}_up{scale}x",
+        model_name, target)
+    await comfy.free_memory()
+
+    got = Path(files[0])
+    final = out_dir / f"{Path(src).stem}_x{scale}{got.suffix}"
+    if got != final:
+        if final.exists():
+            final.unlink()
+        got.replace(final)
+
+    # 登记衍生图（资产库历史版本可见），不改 entity 归属
+    try:
+        img = AssetImage(project_id=shot.project_id,
+                         kind=("shot_end" if which == "end" else "shot_first"),
+                         character_id=None, file_path=str(final), prompt="",
+                         meta_json=json.dumps({"upscaled_from_path": src,
+                                               "upscale_model": model_name,
+                                               "shot_id": shot.id}, ensure_ascii=False))
+        db.add(img)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+    if which == "end":
+        shot.end_frame_path = str(final)
+    else:
+        shot.first_frame_path = str(final)
+    db.commit()
+    update_progress(db, task, 1.0, "超分完成")
+    return {"shot_id": shot.id, "which": which, "path": str(final),
+            "from": src, "size": list(target), "model": model_name}
+
+
+def _already_upscaled(p: str) -> bool:
+    """幂等判据：同名带 `_x2/_x4/_up2x/_up4x` 后缀视为已超分，批量时跳过。"""
+    stem = Path(p).stem.lower()
+    return any(t in stem for t in ("_x2", "_x4", "_up2x", "_up4x"))
+
+
+async def upscale_episode_frames(db, task, params: dict) -> dict:
+    """一键超分整集：所有已出首帧的镜头依次 2x（已超分过的跳过，可反复点）。
+
+    params: {episode_id, project_id, scale?}
+    """
+    from sqlalchemy import select
+    from ..db import Shot
+    from ..scheduler.queue import update_progress
+
+    eid = int(params["episode_id"])
+    scale = int(params.get("scale") or 0)      # 0 = 逐镜按源图尺寸自动选 4x/2x
+    shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
+                       .order_by(Shot.idx)).all()
+    done, skipped, failed = 0, 0, 0
+    total = max(1, len(shots))
+    for i, s in enumerate(shots):
+        p = s.first_frame_path or ""
+        if not p or not Path(p).exists() or _already_upscaled(p):
+            skipped += 1
+            continue
+        try:
+            await upscale_shot_frame(db, task, {"shot_id": s.id, "which": "first",
+                                                "scale": scale})
+            done += 1
+        except Exception as e:
+            failed += 1
+            print(f"[upscale] 第{s.idx}镜超分失败：{e}", flush=True)
+        update_progress(db, task, min(0.99, (i + 1) / total),
+                        f"超分 {scale}x：已完成 {done} 镜 / 跳过 {skipped} / 失败 {failed}")
+    update_progress(db, task, 1.0, f"超分完成：{done} 镜（跳过 {skipped}，失败 {failed}）")
+    return {"upscaled": done, "skipped": skipped, "failed": failed, "scale": scale}
+
+
 def _supported_families(role: str) -> frozenset:
     """该 role 实际有工作流模板的家族集合（按磁盘文件校验，不是按声明）。
 

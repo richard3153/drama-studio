@@ -745,6 +745,8 @@ async def _run_task(task_id: int):
             "rebuild_slots": lambda: script_service.rebuild_slots(db, t, params),
             "ref_redraw": lambda: asset_service.generate_from_reference(db, t, params),
             "upscale": lambda: asset_service.upscale_asset(db, t, params),
+            "upscale_shot": lambda: asset_service.upscale_shot_frame(db, t, params),
+            "upscale_shots": lambda: asset_service.upscale_episode_frames(db, t, params),
             "polish": lambda: refine_asset(db, t, params),
             "text_edit": lambda: text_edit_service.run_text_edit(db, t, params),
             "scene_anchor": lambda: asset_service.auto_scene_anchors(db, t, params),
@@ -2536,6 +2538,52 @@ class UpscaleIn(BaseModel):
     asset_id: int                    # 源 AssetImage id
     model: str | None = None         # 超分模型（默认按风格族自动选）
     engine: str | None = None        # 放大引擎：auto/up_seedvr2_3b（缺省跟后台配置）
+
+
+class UpscaleShotIn(BaseModel):
+    shot_id: int
+    which: str = "first"             # first / end
+    scale: int = 0                   # 0=自动（4x 装得进 4096 就 4x）/ 2 / 4
+    model: str | None = None         # 指定放大器（缺省按倍数/风格族自动选）
+
+
+@router.post("/upscale-shot")
+async def upscale_shot(body: UpscaleShotIn):
+    """一键超分：镜头首帧/尾帧像素级放大（2x 或 4x），构图/身份/seed 全不变。
+
+    纯后处理（ESRGAN 系，<1GB 显存、秒级），产物 `<原名>_x2.png`，并把
+    `shots.first_frame_path` 指到高清版，后续视频/质检/接力直接用高清帧。
+    """
+    with SessionLocal() as db:
+        shot = db.get(Shot, body.shot_id)
+        if not shot:
+            raise HTTPException(404, "镜头不存在")
+        params = {"project_id": shot.project_id, "shot_id": shot.id,
+                  "which": "end" if str(body.which) == "end" else "first",
+                  "scale": 0 if int(body.scale) <= 0 else (4 if int(body.scale) >= 4 else 2),
+                  "model": body.model}
+        t = task_queue.create_task(db, "upscale_shot", params)
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id}
+
+
+class UpscaleEpisodeIn(BaseModel):
+    scale: int = 0                   # 0=逐镜自动 / 2 / 4
+
+
+@router.post("/episodes/{eid}/upscale-shots")
+async def upscale_episode_shots(eid: int, body: UpscaleEpisodeIn | None = None):
+    """一键超分整集：本集所有已出首帧的镜头依次放大（已超分的自动跳过）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "分集不存在")
+        sc = int((body.scale if body else 0) or 0)
+        params = {"project_id": ep.project_id, "episode_id": ep.id,
+                  "scale": 0 if sc <= 0 else (4 if sc >= 4 else 2)}
+        t = task_queue.create_task(db, "upscale_shots", params)
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id}
 
 
 @router.post("/upscale-image")
