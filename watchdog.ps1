@@ -51,8 +51,20 @@ function Save-State($s) {
     $s | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StateF -Encoding UTF8
 }
 
+function Test-BackendStarting {
+    # 冷启动要 20-40 秒，这期间 8766 还没监听。若只看端口，会连着拉起好几个
+    # 后端实例（实测 04:18-04:25 连起三次，互相抢 8766，任务被来回打断）。
+    # 所以先看进程命令行里有没有已经存在的 uvicorn app.main:app。
+    $procs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+        if ($p.CommandLine -and $p.CommandLine -match 'uvicorn\s+app\.main:app') { return $true }
+    }
+    return $false
+}
+
 function Start-Backend {
     if (-not (Test-Path $Py)) { Log "[err] 后端 python 不存在：$Py"; return }
+    if (Test-BackendStarting) { Log "[wait] 已有后端进程在启动，等它就绪"; return }
     Log "[run] 启动后端 8766"
     Start-Process -FilePath $Py `
         -ArgumentList "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8766" `
@@ -83,7 +95,14 @@ Log "watchdog 启动（pid=$PID）"
 while ($true) {
     try {
         $beUp = Test-Http "http://127.0.0.1:8766/api/projects"
-        if (-not $beUp) { Start-Backend; Start-Sleep -Seconds 20 }
+        if (-not $beUp) {
+            Start-Backend
+            # 给冷启动留足时间，别在 30 秒内又判死
+            for ($i = 0; $i -lt 12; $i++) {
+                Start-Sleep -Seconds 5
+                if (Test-Http "http://127.0.0.1:8766/api/projects") { $beUp = $true; Log "[ok] 后端就绪"; break }
+            }
+        }
 
         $cfUp = Test-Http "http://127.0.0.1:8188/system_stats"
         if (-not $cfUp) {
@@ -104,9 +123,23 @@ while ($true) {
                 $state = Get-State
                 foreach ($t in ($tasks | Where-Object { $_.status -eq "interrupted" -and $RESUMABLE -contains $_.type })) {
                     $key = [string]$t.id
+                    # 进度回执：任务只要真的往前走了（比如整条流水线又完成了两镜），
+                    # 就把重试次数清零——否则蓝屏几次就把 8 次额度耗光，
+                    # 明明每次都在稳步推进，守望却不敢再续跑。
+                    $pNow = [double]$t.progress
+                    $prev = $state.attempts.$key
                     $n = 0
-                    if ($state.attempts.PSObject.Properties.Name -contains $key) { $n = [int]$state.attempts.$key }
-                    if ($n -ge 8) { continue }
+                    $pPrev = -1.0
+                    if ($prev -ne $null) {
+                        if ($prev -is [int] -or $prev -is [long] -or $prev -is [double]) {
+                            $n = [int]$prev
+                        } else {
+                            $n = [int]$prev.n
+                            $pPrev = [double]$prev.p
+                        }
+                    }
+                    if ($pNow -gt $pPrev + 0.005 -and $pPrev -ge 0) { $n = 0 }
+                    if ($n -ge 40) { Log "[skip] 任务 #$($t.id) 已续跑 $n 次，停止自动重试"; continue }
                     # 退避：第 n 次重试要等 n*3 分钟，避免一崩就立刻再崩
                     if ($t.finished_at) {
                         try {
@@ -117,9 +150,9 @@ while ($true) {
                     try {
                         Invoke-RestMethod "http://127.0.0.1:8766/api/tasks/$($t.id)/retry" -Method Post `
                             -ContentType "application/json" -Body "{}" -TimeoutSec 15 | Out-Null
-                        $state.attempts | Add-Member -NotePropertyName $key -NotePropertyValue ($n + 1) -Force
+                        $state.attempts | Add-Member -NotePropertyName $key -NotePropertyValue @{ n = ($n + 1); p = $pNow } -Force
                         Save-State $state
-                        Log "[resume] 任务 #$($t.id) $($t.type) 第 $($n+1) 次继续"
+                        Log "[resume] 任务 #$($t.id) $($t.type) 第 $($n+1) 次继续（进度 $([math]::Round($pNow*100,1))%）"
                     } catch {
                         Log "[warn] 任务 #$($t.id) 继续失败：$($_.ErrorDetails.Message)"
                     }
