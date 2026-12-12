@@ -1,5 +1,6 @@
 """显存感知选档：读 models.yaml + ComfyUI /system_stats，挑能跑的最高质量档。"""
 import functools
+import os
 
 import httpx
 import yaml
@@ -18,8 +19,25 @@ def _registry_cached(mtime: float) -> dict:
     return load_registry()
 
 
+# 最后一次解析成功的结果：models.yaml 被写坏 / 读不到时退回它，
+# 不让 /api/system（前端每 2 秒轮询一次）把异常抛到接口层。
+_LAST_GOOD: dict | None = None
+
+
 def registry() -> dict:
-    return load_registry()
+    """按 mtime 缓存解析结果（原来每次调用都现读现解析，轮询把风险放大到每秒多次）。"""
+    global _LAST_GOOD
+    try:
+        mtime = os.stat(MODELS_YAML).st_mtime
+    except OSError:
+        return _LAST_GOOD or {"models": {}, "defaults": {}}
+    try:
+        data = _registry_cached(mtime)
+    except Exception:
+        return _LAST_GOOD or {"models": {}, "defaults": {}}
+    if isinstance(data, dict):
+        _LAST_GOOD = data
+    return _LAST_GOOD or {"models": {}, "defaults": {}}
 
 
 async def comfy_free_vram_gb() -> float:

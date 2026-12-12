@@ -2,6 +2,14 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **后端进程级崩溃修复：解释器 fatal + 基座 Python 解耦（#236，2026-12-13）**：前端表现为「程序断了」，实际是后端进程整体消失（8766 无监听），ComfyUI 8188 仍在线。
+  - **取证**：`_server.err.log` 头部为 `Fatal Python error: _PyEval_EvalFrameDefault: Executing a cache`，当前线程停在 `yaml/reader.py:102 forward`，调用链 `GET /api/system → vram.registry() → yaml.safe_load`。这是解释器层致命错误（不是可捕获异常），进程直接退出；发生时正在跑 42 镜重链任务 #1260 的 s1 采样，任务被置为 `interrupted`（提示「服务重启导致中断，点继续按原参数重跑」），ComfyUI 队列随之清空。
+  - **诱因**：`registry()` 原来每次调用都现读现解析 `models.yaml`，而 `/api/system` 是前端每 2 秒轮询的接口——把一个纯文本解析压到了每秒多次的高频路径上。
+  - **修 1 · 按 mtime 缓存**：`vram.registry()` 改为 `_registry_cached(mtime)`（lru_cache）+ `_LAST_GOOD` 兜底；yaml 被写坏、文件读不到、解析异常一律退回上次成功结果，返回 `{"models":{}, "defaults":{}}` 而不是抛。
+  - **修 2 · 接口兜底**：`/api/system` 外层 try/except，注册表问题不再让这个轮询接口 500。
+  - **修 3 · 基座解耦（根因治理）**：venv 的 `home` 原本指向 Doubao 沙箱运行时 `sandbox_runtime\bases\fa694f517e...\python`，该目录会被客户端更新/回收，等于把生产环境挂在随时会变的路径上。已把基座复制到 `D:\WFMJ\runtime\python313`（1441 文件 / 47.9MB），`backend\.venv\pyvenv.cfg` 的 `home`/`executable` 改指该副本；`start.ps1` 仍走 `.venv\Scripts\python.exe`，无需改动。验证：`sys.base_prefix` = `D:\WFMJ\runtime\python313`，fastapi/uvicorn/yaml/sqlalchemy/httpx/PIL/numpy 全部可导入。
+  - **复测**：重启后 `/api/system` 连打 40 次 + 60 次均 0 失败，工作集 120.7MB、err.log 零增量；`/api/episodes/7/shots` 返回 21 镜，页面正常，GPU 1.18/8GB、任务队列空闲。
+
 - **一键超分：把「成片清晰度」做成低摩擦入口（#235，2026-12-12）**：用户确认「资产图改 8K 对分镜一致性零收益」（同 seed 逐像素 diff=0）后，把 8K 的诉求改成产品功能——「如果目标是成片清晰度，可单独做成片超分」，用户回「做个一键超分」。
   - **仓库里早有超分，但只在版本弹窗里对 AssetImage 可用**（`POST /api/upscale-image` + `workflows/upscale_image.json`）；镜头首帧没有入口，而且首帧并不必然有 AssetImage 记录。新增按**镜头**维度的两条路径：`POST /api/upscale-shot`（单镜，`{shot_id, which, scale, model}`）与 `POST /api/episodes/{eid}/upscale-shots`（整集），分别落到 `upscale_shot_frame` / `upscale_episode_frames`。
   - **只走 ESRGAN 像素放大，不走扩散**：`_pixel_upscale_to` 复用 `LoadImage → UpscaleModelLoader → ImageUpscaleWithModel → SaveImage` 四节点，产物写同目录 `<原名>_x{scale}.png`，并把 `shots.first_frame_path` **直接指到高清版**（后续视频/质检/接力自动用高清帧，不加开关），同时登记一条 `kind=shot_first` 的 AssetImage 保留历史（meta 带 `upscaled_from_path`/`upscale_model`/`shot_id`）。历史教训：面部精修 denoise 0.55 都拉不回身份，超分一旦重绘就会改五官与道具。

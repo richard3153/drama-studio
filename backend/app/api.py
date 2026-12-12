@@ -396,7 +396,11 @@ async def workflows_inspect(body: dict):
 
 @router.get("/system")
 async def system():
-    reg = registry()
+    try:
+        reg = registry() or {}
+    except Exception:
+        # 注册表读坏也不能让这个 2 秒轮询的接口 500（更别把进程带走）
+        reg = {}
     info: dict = {"models": reg.get("models", {}), "defaults": reg.get("defaults", {})}
     try:
         stats = await ComfyUIAdapter().system_stats()
