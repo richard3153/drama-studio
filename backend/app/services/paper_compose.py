@@ -185,6 +185,48 @@ def blank_prop(previz_path: str | Path, quad, out_path: str | Path,
     return str(out_path)
 
 
+def hand_edges(img, head: tuple[int, int, int, int] | None = None, ret_mask: bool = False):
+    """找画面左右两只手（肤色块）的中心，返回 None 或 dict(xl, xr, y, h, mask)。
+
+    【#232】模型画"举纸"时两只手的间距总是比 previz 的纸宽，合成纸贴在中间，
+    就变成"手在纸两侧虚空捏着"。这里按肤色找到两只手，把纸的左右沿挪到手心，
+    手就真的压住纸边了。纸宽改动限制在标称宽度的 ±22% 内，避免为了够手把纸拉成横幅。
+    """
+    import cv2
+    import numpy as np
+
+    H, W = img.shape[:2]
+    y0 = 0.30 * H
+    if head:
+        y0 = max(y0, head[1] + head[3] * 0.85)     # 别把脸算成手
+    roi = img[int(y0):H, :]
+    if roi.size == 0:
+        return None
+    ycrcb = cv2.cvtColor(roi, cv2.COLOR_BGR2YCrCb)
+    m = cv2.inRange(ycrcb, np.array([70, 133, 82], np.uint8),
+                    np.array([255, 178, 132], np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, lab, stats, cent = cv2.connectedComponentsWithStats(m, 8)
+    left, right = [], []
+    _min = 0.004 * roi.shape[0] * roi.shape[1]
+    for i in range(1, n):
+        x, _y, w, h, area = stats[i]
+        if area < _min:
+            continue
+        cx = float(cent[i][0])
+        (left if cx < W * 0.5 else right).append(
+            (area, cx, float(cent[i][1]) + y0, int(h), int(i)))
+    if not left or not right:
+        return None
+    lb, rb = max(left), max(right)
+    full = np.zeros((H, W), np.uint8)
+    if ret_mask:
+        full[int(y0):H, :] = ((lab == lb[4]) | (lab == rb[4])).astype(np.uint8) * 255
+    return {"xl": lb[1], "xr": rb[1], "y": (lb[2] + rb[2]) / 2.0,
+            "h": max(lb[3], rb[3]), "mask": full}
+
+
 def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
                            quad, *, out_path: str | Path | None = None,
                            feather: float = 2.4, shade: float = 0.94,
@@ -268,6 +310,28 @@ def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
             _c = dst.mean(axis=0)
             used += "+crop"
 
+    # 【#232】把纸的左右沿挪到两只手上（手才算"捏住纸边"）。
+    # 只在两只手都找到、且需要的宽度在家常范围内时才动，宽高比仍然守住道具主图。
+    _hs = None
+    try:
+        _hs = hand_edges(base, _hb if used_head else None, ret_mask=True)
+        if _hs:
+            _xl, _xr = float(_hs["xl"]), float(_hs["xr"])
+            _span = _xr - _xl
+            _w0 = float(abs(dst[1][0] - dst[0][0]))
+            if _span > 0.25 * W and 0.78 * _w0 <= _span <= 1.22 * _w0:
+                _xc = (_xl + _xr) / 2.0
+                # 只横向缩放：纵向尺寸保住"一只手拿得住"的物理比例
+                dst = np.float32([
+                    [_xc - _span / 2.0, dst[0][1]],
+                    [_xc + _span / 2.0, dst[1][1]],
+                    [_xc + _span / 2.0, dst[2][1]],
+                    [_xc - _span / 2.0, dst[3][1]]])
+                _c = dst.mean(axis=0)
+                used += "+hands"
+    except Exception as _e:
+        print(f"[paper-compose] 找手失败，按 previz 落点：{_e}", flush=True)
+
     src = np.float32([[0, 0], [pw, 0], [pw, ph], [0, ph]])
     M = cv2.getPerspectiveTransform(src, dst)
     warped = cv2.warpPerspective(paper, M, (W, H), flags=cv2.INTER_LINEAR,
@@ -289,6 +353,9 @@ def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
     cv2.fillPoly(ring, [np.int32(_r)], 255)
     ring = cv2.dilate(ring, np.ones((9, 9), np.uint8))
     m = cv2.bitwise_and(ring, cv2.bitwise_not(keep))
+    # 【#232】注意：模型偶尔会在两手之间画"一条细窄的纸带"（00025 那条带字窄边）。
+    # 试过在合成时按"亮低饱和"或"两手之间横带"去擦，前者选不出（纸带 V≈130 与外套同亮度），
+    # 后者会把纸两侧的座椅/车窗糊成一片 —— 都不如从提示词侧堵（见 shot_service 的纸条负面词）。
     for rc in (occluders or []):
         try:
             kx0, ky0, kx1, ky1 = [int(round(float(v))) for v in rc[:4]]

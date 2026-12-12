@@ -2312,7 +2312,7 @@ def _qwen_hires(w: int, h: int, target: int = 1344) -> tuple[int, int]:
 
 async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, neg: str,
                       frame_type: str, save_root: Path, prefix: str,
-                      w: int, h: int, seed: int, comfy) -> Path:
+                      w: int, h: int, seed: int, comfy, prop_blank: bool = False) -> Path:
     """人物中近景 / 特写首帧走 Qwen-Image —— 与角色设计板同底模、同风格锁。
 
     【为什么】角色资产 100% 走 `img_qwen_image`（设计板 5 格同族才可能严格同脸），
@@ -2499,7 +2499,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             # 【#230】纸面合成镜：previz 里那块纸板要糊掉再当 init。
             # 不糊的话模型会照着白板画一张大纸，合成纸只能盖住它中间，
             # 结果就是"两层纸 + 旧标题露在上面"（s4 的 00011/00013/00015/00016 都是这个病）。
-            if _p.get("prop_blank") or getattr(shot, "_prop_blank", False):
+            if _p.get("prop_blank") or prop_blank or getattr(shot, "_prop_blank", False):
                 try:
                     from . import paper_compose
                     _side = Path(_pz.file_path).with_suffix(".json")
@@ -2800,7 +2800,16 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             # 【#231】纸面合成镜不能再喂道具参考图：那张主图上印着"陈默车祸现场 2014"，
             # 喂进去模型就一定照着画一张自己的纸（00023/00024 画面左边那张大字纸就是它），
             # 合成纸永远只是"第二层"。这类镜的纸由程序贴，参考图只用于取色/取字形。
-            if _obj_shot and not getattr(shot, "_prop_blank", False):
+            # 【#232】这里原来只看 `shot._prop_blank` 这个瞬态标记 —— 实测拿不到（00025/00026 的
+            # 那条带字纸带、那张写着"陈默车祸现场"的小纸都是它：参考图喂进去了）。
+            # 改成直接问 `paper_target()`，跟贴字那一步用同一个判据，不靠标记传导。
+            _pb = bool(prop_blank) or bool(getattr(shot, "_prop_blank", False))
+            if not _pb:
+                try:
+                    _pb = bool(paper_target(db, shot))
+                except Exception:
+                    _pb = False
+            if _obj_shot and not _pb:
                 try:
                     _prop_ref = _prop_anchor(db, shot, save_root)
                 except Exception:
@@ -4004,10 +4013,11 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         except Exception:
             _names = []
         prompt = _strip_paper_words(prompt, _names)
-        _blank = ("both hands raised in front of her chest, elbows close to the body, "
-                  "fingers slightly curled as if pinching the top edge of something thin, "
-                  "empty hands, no paper, no document, no printed sheet, "
-                  "no newspaper in frame")
+        _blank = ("both hands raised to chest height at the left and right sides, palms turned inward, "
+                  "thumb and index finger of each hand lightly pinched together as if pinching a thin edge, "
+                  "remaining fingers gently curled in, elbows tucked in close to the body, "
+                  "completely empty hands, holding nothing, no paper, no document, no printed sheet, "
+                  "no thin strip, no ribbon, no long narrow band, no banner, no newspaper in frame")
         _parts = [p.strip() for p in prompt.split(",") if p.strip()]
         if _parts:
             prompt = ", ".join([_parts[0], _blank] + _parts[1:])
@@ -4029,7 +4039,8 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 【#230】纸面合成镜：画面里不许有纸，纸由合成贴（见上面 prop_blank 段）
     if params.get("prop_blank"):
         neg += (", newspaper, paper sheet, sheet of paper, document, printed report, "
-                "flyer, poster, clipboard, book, booklet, paper in hands")
+                "flyer, poster, clipboard, book, booklet, paper in hands, "
+                "thin paper strip, paper ribbon, narrow band, banner, string between hands")
     # #84：镜头本身没有人物（空镜/环境镜）→ 人形词必须走负向硬排除。
     # 判断依据是 characters_json 为空，不是"参考图缺失"（参考图缺失仍是有人的镜头，
     # 加人形负面会把人物抹掉）。正向提示词里的 "no people" 对 SDXL 基本无效。
@@ -4083,7 +4094,11 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
               flush=True)
     return await _qwen_frame(db, task, shot, project, prompt=prompt, neg=neg,
                              frame_type=frame_type, save_root=save_root,
-                             prefix=prefix, w=w, h=h, seed=seed, comfy=comfy)
+                             prefix=prefix, w=w, h=h, seed=seed, comfy=comfy,
+                             # 【#232】纸面合成镜的标志必须显式传下去：靠 shot 上的瞬态属性
+                             # 不保险（00029 又冒出一条印着"陈默车祸现场 2014"的纸带，
+                             # 说明参考图还是被喂了）。
+                             prop_blank=bool(params.get("prop_blank")))
 
 
 def grade_to_scene_anchor(db, shot: Shot, img_path: str, alpha: float = 0.7) -> bool:
@@ -4432,13 +4447,18 @@ def compose_paper_for_shot(db, shot: Shot, frame_path: str | Path) -> dict | Non
         return None
     # 留一份"未合成"的原图：合成参数要反复调（字位/色调/遮挡），
     # 没有原图就只能每次重跑 40 秒的扩散，调不动。
+    plain = Path(frame_path).with_name(Path(frame_path).stem + "_plain.png")
     try:
-        plain = Path(frame_path).with_name(Path(frame_path).stem + "_plain.png")
         if not plain.is_file():
             shutil.copyfile(frame_path, plain)
     except Exception:
         pass
-    res = paper_compose.compose_paper_to_frame(frame_path, tgt["paper_path"], tgt["quad"],
+    # 【#232】合成必须从"未合成原图"起算，不能拿已经合成过的成片当底：
+    # 重试/回退会把同一张图再合成一次，第二次用的是另一版 previz 四边形，
+    # 于是纸被贴了两遍 —— 画面上多出一条斜着的"第二张纸"（00025 左侧那条带字的窄边）。
+    src = str(plain) if plain.is_file() else str(frame_path)
+    res = paper_compose.compose_paper_to_frame(src, tgt["paper_path"], tgt["quad"],
+                                              out_path=frame_path,
                                               occluders=tgt["occl"],
                                               previz_path=tgt.get("previz_path"))
     return {"prop": tgt["prop"], **res}
