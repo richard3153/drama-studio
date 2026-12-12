@@ -2,6 +2,23 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **Previz 加「🧭 整体转向」+「✅ 应用」：3D 里调好的朝向要能落进画面（#221，2026-12-12）**：用户要求「转向前要有顺时针/逆时针两个方向、90°/180° 两个预设、一个角度输入框和一个转向键；调整后的姿态要有应用按钮，作用于原图或原视频做生成微调」，随后定「默认值改成视频」。
+  - **口径先定死**：整体转向 = 绕竖轴转**人物节点**（`node.rotation.y`）。站姿、关节把手、脚下站位环全是 `node` 的子物体，所以「先拖关节再转向」不会把骨拧错；只改朝向，不动姿势与站位。
+  - **面板（视口右下）**：`↺ 逆时针` / `↻ 顺时针` 按输入框角度走一格方向（方向记在 `yawDir`）；`90°` / `180°` 是预设步进（点一下把 `yawStep` 设成该值并高亮，再点方向键或「转向」= 一次转这么多）；数字框可填任意角（负号=逆时针）；`转向` 按 `|yawStep|*yawDir` 转一次；`归零` 反向抵消累计角。累计角按人记在 `yawRef`（Map）、显示用 `yawMap`，切人时显示「名字 · 角度」，人物 chip 上也拼了 ` · 90°`。
+  - **「应用」三步串行**：① `POST /shots/{sid}/previz3d {overrides}` 重渲 previz（PNG + GLB 都把朝向/站位烘进去），完成后重拉 `/previz-mesh` 换 GLB 并**清空 `yawRef`**（否则重载后会把烘进文件的转角再叠一次）；② `POST /shots/{sid}/frame {previz_init:true}` 以最新 previz 图当 img2img 底图重出首帧；③ 默认再 `POST /shots/{sid}/video` 重跑本镜视频（下拉可切「只作用于原图（首帧）」）。前端 `waitTaskDone` 1.5s 轮询、上限 8 分钟、failed/cancelled 即抛，`applyMsg` 分步写「① previz …% / ② 首帧 …% / ③ 视频 …%」。
+  - **后端 overrides**：`blender_previz.build_params(..., overrides=None)` 支持 list/dict，按姓名覆盖 yaw（夹 ±360）与 dx/dy（夹 ±6 米，加到自动推断的 x/y 上）；`place_human(..., yaw=0.0)` 里 `root.rotation_euler=(0,0,BODY_YAW+radians(yaw))`——`BODY_YAW` 是 GLB 自带朝向偏差，少加会一转就背过去。坐标换算按 glTF（Y 上、-Z 前）↔ Blender（Z 上、+Y 前）走 `dy=-dz`；站位偏移取 `node.position` 相对初次加载位置 `pos0` 的差，用 `parent.matrixWorld` 变换成世界米数，避开父节点归一化缩放带来的几米误差。
+  - **顺手补的健壮性**：`generate_previz3d` 按「GLB 存在且 >1024B」判成败，最多重试 3 次（每次换新版本号重渲），`require_mesh` 为真时仍失败就抛错。动机是 task 1176 那次 Blender 只出 PNG 不出 GLB、任务却报 done（`mesh_asset_id` 空）——静默交半成品比失败更坑。
+  - **previz→首帧的 denoise 实测定档**：0.55 出来仍是灰黏土模（`p10_s3_first_00001_`），**0.82** 才是正式赛璐璐画面（`p10_s3_first_00002_`），故默认 0.82，`previz_denoise` 留可调（0.6–0.7 能保住灰模影子）。
+  - **真机复验（P10 第 3 镜）**：预设 90° + 顺时针 → chip「林晚 坐姿 · 90°」、toast「整体顺时针 90°（累计 90°）」、人绕竖轴转向且姿势未变形；`归零` → 回 0° 并反向抵消；`✅ 应用` → 自动跑出 `p10_s3_previz_00010_.png/.glb` 与 `p10_s3_first_00003_.png` 并写回本镜首帧，视口重挂 GLB、角度清零。
+  - **坑记**：用坐标点右下小面板时 `90°/180°` 那排 chip 只有 21px 高，归一化换算偏 12px 就会点到旁边的「归零」并报 `[Element BUTTON class="small ghost"]`；先用 `evaluate` 读 `getBoundingClientRect()` 拿真坐标再点，别凭截图目测。
+
+- **MPFB 官方资产包全量装齐：衣库从 37 件到 210 件（#220b，2026-12-12）**：用户「衣服按照生成的角色设计图，服饰样式生成一样的嵌入 MPFB 中」「装 MPFB 官方资产包」。
+  - **装了什么**：按 `static.makehumancommunity.org/assets/assetpacks.html` 的包页，直接从 `files.makehumancommunity.org/asset_packs/<包>/<包>_<cc0|cc-by|ccby>.zip` 下 zip，解压进 MPFB 用户资产库根 `…\Blender\4.2\extensions\.user\user_default\mpfb\data`（结构 `clothes/<资产名>/<资产名>.mhclo`、`hair/`、`poses/`、`packs/<包>.json`）。本次新增 16 包：`pants01/02/03`、`shoes01/02/03`、`shirts01/03`、`skirts01`、`suits01/03`、`dress01/02`、`poses01/02`、`hair01`，累计 20 包、衣 210 件 / 发 60 款 / 姿势 41 套、约 1.66GB；原始 zip 留在 `D:\WFMJ\tools\mpfb_packs`。
+  - **多根扫描不能少**：随扩展自带的系统资产在 `extensions/user_default/mpfb/data`（平铺 37 个 mhclo），官方包解到 `extensions/.user/user_default/mpfb/data`（按资产名分目录）。`_mpfb_data_dirs()` 两处都扫、`_assets_under()` 递归找 mhclo；少扫一处就会出现"衣库明明有裙、程序化补件又硬塞一条"的重叠穿模。
+  - **选件靠词表+打分**：`GARMENT_WORDS` / `HAIR_WORDS` / `_score()` 重写（衬衫档、heroine 靴、maxwell 发等），支持逗号多关键字与 `alias=keys[0]`；外套沿法线外推 30mm、裙 8mm，并先 `normals_make_consistent(inside=False)`，解决叠穿斑马纹。
+  - **复验（P10 林晚 / 老陈）**：林晚 5 层 59,458 面（白衬衫+深灰长开襟+铅笔裙+及膝靴+波波头），老陈 4 层 67,440 面（系扣旧衬衫+工装裤+厚底靴+短碎发），分色图干净，仅林晚开襟交界处白衬衫有少量锯齿露边。官方包**确实没有真正的 trench coat**，长风衣用长开襟 cardigan 顶替。
+  - **踩坑**：Blender 偶发 `0xC0000005`（stderr 只有 `TBBmalloc: skip allocation functions replacement in ucrtbase.dll`），崩在导出 GLB 之前会只留 PNG；重试 1–3 次通常成功，现在已内建自动重试。
+
 - **第二个人的关节把手为什么一个都没有：GLTFLoader 给重名骨加了 `_1` 后缀（#220，2026-12-12）**：用户「补一版；测一遍」——给 P10 的老陈补一版 MPFB 人体后重跑第 3 镜 previz，实测多人交互时发现他只人物模式下身上一颗关节球都没有。
   - **补人体**：老陈此前只有 `base_look` / `face_ref` 两张资产，没有任何骨架网格，previz 里一直是圆柱+球体块替身。调 `POST /api/characters/12/mpfb-body` 出了一版素体（13,378 面 / 137 骨 / 1.72m，8 档姿势预览齐全），重跑 `POST /api/shots/91/previz3d` 后 `previz-mesh` 的 `meta.people` 两人都带上了 `glb`，离线渲图确认两人都是人形。
   - **症状**：林晚只人物时满身黄球，切到老陈只剩脚下那个青色站位环，躯干四肢一颗都没有；关节材质是 `depthTest:false`，只要建出来就不可能被挡住 → 说明**根本没建**。同时「姿势档」对他也静默失效（切坐姿纹丝不动）。

@@ -2834,6 +2834,10 @@ class ShotGenBody(BaseModel):
     # 会被降级成 qwen 并在任务进度里写明（A/B 实测 SDXL 同 seed 下结构崩坏，
     # 见 CHANGELOG #178）。留着这个参数是为了兼容旧前端/旧脚本，别让请求 422。
     frame_engine: str | None = None   # qwen | auto（sdxl 已停用，降级 qwen）
+    # previz 反哺（2026-12-12）：3D 视口里摆完人点「应用」，就以本镜最新 previz 图当
+    # img2img 底图重出首帧 —— 站位/朝向/机位由 3D 锁死，材质与五官交给提示词重画。
+    previz_init: bool | None = None       # True = 用 previz 当底图
+    previz_denoise: float | None = None   # 重绘强度，默认 0.82（守住站位、重画材质）
 
 
 @router.post("/shots/{sid}/frame")
@@ -2861,6 +2865,8 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "fixed_seed": b.fixed_seed,
                                                "qc": True if b.qc is None else b.qc,
                                                "qc_retry": 1 if b.qc_retry is None else b.qc_retry,
+                                               "previz_init": bool(b.previz_init),
+                                               "previz_denoise": b.previz_denoise,
                                                "frame_engine": b.frame_engine},
                                               ensure_ascii=False))
         db.add(t)
@@ -2919,13 +2925,39 @@ async def qc_episode(eid: int, body: QcBody | None = None):
     return {"task_id": tid, "task_type": "episode_qc"}
 
 
+class PrevizOverride(BaseModel):
+    name: str = ""
+    yaw: float = 0.0     # 整人绕竖轴转角，度；顺时针为正
+    dx: float = 0.0      # 站位增量（米，Blender X，画面左右）
+    dy: float = 0.0      # 站位增量（米，Blender Y，远近）
+
+
+class PrevizGenBody(BaseModel):
+    overrides: list[PrevizOverride] | None = None
+
+
 @router.post("/shots/{sid}/previz3d")
-async def gen_previz3d_api(sid: int, body: ShotGenBody | None = None):
+async def gen_previz3d_api(sid: int, body: PrevizGenBody | None = None):
     """真 3D previz（Blender）：按镜头卡参数搭空间出体块图。
 
     与 white-model 的差别：**不要求已有首帧** —— 它是凭空搭出来的，
     所以能在开跑首帧之前先验机位。
+    body.overrides：3D 视口里手工调过的整人转向/站位，重渲时按它覆盖自动推断，
+    保证"视口里看到的"和"渲出来的图/GLB"是同一套站位。
     """
+    b = body or PrevizGenBody()
+    ov = []
+    for it in (b.overrides or []):
+        try:
+            nm = str(getattr(it, "name", "") or "").strip()
+            if not nm:
+                continue
+            ov.append({"name": nm,
+                       "yaw": round(float(it.yaw or 0), 2),
+                       "dx": round(float(it.dx or 0), 3),
+                       "dy": round(float(it.dy or 0), 3)})
+        except Exception:
+            continue
     with SessionLocal() as db:
         s = db.get(Shot, sid)
         if not s:
@@ -2936,7 +2968,12 @@ async def gen_previz3d_api(sid: int, body: ShotGenBody | None = None):
             ep_idx = ep.idx if ep else None
         t = TaskRecord(type="previz3d", status="pending",
                        params_json=json.dumps({"shot_id": sid, "shot_idx": s.idx,
-                                               "episode_id": s.episode_id, "episode_idx": ep_idx},
+                                               "episode_id": s.episode_id, "episode_idx": ep_idx,
+                                               "overrides": ov,
+                                               # 带了 overrides = 视口里的"应用"：
+                                               # GLB 是这份姿态的载体，没导出来就等于没应用，
+                                               # 宁可报错也不要静默交一张旧网格。
+                                               "require_mesh": bool(ov)},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()
@@ -3328,13 +3365,36 @@ def character_layered_mesh_file(cid: int):
     return FileResponse(p, media_type="model/gltf-binary", headers=_NO_STORE)
 
 
+class MpfbBodyReq(BaseModel):
+    """MPFB 人体的体型参数。以前这里复用 ShotGenBody，而 ShotGenBody 里根本没有
+    gender/age/muscle/weight/target_height，所以不管前端传什么都会落 DEFAULT_PARAMS
+    （1.72m、偏男），两个人出成一样高、一样的体型。现在每个字段都能单独按角色传。"""
+    gender: float | None = None          # 0..1，>0.5 偏男
+    age: float | None = None
+    muscle: float | None = None
+    weight: float | None = None
+    height: float | None = None          # MakeHuman 身高宏参数（0..1，比例用）
+    proportions: float | None = None
+    target_height: float | None = None   # 米（1.75 = 老陈）
+    chest_flatten: float | None = None
+    asian: float | None = None
+    caucasian: float | None = None
+    mpfb_gender: float | None = None     # 旧前端用的别名
+
+
+_BODY_KEYS = ("gender", "age", "muscle", "weight", "height", "proportions",
+              "target_height", "chest_flatten", "asian", "caucasian")
+
+
 @router.post("/characters/{cid}/mpfb-body")
-async def gen_character_mpfb_body_api(cid: int, body: ShotGenBody | None = None):
+async def gen_character_mpfb_body_api(cid: int, body: MpfbBodyReq | None = None):
     """MPFB 参数化人体替身（#211）：干净四边面 + 标准骨架（含手指/表情骨）。
 
     这不是"照这张图拟合"，脸是通用脸——定位是走位 / 构图 / 动作预演。
+    不传参数时按这个角色自己的槽位推（`mpfb_params_for`）：性别、年龄、胖瘦、人种，
+    以及槽位里写的 163cm / 175cm。
     """
-    b = body or ShotGenBody()
+    b = body or MpfbBodyReq()
     with SessionLocal() as db:
         c = db.get(Character, cid)
         if not c:
@@ -3343,11 +3403,11 @@ async def gen_character_mpfb_body_api(cid: int, body: ShotGenBody | None = None)
         if active:
             return {"task_id": active.id, "task_type": "character_mpfb_body", "dedup": True}
         params = {"character_id": cid}
-        for k in ("gender", "muscle", "weight", "age", "target_height"):
+        for k in _BODY_KEYS:
             v = getattr(b, k, None)
             if v is not None:
                 params[k] = float(v)
-        if getattr(b, "gender", None) is None and (getattr(b, "mpfb_gender", None) is not None):
+        if params.get("gender") is None and (b.mpfb_gender is not None):
             params["gender"] = float(b.mpfb_gender)
         t = TaskRecord(type="character_mpfb_body", status="pending", project_id=c.project_id,
                        params_json=json.dumps(params, ensure_ascii=False))

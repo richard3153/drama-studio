@@ -5496,6 +5496,10 @@ const MESH_POSE_PRESETS = {
    第二段骨（upperarm02 等）会自动跟随，不要叠角度，否则拧成麻花。 */
 const MPFB_POSE_PRESETS = {
   rest: {},
+  // 设计图站姿：角色板写的是 standing straight, arms relaxed at sides，而 rest 是 A 形（手臂外张 45°）。
+  // 这档只把上臂收到体侧（Z 内收、左右反号），不叠前抬，就是设计板那个起手位。
+  // MPFB 人体与 previz 角色**默认**用这档（见 POSE_DEFAULT）。
+  sheet: { 'upper_arm.L': [0, 0, -34], 'upper_arm.R': [0, 0, 34] },
   turn: { spine: [0, 0, 10], neck: [0, 0, 14], head: [0, 0, 26] },
   step: { 'thigh.L': [-35, 0, 0], 'shin.L': [25, 0, 0], 'thigh.R': [25, 0, 0], 'shin.R': [-15, 0, 0],
     'upper_arm.L': [15, 0, 0], 'upper_arm.R': [-15, 0, 0] },
@@ -5525,9 +5529,13 @@ const MPFB_POSE_PRESETS = {
 
 /* 姿势按钮文案：加一个键就在这儿补一条，没补的落回键名 */
 const POSE_LABELS = {
-  rest: '🧍 站姿', turn: '↩ 转头', step: '🚶 迈步', wave: '🙋 抬手',
+  rest: '🧍 站姿(A形)', sheet: '📐 设计图站姿', turn: '↩ 转头', step: '🚶 迈步', wave: '🙋 抬手',
   sit: '🪑 坐姿', lean: '🚏 扶杆', look: '📱 低头看', talk: '💬 说话',
 }
+
+/* 打开视口时的默认姿势档：MPFB 人体按设计图站姿起手（和角色板一致），
+   19 骨白模仍用原来的站姿键。 */
+const POSE_DEFAULT = { mpfb: 'sheet', mesh: 'rest' }
 
 /* 骨骼名归一化：GLTFLoader 用 PropertyBinding.sanitizeNodeName 清洗节点名，
    空白换下划线、点号直接删掉（"upper_arm.R" → "upper_armR"）。
@@ -5570,9 +5578,12 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
   const [showSkin, setShowSkin] = useState(true)
   const [regen, setRegen] = useState('')
   const [regenBusy, setRegenBusy] = useState(false)
-  const [pose, setPose] = useState('rest')
+  // 起手姿势：MPFB 人体 / previz 角色按设计图站姿（sheet），19 骨白模还是 rest。
+  const poseStart = (meshKind === 'mpfb' || (!characterId && shotId)) ? POSE_DEFAULT.mpfb : 'rest'
+  const [pose, setPose] = useState(poseStart)
   const [showPosePng, setShowPosePng] = useState(false)
   const [showJoints, setShowJoints] = useState(true)
+  const [showHelp, setShowHelp] = useState(false)
   const [bonesFound, setBonesFound] = useState(false)
   // 人物/场景分离：previz 的 GLB 里既有车厢体块（普通网格）也有角色真身（蒙皮网格绑定骨架），
   // 渲在一张图上时角色被场景挡住、关节球也容易和非人几何混在一起，摆姿势很难对准。
@@ -5590,16 +5601,28 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
   const labelHostRef = useRef(null)
   const [dragInfo, setDragInfo] = useState('')
   const [hoverJoint, setHoverJoint] = useState(null)
+  // 整人转向（#215）：3D 里最省事的"改朝向"手段——blocking 写"背对镜头/侧身"时，
+  // 转人比拧脖子靠谱；转的角度最后靠「应用」烘进 previz 图与 GLB。
+  const [yawStep, setYawStep] = useState(15)       // 当前步进角度（可输入任意值）
+  const [yawDir, setYawDir] = useState(1)          // 1 = 顺时针，-1 = 逆时针
+  const [yawMap, setYawMap] = useState({})         // key → 累计角度（只用于显示）
+  const yawRef = useRef({})
+  const [applyTarget, setApplyTarget] = useState('video')   // frame | video（默认连视频一起重跑）
+  const [applyBusy, setApplyBusy] = useState(false)
+  const [applyMsg, setApplyMsg] = useState('')
   const hoverRef = useRef(null)
   const wireRef = useRef(false)
   const skinRef = useRef(true)
-  const poseRef = useRef('rest')
+  const poseRef = useRef(poseStart)
   const jointsOnRef = useRef(true)
   const apiRef = useRef({})
   const focusRef = useRef(null)
   // 上次取景时"髋-头中点"的世界坐标：换姿势（尤其坐姿把整身压下去）后相机跟着走，
   // 否则原位机位站着看一个沉到画面外的人，只能看见头顶——很容易被误读成"头转过去了"。
   const frameRef = useRef(null)
+  // previz 图那套机位（相机位 + 瞄准点 + 焦距）：开局搬进视口，随时可一键回到同一构图
+  const camHomeRef = useRef(null)
+  const [hasCam, setHasCam] = useState(false)
   // 整个 GLB 的取景（车厢体块）：切到「只场景」时按它复位，否则会对着人的位置看一片空墙
   const sceneRef = useRef(null)
   const isLayered = !!characterId && meshKind === 'layered'
@@ -5624,6 +5647,56 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
     } catch (e) {
       setRegen('重算失败：' + e.message)
     } finally { setRegenBusy(false) }
+  }
+
+  // ——「应用」：把 3D 里调好的朝向/站位真正落到画面（#215）——
+  // 两步走：① 按 overrides 重渲 previz（2D 图 + GLB 都换新，GLB 里朝向已烘进去）；
+  // ② 拿这张 previz 当 img2img 底图重出首帧（denoise 0.82：实测 0.55 只会上色成灰黏土）；
+  // ③ 默认连原视频一起重跑（可切「只作用于原图」）。全程串行，任一步失败就地停，不带着错继续往下烧显存。
+  const waitTaskDone = async (tid, onTick) => {
+    for (let i = 0; i < 320; i++) {
+      const t = await getTask(tid)
+      if (t.status === 'done') return t
+      if (t.status === 'failed' || t.status === 'cancelled')
+        throw new Error(t.error || `任务 #${tid} ${t.status}`)
+      if (onTick) onTick(t)
+      await new Promise(r => setTimeout(r, 1500))
+    }
+    throw new Error(`任务 #${tid} 超过 8 分钟还没结束，去底部任务栏看`)
+  }
+
+  const applyToShot = async () => {
+    if (!shotId || applyBusy) return
+    const ov = apiRef.current.overrides?.() || []
+    setApplyBusy(true)
+    setApplyMsg('')
+    try {
+      setApplyMsg('① 重出 previz：把朝向/站位烘进 2D 图与 GLB…')
+      const r1 = await post(`/shots/${shotId}/previz3d`, { overrides: ov })
+      await waitTaskDone(r1.task_id, t => setApplyMsg(
+        `① previz ${t.stage || '生成中'} ${Math.round((t.progress || 0) * 100)}%`))
+      // 重新加载 GLB：朝向已烘进文件，视口里的"临时转角"必须清零，否则会转两次
+      const m = await get(`/shots/${shotId}/previz-mesh`)
+      yawRef.current = {}
+      setYawMap({})
+      if (m?.has) setMeta(m)
+      setApplyMsg('② 用这张 previz 当底图重出首帧（站位/朝向锁死，材质与五官重绘）…')
+      const r2 = await post(`/shots/${shotId}/frame`,
+        { frame_type: 'first', previz_init: true, qc: true })
+      await waitTaskDone(r2.task_id, t => setApplyMsg(
+        `② 首帧 ${t.stage || '生成中'} ${Math.round((t.progress || 0) * 100)}%`))
+      if (applyTarget === 'video') {
+        setApplyMsg('③ 重出视频（以新首帧为起点）…')
+        const r3 = await post(`/shots/${shotId}/video`, {})
+        await waitTaskDone(r3.task_id, t => setApplyMsg(
+          `③ 视频 ${t.stage || '生成中'} ${Math.round((t.progress || 0) * 100)}%`))
+      }
+      setApplyMsg(`✅ 已应用：previz 与${applyTarget === 'video' ? '视频' : '首帧'}都按调整后的姿态重出了`)
+    } catch (e) {
+      setApplyMsg('应用失败：' + e.message)
+    } finally {
+      setApplyBusy(false)
+    }
   }
 
   useEffect(() => {
@@ -5904,8 +5977,34 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       camera.far = 40
       camera.updateProjectionMatrix()
       controls.update()
-
-      // ---- 角色分组落地：补名字、包一层可拖的组、建把手与标签 ----
+      // ---- 机位同步：3D 开局就站在 2D previz 那张图的机位上 ----
+      // Blender 渲 previz 时用了一套确定机位（dist/lens/pitch 全在侧车 json 里），
+      // 但视口以前不管这些，一律摆成默认三分之四环绕——于是"图里从车头沿过道看进去、
+      // 人在画面中偏左"，点开 3D 却变成从侧面俯看，两个视图对不上。
+      // 这里把 Blender 的机位换算进视口坐标（Z-up→Y-up 再套同一次归一化），
+      // 连焦距一起搬过来，开局就是同一构图。
+      const camMeta = (meta && meta.meta && meta.meta.camera && meta.meta.aim) ? meta.meta : null
+      if (camMeta) {
+        const yShift = s * (center.y - box.min.y) - 1
+        const toViewer = b => new THREE.Vector3(
+          s * (Number(b[0]) - center.x),
+          s * (Number(b[2]) - center.y) + yShift,
+          s * (-Number(b[1]) - center.z))
+        const cp = toViewer(camMeta.camera)
+        const ap = toViewer(camMeta.aim)
+        const lens = Number(camMeta.lens_mm) || 50
+        camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(12 / lens))   // 竖向片幅 24mm
+        camera.position.copy(cp)
+        controls.target.copy(ap)
+        camera.updateProjectionMatrix()
+        controls.update()
+        camHomeRef.current = { pos: cp.clone(), target: ap.clone(), fov: camera.fov }
+        setHasCam(true)
+        frameRef.current = ap.clone()
+      } else {
+        camHomeRef.current = null
+        setHasCam(false)
+      }
       // meta.people 是 Blender 摆人时写下的名单（name/pose/x/y），标签与默认姿势都按它来；
       // 老 GLB 没有这份数据时退化成节点名/序号。
       const peopleMeta = Array.isArray(meta?.meta?.people) ? meta.meta.people : []
@@ -5930,6 +6029,9 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
           g.pose = 'rest'
         }
         g.jrWorld = 0
+        // 起手位置记一份：站位偏移量要按"相对初值"报给 Blender，否则整份绝对坐标
+        // 会在父节点归一化缩放下换算出几米的误差，人直接飞出车外。
+        g.pos0 = g.node.position.clone()
         const hb = g.bones[boneKey('hips')], hd = g.bones[boneKey('head')]
         if (hb && hd) {
           g.jrWorld = Math.min(0.02, Math.max(0.004,
@@ -6320,6 +6422,16 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
         camera.position.set(c.x + 0.45 * cd, c.y + 0.42 * cd, c.z + 1.0 * cd)
         controls.update()
       },
+      // 🎥 机位：回到 previz 图那一台相机（转过视角之后一键对回原构图）
+      snapCam: () => {
+        const h = camHomeRef.current
+        if (!h) return
+        camera.fov = h.fov
+        camera.position.copy(h.pos)
+        controls.target.copy(h.target)
+        camera.updateProjectionMatrix()
+        controls.update()
+      },
       // 身体取景框：按"当前姿势下的真实包围盒"算中心与机距，而不是按绑定时那一个中心点。
       // 站姿/坐姿身高差 0.4m 以上，用固定点会把坐姿的小腿和脚切到画面外，也会变成俯视头顶。
       _bodyFrame: () => {
@@ -6532,6 +6644,39 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
             && (!key || j.userData.charKey === key)
         })
       },
+      // 整人转向（绕竖轴）：站姿、关节、站位环都是人物节点的子物体，一起转，
+// 所以拖完关节再转向不会把手的位置拧错。正数 = 从头顶往下看顺时针。
+      turn: (key, deg) => {
+        const c = charByKey.get(key || activeRef.current)
+        if (!c?.node) return null
+        const d = Number(deg) || 0
+        if (!d) return yawRef.current[c.key] || 0
+        c.node.rotation.y += d * Math.PI / 180
+        c.node.updateMatrixWorld(true)
+        const tot = Math.round(((yawRef.current[c.key] || 0) + d) * 10) / 10
+        yawRef.current[c.key] = tot
+        setYawMap(m => ({ ...m, [c.key]: tot }))
+        setDragInfo(`${c.label} 整体${d > 0 ? '顺时针' : '逆时针'} ${Math.abs(d)}°（累计 ${tot}°）`)
+        return tot
+      },
+      yawOf: key => yawRef.current[key || activeRef.current] || 0,
+      // 收集"跟起手状态不一样"的人：朝向 + 站位偏移（米，Blender 坐标）。
+      // 「应用」按钮把它发给后端重渲 previz——视口里看到什么样，图和 GLB 就什么样。
+      overrides: () => chars.filter(c => c.node).map(c => {
+        let dx = 0, dz = 0
+        if (c.pos0 && c.node.parent) {
+          const pm = c.node.parent.matrixWorld
+          const w0 = c.pos0.clone().applyMatrix4(pm)
+          const w1 = c.node.position.clone().applyMatrix4(pm)
+          const dd = w1.sub(w0)
+          dx = dd.x
+          dz = dd.z
+        }
+        return { name: c.label, yaw: Math.round((yawRef.current[c.key] || 0) * 10) / 10,
+                 dx: Math.round(dx * 1000) / 1000,
+                 // 视口是 Y 向上、-Z 朝前；Blender 是 Z 向上、+Y 朝前 —— 差一个负号
+                 dy: Math.round(-dz * 1000) / 1000 }
+      }).filter(o => o.yaw || o.dx || o.dy),
       // 站位微调（0.05 视口单位 ≈ 十几厘米）：与拖站位环等价，键盘/按钮好用
       nudge: (key, dx, dz) => {
         const c = charByKey.get(key || activeRef.current)
@@ -6650,6 +6795,9 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
   }, [meta])
 
   useEffect(() => { wireRef.current = wire; apiRef.current.setWire?.(wire) }, [wire])
+  // GLB 换了（首次加载 / 应用后重载），累计转角归零：新文件里朝向已经烘死，
+  // 再叠一份旧转角会转两次。
+  useEffect(() => { yawRef.current = {}; setYawMap({}) }, [meta])
   // 切换人物时把顶栏的姿势下拉同步成"这个人"的档位，否则下拉还停在上一个人的姿势，
   // 一改就会把当前这个人改成别人的姿势。
   useEffect(() => {
@@ -6713,6 +6861,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
               {auto ? '⏸ 停转' : '▶ 自转'}
             </button>
             <button className="small ghost" onClick={() => apiRef.current.reset?.()} title="回到默认三分之四视角">⟲ 复位</button>
+            {hasCam && <button className="small" onClick={() => apiRef.current.snapCam?.()}
+              title="回到分镜卡那张 previz 图的机位（同一台相机、同一焦距），核对姿势和站位是否与图一致">
+              🎥 机位
+            </button>}
             {rigged && <button className="small ghost" onClick={() => apiRef.current.front?.()}
               title="正前方平视：核对姿势（头/颈有没有被扭得背离躯干、双臂是否对称）最准">👁 正视</button>}
             {rigged && <button className="small ghost" onClick={() => apiRef.current.side?.()}
@@ -6724,6 +6876,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
             {meta?.url && <a className="small ghost" href={meta.url} download={`${characterId ? `character_${characterId}` : `shot_${shotId}_previz`}_${meshKind}.glb`}
               style={{ textDecoration: 'none', padding: '4px 10px', border: '1px solid var(--border-strong)', borderRadius: 6 }}
               title="下载 GLB，可拖进 Blender / 三维软件继续用">⬇ GLB</a>}
+            <button className="small ghost" onClick={() => setShowHelp(v => !v)}
+              title="这个 3D 窗口从哪里打开、每个按钮干什么、摆姿势的推荐顺序">
+              ❓ 用法
+            </button>
             <button className="small" onClick={onClose}>关闭</button>
           </div>
         </div>
@@ -6753,6 +6909,7 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
                   }}>{c.label}
                   <span style={{ opacity: .62, marginLeft: 4, fontSize: 11 }}>
                     {(POSE_LABELS[c.pose] || c.pose || '').replace(/^\S+\s*/, '')}
+                    {yawMap[c.key] ? ` · ${yawMap[c.key]}°` : ''}
                   </span>
                 </button>
               ))}
@@ -6774,6 +6931,75 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
                   ))}
                 </span>
               )}
+            </div>
+          )}
+          {/* 整人转向 + 应用（#215）：位置贴在右下——摆姿势时视线在画面中间，
+              右下是唯一不遮人物又不用离开鼠标的位置。只在 previz 视口出现。 */}
+          {!!shotId && !characterId && chips.length > 0 && (
+            <div style={{ position: 'absolute', right: 12, bottom: 44, width: 258,
+              background: 'rgba(16,20,26,.93)', border: '1px solid #3a4a63', borderRadius: 8,
+              padding: '8px 9px', boxShadow: '0 6px 20px rgba(0,0,0,.45)', zIndex: 30 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: '#8fb6e8' }}>
+                🧭 整体转向
+                <span style={{ marginLeft: 'auto', color: '#6f7b8c', fontSize: 10.5 }}>
+                  {activeKey
+                    ? `${(chips.find(c => c.key === activeKey) || {}).label || ''} · ${yawMap[activeKey] || 0}°`
+                    : '先点上方名字选人'}
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
+                <button className="small ghost" disabled={!activeKey}
+                  title={`把当前这个人按输入框角度逆时针转（每点一次 ${yawStep}°）`}
+                  onClick={() => { setYawDir(-1); apiRef.current.turn?.(activeKey, -Math.abs(Number(yawStep) || 15)) }}
+                  style={{ flex: 1 }}>↺ 逆时针</button>
+                <button className="small ghost" disabled={!activeKey}
+                  title={`把当前这个人按输入框角度顺时针转（每点一次 ${yawStep}°）`}
+                  onClick={() => { setYawDir(1); apiRef.current.turn?.(activeKey, Math.abs(Number(yawStep) || 15)) }}
+                  style={{ flex: 1 }}>↻ 顺时针</button>
+              </div>
+              <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
+                {[90, 180].map(v => (
+                  <button key={v} className="small ghost"
+                    title={`预设：把步进角设成 ${v}°，再点 ↺/↻ 或「转向」= 一次转 ${v}°（重复点继续累加）`}
+                    onClick={() => setYawStep(v)}
+                    style={{ padding: '2px 6px', fontSize: 11,
+                      borderColor: Number(yawStep) === v ? '#5aa9ff' : undefined,
+                      color: Number(yawStep) === v ? '#d7e9ff' : undefined }}>{v}°</button>
+                ))}
+                <input type="number" value={yawStep} step="5" min="-360" max="360"
+                  disabled={!activeKey}
+                  onChange={e => setYawStep(e.target.value === '' ? '' : Number(e.target.value))}
+                  title="要转的角度（度）：可以输任意值，负号=逆时针"
+                  style={{ width: 54, background: '#171b22', color: '#e8ecf3',
+                    border: '1px solid #2a303a', borderRadius: 5, padding: '2px 5px', fontSize: 11.5 }} />
+                <button className="small" disabled={!activeKey}
+                  title="按输入框角度、按上次选的方向转一次"
+                  onClick={() => apiRef.current.turn?.(activeKey, Math.abs(Number(yawStep) || 0) * (yawDir || 1))}
+                  style={{ padding: '2px 8px', fontSize: 11.5 }}>转向</button>
+                <button className="small ghost" disabled={!activeKey || !(yawMap[activeKey])}
+                  title="把这个人转回起手朝向（只清转角，不动姿势和站位）"
+                  onClick={() => apiRef.current.turn?.(activeKey, -(yawMap[activeKey] || 0))}
+                  style={{ padding: '2px 6px', fontSize: 11 }}>归零</button>
+              </div>
+              <div style={{ display: 'flex', gap: 4, marginTop: 7, alignItems: 'center',
+                borderTop: '1px solid #26303d', paddingTop: 7 }}>
+                <select value={applyTarget} onChange={e => setApplyTarget(e.target.value)}
+                  className="small"
+                  style={{ background: '#171b22', color: '#e8ecf3', borderColor: '#2a303a', fontSize: 11 }}
+                  title="应用后要重出什么：默认连视频一起重跑（含首帧），也可只重出首帧这一张原图">
+                  <option value="video">作用于原视频（含首帧）</option>
+                  <option value="frame">只作用于原图（首帧）</option>
+                </select>
+                <button className="small accent" disabled={applyBusy || !chips.length}
+                  onClick={applyToShot}
+                  title="① 按当前朝向/站位重出 previz 图和 GLB；② 拿这张 previz 当底图重出首帧；③ 选原视频时再重跑视频">
+                  {applyBusy ? '⏳ 应用中' : '✅ 应用'}
+                </button>
+              </div>
+              {applyMsg && (
+                <div style={{ marginTop: 6, fontSize: 10.8, lineHeight: 1.5,
+                  color: applyMsg.startsWith('✅') ? '#a8d8ad'
+                    : (applyMsg.startsWith('应用失败') ? '#e79a9a' : '#c8b483') }}>{applyMsg}</div>)}
             </div>
           )}
           {/* 人物/场景分离开关：贴在画布左上角。放进顶栏会被 8 个姿势/机位按钮挤到滚动区外面去，
@@ -6827,6 +7053,46 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
                 {hoverJoint.bone} · 拖=小幅度修形 · 双击=复位
               </div>
             </div>)}
+          {showHelp && (
+            <div style={{ position: 'absolute', inset: 0, background: 'rgba(8,10,14,.72)',
+              display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 60 }}
+              onClick={() => setShowHelp(false)}>
+              <div onClick={e => e.stopPropagation()} style={{ width: 'min(760px, 92%)', maxHeight: '88%',
+                overflowY: 'auto', background: '#111620', border: '1px solid #33405a', borderRadius: 10,
+                padding: '16px 18px', fontSize: 12.5, lineHeight: 1.75, color: '#c9d4e4',
+                boxShadow: '0 20px 60px rgba(0,0,0,.6)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', marginBottom: 8 }}>
+                  <b style={{ fontSize: 14, color: '#e8f0fb' }}>❓ 这个 3D 窗口怎么用</b>
+                  <button className="small" style={{ marginLeft: 'auto' }} onClick={() => setShowHelp(false)}>知道了</button>
+                </div>
+                <div style={{ color: '#8fb6e8', fontWeight: 600, marginTop: 10 }}>① 从哪里点开</div>
+                <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                  <li><b>分镜页 · 每张分镜卡的「🌐 3D」按钮</b> → 这一镜的 previz（场景体块 + 角色真身，多人带名字标签）。出过一次后按钮会变成「🌐 3D ✓」。</li>
+                  <li><b>资产页 · 角色卡的「🧬 MPFB 人体」</b> → 单个角色的参数化人体（137 骨、手指表情骨齐全，按设计图站姿起手）。</li>
+                  <li><b>资产页 · 角色卡的「👕 着衣白模」</b> → MPFB 人体 + 衣库服装叠成的一版（这里的「🌐」就是它）。</li>
+                  <li><b>导演台 · 「🎛 线控运镜」</b> → 本镜机位轨迹（起落 / 高度 / 横移 / 环绕），先渲预览片再写进提示词；视口右上也有同一个入口。</li>
+                </ul>
+                <div style={{ color: '#8fb6e8', fontWeight: 600, marginTop: 12 }}>② 顶栏按钮</div>
+                <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                  <li><b>△ 线框 / ■ 实体</b>：看拓扑；<b>🖐 关节</b>：显示橙色关节球。</li>
+                  <li><b>姿势下拉</b>：先选起手位（📐 设计图站姿 / 🪑 坐姿 / 🚶 迈步 / 🚏 扶杆…），再拖关节小修。大幅度改姿势一律用下拉，不要硬拖。</li>
+                  <li><b>拖关节</b>：悬停显示部位名；按住后出现半透明调整球面，拖出球面即到 45° 上限，单骨不畸形。<b>双击</b>单骨复位，<b>↺ 关节复位</b>全部回到当前档位。</li>
+                  <li><b>👁 正视 / ◧ 侧视</b>：平视核对——头颈有没有被扭成背离躯干、坐姿髋/膝/踝是否成直角。</li>
+                  <li><b>🎥 机位</b>：一键回到分镜卡上那张 previz 图的机位（同一台相机、同一焦距）。点开视口时本来就站在这个机位上；转过视角、换过姿势之后想再对一遍图，点它。</li>
+                  <li><b>🖼 对照</b>：同一套骨骼角度的 Blender 离线渲染并排看；<b>⬇ GLB</b>：下载拖进 Blender。</li>
+                </ul>
+                <div style={{ color: '#8fb6e8', fontWeight: 600, marginTop: 12 }}>③ 画布左上</div>
+                <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                  <li><b>人+景 / 👤 只人物 / 🏙 只场景</b>：摆姿势用「只人物」（场景不挡人）；摆完切「人+景」看人站的位置对不对；核对机位用「只场景」。</li>
+                  <li><b>名字 chips</b>：多人镜点谁调谁，其他人自动虚化、不会跟着动；<b>站位 ← → ↑ ↓</b> 按 5cm 平移当前角色。</li>
+                  <li><b>🧭 整体转向（右下）</b>：<b>↺ 逆时针 / ↻ 顺时针</b> 按输入框角度转当前这个人；<b>90° / 180°</b> 是预设步进（点一下把角度设成 90/180，再点方向键或「转向」= 一次转这么多）；输入框可填任意角度（负号=逆时针）；<b>归零</b>把朝向退回起手。<b>只转朝向，不动姿势与站位</b>。</li>
+                  <li><b>✅ 应用（右下）</b>：把当前朝向/站位真正落到画面 —— ① 重出这一镜的 previz 图 + GLB（把转角烘进文件，视口重新加载后不会转两次）；② 拿这张 previz 当 img2img 底图重出首帧（站位锁死、材质与五官重绘）；③ 下拉默认是「作用于原视频（含首帧）」：接着把这一镜的视频也按新首帧重跑一遍；只想要图就切「只作用于原图（首帧）」。三步串行，失败就地停。</li>
+                </ul>
+                <div style={{ color: '#8fb6e8', fontWeight: 600, marginTop: 12 }}>④ 推荐顺序</div>
+                <div>只人物 → 选姿势档 → 拖关节微调 → 🧭 转朝向 → 人+景 看站位 → 只场景 核机位 → ✅ 应用（默认连视频一起重出）→ 记下机位参数去 🎛 线控运镜 设轨迹。</div>
+              </div>
+            </div>
+          )}
           {!err && !loading && <div style={{ position: 'absolute', left: 12, bottom: 10, fontSize: 11,
             color: '#8b95a3', background: 'rgba(15,17,21,.72)', padding: '4px 8px', borderRadius: 6,
             pointerEvents: 'none' }}>{isLayered
@@ -6956,3 +7222,4 @@ export default function App() {
     </>
   )
 }
+

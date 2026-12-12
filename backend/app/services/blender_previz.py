@@ -68,7 +68,7 @@ def _scene_kind(scene_name: str) -> str:
 _POSTURE_ALIAS = {
     "sit": "sit", "sitting": "sit", "seated": "sit", "sitdown": "sit",
     "坐": "sit", "坐姿": "sit", "落座": "sit",
-    "stand": "rest", "standing": "rest", "standup": "rest", "站": "rest", "站姿": "rest",
+    "stand": "sheet", "standing": "sheet", "standup": "sheet", "站": "sheet", "站姿": "sheet",
     "lean": "lean", "leaning": "lean", "靠": "lean", "扶": "lean", "倚": "lean",
     "look": "look", "lookdown": "look", "低头": "look", "看手机": "look",
     "talk": "talk", "speaking": "talk", "speak": "talk", "说话": "talk",
@@ -105,7 +105,8 @@ def _pose_for(name: str, posture: dict, seg: str) -> str:
     for pose, words in _POSE_PHRASES:
         if any(w in seg for w in words):
             return pose
-    return "rest"
+    # 没写姿势 = 站着：用设计图站姿（手自然垂在身侧），不是 A 形 rest。
+    return "sheet"
 
 
 def _people(shot) -> list[dict]:
@@ -174,6 +175,9 @@ def _people(shot) -> list[dict]:
 # GLB 里必须保持站姿，否则前端视口里"站姿"档会变成第二个坐姿（rest 已经被烘成坐姿了）。
 POSE_PRESETS = {
     "rest": {},
+    # 设计图站姿（standing straight, arms relaxed at sides）：把 A 形外张的上臂收到体侧。
+    # previz 里没人指定姿势时的默认档，渲出来的取景/截图与角色设计板一致。
+    "sheet": {"upper_arm.L": [0, 0, -34], "upper_arm.R": [0, 0, 34]},
     "turn": {"spine": [0, 0, 10], "neck": [0, 0, 14], "head": [0, 0, 26]},
     "step": {"thigh.L": [-35, 0, 0], "shin.L": [25, 0, 0],
              "thigh.R": [25, 0, 0], "shin.R": [-15, 0, 0],
@@ -196,7 +200,23 @@ POSE_PRESETS = {
 
 
 def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
-                 bodies: dict | None = None) -> dict:
+                 bodies: dict | None = None, overrides: list | dict | None = None) -> dict:
+    """overrides：视口里手工调过的"人整体朝向 + 站位偏移"，按姓名覆盖自动推断值。
+
+    结构 `[{name, yaw, dx, dy}]`（yaw 单位度，顺时针为正，看的是人物自身朝向；
+    dx/dy 是在自动站位上的**增量米数**，Blender 坐标系）。也可以传
+    `{name: {...}}` 的字典。缺省时行为与加这个参数之前一模一样。
+    """
+    _ov = {}
+    try:
+        _items = overrides.items() if isinstance(overrides, dict) else (overrides or [])
+        for it in _items:
+            if isinstance(it, dict) and it.get("name"):
+                _ov[str(it["name"]).strip()] = it
+            elif isinstance(it, tuple) and len(it) == 2 and isinstance(it[1], dict):
+                _ov[str(it[0]).strip()] = dict(it[1], name=str(it[0]).strip())
+    except Exception:
+        _ov = {}
     size = str(getattr(shot, "shot_size", "") or "")
     dist, lens, dz = 2.2, 50.0, 0.0
     for k, v in _SIZE_CAM.items():
@@ -214,6 +234,23 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
     for p in people:
         # 每个人的 GLB 在参数里就定好，Blender 端不查库（脚本要保持无依赖）
         p["glb"] = str(bodies.get(p["name"]) or "")
+        ov = _ov.get(str(p["name"]).strip())
+        if not ov:
+            continue
+        try:
+            yaw = float(ov.get("yaw") or 0.0)
+        except Exception:
+            yaw = 0.0
+        # yaw 只取 ±360 内，防止前端传进来一个荒谬值把人转成麻花
+        yaw = max(-360.0, min(360.0, yaw))
+        p["yaw"] = round(yaw, 2)
+        for k, dst in (("dx", "x"), ("dy", "y")):
+            try:
+                d = float(ov.get(k) or 0.0)
+            except Exception:
+                d = 0.0
+            d = max(-6.0, min(6.0, d))
+            p[dst] = round(float(p[dst]) + d, 4)
     # 瞄准高度跟着景别走：真人 1.72m，特写还按 1.05m 瞄胸口会把人头整颗切出框
     aim_z = 1.50
     if any(k in size for k in ("全景", "远景")):
@@ -287,6 +324,9 @@ TONE = {
     "floor": (0.42, 0.43, 0.46, 1), "ceiling": (0.60, 0.61, 0.64, 1),
     "wall": (0.66, 0.67, 0.70, 1), "seat": (0.50, 0.51, 0.55, 1),
     "dash": (0.36, 0.37, 0.40, 1), "body": (0.74, 0.75, 0.78, 1),
+    # 衣层/头发单独一档灰度：以前全体发同一个 body 灰，紧身 T 恤贴在皮肤上，
+    # 渲出来像裸模——用户直接问"她怎么没穿衣服"。
+    "cloth": (0.52, 0.53, 0.57, 1), "hairp": (0.28, 0.29, 0.32, 1),
 }
 
 
@@ -382,8 +422,12 @@ def apply_pose(arms, preset, nm):
     bpy.context.view_layer.update()
 
 
-def place_human(nm, x, y, gp, pose=""):
-    """导入角色 GLB，缩到 BODY_H、脚底落地、正面转向相机侧（+Y）。失败返回 False。"""
+def place_human(nm, x, y, gp, pose="", yaw=0.0):
+    """导入角色 GLB，缩到 BODY_H、脚底落地、正面转向相机侧（+Y）。失败返回 False。
+
+    yaw：整人绕竖轴的额外转角（度，顺时针为正，落在 BODY_YAW 之上）。视口里
+    转过的角度就是这样烘进图和 GLB 的——GLB 里的朝向 = 视口里看到的朝向。
+    """
     before = set(o.name for o in bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=gp)
     new = [o for o in bpy.data.objects if o.name not in before]
@@ -416,13 +460,22 @@ def place_human(nm, x, y, gp, pose=""):
     for o in new:
         if o.parent is None:
             o.parent = root
-        o.color = TONE["body"]
+        # 衣层 / 补件给不同灰度，否则 T 恤和皮肤一个色，渲出来像裸模
+        _on = o.name.lower()
+        if "cloth" in _on or "skirt" in _on:
+            o.color = TONE["cloth"]
+        elif "hair" in _on:
+            o.color = TONE["hairp"]
+        else:
+            o.color = TONE["body"]
     bpy.context.view_layer.update()
     zs = [(o.matrix_world @ Vector(c)).z for o in bags for c in o.bound_box]
     h = max(zs) - min(zs)
     s = BODY_H / h if h > 0.05 else 1.0
     root.scale = (s, s, s)
-    root.rotation_euler = (0, 0, BODY_YAW)
+    # BODY_YAW 是"GLB 自带的朝向偏差"（导入后人物默认背对相机），yaw 是人在视口里
+    # 手工转过的角度。两者相加才是最终朝向——少加 BODY_YAW 会让人一转就背过去。
+    root.rotation_euler = (0, 0, BODY_YAW + math.radians(float(yaw or 0.0)))
     root.location = (x, y, 0)
     bpy.context.view_layer.update()
     print("HUMAN", nm, "bags", [o.name for o in bags], "H", round(h, 3), "S", round(s, 3))
@@ -466,7 +519,7 @@ for p in P["people"]:
     done = False
     if gp:
         try:
-            done = place_human(nm, x, y, gp, p.get("pose") or "")
+            done = place_human(nm, x, y, gp, p.get("pose") or "", p.get("yaw") or 0.0)
         except Exception as _e:
             print("HUMAN_IMPORT_FAILED", nm, _e)
             done = False
@@ -554,7 +607,7 @@ if P.get("glb"):
 with open(P["out"].rsplit(".", 1)[0] + ".json", "w", encoding="utf-8") as f:
     json.dump({"camera": [round(c, 3) for c in cam.location],
                "aim": [round(tx, 3), round(ty, 3), round((P.get("aim_z") or 1.05) + P["cam_dz"], 3)],
-               "lens_mm": P["lens"], "pitch": P["pitch"], "people": pts}, f, ensure_ascii=False)
+               "lens_mm": round(camp.lens, 2), "pitch": P["pitch"], "people": pts}, f, ensure_ascii=False)
 '''
 
 # 老入口保持原样：四段拼回去，等价于拆分前的单块脚本
@@ -563,10 +616,12 @@ _SCRIPT = _SCRIPT_HEAD + _SCRIPT_SCENE + _SCRIPT_PEOPLE + _SCRIPT_STILL
 
 def render_previz(shot, out_png: str | Path, w: int, h: int,
                   timeout: int = 180, glb: str | Path | None = None,
-                  bodies: dict | None = None) -> Path:
+                  bodies: dict | None = None,
+                  overrides: list | dict | None = None) -> Path:
     """搭场景 → 渲染 →（可选）导 GLB → 返回 PNG 路径。失败抛 RuntimeError。
 
     bodies：角色名 → 该角色的人体/着衣 GLB，previz 里用真人替身；缺省时退回体块替身。
+    overrides：视口里手工调过的整人朝向/站位偏移（见 build_params）。
     """
     exe = blender_exe()
     if not exe:
@@ -574,7 +629,7 @@ def render_previz(shot, out_png: str | Path, w: int, h: int,
     out = Path(out_png)
     out.parent.mkdir(parents=True, exist_ok=True)
     glb_s = str(glb) if glb else str(out.with_suffix(".glb"))
-    params = build_params(shot, str(out), w, h, glb_s, bodies=bodies)
+    params = build_params(shot, str(out), w, h, glb_s, bodies=bodies, overrides=overrides)
     with tempfile.TemporaryDirectory(prefix="previz_") as td:
         pj = Path(td) / "p.json"
         pj.write_text(json.dumps(params, ensure_ascii=False), encoding="utf-8")

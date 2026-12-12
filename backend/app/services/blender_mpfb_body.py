@@ -66,6 +66,11 @@ CANON_BONES = {
 # 特殊键 "__drop"：整身下落多少米（坐姿 = 公交车座高 0.42），压的是骨架根 root。
 MPFB_POSE_PRESETS = {
     "rest": {},
+    # 设计图站姿：角色板画的是"standing straight, arms relaxed at sides"，
+    # 而 MPFB 的 rest 是 A 形（双臂外张约 45°）。这档只把上臂收进体侧（Z 内收，左右反号），
+    # 不叠任何前抬角度，所以看上去就是设计板那个"立正、手自然垂在身侧"的起手位。
+    # 关节把手挂在骨头上，换这档后把手会跟着落到新位置，不需要另算。
+    "sheet": {"upper_arm.L": (0, 0, -34), "upper_arm.R": (0, 0, 34)},
     "turn": {"spine": (0, 0, 10), "neck": (0, 0, 14), "head": (0, 0, 26)},
     "step": {"thigh.L": (-35, 0, 0), "shin.L": (25, 0, 0),
              "thigh.R": (25, 0, 0), "shin.R": (-15, 0, 0),
@@ -91,17 +96,33 @@ MPFB_POSE_PRESETS = {
 # 顺序 = 上身 → 下身 → 鞋 → 头发；每条 (类别, 关键词, "关键字|kind")，关键字按 mhclo 文件名模糊匹配。
 # **同一类别只取第一条命中**：否则"leather shoes"会同时命中"皮鞋"和"鞋"，脚上套两双鞋。
 GARMENT_WORDS = [
-    ("top", ("衬衣", "衬衫", "shirt", "tee", "t恤", "top", "制服", "西装", "suit", "外套", "coat"),
-     "shirt|clothes"),
+    # 上衣：短袖基础款单独一条，其余衬衫/衬衣/button-up/blouse 落到"有领有扣"的衬衫。
+    # 官方 shirts02 里有 elvs_male_shirt_untucked_bd1（男款系扣衬衫）、punkduck_lace_up_blouse（女款）；
+    # 老衣库只有 t-shirt，所以这条以前只能退到 T 恤——现在优先给正经衬衫。
+    ("top", ("t恤", "tee", "t-shirt"), "t-shirt|clothes"),
+    ("top", ("白衬衫", "衬衫", "衬衣", "button-up", "blouse", "shirt", "上衣"),
+     "shirt,blouse|clothes"),
+    # 风衣 / 大衣：衣库里没有真正的 trench。官方 shirts02 的 mindfront_cardigan_long_open_front
+    # 是唯一"长、开襟、有翻领"的外套，配上深灰材质后剪影就是风衣；比拿西装短外套硬顶合理。
+    ("coat", ("风衣", "trench", "大衣", "coat", "外套"), "cardigan_long|clothes"),
+    # 裙：铅笔裙优先走 skirts02 的 elvs_pencil_skirt（版型最贴设计图）；其余裙子/连衣裙落到泛"裙"。
+    ("bottom", ("铅笔裙", "pencil"), "pencil_skirt|clothes"),
+    ("bottom", ("半身裙", "连衣裙", "裙", "skirt", "dress"), "skirt|clothes"),
+    ("bottom", ("工装裤", "cargo"), "cargo_pants|clothes"),
     ("bottom", ("裤", "slack", "trouser", "pant", "jeans", "牛仔"), "pant|clothes"),
-    ("bottom", ("裙", "skirt", "dress"), "skirt|clothes"),
-    ("shoe", ("皮鞋", "leather", "boot", "靴"), "ankle_boots|clothes"),
-    ("shoe", ("鞋", "shoe", "sneaker", "loafer"), "shoe|clothes"),
+    # 鞋：胶靴（chunky/rubber）→ 男款厚底靴；踝靴/短靴 → 女款英雄靴（本地 toigo_ankle_boots_female
+    # 只有一圈踝箍、没有鞋身，渲出来像光脚，所以女款优先 culturalibre_heroine_boots_*）；
+    # 其余 → 便鞋
+    ("shoe", ("胶靴", "rubber boot", "chunky boot", "工装靴", "thick boots"), "male_boots|clothes"),
+    ("shoe", ("皮鞋", "leather", "踝靴", "ankle boot", "短靴", "boot", "靴"),
+     "heroine_boots,ankle_boots|clothes"),
+    ("shoe", ("鞋", "shoe", "sneaker", "loafer", "flat", "靴子"), "shoe|clothes"),
 ]
 HAIR_WORDS = [
-    (("短发", "short", "寸头", "buzz"), "short|hair"),
+    (("波波头", "bob", "齐耳", "bangs", "刘海"), "bob|hair"),
+    (("短发", "short", "tied", "扎", "盘", "寸头", "buzz"), "short,maxwell|hair"),
     (("长发", "long", "披"), "long|hair"),
-    (("马尾", "ponytail", "扎"), "ponytail|hair"),
+    (("马尾", "ponytail"), "ponytail|hair"),
     (("卷发", "curly", "波浪"), "curly|hair"),
 ]
 
@@ -141,6 +162,66 @@ def garments_for(character, slots: dict | None = None) -> list[str]:
     if not any(s.endswith("|hair") for s in specs) and ("发" in low or "hair" in low):
         specs.append("|hair")        # 有发型描述但没认出是哪种：兜底取一款短发
     return specs
+
+
+def _mpfb_data_dirs() -> list[Path]:
+    """本地 MPFB 资产库目录，可能有多处，**全部**要扫。
+
+    1) `<Blender>/<ver>/extensions/user_default/mpfb/data`：随扩展自带的系统资产（平铺的 37 个 mhclo）；
+    2) `<Blender>/<ver>/extensions/.user/user_default/mpfb/data`：`bpy.utils.extension_path_user()` 指向的
+       用户资产库，官方资产包（skirts02 / hair03 / shirts02 …）解压到这里，结构是 `clothes/<资产名>/<资产名>.mhclo`；
+    3) `<Blender>/<ver>/mpfb`：老式 addon 安装的旧路径。
+
+    前三处 MPFB 自己通过 `AssetService.get_asset_roots()` 全都认，所以这里保持一致口径——
+    少扫一处就会出现"衣库明明有裙，程序化补件还硬塞一条"的重叠穿模。
+    """
+    out: list[Path] = []
+    appdata = Path.home() / "AppData" / "Roaming" / "Blender Foundation" / "Blender"
+    if appdata.is_dir():
+        for bv in sorted(appdata.iterdir(), reverse=True):
+            for c in (bv / "extensions" / "user_default" / "mpfb" / "data",
+                      bv / "extensions" / ".user" / "user_default" / "mpfb" / "data",
+                      bv / "mpfb"):
+                if c.is_dir() and c not in out:
+                    out.append(c)
+    return out
+
+
+def _assets_under(kind: str) -> list[Path]:
+    sub = "hair" if kind == "hair" else "clothes"
+    found: list[Path] = []
+    for d in _mpfb_data_dirs():
+        root = d / sub
+        if root.is_dir():
+            found.extend(root.rglob("*.mhclo"))
+    return found
+
+
+def procedural_for(slots: dict | None = None) -> list[str]:
+    """衣库里缺的件，用程序化几何补（`_SCRIPT` 里的 3b 段）。
+
+    只补两件——它们决定角色的剪影，缺了整张 previz 就不像设计板：
+      裙（本地 37 个 mhclo 里没有任何 skirt/dress 资产）
+      波波头（发型包根本没装，`data/hair` 目录都不存在）
+    补齐不是"凑合"：先确认衣库真的没有对应资产，才走几何；以后装了资产包会自动让位。
+    """
+    slots = slots or {}
+    text = ""
+    for k in ("clothing", "outfit", "look", "clothes", "hair", "hair_style"):
+        v = slots.get(k)
+        if isinstance(v, str):
+            text += " " + v
+        elif isinstance(v, (list, tuple)):
+            text += " " + " ".join(str(x) for x in v)
+    low = text.lower()
+    out: list[str] = []
+    if any(w in low for w in ("裙", "skirt", "dress")):
+        if not any("skirt" in p.stem.lower() for p in _assets_under("clothes")):
+            out.append("skirt")
+    if any(w in low for w in ("波波头", "bob", "短发", "short hair", "short")):
+        if not _assets_under("hair"):
+            out.append("bob")
+    return out
 
 
 _SCRIPT = r'''
@@ -244,16 +325,22 @@ for spec in (P.get("garments") or []):
         all_assets = []
         for root in AssetService.get_asset_roots(kind):
             all_assets.extend(Path(root).rglob("*.mhclo"))
+        # key 支持逗号并列（"shirt,blouse" = 命中任一即可）：衣库里同一件衣服常叫不同名字，
+        # 但 spec 归属的"类别"只有一个，并列写在这里比在 GARMENT_WORDS 里堆同类别多条更清楚。
         # key 为空 / "*" = 该 kind 下的兜底：取文件名最短的那个（通常是基础款 T 恤/便鞋）
-        hits = ([p for p in all_assets if key in p.stem.lower()]
-                if key and key != "*" else list(all_assets))
+        keys = [k.strip() for k in key.split(",") if k.strip()]
+        if not keys or "*" in keys:
+            hits = list(all_assets)
+        else:
+            hits = [p for p in all_assets if any(k in p.stem.lower() for k in keys)]
         if not hits:
             garment_report.append([spec, "MISSING", "asset pack 未安装"])
             continue
         # 同名命中一堆（shirts01 里带 shirt 的有 T 恤 / polo / 老头衫）：按"像不像正经衣服"排序。
         #   crude = 低模占位款（头发丝一样的布片），打 -40；
         #   male / female 按人体性别加分，反性别直接排除（男身套女装会顶破胸口）；
-        #   polo / business / formal 这类词反而更像"衬衫"，加一点；
+        #   衬衫类：t-shirt 降权、striped 降权、blouse / button-down 加分；
+        #   头发类：假发和 alpha7 系列（长卷发）降权，男的优先短款、女的优先 bob；
         #   最后才用文件名长度当稳定兜底（短名通常是作者主推的基础款）。
         male = float(P.get("gender") or 0.5) >= 0.5
 
@@ -266,8 +353,36 @@ for spec in (P.get("garments") or []):
             v = 0
             if "crude" in s:
                 v -= 40
-            if "polo" in s:
-                v += 12
+            if kind == "hair":
+                if "wig" in s or "alpha7" in s:
+                    v -= 30
+                if "long" in s or "curly" in s:
+                    v -= 10
+                if "witchy" in s or "wavy" in s or "inverted" in s:
+                    v -= 12        # 造型感太强的 bob（女巫尖/内扣卷/波浪）不要
+                if "chinese" in s:
+                    v += 10        # 黑直齐刘海：设计图里林晚就是这个
+                if male and "maxwell" in s:
+                    v += 25        # maxwell = 男款短发
+                elif male and "short" in s:
+                    v += 12
+                if (not male) and "bob" in s:
+                    v += 15
+            else:
+                if "t-shirt" in s:
+                    v -= 14
+                if "striped" in s:
+                    v -= 6
+                if "blouse" in s:
+                    v += 8
+                if (not male) and "heroine" in s:
+                    v += 16        # 女款英雄靴：有鞋身的真靴，比 toigo 那圈"踝箍"可用
+                if "tie" in s:
+                    v -= 8        # 带领带的衬衫：老陈这种"旧白衬衫"不该打领带
+                if "bd" in s or "button" in s:
+                    v += 6        # button-down：正经系扣衬衫
+                if "polo" in s and "shirt" not in keys:
+                    v += 12
             if ("_male" in s) == male and ("_male" in s or "_female" in s):
                 v += 10
             return (-v, len(p.stem), str(p))
@@ -288,8 +403,36 @@ for spec in (P.get("garments") or []):
             garment_report.append([spec, "MISSING"])
             continue
         # 对象名决定前端图层名与颜色：统一用小写英文，前端按关键字上色
-        alias = key.replace(" ", "_") if (key and key != "*") else hit.stem.lower()[:24]
+        alias = keys[0].replace(" ", "_") if keys else hit.stem.lower()[:24]
         obj.name = "%s_%s" % (kind, alias)
+        # mhclo 资产全部是"贴着人体表面 shrinkwrap"出来的，两层同时穿（衬衫 + 风衣/裙）
+        # 会在同一个位置重合出满身斑驳（z-fighting）。这里按层把外层沿法线顶出去一点：
+        # 外套 30mm、裙 8mm，其余不动。改的是 rest 顶点、权重不变，蒙皮照旧；
+        # 30mm 是实测出来的：里面那件 lace-up blouse 是宽松版型，比贴体的 cardigan 还鼓，
+        # 10mm 顶不干净，袖子和胸前会剩一片斑驳；风衣本来就该是宽松的，涨 3cm 反而更像外套。
+        # 也不能用 Displace 修改器——下面 glTF 导出是 export_apply=False，修改器不会烘进去。
+        # 顶之前先重算法线朝外：衣库资产的法线常有局部翻面，否则"往外推"会有一半往身体里扎，
+        # 结果就是一层一层的斑马纹。
+        _push = 0.030 if ("cardigan" in alias or "coat" in alias) else (0.008 if "skirt" in alias else 0.0)
+        if _push > 0:
+            for o in bpy.context.selected_objects:
+                o.select_set(False)
+            obj.select_set(True)
+            bpy.context.view_layer.objects.active = obj
+            try:
+                bpy.ops.object.mode_set(mode='EDIT')
+                bpy.ops.mesh.select_all(action='SELECT')
+                bpy.ops.mesh.normals_make_consistent(inside=False)
+                bpy.ops.object.mode_set(mode='OBJECT')
+            except Exception:
+                try:
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                except Exception:
+                    pass
+            me = obj.data
+            for v in me.vertices:
+                v.co = v.co + v.normal * _push
+            me.update()
         garment_objs.append(obj)
         garment_report.append([spec, "OK", hit.stem, len(obj.data.vertices)])
     except Exception as e:  # 单件失败不连带整条人体失败
@@ -377,6 +520,157 @@ for old, new in P["canon"].items():
 stats["renamed"] = renamed
 stats["bones"] = sorted([b.name for b in arm.data.bones])
 
+# ---------- 3b. 程序化补件：衣库缺件时的几何兜底 ----------
+# MPFB 本地衣库只有 T 恤 / 工装裤 / 靴子一类，没有裙装，也没有装发型包。
+# 设计板上最抢眼的"黑铅笔裙""黑直短发"就直接用几何补出来：
+#   skirt：腰到膝上的筒裙，只绑 hips 一根骨（腿在裙内穿动时裙面不会被拉丝撕开）；
+#   bob  ：包住颅顶与两颊、露出脸的头壳，只绑 head 一根骨（转头时跟头走）。
+# 单骨权重是刻意的：这两件是"看轮廓"的道具，用自动权重的长骨链反而会被拽变形。
+_proc = [str(x) for x in (P.get("procedural") or [])]
+if _proc:
+    # 一律在**人体本地坐标系**里算：人体对象带着 Z-up→Y-up 的旋转，
+    # 拿 matrix_world 的 z 当"身高方向"会把筒裙横过来长到肩膀上（第一版就是这样）。
+    # 建出来的补件也挂在人体对象下，和衣库 mhclo 件同一套变换。
+    _hz = [v.co.z for v in human.data.vertices]
+    _H = (max(_hz) - min(_hz)) or 1.7
+    _zmin = min(_hz)
+    stats["local_bbox"] = [round(_zmin, 3), round(max(_hz), 3)]
+    stats["human_matrix"] = [round(v, 3) for row in human.matrix_world for v in row]
+
+    # 锚点全部从**人体几何**量，不查顶点组：MPFB 把骨骼改名成 hips/head 之后，
+    # 顶点组里叫 "hips" 的那一组其实盖着整段躯干（第一版据此量的"腰"落在胸口 1.54m，
+    # 裙子直接长到脖子上）。按身高比例取带、再取分位数，跟体型参数无关，稳。
+    _vs = [v.co for v in human.data.vertices]
+
+    def _band(z0, z1):
+        return [p for p in _vs if z0 <= p.z <= z1]
+
+    def _quant(pts, axis, q=0.9):
+        vals = sorted(abs(getattr(p, axis)) for p in pts)
+        if not vals:
+            return 0.0
+        return vals[min(len(vals) - 1, int(q * (len(vals) - 1)))]
+
+    def _bind(ob, bone):
+        vg = ob.vertex_groups.new(name=bone)
+        vg.add(list(range(len(ob.data.vertices))), 1.0, 'REPLACE')
+        md = ob.modifiers.new("Armature", 'ARMATURE')
+        md.object = arm
+        # 挂骨架不挂人体：骨架是整体缩放的施加者（target_height），而且 Armature 修改器
+        # 是按 arm.matrix_world 算的——挂在人体下会多算一次缩放的偏移，裙子/头发整体上移。
+        ob.parent = arm
+        ob.matrix_parent_inverse = Matrix.Identity(4)
+        garment_objs.append(ob)
+
+    if "skirt" in _proc:
+        try:
+            # 腰 0.60H、下摆 0.37H（膝上一点）。髋宽用 0.52~0.60H 这一段的分位数，
+            # 这一段里手的顶点很少，0.9 分位不会被手臂/手指撑大。
+            # 尺寸不再从顶点云量：A 形站姿里手臂横在腰那一层，任何百分位都会被手臂带偏
+            # （上一版裙宽量出 0.59m）。改成按身高取解剖比例，锚点用 hips 骨的位置——
+            # 骨位置不受手臂影响，也自动带着人体的前后偏移。
+            # 高度一律按身高比例取：MPFB 的 hips 骨实测落在 1.145m（1.63m 的人），
+            # 拿它当腰口会把裙腰顶到肋上（上一版 z_top 渲成 1.20m，裙子盖住半个上身）。
+            # 腰 0.615H、下摆 0.395H（膝上一点），跟解剖比例一致，跟体型参数无关。
+            z_top = _zmin + 0.615 * _H
+            z_bot = _zmin + 0.395 * _H
+            # 横向：取腰段顶点云的 0.80 分位。这一段躯干顶点最密，A 形外张的手臂只有零星
+            # 几点，分位不会被撑大（上一版取 0.9 分位 + 手臂，裙宽量出 0.587m，像个伞）。
+            # 再夹到 0.085H~0.105H 兜底，任何人都不可能把铅笔裙穿成南瓜。
+            _band_waist = _band(z_top - 0.06 * _H, z_top + 0.02 * _H)
+            rx = _quant(_band_waist, "x", 0.80) if _band_waist else 0.095 * _H
+            rx = min(max(rx, 0.085 * _H), 0.105 * _H)
+            ry = rx * 0.76
+            # 前后中心取这段顶点的中位 y：跟着驼背/挺胸的体态走，别把裙挂在原点
+            cx = 0.0
+            if _band_waist:
+                _ys = sorted(p.y for p in _band_waist)
+                cy = _ys[len(_ys) // 2]
+            else:
+                cy = 0.0
+            seg, nring = 32, 9
+            vs, fs = [], []
+            for i in range(nring):
+                t = i / (nring - 1.0)
+                z = z_top + (z_bot - z_top) * t
+                k = 0.97 + 0.055 * (t ** 0.7)     # 腰口略收、下摆微放 = 铅笔裙轮廓
+                for j in range(seg):
+                    a = 2 * math.pi * j / seg
+                    vs.append((cx + math.cos(a) * rx * k,
+                               cy + math.sin(a) * ry * k, z))
+            for i in range(nring - 1):
+                for j in range(seg):
+                    a0, a1 = i * seg + j, i * seg + (j + 1) % seg
+                    fs.append((a0, a1, a1 + seg, a0 + seg))
+            me = bpy.data.meshes.new("skirt_pencil_mesh")
+            me.from_pydata(vs, [], fs)
+            me.validate()
+            me.update()
+            sk = bpy.data.objects.new("skirt_pencil", me)
+            sc.collection.objects.link(sk)
+            bms = bmesh.new()
+            bms.from_mesh(me)
+            bmesh.ops.recalc_face_normals(bms, faces=bms.faces)
+            bms.to_mesh(me)
+            bms.free()
+            sm = sk.modifiers.new("Solidify", 'SOLIDIFY')
+            sm.thickness = 0.008
+            sk.color = (0.16, 0.17, 0.19, 1)
+            for f0 in me.polygons:
+                f0.use_smooth = True
+            _bind(sk, "hips")
+            stats.setdefault("procedural", []).append(
+                ["pencil_skirt", "OK", len(vs), round(rx, 3), round(ry, 3), round(z_top, 3), round(z_bot, 3)])
+        except Exception as e:
+            stats.setdefault("procedural", []).append(["pencil_skirt", "ERR", str(e)[:160]])
+
+    if "bob" in _proc:
+        try:
+            # 头：取最上面 0.135H 那一段的包围盒（这一段只有颅顶，不掺脖子/肩）
+            top = _zmin + _H
+            head_h = 0.135 * _H
+            hd = _band(top - head_h, top + 0.01 * _H)
+            if hd:
+                hx0, hx1 = min(p.x for p in hd), max(p.x for p in hd)
+                hy0, hy1 = min(p.y for p in hd), max(p.y for p in hd)
+                cx = (hx0 + hx1) / 2.0
+                cy = (hy0 + hy1) / 2.0
+                cz = top - head_h / 2.0
+                rx = (hx1 - hx0) / 2.0 * 1.12
+                ry = (hy1 - hy0) / 2.0 * 1.14
+                rz = head_h / 2.0 * 1.10
+                # 脸朝哪边：鼻子那一侧的 y 偏移比后脑大
+                face = 1.0 if (hy1 - cy) > (cy - hy0) else -1.0
+                bmh = bmesh.new()
+                bmesh.ops.create_uvsphere(bmh, u_segments=28, v_segments=18, radius=1.0)
+                for v in bmh.verts:
+                    v.co.x *= rx
+                    v.co.y *= ry
+                    v.co.z *= rz
+                    v.co += Vector((cx, cy, cz))
+                # 挖掉脸：前脸窗（刘海以下）+ 下巴以下，其余（颅顶、两颊、后脑）留下 = 波波头
+                kill = [v for v in bmh.verts
+                        if ((v.co.y - cy) * face > 0.30 * ry and v.co.z < cz + 0.30 * rz)
+                        or v.co.z < cz - 0.95 * rz]
+                bmesh.ops.delete(bmh, geom=kill, context='VERTS')
+                me = bpy.data.meshes.new("hair_bob_mesh")
+                bmh.to_mesh(me)
+                bmh.free()
+                me.validate()
+                me.update()
+                hb2 = bpy.data.objects.new("hair_bob", me)
+                sc.collection.objects.link(hb2)
+                sol = hb2.modifiers.new("Solidify", 'SOLIDIFY')
+                sol.thickness = 0.012
+                hb2.color = (0.08, 0.08, 0.09, 1)
+                for f0 in me.polygons:
+                    f0.use_smooth = True
+                _bind(hb2, "head")
+                stats.setdefault("procedural", []).append(
+                    ["bob_hair", "OK", len(me.vertices), round(rx, 3), round(ry, 3), round(cz, 3)])
+        except Exception as e:
+            stats.setdefault("procedural", []).append(["bob_hair", "ERR", str(e)[:160]])
+
 # ---------- 4. 归一高度 ----------
 def world_bbox_z(o):
     zs = [(o.matrix_world @ Vector(c)).z for c in o.bound_box]
@@ -404,6 +698,18 @@ if cur_h > 0.01:
     bpy.context.view_layer.update()
 zmin3, zmax3 = world_bbox_z(human)
 stats["height_after"] = round(zmax3 - zmin3, 4)
+stats["arm_scale"] = [round(v, 4) for v in arm.scale]
+stats["arm_loc"] = [round(v, 4) for v in arm.location]
+# 补件的顶点是在"缩放前"的单位里建的，而 skinned mesh 导 glTF 时会被骨架根节点的
+# scale 再乘一次（实测 1.0757 = arm.scale.x，两版都一致），所以这里先除掉，
+# 导出后才会正好落在设计位置上。
+if stats.get("procedural"):
+    _kk = 1.0 / (arm.scale.x or 1.0)
+    for _ob in garment_objs:
+        if _ob.name in ("skirt_pencil", "hair_bob"):
+            for _v in _ob.data.vertices:
+                _v.co *= _kk
+            _ob.data.update()
 
 # ---------- 5. 导出 GLB ----------
 bpy.ops.object.select_all(action='DESELECT')
@@ -575,7 +881,8 @@ def build(out_glb: str | Path, out_meta: str | Path,
     """生成参数化人体 + 标准骨架 + 导出带 skin 的 GLB（可选渲几档姿势图）。"""
     p = dict(DEFAULT_PARAMS)
     p.update({k: v for k, v in opts.items()
-              if k in DEFAULT_PARAMS or k in ("target_height", "flatten_targets", "garments")})
+              if k in DEFAULT_PARAMS or k in ("target_height", "flatten_targets",
+                                              "garments", "procedural")})
     params = {
         "out_glb": str(Path(out_glb).resolve()), "out_meta": str(Path(out_meta).resolve()),
         "w": w, "h": h, "prefix": prefix,
@@ -586,3 +893,7 @@ def build(out_glb: str | Path, out_meta: str | Path,
     }
     params.update(p)
     return _run(params, timeout=timeout)
+
+
+
+

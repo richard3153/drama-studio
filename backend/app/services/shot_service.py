@@ -2481,9 +2481,26 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     except Exception:
         _nchar_all = 1
     init, denoise, init_from = None, 0.0, ""
-    if frame_type == "end" and shot.first_frame_path and Path(shot.first_frame_path).exists():
+    # 【2026-12-12】previz 反哺首帧：3D 视口里手工摆过的人物朝向/站位（"应用"按钮）
+    # 要真的作用到画面，唯一可靠的办法是把那张 previz 图当 img2img 的底图——
+    # 构图（谁在画面哪一侧、朝哪、机位多高）由它锁死，材质与五官交给提示词重画。
+    # 优先级排在所有 init 分支前面：用户明确点了"应用"，就不该再被场景锚图盖掉。
+    # denoise 0.55 是"守站位、放风格"的折中——低于 0.45 会把体块灰皮与圆柱手留在画面上，
+    # 高于 0.7 人物又会自己挪位置，等于白调。
+    # denoise 分档实测（2026-12-12，s3 车内双人）：
+    #   0.55 = 只把灰模轻微上色，出来还是"黏土渲染"，脸和衣服都没落地；
+    #   0.82 = 站位/机位/朝向仍然是 previz 那一套，材质、脸、车厢细节全部重画 —— 这才是"微调"。
+    # 所以默认 0.82；想更贴近原图就把 previz_denoise 往下调（0.6–0.7 之间能保住灰模的影子）。
+    if frame_type == "first" and _p.get("previz_init"):
+        _pz = latest_previz3d(db, shot.id)
+        if _pz and Path(_pz.file_path).is_file():
+            init, denoise, init_from = _pz.file_path, float(
+                _p.get("previz_denoise") or 0.82), "previz 3D 站位图"
+            print(f"[previz-init] s{shot.idx} 以 previz 当底图：{Path(_pz.file_path).name} "
+                  f"denoise {denoise}", flush=True)
+    if not init and frame_type == "end" and shot.first_frame_path and Path(shot.first_frame_path).exists():
         init, denoise, init_from = shot.first_frame_path, END_FRAME_DENOISE, "本镜首帧"
-    elif frame_type == "first" and _p.get("chain_from_prev"):
+    elif not init and frame_type == "first" and _p.get("chain_from_prev"):
         prev = db.scalars(select(Shot).where(
             Shot.episode_id == shot.episode_id, Shot.idx == shot.idx - 1)).first()
         if prev is not None and (prev.scene_name or "") == (shot.scene_name or ""):
@@ -2491,7 +2508,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 if cand and Path(cand).exists():
                     init, denoise, init_from = cand, QWEN_CHAIN_DENOISE, f"上一镜 s{prev.idx}"
                     break
-    elif frame_type == "first" and _p.get("keep_composition") \
+    elif not init and frame_type == "first" and _p.get("keep_composition") \
             and shot.first_frame_path and Path(shot.first_frame_path).exists():
         init, denoise, init_from = shot.first_frame_path, 0.5, "本镜上一版"
     # 【2026-12-08 四修·全景用场景资产图当 init】
@@ -4571,11 +4588,36 @@ async def generate_previz3d(db, task, params: dict) -> dict:
 
     update_progress(db, task, 0.15, f"Blender 搭景（{getattr(shot, 'shot_size', '') or '中景'}）")
     bodies = previz_bodies(db, shot)
-    out = await asyncio.to_thread(blender_previz.render_previz, shot, str(out_path), w, h,
-                                  glb=str(glb_path), bodies=bodies)
-    out = Path(out)
+    # 视口里手工调的"整人转向 / 站位偏移"：params 里带 overrides 就按它覆盖自动推断，
+    # 渲出来的图和 GLB 就跟视口里看到的一致（"应用"按钮走的就是这条）。
+    _ov = params.get("overrides") or []
+    # 【2026-12-12】Blender 偶发 0xC0000005（TBBmalloc/ucrtbase）——崩在"渲完图、导 GLB 之前"
+    # 就会只留一张 PNG、任务仍报 done，视口拿到的是旧 GLB，用户以为自己调的姿态没生效。
+    # 这里按"GLB 在不在"判成败并自动重掷，最多 3 次；仍失败且调用方要求必须有网格
+    # （应用按钮）就直接报错，不再静默交半成品。
+    _tries = max(1, min(4, int(params.get("mesh_retry") or 3)))
+    out = None
+    for _i in range(_tries):
+        if _i:
+            n += 1
+            out_path = out_dir / f"p{shot.project_id}_s{shot.idx}_previz_{n:05d}_.png"
+            glb_path = out_path.with_suffix(".glb")
+            update_progress(db, task, 0.2 + 0.05 * _i,
+                            f"Blender 崩了（第 {_i} 次重试，常见于 TBBmalloc 冲突）")
+            print(f"[previz] s{shot.idx} 第 {_i + 1} 次重试：GLB 没出来", flush=True)
+        out = Path(await asyncio.to_thread(
+            blender_previz.render_previz, shot, str(out_path), w, h,
+            glb=str(glb_path), bodies=bodies, overrides=_ov))
+        if out.is_file() and glb_path.is_file() and glb_path.stat().st_size > 1024:
+            break
     if not out.is_file():
         raise RuntimeError("Blender 没有输出图片")
+    if not (glb_path.is_file() and glb_path.stat().st_size > 1024):
+        _msg = (f"Blender 渲出了图但没导出场景 GLB（进程崩溃，已重试 {_tries} 次）。"
+                "3D 视口拿不到新网格，请再点一次重出/应用")
+        if params.get("require_mesh"):
+            raise RuntimeError(_msg)
+        print(f"[previz] {_msg}", flush=True)
     side = {}
     side_f = out.with_suffix(".json")
     if side_f.is_file():
@@ -4590,6 +4632,7 @@ async def generate_previz3d(db, task, params: dict) -> dict:
                      meta_json=json.dumps({"shot_id": shot.id, "shot_idx": shot.idx,
                                            "episode_id": params.get("episode_id"),
                                            "camera": side, "previz": True,
+                                           "overrides": _ov,
                                            "glb": str(glb_path) if glb_path.is_file() else ""},
                                           ensure_ascii=False))
     db.add(img)
@@ -4610,6 +4653,13 @@ async def generate_previz3d(db, task, params: dict) -> dict:
                                                  # 逐人姿势/站位"，名字与 pose 是 Blender 摆人时
                                                  # 用的同一份，两边不会对不上。
                                                  "people": side.get("people") or [],
+                                                 # 机位：视口开局就按这张图用的相机摆镜头，
+                                                 # 否则 2D previz 是"从车头沿过道看"，3D 一开却是
+                                                 # 默认三分之四环绕——同一镜的两个视图对不上。
+                                                 "camera": side.get("camera"),
+                                                 "aim": side.get("aim"),
+                                                 "lens_mm": side.get("lens_mm"),
+                                                 "size": [w, h],
                                                  "previz": True}, ensure_ascii=False))
             db.add(m)
             db.commit()
@@ -5022,6 +5072,10 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
     except Exception:
         slots = {}
     garments = params.get("garments") or bmb.garments_for(character, slots)
+    # 衣库缺件（裙装、发型包）用程序化几何补，见 blender_mpfb_body 的 3b 段
+    procedural = params.get("procedural")
+    if procedural is None:
+        procedural = bmb.procedural_for(slots)
 
     out_dir = ASSETS_ROOT / str(character.project_id) / "shots"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -5033,7 +5087,7 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
     update_progress(db, task, 0.2, f"MPFB 生成人体并套衣库（{len(garments)} 件）")
     stats = await asyncio.to_thread(
         bmb.build, str(glb), str(meta_path), preview_dir=None, timeout=1200,
-        garments=garments, **body_params)
+        garments=garments, procedural=procedural, **body_params)
     update_progress(db, task, 0.9, "导出着衣 GLB")
     if not glb.is_file():
         raise RuntimeError("MPFB 着衣没有导出 GLB")
@@ -5043,13 +5097,17 @@ async def generate_character_layered_mesh(db, task, params: dict) -> dict:
         raise RuntimeError("衣库里没有匹配到任何服装：确认 MPFB 资产包已装（设置 → MPFB → 资产库）")
 
     file_stats = _glb_stats(glb)
-    layer_names = [g[2] for g in applied]
+    layer_names = [g[2] for g in applied] + [p[0] for p in (stats.get("procedural") or []) if p[1] == "OK"]
+    # 衣库缺的件单独列出来，前端能直接提示"风衣/铅笔裙 本地衣库没有"，而不是让人以为已经穿上
+    missing = [g[0].split("|")[0] for g in (stats.get("garments") or []) if g[1] == "MISSING"]
     meta = {"entity_type": "character", "entity_id": cid,
             "character_name": character.name,
             "layered_mesh": True, "body_base": False,
             "mpfb_dressed": True, "body_mesh_id": body_row.id,
-            "topology": "MPFB 参数化人体 + 衣库 mhclo 资产",
+            "topology": "MPFB 参数化人体 + 衣库 mhclo 资产 + 程序化补件",
             "garments": stats.get("garments"), "layer_names": layer_names,
+            "garment_missing": missing,
+            "procedural": stats.get("procedural") or [],
             "layer_count": len(layer_names),
             "body_params": body_params,
             "thumbnail": (json.loads(body_row.meta_json or "{}").get("thumbnail"))}
@@ -5180,11 +5238,15 @@ def mpfb_params_for(character) -> dict:
 
     p = dict(bmb.DEFAULT_PARAMS)
 
-    female = any(w in text for w in ("female", "woman", "girl", "她", "女"))
-    male = any(w in text for w in ("male", "man", "boy", "他", "男"))
-    if female and not male:
+    # 性别判定：不能再用 `"male" in text` —— "female" 里就含 "male"，
+    # 林晚的 identity 是 "female,24,young office worker"，两个条件同时成立，
+    # 结果谁都没覆盖，一直落 DEFAULT_PARAMS 的 gender=0.86（= 男性体型）。
+    # 所以 male 用词边界匹配，并且 female 命中就压过 male。
+    female = bool(re.search(r"\bfemale\b|\bwoman\b|\bgirl\b|\blady\b|[女她]", text))
+    male = bool(re.search(r"\bmale\b|\bman\b|\bboy\b|\bguy\b|[男他]", text))
+    if female:
         p["gender"] = 0.06
-    elif male and not female:
+    elif male:
         p["gender"] = 0.94
 
     m = re.search(r"(\d{1,2})\s*(?:years? old|岁)", text)
@@ -5208,6 +5270,23 @@ def mpfb_params_for(character) -> dict:
         p["asian"], p["caucasian"] = 0.08, 0.92
     elif eth:
         p["asian"], p["caucasian"] = 0.35, 0.55
+
+    # 身高：设计板上写的是"163cm / 175cm"，以前一律按 DEFAULT_PARAMS 的 1.72 出，
+    # 结果两个人一样高（老陈人设 175、林晚 163）。这里按槽位解析、按角色各自落值——
+    # 这也是"每个角色一套独立 MPFB"的落点：体型参数全部来自这个角色自己的槽位。
+    mh = re.search(r"(\d{3})\s*(?:cm|公分|厘米)", text) or re.search(r"(\d\.\d{1,2})\s*m\b", text)
+    if mh:
+        try:
+            h = float(mh.group(1))
+            if h > 10:          # 175 → 1.75
+                h /= 100.0
+            if 1.3 <= h <= 2.2:
+                p["target_height"] = round(h, 3)
+        except ValueError:
+            pass
+
+    # 胸肌压平只对男性体型有意义：female 身套 flatten 会把胸廓压成一块板（林晚第一版就是这样）。
+    p["chest_flatten"] = 0.8 if float(p.get("gender") or 0.5) >= 0.5 else 0.0
     return p
 
 
@@ -5234,7 +5313,8 @@ async def generate_character_mpfb_body(db, task, params: dict) -> dict:
     body = mpfb_params_for(character)
     if params.get("gender") is not None:
         body["gender"] = float(params["gender"])
-    for k in ("muscle", "weight", "age", "target_height"):
+    for k in ("muscle", "weight", "age", "target_height",
+              "chest_flatten", "asian", "caucasian", "proportions", "height"):
         if params.get(k) is not None:
             body[k] = float(params[k])
 
@@ -5265,7 +5345,8 @@ async def generate_character_mpfb_body(db, task, params: dict) -> dict:
             "rig": "mpfb_standard", "renamed": stats.get("renamed"),
             "faces": stats.get("faces"), "vertices": stats.get("vertices"),
             "height": stats.get("height_after"),
-            "thumbnail": previews.get("rest")}
+            "default_pose": "sheet",
+            "thumbnail": previews.get("sheet") or previews.get("rest")}
     row_new = AssetImage(project_id=character.project_id, kind="white_mesh",
                          file_path=str(glb),
                          prompt="MPFB parametric human body (quad topology, standard rig)",
