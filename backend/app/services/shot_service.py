@@ -2120,7 +2120,100 @@ def _insert_comp(prompt: str, comp: str) -> str:
     return comp + ", " + (prompt or "")
 
 
-def _look_tokens(db, shot: Shot, max_chars: int = 150, subject_text: str = "") -> str:
+_FACE_VISUAL_Q = (
+    "Look at the anime face in this picture and answer with ONE json object only, no prose:\n"
+    '{"eye": "eye size+shape, e.g. large round / narrow almond", "iris": "iris color", '
+    '"brow": "eyebrow thickness+shape", "bangs": "bang style, e.g. straight blunt/shorter parted", '
+    '"face": "face outline, e.g. soft oval / square jaw", "mouth": "mouth size+shape"}'
+)
+
+
+def _vl_face_visual(path: str, timeout: float = 60.0) -> str:
+    """让本地 VL 看一眼角色的脸锁图，写出「五官描述」（眼睛/眉/刘海/脸型/嘴）。
+
+    【为什么必须看图，而不是照抄槽位】P10 的 `face` 槽只有 "oval face, pale skin,
+    small mole under left eye" —— 一个眼睛都没有。分镜首帧于是按底模先验画一张
+    通用动漫脸（细长眼、尖下巴），与资产板上"大圆眼 + 齐刘海 + 圆润脸"完全是两个人
+    （用户反复投诉的那条）。实测把看图得出的 "large round eyes, thin eyebrows,
+    slight oval face, straight bangs, small straight mouth" 写进提示词前段后，
+    同一 seed 出的脸立刻回到资产板上那张脸。
+    """
+    try:
+        import base64
+        import httpx
+        from ..config import OLLAMA_URL
+        b64 = base64.b64encode(Path(path).read_bytes()).decode()
+        payload = {"model": (app_settings.get("server", "qc_model") or "").strip()
+                            or "qwen3-vl:2b",
+                   "stream": False, "think": False, "format": "json",
+                   "messages": [{"role": "user", "content": _FACE_VISUAL_Q,
+                                 "images": [b64]}],
+                   "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 400}}
+        pick: dict = {}
+        with httpx.Client(timeout=timeout) as c:
+            for _try in range(2):     # 2b 级模型写崩小 JSON 的概率约 20%，重发一次即可
+                r = c.post(f"{OLLAMA_URL.rstrip('/')}/api/chat", json=payload)
+                r.raise_for_status()
+                msg = (r.json() or {}).get("message") or {}
+                # 这个 2b 模型即使 format=json 也会先把推理写进 thinking，content 常被
+                # done_reason=length 截成半句 JSON（实测 {"eye": "large round", "iris": "dark", "brow":
+                # 就断了）。所以 content 优先、thinking 兜底，两边都按 "key": "value" 抠。
+                import re as _re
+                for src in ((msg.get("content") or ""), (msg.get("thinking") or "")):
+                    for k, v in _re.findall(
+                            r'"(eye|iris|brow|bangs|face|mouth)"\s*[:：]\s*"([^"\n]{2,40})"',
+                            src or "", _re.I):
+                        pick.setdefault(k.lower(), v)
+                if not pick:      # 再退一步：不带引号的 key: value
+                    for src in ((msg.get("content") or ""), (msg.get("thinking") or "")):
+                        for k, v in _re.findall(
+                                r'\b(eye|iris|brow|bangs|face|mouth)\b\s*[:：]\s*([^,;.\n"]{2,40})',
+                                src or "", _re.I):
+                            pick.setdefault(k.lower(), v)
+                if pick:
+                    break
+
+        def _clean(v: str, drop: tuple[str, ...] = ()) -> str:
+            """去掉"eyes are / 泛化定语"，只留描述词本身，避免 "medium eyes eyes"。"""
+            t = str(v or "").strip(" .;:,").lower()
+            for d in drop:
+                if t.startswith(d + " "):
+                    t = t[len(d) + 1:]
+            for junk in ("are ", "is ", "the ", "her ", "his "):
+                if t.startswith(junk):
+                    t = t[len(junk):]
+            return t.strip(" .;:,")
+
+        eye = _clean(pick.get("eye", ""), ("eyes", "eye"))
+        iris = _clean(pick.get("iris", ""), ("iris", "irises"))
+        brow = _clean(pick.get("brow", ""), ("eyebrows", "eyebrow", "brows"))
+        bangs = _clean(pick.get("bangs", ""), ("bangs", "bang"))
+        face = _clean(pick.get("face", ""), ("face",))
+        mouth = _clean(pick.get("mouth", ""), ("mouth",))
+        out: list[str] = []
+        if eye:
+            out.append(f"{eye} eyes")
+        if iris and iris not in ("dark", "black", "dark", "brown"):
+            out.append(f"{iris} irises")
+        elif iris:
+            out.append(f"{iris} irises")
+        if brow:
+            out.append(f"{brow} eyebrows")
+        if bangs:
+            out.append(f"{bangs} bangs")
+        if face:
+            out.append(f"{face} face")
+        if mouth:
+            out.append(f"{mouth} mouth")
+        txt = ", ".join(out)[:160]
+        # 至少要有一句关于眼睛或脸型，否则宁可不注入（防止把胡话写进提示词）
+        return txt if any(w in txt for w in ("eye", "face")) else ""
+    except Exception as e:
+        print(f"[#234] 脸描述失败（跳过）：{e}", flush=True)
+        return ""
+
+
+def _look_tokens(db, shot: Shot, max_chars: int = 700, subject_text: str = "") -> str:
     """从角色资产的九段式槽位里取「外形锚词」注入镜头提示词。
 
     2026-12-06 用户现场：资产库里的陈默（浓眉、短脸、灰色工装衬衫）和分镜首帧里的陈默
@@ -2142,6 +2235,8 @@ def _look_tokens(db, shot: Shot, max_chars: int = 150, subject_text: str = "") -
             Character.project_id == shot.project_id)).all()
         by_name = {c.name: c for c in chars}
         bits: list[str] = []
+        _girls: list[str] = []
+        _ties: list[tuple[int, str]] = []
         for n in names[:2]:
             c = by_name.get(n)
             if not c:
@@ -2167,7 +2262,12 @@ def _look_tokens(db, shot: Shot, max_chars: int = 150, subject_text: str = "") -
             _size_s = str(getattr(shot, "shot_size", "") or "")
             if any(k in _size_s for k in ("全景", "远景", "wide", "establish")):
                 face_hidden = True
-            for key in (("clothing",) if face_hidden else ("hair", "face", "clothing")):
+            # 多人镜不再取 `face` 槽：五官已经由下面的 VL 脸描述（eyes/brows/bangs/
+            # mouth）覆盖，重复一段会把第二个角色的头发/衣服挤出预算
+            # （P10 s3 首帧里老陈的"灰白乱发"整段没进提示词，看着像二十几岁）。
+            _keys = (("clothing",) if face_hidden else
+                     (("hair", "clothing") if len(names) > 1 else ("hair", "face", "clothing")))
+            for key in _keys:
                 raw = str(slots.get(key) or "")
                 # 【2026-12-07 冒烟实测】这里原先只取 `split(",")[0]`，即**每个槽位
                 # 只留第一个逗号前的片段**：face = "round youthful face, wide dark eyes,
@@ -2184,7 +2284,76 @@ def _look_tokens(db, shot: Shot, max_chars: int = 150, subject_text: str = "") -
                 seg = " ".join(w for w in words if w.lower() not in ("a", "an", "the"))
                 if seg and seg.lower() not in ", ".join(bits).lower():
                     bits.append(seg)
-        return ", ".join(bits)[:max_chars]
+            # 【#234】真正的"同脸"锚：看脸锁图得出的五官描述 + 明确指向参考图。
+            # 只靠槽位永远对不上：`face` 槽里没有眼睛（P10 只有 "oval face, pale skin,
+            # small mole"），模型就按底模先验画一张通用动漫脸。实测同一 seed 加下面
+            # 这一句，眼睛从"细长怒目"变回资产板的"大圆眼 + 粗睫毛 + 齐刘海"。
+            if not face_hidden:
+                _fl = str(getattr(c, "face_lock_path", "") or "")
+                if not _fl:
+                    try:
+                        from ..db import AssetImage as _AI
+                        _r = db.scalars(select(_AI).where(
+                            _AI.character_id == c.id,
+                            _AI.kind == "face_ref").order_by(_AI.id.desc())).first()
+                        _fl = str(getattr(_r, "file_path", "") or "") if _r else ""
+                    except Exception:
+                        _fl = ""
+                visual = str(slots.get("face_visual") or "").strip()
+                if not visual and _fl and Path(_fl).exists():
+                    visual = _vl_face_visual(_fl)
+                    if visual:
+                        slots["face_visual"] = visual
+                        try:
+                            c.prompt_json = json.dumps(slots, ensure_ascii=False)
+                            db.commit()
+                            print(f"[#234] {c.name} 脸描述已缓存：{visual}", flush=True)
+                        except Exception:
+                            db.rollback()
+                # 只有本镜**真的会喂这张脸**时才能写"和参考图同一个人"，
+                # 否则（角色没有脸锁/脸参考图）这句话指向不存在的图 1 图 2。
+                if _fl and Path(_fl).exists():
+                    # 【#234 二次修复】身份句必须带"性别 + 年龄 + 国籍"。
+                    # 实测 s3（林晚 + 老陈 双人近景）：只写 "identical face" 时，
+                    # 林晚被画成一个男的（大衣对、脸和性别全错）——男性角色在两人镜里
+                    # 占了上风，模型把两张脸都往底模男性先验上靠。identity 槽里本来就有
+                    # "female, 24, young office worker"，取出来写进锚句即可。
+                    import re as _re2
+                    _idn = str(slots.get("identity") or "")
+                    _low = _idn.lower()
+                    _g = "woman" if "female" in _low else ("man" if "male" in _low else "")
+                    _m = _re2.search(r"\b(\d{1,2})\b", _idn)
+                    _eth = str(slots.get("ethnicity") or "").strip().lower()
+                    who = " ".join(x for x in (
+                        f"{_m.group(1)}-year-old" if _m else "", _eth, _g) if x).strip()
+                    if len(names) == 1:
+                        tie = (f"the same {'person' if not who else who} as image_1 and image_2, "
+                               "same face and same hair, detailed expressive eyes")
+                    else:
+                        tie = (f"person {names.index(n) + 1} is the "
+                               f"{'person' if not who else who} in image_{names.index(n) + 1}, "
+                               "same face and same hair")
+                    if visual:
+                        tie = f"{tie}, {visual}"
+                    if tie.lower() not in ", ".join(bits).lower():
+                        _ties.append((names.index(n), tie))
+                    if _g:
+                        _girls.append(_g)
+        # 锚句按 person 顺序排在提示词最前面（原来是逐条 insert(0)，后处理的角色跑到
+        # 前面、先处理的角色被截断——s3 里林晚的五官整段被切掉）。
+        _head = [t for _, t in sorted(_ties)]
+        # 双人镜再补一句"两个不同的人"：不写的话模型容易把两人画成同一张脸
+        # （P10 s3 首帧两版都是两个男的，脸还几乎一样）。放最前面，别被长度截掉。
+        if len(_girls) >= 2 and len(set(_girls)) == 2:
+            _head.insert(0, "two distinct people, a woman and a man")
+        bits = _head + bits
+        out = ", ".join(bits)
+        if len(out) <= max_chars:
+            return out
+        # 【#234】不能直接 out[:max_chars]：会把最后一个短语截成 "straight black bob c"，
+        # 扩散模型读到半截词等于噪音。退到最后一个完整逗号短语。
+        cut = out.rfind(", ", 0, max_chars)
+        return out[:cut] if cut > 0 else out[:max_chars]
     except Exception:
         return ""
 

@@ -2,6 +2,14 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **同脸锚：从"看图读五官"到"带性别年龄的身份句"（#234，2026-12-12）**：用户第二次投诉「角色资产图和分镜的人物还是一点都不像」。查下来不是参考图错了（喂进去的确实是 `p10_portrait11_face`），而是**提示词里没有任何"这张脸长什么样"的具体形状词**——`face` 槽只有 "oval face, pale skin, small mole under left eye"，一个眼睛都没有，Qwen 只能按动漫底模先验画一张通用脸；加上 Qwen-Image 通道没有 IPAdapter，参考图只是弱条件，单靠它压不住。
+  - **A/B 实测**（同 shot 89、同 seed 12345、同 refs `[face_ref, board_front]`）：A 原提示词＝细长怒目、尖下巴；B 手写身份句（"the same woman as image_1 and image_2, identical face…, large round eyes, thick upper lashes, blunt straight bangs, soft oval face"）＝**明显贴回资产板**；C 用槽位自动拼＝眼睛变大但下巴仍尖。结论：**文字形状词是主杠杆，参考图只在有文字指向时才生效**；而"round / soft / blunt"这类形容词槽位里根本没有。
+  - **改法**：新增 `_vl_face_visual(path)`——让本地 `qwen3-vl:2b` 看**脸锁图**，用 `format=json` 要 6 个字段（eye/iris/brow/bangs/face/mouth），按 `"key": "value"` 正则抠（这个 2b 模型即使 `think=false` 也会把推理写进 content，还会因 `done_reason=length` 把 JSON 截成半句，所以 content 优先、thinking 兜底、失败再发一次），结果写入 `characters.prompt_json["face_visual"]` 缓存。
+  - **身份句注入**（仅在有脸锁、且不是全景/无脸特写时）：单人 `the same 24-year-old chinese woman as image_1 and image_2, same face and same hair, …`；双人 `person 1 is the 24-year-old chinese woman in image_1, same face and same hair, …`，并在最前面加 `two distinct people, a woman and a man`。性别/年龄/国籍取自 `identity` + `ethnicity` 槽。
+  - **踩到的两个坑（都已修）**：① 双人镜原来只写 "identical face"，**林晚被画成男的**（`p10_s3_first_00005_.png` 两个男的、脸还几乎一样）——男性先验在两人镜里占上风，身份句必须带性别；② 逐条 `insert(0)` 让后处理的角色跑到最前、先处理的角色被 `max_chars` 整段截掉，改成按 person 序号排好后统一前置，截断也改为**退到最后一个完整逗号短语**（原来会切出 "straight black bob c" 这种半截词）。
+  - **预算**：`max_chars` 150 → 700（Qwen2.5-VL 文本编码器，非 77 token CLIP）；双人镜不再重复取 `face` 槽（五官已由 VL 描述覆盖），省下的额度留给第二个人的头发/衣服——否则老陈的"灰白乱发"整段进不了提示词，四十岁的人画成二十几岁。
+  - **实测**：s1（task 1253，特写）`p10_s1_first_00003_.png`＝大圆眼、齐刘海、软鹅蛋脸、左眼下小痣，QC 七项 100；s3（task 1256，双人近景）`p10_s3_first_00007_.png`＝林晚女性侧站（风衣/铅笔裙/短靴与资产一致）、老陈右侧就座（白衬衫/黑裤），QC 100。跨景别回归：全景 s20 仍只注入 clothing（72 字）、空镜 s13/s21 返回空串、无脸特写不注入五官锚。
+
 - **手持动作通用化：从"只会拿纸"到"任何手持物都贴在手心"（#233，2026-12-12）**：用户指出「增加手拿物品的动作而不是拿纸的动作，不是所有的分镜都会有纸张」——杯、手机、伞、包同样是手持物，用设计板站姿渲出来体块就悬在身前，扩散模型照实画成浮空物。
   - **姿态按体量分三档**（后端 `POSE_PRESETS` 与前端 `MPFB_POSE_PRESETS` 逐字一致）：纸＝`hold`（两手胸前）；杯/手机＝`hold_one`／`hold_one_l`（单臂抬胸前，小臂 70°、手略内旋）；伞/包＝`carry`／`carry_l`（手垂体侧、略前送）。`_hand_pose(kind, x)` 按"物体在画面哪一侧"选左右镜像档；`build_params` 里姿态由**最主要的那个手持物**决定，不再写死 paper。前端补 `POSE_LABELS`：「📄 双手端纸 / ☕ 单手持物 / 👜 提物」。
   - **顺带修掉一个误判**：`held` 原来只按"没放在桌面/地面"推，于是 `手机在左侧前景`（shot 105）这种**前景陈设**也会被塞进手里。现在要么 blocking 里有持物词（拿着/端着/握着/拎着…），要么是纸；`_SURFACE_WORDS` 补了 `前景/置于/放在/摆在/立在/挂在墙上` 一类"摆放"口径。修完复验：shot 89（杯子在画面中央偏下）、104、105（手机前景）、109（背包置于身前）全部保持非手持、pose 不动；shot 92 的纸仍是 `hold`。
