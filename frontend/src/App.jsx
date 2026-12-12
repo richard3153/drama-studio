@@ -5542,6 +5542,19 @@ const MPFB_POSE_PRESETS = {
   step: { 'thigh.L': [-35, 0, 0], 'shin.L': [25, 0, 0], 'thigh.R': [25, 0, 0], 'shin.R': [-15, 0, 0],
     'upper_arm.L': [15, 0, 0], 'upper_arm.R': [-15, 0, 0] },
   wave: { 'upper_arm.R': [55, 0, 0], 'forearm.R': [60, 0, 0], 'hand.R': [10, 0, 0] },
+  // 【#233】手持物三档：纸＝两手端平、杯/手机＝单手抬到胸前、伞/包＝手垂身侧提着。
+  // 数值与后端 blender_previz.POSE_PRESETS 逐字一致（后端按道具体量自动选档）。
+  hold: { 'upper_arm.L': [14, 0, -18], 'forearm.L': [78, 0, -12], 'hand.L': [0, 0, -6],
+    'upper_arm.R': [14, 0, 18], 'forearm.R': [78, 0, 12], 'hand.R': [0, 0, 6],
+    chest: [5, 0, 0] },
+  hold_one: { 'upper_arm.R': [22, 0, 12], 'forearm.R': [70, 0, 10], 'hand.R': [0, 0, 8],
+    'upper_arm.L': [4, 0, -10], 'forearm.L': [10, 0, 0], chest: [4, 0, 0] },
+  hold_one_l: { 'upper_arm.L': [22, 0, -12], 'forearm.L': [70, 0, -10], 'hand.L': [0, 0, -8],
+    'upper_arm.R': [4, 0, 10], 'forearm.R': [10, 0, 0], chest: [4, 0, 0] },
+  carry: { 'upper_arm.R': [8, 0, 6], 'forearm.R': [16, 0, 6], 'hand.R': [0, 0, 2],
+    'upper_arm.L': [4, 0, -10], 'forearm.L': [10, 0, 0] },
+  carry_l: { 'upper_arm.L': [8, 0, -6], 'forearm.L': [16, 0, -6], 'hand.L': [0, 0, -2],
+    'upper_arm.R': [4, 0, 10], 'forearm.R': [10, 0, 0] },
   // 以下四档是「常用起始位」，用户在拍板时点名要的"几个默认方便切换"。
   // 坐姿的数值是拿 GLB 骨架在 Python 里跑过一遍 FK 校准出来的（不是肉眼试出来的）：
   // 大腿 -90° = 水平前伸、小腿 +90° = 垂直向下、整体下沉 0.42m，实测髋 0.48 / 膝 0.49 / 脚踝 0.074
@@ -5569,6 +5582,7 @@ const MPFB_POSE_PRESETS = {
 const POSE_LABELS = {
   rest: '🧍 站姿(A形)', sheet: '📐 设计图站姿', turn: '↩ 转头', step: '🚶 迈步', wave: '🙋 抬手',
   sit: '🪑 坐姿', lean: '🚏 扶杆', look: '📱 低头看', talk: '💬 说话',
+  hold: '📄 双手端纸', hold_one: '☕ 单手持物', carry: '👜 提物',
 }
 
 /* 打开视口时的默认姿势档：MPFB 人体按设计图站姿起手（和角色板一致），

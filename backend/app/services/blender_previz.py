@@ -201,6 +201,24 @@ _PROP_DIST = {"paper": 1.35, "cup": 0.62, "plate": 0.66, "cyl": 1.10}
 # 0.26 折出来约等于"胸上景里一张 A4"，纸高约人物头高的 1.3 倍。
 _PROP_COVER = 0.26
 _PROP_Z = 1.12          # 手持高度（胸前）：攥杯子/举报纸的落点
+# 【#233】"拿着东西"的姿态不能只服务于纸：杯子、手机、伞、包在分镜里同样是手持物，
+# 用设计板站姿（手垂体侧）渲出来，体块就悬在身前，扩散模型只能画成浮空物。
+# 这三档按道具体量选：纸张＝两手在胸前端平；杯/手机等小件＝单手抬到胸前；伞/包＝手垂身侧提着。
+_HOLD_WORDS = ("手拿", "拿着", "拿起", "握着", "攥着", "端着", "端", "捧", "举着", "举起",
+               "提着", "拎着", "抱着", "捏着", "托着", "夹着", "递", "手里", "手中")
+_SURFACE_WORDS = ("桌上", "桌面", "吧台", "柜台", "地面", "地上", "脚下",
+                  # 摆/放类：在场景里当陈设而不是被拿着（"手机在左侧前景"也是这一档）
+                  "前景", "置于", "放在", "摆在", "立在", "贴在墙上", "挂在墙上")
+
+
+def _hand_pose(kind: str, x: float = 0.0) -> str:
+    """按道具体量 + 手持侧选手持姿态档（blocking 的"左"= 世界 +X，见 _props）。"""
+    left = float(x) < 0
+    if kind == "paper":
+        return "hold"
+    if kind in ("cup", "plate"):
+        return "hold_one_l" if left else "hold_one"
+    return "carry_l" if left else "carry"
 
 
 def prop_cover() -> float:
@@ -255,14 +273,42 @@ def _props(shot, people: list[dict]) -> list[dict]:
             # 与人物同一套符号约定：blocking 的"左"= 世界 +X（相机在 +Y 朝 -Y 看）
             x = 0.35 if (li >= 0 and (ri < 0 or li < ri)) else -0.35
         z = _PROP_Z
-        if any(k in blk for k in ("桌上", "桌面", "吧台", "柜台")):
+        on_surface = any(k in blk for k in ("桌上", "桌面", "吧台", "柜台"))
+        on_floor = any(k in blk for k in ("地面", "地上", "脚下"))
+        if on_surface:
             z = 0.78 + h / 2
-        elif any(k in blk for k in ("地面", "地上", "脚下")):
+        elif on_floor:
             z = 0.06 + h / 2
         elif kind == "cup":
             z = _PROP_Z - 0.10          # 杯子压在纸下方：报纸是"搭在杯口"
-        out.append({"name": nm, "kind": kind, "x": x, "y": base_y, "z": round(z, 3),
-                    "dims": [w, d, h]})
+        # 【#233】手持物的落点必须跟手一致，否则 previz 里就是"浮在身前的方块"。
+        # 纸张：胸前端平；杯/手机：单手抬到胸前（右手，见 POSE_PRESETS["hold_one"]）；
+        # 伞/包：手垂身侧提着。
+        # 【#233】"是不是拿在手里"不能只按"没放在桌面/地面"推：`手机在左侧前景`
+        # 这种 blocking 里手机是前景陈设，不是手持物，判成 held 就会硬塞进手里。
+        # 判据：纸默认手持（这类镜的纸基本都在手上）；其余道具必须 block 里有持物词。
+        _hold_hit = any(w in blk for w in _HOLD_WORDS)
+        _loose = any(k in blk for k in _SURFACE_WORDS)
+        held = (not on_surface) and (not on_floor) and (kind == "paper" or (_hold_hit and not _loose))
+        hand = ""
+        y = base_y
+        if held:
+            if kind == "paper":
+                y, z = base_y, _PROP_Z     # 纸仍然停在 #232 校准过的高度（1.12），别动
+            elif kind in ("cup", "plate"):
+                y, z = round(base_y - 0.04, 3), 1.20
+                x = 0.26 if x >= 0 else -0.26
+                hand = "L" if x < 0 else "R"
+            else:
+                y, z = round(base_y - 0.10, 3), 0.74
+                x = 0.26 if x >= 0 else -0.26
+                hand = "L" if x < 0 else "R"
+        # 【#233】上面的 x/y/z 只是"没有骨架时的估值"：真人替身一摆姿势，手的真实
+        # 位置和这几个常量差挺远（实测 `hold_one` 抬起的那只手在 z≈1.32、离身 0.1m，
+        # 常量给的 1.20 直接埋进小臂袖子里）。带 `hand` 的体块在 Blender 端按骨架
+        # 世界坐标贴到手上（见 _SCRIPT_PROPS），这里的数值只当兜底与元数据。
+        out.append({"name": nm, "kind": kind, "x": x, "y": y, "z": round(z, 3),
+                    "dims": [w, d, h], "held": held, "hand": hand})
     # "报纸搭在杯口"这类组合：杯子要往镜头侧挪 3cm，否则整只杯子被纸挡住，
     # previz 里看不出"纸是插在杯子里"这层关系，机位也没法按这个关系取景。
     if any(p["kind"] == "paper" for p in out):
@@ -273,8 +319,7 @@ def _props(shot, people: list[dict]) -> list[dict]:
         # 渲出来就是一只浮在空中的杯子，扩散模型会老老实实把它画成悬空杯
         #（P10 s4 的 00022 就是这样）。带字纸的手持镜只保留纸这一块体块，
         # 其余小道具交给提示词（真需要杯子时它在手里，不会飘）。
-        _air = [p for p in out if p["kind"] != "paper"
-                and not any(k in blk for k in ("桌上", "桌面", "吧台", "柜台", "地面", "地上", "脚下"))]
+        _air = [p for p in out if p["kind"] != "paper"]
         if _air:
             out = [p for p in out if p not in _air]
     return out
@@ -298,6 +343,20 @@ POSE_PRESETS = {
     "hold": {"upper_arm.L": [14, 0, -18], "forearm.L": [78, 0, -12], "hand.L": [0, 0, -6],
              "upper_arm.R": [14, 0, 18], "forearm.R": [78, 0, 12], "hand.R": [0, 0, 6],
              "chest": [5, 0, 0]},
+    # 【#233】单手端小件（杯/手机/证件）：右臂抬到胸前，小臂内收 70°，手略内旋，
+    # 体块落在 (x=+0.26, z=1.20) 上——与 `_props()` 的手持锚点同一套数。
+    "hold_one": {"upper_arm.R": [22, 0, 12], "forearm.R": [70, 0, 10], "hand.R": [0, 0, 8],
+                 "upper_arm.L": [4, 0, -10], "forearm.L": [10, 0, 0],
+                 "chest": [4, 0, 0]},
+    # 镜像（物体在画面左/世界 -X 时用左手）。mirror 规则：左右骨互换、Z 角反号。
+    "hold_one_l": {"upper_arm.L": [22, 0, -12], "forearm.L": [70, 0, -10], "hand.L": [0, 0, -8],
+                   "upper_arm.R": [4, 0, 10], "forearm.R": [10, 0, 0],
+                   "chest": [4, 0, 0]},
+    # 【#233】提/拎（伞、包、行李）：手垂在体侧、略前送，体块落在 (x=+0.26, z=0.74)。
+    "carry": {"upper_arm.R": [8, 0, 6], "forearm.R": [16, 0, 6], "hand.R": [0, 0, 2],
+              "upper_arm.L": [4, 0, -10], "forearm.L": [10, 0, 0]},
+    "carry_l": {"upper_arm.L": [8, 0, -6], "forearm.L": [16, 0, -6], "hand.L": [0, 0, -2],
+                "upper_arm.R": [4, 0, 10], "forearm.R": [10, 0, 0]},
     "turn": {"spine": [0, 0, 10], "neck": [0, 0, 14], "head": [0, 0, 26]},
     "step": {"thigh.L": [-35, 0, 0], "shin.L": [25, 0, 0],
              "thigh.R": [25, 0, 0], "shin.R": [-15, 0, 0],
@@ -387,10 +446,15 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
     blk = str(getattr(shot, "blocking", "") or "")
     # 【#231】带字纸的手持镜：人必须"举着纸"，不能是设计板站姿（手贴体侧）。
     # 否则 previz 里手在胯边、提示词却写"双手在胸前"，模型会再补一双手。
-    if any(p["kind"] == "paper" for p in props):
+    # 【#233】推广到所有手持物：纸＝两手持、杯/手机＝单手胸前、伞/包＝手垂身侧。
+    # 姿态由"最主要的那件手持物"的体量决定，不再写死纸。
+    _held = [p for p in props if p.get("held")]
+    if _held:
+        _h0 = _held[0] or {}
+        _pose = _hand_pose(_h0.get("kind") or "box", float(_h0.get("x") or 0.0))
         for p in people:
             if (p.get("pose") or "rest") in ("", "rest", "sheet", "stand"):
-                p["pose"] = "hold"
+                p["pose"] = _pose
     prop_focus = bool(props) and (any(k in size for k in ("特写", "微距"))
                                   or "画面中央" in blk)
     aim_xy = None
@@ -699,6 +763,25 @@ tgt.location = (tx, ty, (P.get("aim_z") or 1.05) + P["cam_dz"])
 # 渲出来能一眼分清"这是道具不是人"。纸面另存投影四边形，供首帧做纸面合成。
 _SCRIPT_PROPS = r'''
 PROP_OBJS = {}
+
+
+def _hand_world(side):
+    """摆过姿势的骨架里那只手的**手心位置**（世界坐标）。拿不到返回 None。
+
+    previz 的手持锚点以前是手写常量（杯 z=1.20），可手到底落在哪儿取决于姿势档的
+    三段旋转，常量对不上就把杯子埋进袖子——模型随后会把它画成"悬空的杯"。这里直接
+    读 pose bone 的尾端，姿势怎么改，物体都跟着手走。
+    """
+    if not POSED_ARMS:
+        return None
+    for _arm in POSED_ARMS:
+        for _bn in ("hand." + side, "wrist." + side, "forearm." + side):
+            _b = _arm.pose.bones.get(_bn)
+            if _b is not None:
+                return _arm.matrix_world @ _b.tail
+    return None
+
+
 for pr in (P.get("props") or []):
     _k = pr.get("kind") or "box"
     _d = pr.get("dims") or [0.16, 0.10, 0.16]
@@ -714,7 +797,32 @@ for pr in (P.get("props") or []):
     o.name = "prop_" + str(pr.get("name") or "x")
     if _k == "paper":
         o.rotation_euler = (math.radians(-7.0), 0, 0)   # 稍后仰，正面朝相机
+    # 【#233】手持物贴着那只手放：小件（杯/手机）托在手心前方，提物（伞/包）吊在手下方。
+    # 偏移量按"物体落在手心前面一点、别穿进袖子"取；相机在 +Y 侧，所以前景方向是 +Y。
+    _side = str(pr.get("hand") or "")
+    if pr.get("held") and _side and _k != "paper":
+        _hp = _hand_world(_side)
+        if _hp is not None:
+            if _k in ("cup", "plate"):
+                _hp = _hp + Vector((0.0, 0.055, 0.03))
+            else:
+                # 提物（伞/包/行李）不是抱在胸前：人在 y=2.0、外套前襟到 2.15，
+                # 只往前推 6cm 的体块会整根埋进外套里（实测渲出来"伞不见了"）。
+                # 往外侧 + 前各让一截，挂在小臂外侧才看得见。
+                _out = 0.14 if str(pr.get("hand") or "R") == "R" else -0.14
+                _hp = _hp + Vector((_out, 0.10, -float(_d[2]) / 2.0 + 0.02))
+            o.location = _hp
+            pr["x"], pr["y"], pr["z"] = round(_hp.x, 3), round(_hp.y, 3), round(_hp.z, 3)
+            print("PROP_HAND", pr.get("name"), _side, [round(v, 3) for v in _hp])
     PROP_OBJS[str(pr.get("name") or "")] = o
+
+# 道具特写镜的瞄准点：贴手之后物体的真实位置才定下来，瞄点得跟着挪，
+# 否则机位还在按常量瞄（差 10cm 在 0.62m 的机距上就是半个画幅）。
+if P.get("prop_focus") and P.get("props"):
+    _pf = next((p for p in P["props"] if p.get("kind") == "paper"), P["props"][0])
+    tgt.location = (float(_pf["x"]), float(_pf["y"]), float(_pf["z"]))
+    P["aim_z"] = float(_pf["z"])   # 相机高度也跟到物体上（_SCRIPT_STILL 读这个值）
+    print("AIM_PROP", _pf.get("name"), [round(float(_pf[k]), 3) for k in ("x", "y", "z")])
 '''
 
 # 固定机位静帧：原 previz 行为（车厢退不到位的焦距补偿也留在这里）
