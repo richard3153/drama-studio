@@ -269,6 +269,14 @@ def _props(shot, people: list[dict]) -> list[dict]:
         for p in out:
             if p["kind"] in ("cup", "plate"):
                 p["y"] = round(p["y"] + 0.03, 3)
+        # 【#231】但"纸 + 杯"在胸前一齐悬空是不成立的：体块没有手托、也没有桌面，
+        # 渲出来就是一只浮在空中的杯子，扩散模型会老老实实把它画成悬空杯
+        #（P10 s4 的 00022 就是这样）。带字纸的手持镜只保留纸这一块体块，
+        # 其余小道具交给提示词（真需要杯子时它在手里，不会飘）。
+        _air = [p for p in out if p["kind"] != "paper"
+                and not any(k in blk for k in ("桌上", "桌面", "吧台", "柜台", "地面", "地上", "脚下"))]
+        if _air:
+            out = [p for p in out if p not in _air]
     return out
 
 
@@ -280,6 +288,13 @@ POSE_PRESETS = {
     # 设计图站姿（standing straight, arms relaxed at sides）：把 A 形外张的上臂收到体侧。
     # previz 里没人指定姿势时的默认档，渲出来的取景/截图与角色设计板一致。
     "sheet": {"upper_arm.L": [0, 0, -34], "upper_arm.R": [0, 0, 34]},
+    # 【#231】"举一张纸给镜头看"：大臂前抬 + 小臂回收，两只手在胸前合到纸后。
+    # 之前纸镜沿用的是 `sheet`（手臂贴体侧的设计板站姿），previz 里手垂在胯边，
+    # 提示词却写着"双手举在胸前" —— 模型于是**多画一双手**，画面上变成四只手
+    #（P10 s4 的 00022）。纸镜必须用这一档，体块和手在同一高度上。
+    "hold": {"upper_arm.L": [10, 0, -34], "forearm.L": [86, 0, -16], "hand.L": [0, 0, -10],
+             "upper_arm.R": [10, 0, 34], "forearm.R": [86, 0, 16], "hand.R": [0, 0, 10],
+             "chest": [5, 0, 0]},
     "turn": {"spine": [0, 0, 10], "neck": [0, 0, 14], "head": [0, 0, 26]},
     "step": {"thigh.L": [-35, 0, 0], "shin.L": [25, 0, 0],
              "thigh.R": [25, 0, 0], "shin.R": [-15, 0, 0],
@@ -367,6 +382,12 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
     # 只在这类镜里挪——普通特写对话镜（"她眼睛一红"）还是要瞄脸。
     props = _props(shot, people)
     blk = str(getattr(shot, "blocking", "") or "")
+    # 【#231】带字纸的手持镜：人必须"举着纸"，不能是设计板站姿（手贴体侧）。
+    # 否则 previz 里手在胯边、提示词却写"双手在胸前"，模型会再补一双手。
+    if any(p["kind"] == "paper" for p in props):
+        for p in people:
+            if (p.get("pose") or "rest") in ("", "rest", "sheet", "stand"):
+                p["pose"] = "hold"
     prop_focus = bool(props) and (any(k in size for k in ("特写", "微距"))
                                   or "画面中央" in blk)
     aim_xy = None

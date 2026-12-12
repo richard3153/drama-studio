@@ -2797,7 +2797,10 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             except Exception:
                 _briefs = []
             _obj_shot = any(_prop_in_action(b, _act) for b in _briefs)
-            if _obj_shot:
+            # 【#231】纸面合成镜不能再喂道具参考图：那张主图上印着"陈默车祸现场 2014"，
+            # 喂进去模型就一定照着画一张自己的纸（00023/00024 画面左边那张大字纸就是它），
+            # 合成纸永远只是"第二层"。这类镜的纸由程序贴，参考图只用于取色/取字形。
+            if _obj_shot and not getattr(shot, "_prop_blank", False):
                 try:
                     _prop_ref = _prop_anchor(db, shot, save_root)
                 except Exception:
@@ -3833,7 +3836,9 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
 
 _PAPER_WORDS = ("newspaper", "newsprint", "paper", "document", "printed report",
                 "report", "notice", "flyer", "poster", "leaflet", "sheet",
-                "报纸", "通报", "文件", "公文", "传单", "纸张", "告示")
+                "coffee", "cup", "tucked", "its edges", "blank",
+                "printed", "letters", "headline", "headlines",
+                "报纸", "通报", "文件", "公文", "传单", "纸张", "告示", "咖啡杯", "杯子")
 
 
 def _strip_paper_words(prompt: str, names: list[str] | None = None) -> str:
@@ -3999,8 +4004,9 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         except Exception:
             _names = []
         prompt = _strip_paper_words(prompt, _names)
-        _blank = ("both hands held up in front of the chest, palms together as if holding "
-                  "something, empty hands, no paper, no document, no printed sheet, "
+        _blank = ("both hands raised in front of her chest, elbows close to the body, "
+                  "fingers slightly curled as if pinching the top edge of something thin, "
+                  "empty hands, no paper, no document, no printed sheet, "
                   "no newspaper in frame")
         _parts = [p.strip() for p in prompt.split(",") if p.strip()]
         if _parts:
