@@ -62,14 +62,12 @@ def _order_quad(quad):
     return [tl, tr, br, bl]
 
 
-def _detect_paper_quad(base, hint):
-    """在首帧里找模型自己画的那张纸，把 previz 的四边形对齐到它。
+def _detect_paper(base, hint):
+    """在首帧里找模型自己画的那张纸：返回 (四边形, 全画面蒙版) 或 (None, None)。
 
-    为什么需要这一步：提示词写 "blank newsprint, no text"，Qwen 照样在纸上写字，
-    而且画的纸常常比 previz 的纸块大一圈。只按 previz 四边形贴，就会出现
-    "上面一层模型纸（带伪字）+ 下面一层合成纸"两层纸。先检到模型那张纸，
-    再把资产纸面铺满它，两层就并成一层。
-    检不到/形状太离谱就返回 None（退回 previz 四边形）。
+    用途只有两个——**擦掉**模型画的那张纸（带伪字、尺寸还常偏大），以及
+    采样它的色调。位置和大小仍以 previz 的四边形为准：那是按"纸 0.30×0.42 米
+    + 真实机位焦距"投出来的，用它纸和人的比例才对得上。
     """
     import cv2
     import numpy as np
@@ -79,46 +77,52 @@ def _detect_paper_quad(base, hint):
     x0, y0 = max(0, int(pts[:, 0].min()) - 60), max(0, int(pts[:, 1].min()) - 60)
     x1, y1 = min(W, int(pts[:, 0].max()) + 60), min(H, int(pts[:, 1].max()) + 60)
     if x1 - x0 < 40 or y1 - y0 < 40:
-        return None
+        return None, None
     roi = base[y0:y1, x0:x1]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     v, s = hsv[:, :, 2], hsv[:, :, 1]
     thr = max(110, int(np.percentile(v, 60)))
-    mask = ((v > thr) & (s < 70)).astype(np.uint8) * 255
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    m = ((v > thr) & (s < 70)).astype(np.uint8) * 255
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not cnts:
-        return None
+        return None, None
     c = max(cnts, key=cv2.contourArea)
-    if cv2.contourArea(c) < 0.35 * cv2.contourArea(pts.reshape(-1, 1, 2).astype(np.int32)):
-        return None
-    box = None
+    if cv2.contourArea(c) < 0.20 * cv2.contourArea(pts.reshape(-1, 1, 2).astype(np.int32)):
+        return None, None
+    full = np.zeros((H, W), np.uint8)
+    # 填凸包而不是原轮廓：模型的纸边缘常带一圈暖色毛边（阈值抓不住），
+    # 只按阈值填会留下一圈"旧纸毛边"，贴完像有两层纸。
+    cv2.fillPoly(full, [cv2.convexHull(c)], 255, offset=(x0, y0))
+    # 但阈值也会吃到外套高光、车窗亮面，把擦除区撑到 1.7 倍宽。
+    # 所以只认 previz 四边形外扩 30% 之内的部分——模型画的纸再离谱也在这一圈里。
+    _c = pts.mean(axis=0)
+    lim = ((pts - _c) * 1.30 + _c).astype(np.int32)
+    allow = np.zeros((H, W), np.uint8)
+    cv2.fillPoly(allow, [lim.reshape(-1, 1, 2)], 255)
+    full = cv2.bitwise_and(full, allow)
     peri = cv2.arcLength(c, True)
     ap = cv2.approxPolyDP(c, 0.02 * peri, True)
-    if len(ap) == 4:
-        box = ap.reshape(4, 2).astype(np.float32)
-    if box is None:
-        box = cv2.boxPoints(cv2.minAreaRect(c))
+    box = (ap.reshape(4, 2).astype(np.float32) if len(ap) == 4
+           else cv2.boxPoints(cv2.minAreaRect(c)))
     got = _order_quad((box + np.float32([x0, y0])).tolist())
-    # 夹到 previz 四边形外扩 25% 的范围里：模型画的纸常比纸块大一圈，
-    # 完全放开会把人的手一起圈进去（贴完像举着一块公告板）。
-    hx0, hy0 = pts[:, 0].min(), pts[:, 1].min()
-    hx1, hy1 = pts[:, 0].max(), pts[:, 1].max()
-    mx, my = 0.25 * (hx1 - hx0), 0.25 * (hy1 - hy0)
-    got = [[min(max(x, hx0 - mx), hx1 + mx), min(max(y, hy0 - my), hy1 + my)] for x, y in got]
-    # 面积比合理性：夹完还不该小一半、也不该大到两倍半
-    _a = lambda q: abs((q[1][0] - q[0][0]) * (q[3][1] - q[0][1]))
-    r = _a(got) / max(_a(pts.tolist()), 1.0)
-    if not (0.55 <= r <= 2.6):
-        return None
-    return got
+    # 再把四边形本身填进去：阈值分割会漏掉纸最上沿的细边（那边正好是浅色描边），
+    # 漏掉就会在合成纸上方留一行模型写的字（"2014." 那一条）。
+    cv2.fillPoly(full, [np.int32(got)], 255)
+    full = cv2.bitwise_and(full, allow)
+    return got, full
+
+
+def _detect_paper_quad(base, hint):
+    """兼容老调用方：只要四边形。"""
+    return _detect_paper(base, hint)[0]
 
 
 def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
                            quad, *, out_path: str | Path | None = None,
                            feather: float = 2.4, shade: float = 0.94,
-                           occluders=None, align: str = "auto",
+                           occluders=None, align: str = "auto", scale: float = 1.0,
                            cool: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> dict:
     """把纸面透视贴到 `quad` 里。成功返回 {ok, quad, path}，失败抛异常。
 
@@ -139,39 +143,86 @@ def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
         raise RuntimeError(f"读不到道具主图：{paper_path}")
     paper = _paper_crop(paper)
     ph, pw = paper.shape[:2]
-    # 先试着让"模型画的那张纸"当对齐目标，退不回来才用 previz 的四边形。
-    # align="previz" 可强制只用 previz（调试/对比用）。
+    # 尺寸口径：**用 previz 的物理比例做尺子，用画面里那张纸做落点**。
+    # previz 的四边形是按"纸 0.30×0.42 米 + 真实焦距"投出来的，比例可信，
+    # 但它的景别和扩散出来的首帧并不完全一样（首帧更宽、纸在胸口偏上），
+    # 直接按 previz 像素铺，纸会跑到腰上、还比手大一圈。
+    # 所以：先找模型画的那张纸拿到位置和实际高度，把高度夹在 previz 高度的
+    # 0.80–1.15 倍之间（防模型画歪/画大），宽度按道具主图自身的长宽比。
     _hint = _order_quad(quad)
+    dst = np.float32(_hint)
+    _c = dst.mean(axis=0)
+    dst = ((dst - _c) * float(scale) + _c).astype(np.float32)
+
+    H, W = base.shape[:2]
+    det_mask = None
+    _det = None
     if align == "auto":
         try:
-            _det = _detect_paper_quad(base, _hint)
+            _det, det_mask = _detect_paper(base, _hint)
         except Exception:
-            _det = None
-        dst = np.float32(_det or _hint)
-        used = "detected" if _det else "previz"
+            det_mask = None
+    if _det is not None:
+        dq = np.float32(_det)
+        h_det = float(abs(dq[3][1] - dq[0][1]))
+        h_hint = float(abs(dst[3][1] - dst[0][1]))
+        # 默认就用画面里那张纸的高度（它和画里的手、头是同一套透视，最不容易穿帮），
+        # 只有离谱到 previz 高度的 0.62 倍以下 / 1.15 倍以上才拉回来。
+        ht = min(max(h_det, 0.62 * h_hint), 1.15 * h_hint)
+        # 检出轮廓比纸面本身大一圈（纸边的投影、描边也算进去了），
+        # 收 5% 回来，纸才不会把两只手吃掉。
+        ht *= 0.95
+        wt = ht * (pw / float(ph))
+        cc = dq.mean(axis=0)
+        x0c, x1c = cc[0] - wt / 2.0, cc[0] + wt / 2.0
+        y0c, y1c = cc[1] - ht / 2.0, cc[1] + ht / 2.0
+        dst = np.float32([[x0c, y0c], [x1c, y0c], [x1c, y1c], [x0c, y1c]])
+        used = "det+previz-scale"
     else:
-        dst = np.float32(_hint)
         used = "previz"
-    # 四边形略微放大 4%：模型画的纸边缘通常比检出的紧一圈，
-    # 不放大就会留一条"旧纸边"，像贴了张便利贴。
-    _c = dst.mean(axis=0)
-    dst = ((dst - _c) * 1.04 + _c).astype(np.float32)
+
     src = np.float32([[0, 0], [pw, 0], [pw, ph], [0, ph]])
     M = cv2.getPerspectiveTransform(src, dst)
-    H, W = base.shape[:2]
     warped = cv2.warpPerspective(paper, M, (W, H), flags=cv2.INTER_LINEAR,
                                  borderMode=cv2.BORDER_REPLICATE)
     mask = cv2.warpPerspective(np.full((ph, pw), 255, np.uint8), M, (W, H))
     if mask.max() == 0:
         raise RuntimeError("四边形落在画面外，合成取消")
 
-    # 色调贴合：把纸面的中位色拉到"底图同一块纸"的中位色。
-    # 道具主图是暖米色的棚拍纸，直接贴进夜色车厢就是一块暖黄补丁；
-    # 对齐中位色之后它会自己变成这块场景里的冷灰白，只剩字形是"外来"的。
-    sel = mask > 200
+    work = base
+    if det_mask is not None:
+        # 擦纸：只擦"模型画的纸比 previz 多出来的那一圈"。
+        # 纸盖住的地方不用补——底下会被纸面完全盖住，补了反而浪费。
+        # 留着整块去 inpaint，几十像素宽的大洞只会拉出一片白雾。
+        # 保留区要**收进纸面里侧**：模型纸的边缘常常比 previz 纸宽出一圈，
+        # 若按纸边外扩保留，那条边就留在合成纸外面，看起来像隔了块灰玻璃。
+        keep = cv2.erode(mask, np.ones((7, 7), np.uint8))
+        # 再加一圈"紧贴合成纸的擦除环"：不管检出准不准，纸沿外侧 14px 一律清掉，
+        # 否则模型写在纸边的那行字会从合成纸边上露出来。
+        halo = np.zeros((H, W), np.uint8)
+        cv2.fillPoly(halo, [np.int32(dst)], 255)
+        halo = cv2.dilate(halo, np.ones((14, 14), np.uint8))
+        m = cv2.bitwise_and(cv2.bitwise_or(cv2.dilate(det_mask, np.ones((9, 9), np.uint8)), halo),
+                            cv2.bitwise_not(keep))
+        for rc in (occluders or []):
+            try:
+                kx0, ky0, kx1, ky1 = [int(round(float(v))) for v in rc[:4]]
+            except Exception:
+                continue
+            m[max(0, ky0):max(0, ky1), max(0, kx0):max(0, kx1)] = 0
+        if m.max() > 0:
+            _inp = cv2.inpaint(base, m, 6, cv2.INPAINT_TELEA)
+            _rm = cv2.GaussianBlur(cv2.dilate(m, np.ones((7, 7), np.uint8)).astype(np.float32),
+                                   (0, 0), 3)[..., None] / 255.0
+            work = np.clip(base * (1 - _rm) + _inp * _rm, 0, 255).astype(np.uint8)
+
+    # 色调贴合：把纸面的中位色拉到"画面里那张纸"的中位色（擦之前先采样）。
+    # 道具主图是暖米色的棚拍纸，直接贴进夜色车厢就是一块暖黄补丁。
+    tone_src = base if det_mask is None else base
+    sel = (det_mask > 200) if det_mask is not None else (mask > 200)
     ratio = np.ones(3, dtype=np.float32)
     if sel.sum() > 200:
-        base_px = base[sel].astype(np.float32)
+        base_px = tone_src[sel].astype(np.float32)
         lum = base_px.sum(axis=1)
         bright = base_px[lum > np.percentile(lum, 62)] if base_px.shape[0] > 200 else base_px
         base_med = np.median(bright, axis=0)
@@ -180,7 +231,7 @@ def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
     warped = np.clip(warped.astype(np.float32) * ratio.reshape(1, 1, 3), 0, 255)
 
     # 光影贴合：底图同区域的模糊亮度当乘子，纸就"长"在画面光照里
-    gray = cv2.cvtColor(base, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY).astype(np.float32)
     blur = cv2.GaussianBlur(gray, (0, 0), max(6.0, max(H, W) / 60.0))
     band = blur[mask > 32]
     mean = float(band.mean()) if band.size else float(gray.mean())
@@ -190,14 +241,7 @@ def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
     wf = np.clip(wf, 0, 255)
 
     alpha = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), feather) / 255.0
-    # 前景遮挡（杯子/手）：把这些矩形从纸面里挖掉，杯子才还压得住纸。
-    # 只在"合成位置≈previz 位置"时才挖 —— 检出的纸挪了一大截的时候，
-    # previz 的遮挡框已经对不上了，硬挖会在字上开一个黑洞。
-    _hint_c = np.float32(_hint).mean(axis=0)
-    _dst_c = dst.mean(axis=0)
-    _w = float(np.float32(_hint)[2][0] - np.float32(_hint)[1][0])
-    if float(np.linalg.norm(_dst_c - _hint_c)) > 0.12 * max(_w, 1.0):
-        occluders = []
+    # 前景遮挡（杯子/手）：把这些矩形从纸面里挖掉，杯子才还压得住纸
     for rc in (occluders or []):
         try:
             x0, y0, x1, y1 = [int(round(float(v))) for v in rc[:4]]
@@ -212,10 +256,16 @@ def compose_paper_to_frame(frame_path: str | Path, paper_path: str | Path,
         hole = cv2.GaussianBlur(hole, (0, 0), feather * 1.6)
         alpha = alpha * (1.0 - hole)
     a = alpha[..., None]
-    out = (wf * a + base.astype(np.float32) * (1.0 - a)).astype(np.uint8)
+    out = wf * a + work.astype(np.float32) * (1.0 - a)
+    # 纸边的软阴影：真纸被手举着会在身后/边缘压出一圈暗，
+    # 顺带把擦除区的过渡压实。
+    _sh = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), max(6.0, feather * 4)) / 255.0
+    out = out * (1.0 - 0.20 * _sh[..., None] * (1.0 - a))
+    out = np.clip(out, 0, 255).astype(np.uint8)
 
     dst_path = Path(out_path) if out_path else fp
     cv2.imwrite(str(dst_path), out)
-    return {"ok": True, "path": str(dst_path),
+    return {"ok": True, "path": str(dst_path), "align": used,
             "quad": [[round(float(x), 1), round(float(y), 1)] for x, y in dst],
+            "height_px": round(float(dst[3][1] - dst[0][1]), 1),
             "paper_size": [pw, ph]}
