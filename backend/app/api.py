@@ -1599,12 +1599,36 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                     width, height = asset_dims(getattr(project_row, "aspect_ratio", None)
                                                if (project_row := db.get(Project, pid)) else None)
                     type_ = "asset"
+                    # 【2026-12-13 冒烟现场】场景/道具的槽位、名字、描述必须一起带进任务：
+                    # 设计图已改为「分格出图 + 程序拼版」，拼版要 space/subject 槽位；只传
+                    # base_prompt 时 generate_asset 补不出最小槽位，直接报"连名字都没有"
+                    # （P11 的 scene #9 / prop #16 #17 三连失败就是这个）。与 /regenerate
+                    # 通道（约 L2490）保持同一份参数契约。
+                    try:
+                        _slots = json.loads(entity.prompt_json or "{}")
+                    except Exception:
+                        _slots = {}
+                    if not isinstance(_slots, dict):
+                        _slots = {}
                     params = {"project_id": pid, "role": role, "entity_type": etype,
                               "entity_id": eid, "base_prompt": entity.base_prompt,
+                              "slots": _slots,
+                              "entity_name": getattr(entity, "name", "") or "",
+                              "description": getattr(entity, "description", "") or "",
+                              "design_sheet": True,
                               "prefer_tier": body.prefer_tier,
                               "width": width, "height": height,
                               "auto_polish": auto_polish,
                               "style_preset": preset}
+                    if etype == "prop":
+                        params["prop_slots"] = _slots
+                        try:
+                            from .text_prop import surface_text
+                            _st = surface_text(params["entity_name"], _slots)
+                            if _st:
+                                params["surface_text"] = _st
+                        except Exception:
+                            pass
                 t = task_queue.create_task(db, type_, params)
                 created["task_ids"].append(t.id)
     # 全部入队后再统一启动（heavy 锁保证串行）

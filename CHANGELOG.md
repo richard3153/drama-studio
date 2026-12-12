@@ -2,6 +2,13 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **新项目冒烟 P11：修「场景/道具自动派生资产图全失败」+ 进程守夜（#238，2026-12-13）**：用户要求「从头新建一个项目跑一遍冒烟测试，最终拿到成片；显存爆了就重启后自动登录继续」。新建 `冒烟测试-P11`（ep9「末班地铁与未完成的票根」，23 镜）跑到确认候选这步，**8 个资产任务里 5 个角色成、3 个场景/道具全红**。
+  - **现象**：`#1269 scene #9 / #1270 prop #16 / #1271 prop #17` 全部 `failed`，报「scene #9 连名字都没有，无法补槽位出设计板」；但库里 `scenes.id=9 name=末班地铁车厢`、`props.id=16 name=车票` 明明有名字。
+  - **真因**：`confirm-candidates` 派发资产任务时（`api.py` 约 L1601）只塞了 `base_prompt`，**没带 `slots` / `entity_name` / `description`**。而场景/道具设计图早已改成「分格出图 + 程序拼版」，`generate_asset` 要靠 `slots.space` / `slots.subject` 拼每一格；空槽位时它会用 `entity_name` + `description` 补一份最小槽位——这两个字段也没传，于是补出来仍是空，兜底报「连名字都没有」。角色之所以没事，是角色通道自己从 `_character_task_params` 里带了名字。
+  - **改法**：任务参数补齐 `slots`（从 `entity.prompt_json` 反序列化）、`entity_name`、`description`、`design_sheet=True`；道具额外补 `prop_slots` 与 `surface_text`（带字纸面的内容照旧由 `text_prop.surface_text` 定死）。与 `/regenerate` 通道（约 L2490）统一成同一份参数契约。
+  - **验证**：重启后端后走 `/regenerate` 重派三条任务 → `#1272 scene_board 4/4` 完成（主视角 / 第二视角 / 平面布局 / 材质与光影 + 中文信息栏 + 色卡）、`#1273 prop16 main/ortho/detail` 完成（正面内容参照「47 路·夜班 11月30日 23:47」、背面「乘车须知」同屏，正反面不重复）、`#1274 prop17` 完成。
+  - **进程守夜 `watchdog.ps1`（新增）**：这台机器 8 小时内 3 次 Kernel-Power 41 + WER 1001 蓝屏重启（0x3B / 0x7E / 0x20001，约 02:09 / 02:38 / 03:26），重启后后端和 ComfyUI 一起消失。脚本每 45 秒探 `8766/api/projects` 与 `8188/system_stats`，掉线就按固定命令拉起（后端用 `.venv`、ComfyUI 用嵌套 `.venv`），两边都健康且队列空闲时扫描 `interrupted` 任务按「第 n 次退避 n×3 分钟、最多 8 次」自动 `retry`。日志 `_watchdog.log`。已放进「启动」文件夹（`DramaStudio-Watchdog.lnk`）；`schtasks /RU SYSTEM /SC ONSTART` 因当前账户不是管理员被拒，**开机免登录自恢复还差管理员权限/自动登录口令**。
+
 - **重链断点续跑 + 关掉 ComfyUI 桌面版自动更新（#237，2026-12-13）**：一天内同一个 42 镜重链被打断三次，每次「继续」都从 s1 重来——前面几镜的采样白做，用户要求「从断点镜头继续」。
   - **断点为什么会丢**：`rechain_from` 只在内存里推进 `prev`，`from_idx` 一直是最初的值。进程被 OOM / 看门狗超时 / 服务重启杀掉时不会走收尾，参数没落库 → 重试只能按老的 `from_idx` 从头来。
   - **改法**：新增 `_mark_resume(db, t, params, idx)`，**每镜开跑前**把 `resume_idx` 写进 `tasks.params_json`；`POST /tasks/{tid}/retry` 遇到 `type == rechain_from` 且有 `resume_idx` 时把它提升为 `from_idx`（`api.py` retry 分支），于是「继续」直接从断在的那一镜起跑。全链跑通后清掉 `resume_idx`，避免以后点「继续」莫名从中间起。

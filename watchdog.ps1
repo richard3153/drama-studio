@@ -1,0 +1,134 @@
+﻿# -*- coding: utf-8 -*-
+# Drama Studio 守望进程：进程/机器重启后自动把服务拉起来并续跑被打断的任务
+#
+# 背景：这台机器在高负载（H3 视频 + 8G 显存换页）下会蓝屏重启（0x3B / 0x7E / 0x20001），
+# 重启后后端、ComfyUI、任务全没了。这个脚本由「计划任务（系统启动时，SYSTEM 账户）」拉起，
+# 不需要人登录桌面，就能把 8766 / 8188 和被打断的任务恢复起来。
+#
+# 做三件事：
+#   1. 8766 没响应 → 启动后端
+#   2. 8188 没响应 → 启动 ComfyUI（用 ComfyUI 自带 .venv，绕开桌面版自动更新）
+#   3. 两边都健康 → 扫描中断任务（full_pipeline / rechain_from / batch_* / export 等），
+#      按退避策略自动「继续」，最多 8 次，避免死循环刷屏烧 GPU
+#
+# 日志：D:\WFMJ\drama-studio\_watchdog.log
+
+$ErrorActionPreference = "Continue"
+$Root    = "D:\WFMJ\drama-studio"
+$Backend = Join-Path $Root "backend"
+$Py      = Join-Path $Backend ".venv\Scripts\python.exe"
+$ComfyWin = "D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI"
+$ComfyPy  = Join-Path $ComfyWin "ComfyUI\.venv\Scripts\python.exe"
+$Log     = Join-Path $Root "_watchdog.log"
+$StateF  = Join-Path $Root "_watchdog_state.json"
+$LockF   = Join-Path $Root "_watchdog.lock"
+
+# 同一时间只允许一个实例（SYSTEM 任务 + 用户会话任务可能同时触发）
+try {
+    $lk = [System.IO.File]::Open($LockF, 'OpenOrCreate', 'ReadWrite', 'None')
+} catch {
+    exit 0
+}
+
+function Log([string]$msg) {
+    $line = "{0}  {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $msg
+    Add-Content -LiteralPath $Log -Value $line -Encoding UTF8
+}
+
+function Test-Http([string]$url) {
+    try { $r = Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 3; return ($r.StatusCode -eq 200) }
+    catch { return $false }
+}
+
+function Get-State {
+    if (Test-Path $StateF) {
+        try { return (Get-Content $StateF -Raw | ConvertFrom-Json) } catch {}
+    }
+    return [pscustomobject]@{ attempts = @{} }
+}
+
+function Save-State($s) {
+    $s | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StateF -Encoding UTF8
+}
+
+function Start-Backend {
+    if (-not (Test-Path $Py)) { Log "[err] 后端 python 不存在：$Py"; return }
+    Log "[run] 启动后端 8766"
+    Start-Process -FilePath $Py `
+        -ArgumentList "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8766" `
+        -WorkingDirectory $Backend `
+        -RedirectStandardOutput (Join-Path $Root "_server.out.log") `
+        -RedirectStandardError (Join-Path $Root "_server.err.log") `
+        -WindowStyle Hidden
+}
+
+function Start-Comfy {
+    if (-not (Test-Path $ComfyPy)) { Log "[err] ComfyUI python 不存在：$ComfyPy"; return }
+    Log "[run] 启动 ComfyUI 8188"
+    Start-Process -FilePath $ComfyPy `
+        -ArgumentList "-u", "-s", "ComfyUI\main.py", "--enable-manager",
+                      "--extra-model-paths-config", "D:\Comfy-Desktop\extra_paths.yaml",
+                      "--user-directory", (Join-Path $ComfyWin "ComfyUI\user") `
+        -WorkingDirectory $ComfyWin `
+        -RedirectStandardOutput (Join-Path $ComfyWin "_comfy_manual.out.log") `
+        -RedirectStandardError (Join-Path $ComfyWin "_comfy_manual.err.log") `
+        -WindowStyle Hidden
+}
+
+$RESUMABLE = @("full_pipeline", "rechain_from", "batch_frames", "batch_videos",
+               "batch_transitions", "bake", "export_final", "tts", "breakdown", "script", "outline")
+
+Log "watchdog 启动（pid=$PID）"
+
+while ($true) {
+    try {
+        $beUp = Test-Http "http://127.0.0.1:8766/api/projects"
+        if (-not $beUp) { Start-Backend; Start-Sleep -Seconds 20 }
+
+        $cfUp = Test-Http "http://127.0.0.1:8188/system_stats"
+        if (-not $cfUp) {
+            Start-Comfy
+            # ComfyUI 冷启动要 2-3 分钟，别在这期间反复拉起
+            for ($i = 0; $i -lt 40; $i++) {
+                Start-Sleep -Seconds 6
+                if (Test-Http "http://127.0.0.1:8188/system_stats") { Log "[ok] ComfyUI 就绪"; break }
+            }
+            $cfUp = Test-Http "http://127.0.0.1:8188/system_stats"
+        }
+
+        if ($beUp -and $cfUp) {
+            $tasks = $null
+            try { $tasks = Invoke-RestMethod "http://127.0.0.1:8766/api/tasks?limit=25" -TimeoutSec 8 } catch {}
+            $running = @($tasks | Where-Object { $_.status -in @("running", "pending") })
+            if ($running.Count -eq 0 -and $tasks) {
+                $state = Get-State
+                foreach ($t in ($tasks | Where-Object { $_.status -eq "interrupted" -and $RESUMABLE -contains $_.type })) {
+                    $key = [string]$t.id
+                    $n = 0
+                    if ($state.attempts.PSObject.Properties.Name -contains $key) { $n = [int]$state.attempts.$key }
+                    if ($n -ge 8) { continue }
+                    # 退避：第 n 次重试要等 n*3 分钟，避免一崩就立刻再崩
+                    if ($t.finished_at) {
+                        try {
+                            $ft = [datetime]::Parse($t.finished_at)
+                            if (((Get-Date) - $ft).TotalMinutes -lt ($n * 3)) { continue }
+                        } catch {}
+                    }
+                    try {
+                        Invoke-RestMethod "http://127.0.0.1:8766/api/tasks/$($t.id)/retry" -Method Post `
+                            -ContentType "application/json" -Body "{}" -TimeoutSec 15 | Out-Null
+                        $state.attempts | Add-Member -NotePropertyName $key -NotePropertyValue ($n + 1) -Force
+                        Save-State $state
+                        Log "[resume] 任务 #$($t.id) $($t.type) 第 $($n+1) 次继续"
+                    } catch {
+                        Log "[warn] 任务 #$($t.id) 继续失败：$($_.ErrorDetails.Message)"
+                    }
+                    break   # 一次只拉一条，避免并发抢 GPU
+                }
+            }
+        }
+    } catch {
+        Log "[err] $($_.Exception.Message)"
+    }
+    Start-Sleep -Seconds 45
+}
