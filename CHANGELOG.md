@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **重链断点续跑 + 关掉 ComfyUI 桌面版自动更新（#237，2026-12-13）**：一天内同一个 42 镜重链被打断三次，每次「继续」都从 s1 重来——前面几镜的采样白做，用户要求「从断点镜头继续」。
+  - **断点为什么会丢**：`rechain_from` 只在内存里推进 `prev`，`from_idx` 一直是最初的值。进程被 OOM / 看门狗超时 / 服务重启杀掉时不会走收尾，参数没落库 → 重试只能按老的 `from_idx` 从头来。
+  - **改法**：新增 `_mark_resume(db, t, params, idx)`，**每镜开跑前**把 `resume_idx` 写进 `tasks.params_json`；`POST /tasks/{tid}/retry` 遇到 `type == rechain_from` 且有 `resume_idx` 时把它提升为 `from_idx`（`api.py` retry 分支），于是「继续」直接从断在的那一镜起跑。全链跑通后清掉 `resume_idx`，避免以后点「继续」莫名从中间起。
+  - **锚点保护**：续跑起点前一镜若没有可用视频/尾帧（`_has_chainable_src`），自动退化成从 s1 链，宁可多做几镜也不对着空锚点报错。
+  - **文案**：`main.py` 的僵尸任务收尸对重链改说「服务重启导致中断，点「继续」将从 sN 续跑」。
+  - **验证（不烧 GPU 的探针）**：造一条 `rechain_from` + `from_idx=1, resume_idx=22` 的 interrupted 任务（ep8 空集），点 retry 后 `params_json` 变成 `from_idx=22`，并立刻以「第 21 镜已是最后一镜」收尾——证明续跑确实从断点起算；随后 cancel + 删行清理。
+  - **关自动更新**：这次中断的根因是 ComfyUI Desktop 在渲染中自动更新（装 `comfy-agent 0.2.0` / `comfy-agent-node 22.23.2`，日志 `Prepared 2 packages in 32m 12s`），更新后 `standalone-env` 里 **torch 被清掉**，8188 直接退出（`ModuleNotFoundError: No module named 'torch'`）。处理：① `Comfy Desktop\settings.json` 加 `"autoUpdate": false`、删 `autoLaunchOnStartup` 与三条 `pending*Update*`（已备份 `.bak-时间戳`）；② 新增 `start_comfy.ps1`，直接用 ComfyUI 自带的 `ComfyUI\.venv`（torch 在里面）启动，参数与桌面版一致（`--enable-manager` / `extra_paths.yaml` / `--user-directory`），桌面版更新碰不到这个 venv；③ 顺手用阿里云镜像补装了被清掉的 torch：`torch==2.12.1+cu130 / torchvision==0.27.1+cu130 / torchaudio==2.11.0+cu130`（1.8GB，2 分 14 秒），验证 `cuda True / RTX 4070 Laptop`。
+  - **实测**：重链已重启并越过首帧（`视频 s1（3/42）· vid_h3_turbo 推理中`，ComfyUI 队列 running=1），`params_json` 里 `resume_idx=1` 随进度推进。
+
 - **后端进程级崩溃修复：解释器 fatal + 基座 Python 解耦（#236，2026-12-13）**：前端表现为「程序断了」，实际是后端进程整体消失（8766 无监听），ComfyUI 8188 仍在线。
   - **取证**：`_server.err.log` 头部为 `Fatal Python error: _PyEval_EvalFrameDefault: Executing a cache`，当前线程停在 `yaml/reader.py:102 forward`，调用链 `GET /api/system → vram.registry() → yaml.safe_load`。这是解释器层致命错误（不是可捕获异常），进程直接退出；发生时正在跑 42 镜重链任务 #1260 的 s1 采样，任务被置为 `interrupted`（提示「服务重启导致中断，点继续按原参数重跑」），ComfyUI 队列随之清空。
   - **诱因**：`registry()` 原来每次调用都现读现解析 `models.yaml`，而 `/api/system` 是前端每 2 秒轮询的接口——把一个纯文本解析压到了每秒多次的高频路径上。

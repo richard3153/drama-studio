@@ -962,6 +962,16 @@ async def retry_task(tid: int):
             # 残留任务（项目已删/主键已复用）点了「继续」会把产物写进别的项目：
             # 直接拒，让用户回页面重新发起。
             raise HTTPException(409, mismatch)
+        # 重链断点续跑（#237）：编排时每镜开跑前会把 resume_idx 落库，
+        # 进程被杀/看门狗超时后「继续」从断点镜重来，而不是从 from_idx 把前面几镜重做。
+        if t.type == "rechain_from" and params.get("resume_idx"):
+            try:
+                resume = int(params["resume_idx"])
+            except (TypeError, ValueError):
+                resume = None
+            if resume and resume > int(params.get("from_idx") or 1):
+                params["from_idx"] = resume
+                t.params_json = json.dumps(params, ensure_ascii=False)
         t.status = "pending"
         t.error = ""
         t.stage = ""

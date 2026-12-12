@@ -1,5 +1,6 @@
 """Drama Studio 后端入口：uvicorn app.main:app --port 8766"""
 import asyncio
+import json
 from pathlib import Path
 
 # 必须最先执行：把 data/settings.yaml 的服务地址/路径写进环境变量，
@@ -47,7 +48,14 @@ with SessionLocal() as _s:
         TaskRecord.status.in_(["running", "pending"]))).all()
     for _t in _stale:
         _t.status = "interrupted"
-        _t.error = "服务重启导致中断，点「继续」按原参数重跑"
+        # 重链有断点就直说从哪镜续，别让人以为要整条重来（#237）
+        try:
+            _p = json.loads(_t.params_json or "{}")
+        except Exception:
+            _p = {}
+        _resume = _p.get("resume_idx") if _t.type == "rechain_from" else None
+        _t.error = (f"服务重启导致中断，点「继续」将从 s{_resume} 续跑" if _resume
+                    else "服务重启导致中断，点「继续」按原参数重跑")
     _s.commit()
 # 上次进程有没有留下 running：有则 ComfyUI 队列里那些 prompt 一定没人认领，
 # 启动后清一次（否则它们继续占 GPU，重启后的新任务排队等到超时）。

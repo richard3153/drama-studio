@@ -250,6 +250,20 @@ async def batch_transitions(db, t: TaskRecord, params: dict) -> dict:
             "skipped": skipped, "failed": failed}
 
 
+def _mark_resume(db, t: TaskRecord, params: dict, idx: int) -> None:
+    """把断点镜号落库（#237）：进程被杀、OOM、看门狗超时都不会走收尾，
+    参数只活在内存里就丢了——「继续」只能从 from_idx 从头再来，前面几镜白做。
+    每镜开跑前先写一次 resume_idx，重启后按它续跑。"""
+    try:
+        if params.get("resume_idx") == idx:
+            return
+        params["resume_idx"] = idx
+        t.params_json = json.dumps(params, ensure_ascii=False)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 async def rechain_from(db, t: TaskRecord, params: dict) -> dict:
     """向后重链（衔接一致性主入口）：从 from_idx 镜开始，以上一镜现有视频/尾帧为源，
     逐镜 末帧→接力首帧→（缺尾帧先补）→i2v 视频，向后连锁重生成。
@@ -262,12 +276,20 @@ async def rechain_from(db, t: TaskRecord, params: dict) -> dict:
     if not todo:
         raise RuntimeError(f"第 {start_idx - 1} 镜已是最后一镜，没有后续镜头可重链"
                            f"（锚点镜本身保持不动）")
+    # 续跑是从断点镜重来的：上一镜的锚点产物必须还在，否则接力没有源
+    if start_idx > 1 and params.get("resume_idx"):
+        anchor = {s.idx: s for s in shots}.get(start_idx - 1)
+        if anchor is not None and not _has_chainable_src(anchor):
+            # 锚点缺产物就退化成从头链：宁可多做几镜，也别对着空锚点报错
+            start_idx = 1
+            todo = [s for s in shots if s.idx >= start_idx]
     prev_by_idx = {s.idx: s for s in shots}
     prev = prev_by_idx.get(start_idx - 1)
     total_steps = len(todo) * 2
     step = 0
     failed, done = [], []
     for sh in todo:
+        _mark_resume(db, t, params, sh.idx)
         # 1) 接力首帧
         if prev is None:
             err = await _run_step(db, t, f"[重链] 首帧 s{sh.idx}", step, total_steps,
@@ -316,6 +338,14 @@ async def rechain_from(db, t: TaskRecord, params: dict) -> dict:
             f"重链未产出任何新镜：s{f0['shot_idx']} 的{f0['stage']}失败 —— {str(f0['error'])[:300]}")
     update_progress(db, t, 1.0,
                     f"向后重链完成：重链 {len(done)} 镜{('，断链于 s' + str(failed[0]['shot_idx']) + '，修复后可从该镜再链') if failed else ''}")
+    if not failed:
+        # 全链跑通：清掉断点，否则以后点「继续」会莫名其妙从中间起跑
+        params.pop("resume_idx", None)
+        try:
+            t.params_json = json.dumps(params, ensure_ascii=False)
+            db.commit()
+        except Exception:
+            db.rollback()
     return {"rechained": done, "stopped_at": failed[0]["shot_idx"] if failed else None,
             "failed": failed}
 
