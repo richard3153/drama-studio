@@ -1251,8 +1251,9 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
               <div>视频{s.video_path ? '' : '（未生成）'}</div>
               {s.video_path
                 ? <video controls preload="metadata"
-                    poster={s.first_frame_path ? `/api/shots/${s.id}/frame-file` : undefined}
-                    src={`/api/shots/${s.id}/video-file`} title="视频第一帧即本镜首帧" className="shot-video" />
+                    /* ?t= 用产物路径做版本号：重出首帧/视频后路径变了，浏览器不会拿旧缓存当封面 */
+                    poster={s.first_frame_path ? `/api/shots/${s.id}/frame-file?which=first&t=${encodeURIComponent(s.first_frame_path)}` : undefined}
+                    src={`/api/shots/${s.id}/video-file?t=${encodeURIComponent(s.video_path)}`} title="视频第一帧即本镜首帧" className="shot-video" />
                 : <div className="shot-empty" style={{ width: 208, height: 74 }}>
                     {s.first_frame_path ? '有首帧，可生成视频' : '需先生成首帧'}</div>}
             </div>
@@ -5700,6 +5701,10 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       if (t.status === 'done') return t
       if (t.status === 'failed' || t.status === 'cancelled')
         throw new Error(t.error || `任务 #${tid} ${t.status}`)
+      // interrupted = 后端重启/机器蓝屏重启，永远不会再往下走了：必须立刻停，不能陪着等满 90 分钟
+      if (t.status === 'interrupted')
+        throw new Error(`任务 #${tid} 被中断（服务或机器重启过）：`
+          + `本机 8G 卡上一条视频约 3–20 分钟，重启后点本镜「🎥 视频」再跑一次即可`)
       if (onTick) onTick(t, Math.round((i * 1.5) / 60))
       await new Promise(r => setTimeout(r, 1500))
     }
