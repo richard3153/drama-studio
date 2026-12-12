@@ -66,7 +66,19 @@ async def pick_model(role: str, prefer_tier: str | None = None,
     # 但低于显式 model_key / 显式 prefer_tier。改完即时生效（每次选档都重读 yaml）。
     override = (app_settings.model_overrides() or {}).get(role)
     if not prefer_tier and override and override in all_candidates:
-        return override, all_candidates[override]
+        # 【2026-12-12】override 仍按原样生效（面板点名就是用户的选择），但装不下时要留一行
+        # 日志：20GB 的 H3 在 8G 卡上靠动态换页硬跑，P10 s2 实测 45 分钟 4 步都没走完
+        # （任务 1193 被看门狗按"卡死"中断）。日志是给排查用的，不改用户的选择。
+        _om = all_candidates[override]
+        _margin = reg.get("scheduler", {}).get("vram_safety_margin_gb", 0.5)
+        try:
+            _free = await comfy_free_vram_gb()
+        except Exception:
+            _free = None
+        if _free is not None and float(_om.get("vram_gb") or 0) > (_free - _margin):
+            print(f"[vram] {role} 面板指定 {override} ({_om.get('vram_gb')}GB) 超过可用显存"
+                  f"（{_free - _margin:.1f}GB）：走动态换页，单条会更慢", flush=True)
+        return override, _om
 
     default_key = (reg.get("defaults", {}).get("default_models") or {}).get(role)
     if not prefer_tier and default_key and default_key in all_candidates:

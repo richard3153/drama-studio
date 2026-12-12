@@ -26,6 +26,7 @@ ollama 启动参数写死 `--image-min-tokens 1024`，任何一张图至少 1024
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -44,8 +45,17 @@ QC_MODEL_DEFAULT = "qwen3-vl:2b"
 # 不改变 token 下限；人数/景别/物件/多余元素这些判断 560 足够。纸面小字本来也不指望
 # VL 读（那是程序贴字的活），这里只看"有没有字、是不是规范中文"。
 QC_MAX_SIDE = 560
-QC_TIMEOUT = 180.0
-QC_NUM_PREDICT = 500
+QC_TIMEOUT = 150.0
+QC_NUM_PREDICT = 300
+# 【2026-12-12】单镜质检总预算：四次分问改成一问一次出全量后，正常 2b 全上 GPU 只要 3~8 秒。
+# 一旦 ComfyUI 还占着显存、2b 被挤到 34/37 层跑 CPU，实测单问就要 3~6 分钟（P10 s2 实测
+# 361 秒耗尽两次 read timeout）。这种时候再问下去也没有结果，到点直接判 error 让上层继续，
+# 别把「应用到视频」的第 ② 步拖成十分钟。
+QC_TOTAL_BUDGET = 120.0
+# ComfyUI 释放显存后要等 vram_free 真的涨上来再问：/free 是异步卸载，立刻请求 ollama
+# 会撞在"模型已卸但显存还没还"的窗口上，2b 被判成放不下、退化成 CPU 推理。
+QC_VRAM_WAIT = 15.0
+QC_VRAM_NEED_GB = 3.2
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
@@ -180,6 +190,10 @@ Q4 = (
     '{"action": "画面里主要人物在做什么，一句中文20字内",'
     ' "extra": [画面里明显突兀、像多余出现的东西，中文；没有就空数组]}'
 )
+
+
+# 【2026-12-12】合并成一问的尝试已回退：qwen3-vl 的思考通道会随问题变长而拉长，8 个字段
+# 一次问完实测直接超时（比四次分问更慢）。现在的做法是四次分问 + 总预算 + 部分取证。
 
 
 # ---------------------------------------------------------------- 判定
@@ -424,14 +438,33 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
 
 # ---------------------------------------------------------------- 主入口
 
-async def _free_comfy() -> None:
-    """让 ComfyUI 卸模型腾显存（2b 也抢，能腾就腾）。失败无所谓。"""
+async def _free_comfy(wait: bool = True) -> None:
+    """让 ComfyUI 卸模型腾显存（2b 也抢，能腾就腾）。失败无所谓。
+
+    【2026-12-12】补等显存：`/free` 只是发起卸载，torch 真正把显存还给驱动要几秒。
+    老实现发完就请求 ollama，2b 在"显存还没还"的窗口里被判成放不下 → 退到 CPU →
+    单问 3~6 分钟 → read timeout，整条质检判 error（P10 s2 实测 361 秒）。
+    现在轮询 /system_stats 等到 vram_free 够 2b 再用，最多等 QC_VRAM_WAIT 秒。
+    """
     try:
         async with httpx.AsyncClient(timeout=20) as c:
             await c.post("http://127.0.0.1:8188/free",
                          json={"unload_models": True, "free_memory": True})
     except Exception:
-        pass
+        return
+    if not wait:
+        return
+    deadline = time.time() + QC_VRAM_WAIT
+    while time.time() < deadline:
+        try:
+            async with httpx.AsyncClient(timeout=5) as c:
+                r = await c.get("http://127.0.0.1:8188/system_stats")
+                free_gb = r.json()["devices"][0]["vram_free"] / 1024 ** 3
+            if free_gb >= QC_VRAM_NEED_GB:
+                return
+        except Exception:
+            return
+        await __import__("asyncio").sleep(1.5)
 
 
 async def _unload_model(model: str) -> None:
@@ -449,6 +482,18 @@ async def _unload_model(model: str) -> None:
         pass
 
 
+async def _as_budget(coro, t0: float):
+    """在 QC_TOTAL_BUDGET 剩余额度内等一次问答；用完就抛 TimeoutError 让上层判 error。
+
+    为什么要总预算：httpx 的 timeout 是"每次读"的超时，四次问答串行时单个 read 超时
+    挡不住总时长（P10 s2 实测：两次 180s read timeout 叠加 = 361 秒，第 ② 步卡了 6 分钟）。
+    """
+    left = QC_TOTAL_BUDGET - (time.time() - t0)
+    if left <= 5:
+        raise TimeoutError(f"质检总预算 {QC_TOTAL_BUDGET:.0f}s 已用尽（模型被挤到 CPU 推理）")
+    return await asyncio.wait_for(coro, timeout=left)
+
+
 async def qc_frame(db, shot, image_path: str, *, model: str = "",
                    free_comfy: bool = True) -> dict:
     """对一张首帧做质检。永不抛异常——出错也返回 verdict=error 的结果字典。"""
@@ -459,15 +504,32 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
     model = (model or "").strip() or qc_model()
     t0 = time.time()
     if free_comfy:
-        await _free_comfy()
+        await _free_comfy(wait=True)
     try:
         b64 = _img_b64(image_path)
         cand = "、".join(_prop_names(shot)) or "（本镜没有指定道具）"
+        # 【2026-12-12】仍然一问一答地取证（合并成一个大 JSON 会被 qwen3-vl 的思考通道吃掉
+        # 预算，实测直接超时），但改成"拿多少算多少"：某一问超预算就停，用已经拿到的证据判，
+        # 缺的那几项在 judge 里按"跳过"处理，不再整条判 error。
+        q1 = q2 = q3 = q4 = None
+        budget_hit = False
         async with httpx.AsyncClient(timeout=QC_TIMEOUT) as c:
-            q1 = await _ask(c, model, b64, Q1)
-            q2 = await _ask(c, model, b64, Q2_TMPL.replace("__PROPS__", cand))
-            q3 = await _ask(c, model, b64, Q3)
-            q4 = await _ask(c, model, b64, Q4)
+            for slot, question in (("q1", Q1),
+                                   ("q2", Q2_TMPL.replace("__PROPS__", cand)),
+                                   ("q3", Q3), ("q4", Q4)):
+                try:
+                    got = await _as_budget(_ask(c, model, b64, question), t0)
+                except Exception:
+                    budget_hit = True
+                    break
+                if slot == "q1":
+                    q1 = got
+                elif slot == "q2":
+                    q2 = got
+                elif slot == "q3":
+                    q3 = got
+                else:
+                    q4 = got
     except Exception as e:
         return {"verdict": "error", "note": f"质检模型调用失败：{type(e).__name__} {e}",
                 "issues": [], "items": [], "score": 0, "model": model,
@@ -477,11 +539,18 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
 
     if not any((q1, q2, q3, q4)):
         return {"verdict": "error",
-                "note": "质检模型四个问题都没给出可解析的 JSON（思考通道吃掉了输出预算）",
+                "note": ("质检模型在总预算内一句话都没答出来（多半被挤到 CPU 推理）"
+                         if budget_hit else "质检模型没给出可解析的 JSON"),
                 "issues": [], "items": [], "score": 0, "model": model,
                 "elapsed": round(time.time() - t0, 1)}
 
+    answered = sum(1 for x in (q1, q2, q3, q4) if x)
     res = judge(shot, q1, q2, q3, q4)
+    if budget_hit:
+        res["note"] = ((res.get("note") or "") +
+                       f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/4 项）").strip("；")
+        if answered <= 1:
+            res["verdict"] = "error"
     res.update({"model": model, "elapsed": round(time.time() - t0, 1), "image": str(image_path),
                 "people_expected": len(_char_names(shot)), "props_expected": _prop_names(shot)})
     res["evidence"].update({"raw_q1": q1, "raw_q2": q2, "raw_q3": q3, "raw_q4": q4})

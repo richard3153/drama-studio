@@ -1250,7 +1250,9 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
             <div className="shot-thumb-wrap">
               <div>视频{s.video_path ? '' : '（未生成）'}</div>
               {s.video_path
-                ? <video controls src={`/api/shots/${s.id}/video-file`} title="视频第一帧即本镜首帧" className="shot-video" />
+                ? <video controls preload="metadata"
+                    poster={s.first_frame_path ? `/api/shots/${s.id}/frame-file` : undefined}
+                    src={`/api/shots/${s.id}/video-file`} title="视频第一帧即本镜首帧" className="shot-video" />
                 : <div className="shot-empty" style={{ width: 208, height: 74 }}>
                     {s.first_frame_path ? '有首帧，可生成视频' : '需先生成首帧'}</div>}
             </div>
@@ -5688,16 +5690,21 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
   // 两步走：① 按 overrides 重渲 previz（2D 图 + GLB 都换新，GLB 里朝向已烘进去）；
   // ② 拿这张 previz 当 img2img 底图重出首帧（denoise 0.82：实测 0.55 只会上色成灰黏土）；
   // ③ 默认连原视频一起重跑（可切「只作用于原图」）。全程串行，任一步失败就地停，不带着错继续往下烧显存。
-  const waitTaskDone = async (tid, onTick) => {
-    for (let i = 0; i < 320; i++) {
+  // maxMin：这一步最多盯多久。本机 H3 turbo 在 8G 卡上一条 4 秒视频实测要 20–45 分钟，
+  // 所以 ③ 给了 90 分钟（和看门狗 100 分钟对齐）；①② 各 15 分钟足够。
+  // 超时不算失败：任务还在后台跑，镜头卡会在完成时自己更新，别让按钮骗人说"应用失败"。
+  const waitTaskDone = async (tid, onTick, maxMin = 15) => {
+    const rounds = Math.round((maxMin * 60) / 1.5)
+    for (let i = 0; i < rounds; i++) {
       const t = await getTask(tid)
       if (t.status === 'done') return t
       if (t.status === 'failed' || t.status === 'cancelled')
         throw new Error(t.error || `任务 #${tid} ${t.status}`)
-      if (onTick) onTick(t)
+      if (onTick) onTick(t, Math.round((i * 1.5) / 60))
       await new Promise(r => setTimeout(r, 1500))
     }
-    throw new Error(`任务 #${tid} 超过 8 分钟还没结束，去底部任务栏看`)
+    throw new Error(`仍在后台跑：任务 #${tid} 已 ${maxMin} 分钟没结束，`
+      + `可关掉本面板去看底部任务栏；它跑完后镜头卡会自己更新成成片`)
   }
 
   const applyToShot = async () => {
@@ -5721,14 +5728,16 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
       await waitTaskDone(r2.task_id, t => setApplyMsg(
         `② 首帧 ${t.stage || '生成中'} ${Math.round((t.progress || 0) * 100)}%`))
       if (applyTarget === 'video') {
-        setApplyMsg('③ 重出视频（以新首帧为起点）…')
+        setApplyMsg('③ 重出视频（以新首帧为起点，本机 8G 卡上一条 20–45 分钟，可先关面板）…')
         const r3 = await post(`/shots/${shotId}/video`, {})
-        await waitTaskDone(r3.task_id, t => setApplyMsg(
-          `③ 视频 ${t.stage || '生成中'} ${Math.round((t.progress || 0) * 100)}%`))
+        await waitTaskDone(r3.task_id, (t, mins) => setApplyMsg(
+          `③ 视频 ${t.stage || '生成中'} ${Math.round((t.progress || 0) * 100)}%`
+          + `（已等 ${mins} 分钟）`), 90)
       }
       setApplyMsg(`✅ 已应用：previz 与${applyTarget === 'video' ? '视频' : '首帧'}都按调整后的姿态重出了`)
     } catch (e) {
-      setApplyMsg('应用失败：' + e.message)
+      // 「仍在后台跑」不是失败，别把文案写成"应用失败"吓人
+      setApplyMsg(/^仍在后台跑/.test(e.message) ? e.message : '应用失败：' + e.message)
     } finally {
       setApplyBusy(false)
     }

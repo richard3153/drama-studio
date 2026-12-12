@@ -471,7 +471,7 @@ class ComfyUIAdapter:
                     # [2026-12-07] 补 ws 掉线盲区：必须先看"有没有过事件"再决定是否判死，
                     # 见 _stall_exceeded 的注释（项目 7 一条 3s 视频卡到 70 分钟）。
                     try:
-                        _stall_min = float(_S.get("models", "video_stall_minutes", 45) or 0)
+                        _stall_min = float(_S.get("models", "video_stall_minutes", 100) or 0)
                     except Exception:
                         _stall_min = 45.0
                     _never_min = max(120.0, _stall_min * 3)
