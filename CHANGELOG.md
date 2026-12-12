@@ -2,6 +2,11 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **「材质与光影」格改按材质关键词取主体 + 重渲不覆盖上一版（#223，2026-12-12）**：上一轮场景 6 的这一格画成了整块挡风玻璃，原因是 `scene_part_prompt(detail)` 直接取 `elements` 的第一项，而它恰好是 "front windshield showing rain streaks"。
+  - **取词规则**：新增 `_material_focus()` —— 按 `,，、；/` 切开 `elements`，逐项打分：座椅布/座套/织物/皮革/地毯（3）> 扶手/立柱/拉杆/金属/钢（3）> 地板/地砖/台阶/水泥/木（3）> 玻璃/车窗/镜面（2）> 墙面/涂装（2）；带「灯 / 光斑 / 路牌 / 窗外 / 天空 / 雨 / 雾」这类非材质词扣 2 分；同分取靠前的（槽位顺序≈导演心里最重要的那件）。**一个材质词都没命中时**（P10 场景 6 就是）退到「座椅软包 + 旁边那根金属扶手」，不再拿挡风玻璃去拍微距。负面词也从 `no rows of seats` 改成 `no wide view of the whole room`（主体本身就是座椅时，原来的负面会跟主体打架）。
+  - **重渲不再覆盖上一版**：场景组用 `md5(set_key)` 当 seed 之后，同组每次重渲都落在同一个文件名上，资产库「历史版本」会出现两条指向同一文件、旧版直接蒸发。新增 `_uniq_path()`，同名已存在就加 `_v2` / `_v3`；场景/道具的 board 与 main 四处都改用它。顺手清掉被覆盖的重复记录 `asset_images` 892/893（内容已由 902/903 承接）。
+  - **实测（P10 三个公交机位重渲）**：场景 6 → `p10_scene6_board_927918123.png`（素材格变成扶手 + 座椅软包），场景 7 → `…_v2.png`（素材格变成地板通道 + 扶手，elements 首发命中「抛光灰地」），场景 8 → `…_v2.png`（素材格变成金属门把手特写，命中「金属门把手」）。三张仍是同一组藏青座椅、同一套黄/银扶手、同一比例车窗，只有灯光不同。
+
 - **场景/道具设计图「又变回单图 + 伪字」+ 同一辆车三张图不像一辆车（#222，2026-12-12）**：用户附件对比了两件事——资产库里场景/道具卡又是单张斜视图，拼版上的标注又成了伪字；同一辆公交的「深夜公交 / 公交车过道 / 公交车前门」三张图看不出是同一辆车。
   - **单图回归的真因是分支回落，不是版式**：`asset_service.generate_asset` 只要 `slots` 里没有 `space`（场景）/ `subject`（道具）就直接拒绝或落到旧的「单张设计图」通道（meta = `design_sheet:true, design_kind:scene`），而**拆解自动发现的新场景/道具槽位常为空**。修法：守卫只拦「连名字都没有」，新增 `_fallback_slots()` 用「名字 + 去掉套话的描述」补最小槽位（场景填 `space`、道具填 `subject` 且 `category=core`），然后**一律**进 `generate_scene_board` / `generate_prop_board`——"单张设计板"这条路在代码里彻底关掉。离线脚本 `_t_branch.py` / `_t_branch2.py` monkeypatch 两个 board 函数验证过：补槽后必定命中拼版分支。
   - **卡封面被 iso 剖面图顶掉**：`auto_scene_anchors` 出的 45° iso 图是「最新一张」，而资产卡取 `image_ids[last]` → 卡片显示成单张斜视图，锚图也指向它。修法：① `regenerate` 的 params 增 `iso_layout`，`generate_asset` 落库写 `meta["iso_layout"]=true`（`auto_scene_anchors` 内部调用也带）；② API 下发 `cover_image_id`（`_cover_image_id()`：`board/design_sheet`=3、`plain_view`=2、普通=1、`refine/upscale`=0.5、iso 排除，同分取最新），前端 `a.cover_image_id || 最后一张`；③ `auto_scene_anchors` 新增 `_latest_scene_main()`，优先把设计板主视角纯净图设为锚，`generate_scene_board` 的锚同步条件也加「当前锚是 iso 就让位」。

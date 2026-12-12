@@ -35,6 +35,22 @@ _GLOSS_CACHE = Path(__file__).resolve().parents[2] / "data" / "cache" / "cn_glos
 _GLOSS_MEM: dict[str, str] = {}
 
 
+def _uniq_path(p: Path) -> Path:
+    """同名文件已存在就加 `_v2` / `_v3` 后缀，别把上一版覆盖掉。
+
+    场景组用 `md5(set_key)` 当 seed 之后，同组每个机位每次重渲都落在同一个文件名上：
+    不换名的话资产库「历史版本」里两条记录指向同一个文件，旧版直接蒸发。
+    """
+    if not p.exists():
+        return p
+    n = 2
+    while True:
+        q = p.with_name(f"{p.stem}_v{n}{p.suffix}")
+        if not q.exists():
+            return q
+        n += 1
+
+
 def _is_cjk(s: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in s)
 
@@ -258,6 +274,64 @@ def _clip(slots: dict, key: str, n: int) -> str:
     return " ".join(str(slots.get(key) or "").split()[:n])
 
 
+# 「材质与光影」格要的是**质感**，不是"换个机位的中景"。
+# 实测（P10 场景 6）elements 首项是 "front windshield showing rain streaks"，
+# 于是这一格画成一整块挡风玻璃，看不出任何材质。改成先挑「带材质语汇」的对象：
+# 座椅布 / 扶手立柱金属 / 地板地垫 / 玻璃 / 墙面 依次优先，比到分数相同取靠前的。
+# 远景光点、路牌、雨丝这类"非材质"元素降权——它们在微距里只剩糊成一片的光斑。
+_MATERIAL_HINTS = (
+    # 布面与软包（得分最高：微距下纹理最清楚）
+    (3, ("座椅布", "座套", "布面", "织物", "布料", "绒", "皮革", "皮面", "沙发", "座垫", "地垫", "地毯",
+         "upholster", "fabric", "cloth", "seat", "cushion", "sofa", "velvet", "leather",
+         "wool", "linen", "carpet", "rug", "mat")),
+    # 金属结构件（扶手 / 立柱 / 拉杆）
+    (3, ("扶手", "栏杆", "立柱", "拉杆", "把手", "金属", "钢", "铁", "铜", "铝", "镀铬",
+         "handrail", "hand rail", "railing", "rail", "stanchion", "pole", "pillar",
+         "metal", "steel", "iron", "brass", "chrome", "aluminium", "aluminum", "handle")),
+    # 地面（地板 / 地砖 / 台阶）
+    (3, ("地板", "地面", "地砖", "台阶", "踏板", "木地板", "水泥", "水磨石",
+         "floor", "floorboard", "tile", "concrete", "cement", "timber", "plank",
+         "linoleum", "vinyl", "stone", "step", "tread")),
+    # 玻璃与窗体（有反光与污渍，能看出材质）
+    (2, ("玻璃", "车窗", "挡风", "镜面", "窗", "glass", "window", "windshield", "pane", "mirror")),
+    # 墙面与涂装
+    (2, ("墙面", "墙", "油漆", "涂料", "瓷砖", "砖", "wall", "plaster", "paint", "brick")),
+)
+# 越写越像"机位描述"而不是"材质"的词，直接减分
+_NON_MATERIAL_HINTS = (
+    "灯", "光斑", "路牌", "招牌", "远景", "远处", "窗外", "天空", "雨", "雾", "烟",
+    "light", "lamp", "headlight", "sign", "sky", "rain", "fog", "smoke", "distant", "far",
+)
+
+
+def _material_focus(elems: str, space: str = "") -> str:
+    """从 `elements` 里挑一个最像「材质 / 表面」的对象做微距主体。
+
+    没有命中任何材质语汇时退回第一个元素（与旧行为一致），再没有就用 space。
+    """
+    parts = [p.strip() for p in re.split(r"[,，、；;/]", str(elems or "")) if p.strip()]
+    if not parts:
+        return space
+    best, best_score = parts[0], 0
+    for p in parts:
+        low = p.lower()
+        score = 0
+        for weight, keys in _MATERIAL_HINTS:
+            if any(k in low for k in keys):
+                score = max(score, weight)
+        if any(k in low for k in _NON_MATERIAL_HINTS):
+            score -= 2
+        # 同分取靠前的：槽位顺序通常就是导演心里"最重要的那件东西"
+        if score > best_score:
+            best, best_score = p, score
+    if best_score <= 0:
+        # 一个材质词都没命中（P10 场景 6 就是：elements 只有"挡风玻璃上的雨痕 / 顶灯"），
+        # 这时硬拿首项去拍微距，只会得到一整块玻璃或一团光。退到室内空间一定有、
+        # 且最能看出做工的两样：座椅软包 + 旁边那根金属扶手。
+        return "seat upholstery fabric next to the metal handrail"
+    return best
+
+
 def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True) -> str:
     """场景板单格提示词。"""
     from ..style_presets import _scene_vocab, lifelike_tokens, quality_suffix, style_lock_for
@@ -304,13 +378,15 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
     # 【实测 2026-12-07】只写 "close-up detail of ..." 时 Qwen 画的是"换个机位的中景"，
     # 看不出材质。必须明确"填满画面 / 微距镜头 / 不要宽视角"。
     # 另外关键词不能把 elements 整串丢进去（"seats, handrails, mirror, ticket" 四件并列
-    # → 模型画回一排座椅）；只取第一个元素做特写主体。
-    focus = (str(elems or "").split(",")[0].strip() or space)
+    # → 模型画回一排座椅）；只取一个元素做特写主体。
+    focus = _material_focus(elems, space)
+    head = (f"extreme close-up of {focus}" if " and " in focus
+            else f"extreme close-up of one {focus}")
     return ", ".join(x for x in (
-        f"extreme close-up of one {focus}", "only a small patch of the surface is visible",
+        head, "only a small patch of the surface is visible",
         "the detail fills the entire frame, macro lens, raking light across the surface",
         "visible material grain, worn edges, dust and scratches", light,
-        "shallow depth of field, no wide view, no rows of seats", lock, tail) if x)
+        "shallow depth of field, no wide view of the whole room", lock, tail) if x)
 
 
 def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
@@ -731,7 +807,7 @@ def compose_scene_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
                                   str(slots.get("mood") or "").strip()) if x)
     _title(draw, SCENE_BOARD_W, name, "场景设计图", right)
 
-    board_path = out_dir / f"p{pid}_scene{eid}_board_{seed}.png"
+    board_path = _uniq_path(out_dir / f"p{pid}_scene{eid}_board_{seed}.png")
     board.save(board_path)
 
     # 主视角纯净图：分镜环境参考（无框线、无标签、无拼版）
@@ -739,7 +815,7 @@ def compose_scene_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     src = got.get("main")
     if src:
         try:
-            main_path = out_dir / f"p{pid}_scene{eid}_main_{seed}.png"
+            main_path = _uniq_path(out_dir / f"p{pid}_scene{eid}_main_{seed}.png")
             with Image.open(src) as im:
                 im.convert("RGB").save(main_path)
         except Exception as e:
@@ -1167,7 +1243,7 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     main_plain = None
     if hero_src and Path(hero_src).exists():
         try:
-            main_plain = out_dir / f"p{pid}_prop{eid}_main_{seed}.png"
+            main_plain = _uniq_path(out_dir / f"p{pid}_prop{eid}_main_{seed}.png")
             Image.open(hero_src).convert("RGB").save(main_plain)
         except Exception as e:
             print(f"[prop board] main plain failed: {e}")
@@ -1215,10 +1291,10 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
             strip = (24, PROP_BOARD_H - 10, PROP_BOARD_W - 48, 110)
             _text_strip(board2, draw2, strip, surface,
                         "内容参照 · 模型按此原文自己书写（不再由程序贴字）")
-        board_path = out_dir / f"p{pid}_prop{eid}_board_{seed}.png"
+        board_path = _uniq_path(out_dir / f"p{pid}_prop{eid}_board_{seed}.png")
         board2.save(board_path)
         return board_path, main_plain
 
-    board_path = out_dir / f"p{pid}_prop{eid}_board_{seed}.png"
+    board_path = _uniq_path(out_dir / f"p{pid}_prop{eid}_board_{seed}.png")
     board.save(board_path)
     return board_path, main_plain
