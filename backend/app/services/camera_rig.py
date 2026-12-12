@@ -413,7 +413,8 @@ def render_preview(shot, rig: dict, out_mp4: str | Path, w: int, h: int,
         "offset_start", "offset_end", "yaw_start", "yaw_end",
         "lens_start", "lens_end", "ease", "shake", "lock")})
     script = (blender_previz._SCRIPT_HEAD + blender_previz._SCRIPT_SCENE
-              + blender_previz._SCRIPT_PEOPLE + _ANIM)
+              + blender_previz._SCRIPT_PEOPLE + blender_previz._SCRIPT_PROPS
+              + _ANIM)
     with tempfile.TemporaryDirectory(prefix="camrig_") as td:
         pj = Path(td) / "p.json"
         pj.write_text(json.dumps(params, ensure_ascii=False), encoding="utf-8")

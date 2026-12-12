@@ -4305,6 +4305,53 @@ def _still_prop_video(db, task, shot: Shot, project: Project, spec: dict,
             "still": True}
 
 
+def compose_paper_for_shot(db, shot: Shot, frame_path: str | Path) -> dict | None:
+    """带字纸道具的"纸面合成"：把道具主图的纸面按 previz 投影四边形贴回首帧。
+
+    只管**道具特写镜**（景别特写/微距，或 blocking 写明"画面中央"是道具）：
+    普通中景里桌上的一张报纸只占几十像素，贴上去反而像贴纸。
+    返回 {prop, path, quad} 或 None（不需要/缺四边形/缺纯净主图）。
+    """
+    from . import paper_compose
+
+    size = str(getattr(shot, "shot_size", "") or "")
+    blk = str(getattr(shot, "blocking", "") or "")
+    if not (any(k in size for k in ("特写", "微距")) or "画面中央" in blk):
+        return None
+    _pz = latest_previz3d(db, shot.id)
+    if not _pz or not Path(_pz.file_path).is_file():
+        return None
+    side_f = Path(_pz.file_path).with_suffix(".json")
+    if not side_f.is_file():
+        return None
+    try:
+        side = json.loads(side_f.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    for q in (side.get("prop_quads") or []):
+        name = str(q.get("name") or "")
+        quad = q.get("quad") or []
+        if len(quad) != 4:
+            continue
+        paper_path = _prop_plate_image(db, shot, name)
+        if not paper_path:
+            continue
+        # 留一份"未合成"的原图：合成参数要反复调（字位/色调/遮挡），
+        # 没有原图就只能每次重跑 40 秒的扩散，调不动。
+        try:
+            plain = Path(frame_path).with_name(Path(frame_path).stem + "_plain.png")
+            if not plain.is_file():
+                shutil.copyfile(frame_path, plain)
+        except Exception:
+            pass
+        occl = [[o["rect"][0], o["rect"][1], o["rect"][2], o["rect"][3]]
+                for o in (side.get("prop_occluders") or []) if o.get("rect")]
+        res = paper_compose.compose_paper_to_frame(frame_path, paper_path, quad,
+                                                  occluders=occl)
+        return {"prop": name, **res}
+    return None
+
+
 async def _produce_frame(db, task, shot: Shot, project: Project, frame_type: str,
                          params: dict) -> Path:
     """出图 + 场景调色 + 纸面贴字，三步走完返回成品路径。
@@ -4320,8 +4367,18 @@ async def _produce_frame(db, task, shot: Shot, project: Project, frame_type: str
                 update_progress(db, task, 0.88, "场景调色（对齐场景锚图）")
         except Exception:
             pass
-    # 【#196】纸面文字不再由程序贴：字在出图阶段就由模型按提示词里的中文原文写好，
-    # 这里不需要任何后处理（原来这一段是把模型画的字抹掉再贴一遍）。
+    # 【#196】曾把"程序贴字"整段下线，认为字交给模型按提示词写就好。
+    # 【#227】那条结论对中文不成立（P10 s4 实测首帧伪字、i2v 阶段更散），
+    # 现在改成"纸面合成"：字形只来自道具资产图，按 previz 的 3D 纸面投影贴回去。
+    if params.get("paper_compose", True) and frame_type == "first":
+        try:
+            _pc = compose_paper_for_shot(db, shot, path)
+            if _pc:
+                update_progress(db, task, 0.9, "纸面合成（道具主图贴回，保字形）")
+                print(f"[paper-compose] s{shot.idx} {_pc.get('prop')} 已合成到 {Path(path).name}",
+                      flush=True)
+        except Exception as _e:
+            print(f"[paper-compose] s{shot.idx} 跳过：{_e}", flush=True)
     return path
 
 

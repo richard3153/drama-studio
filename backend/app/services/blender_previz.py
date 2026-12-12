@@ -176,6 +176,82 @@ def _people(shot) -> list[dict]:
     return out
 
 
+# ── 道具体块 ────────────────────────────────────────────────────────────────
+# previz 里必须给道具留几何。P10 第 4 镜（旧报纸浮在咖啡杯口）就是这么废的：
+# 场景里只有人，机位只能瞄到头肩，首帧继承头肩构图，提示词写
+# "extreme close-up … no face in frame" 也压不过底图，推镜终点落在脸上。
+# 给道具一个体块之后：①「特写」有东西可瞄，机位真按道具取景；② 渲出的投影四边形
+# 还能给首帧的纸面合成当对齐依据（`props` 字段，见 _SCRIPT_STILL）。
+_PROP_KIND = (
+    ("paper", ("报", "纸", "信", "照片", "文件", "单据", "海报", "告示", "书", "册", "日记")),
+    ("cup",   ("杯", "瓶", "罐", "碗", "壶", "咖啡", "奶茶")),
+    ("plate", ("手机", "电话", "平板", "屏幕")),
+    ("cyl",   ("伞", "杖", "杆", "笔", "刀", "棍")),
+)
+# 体块尺寸（米）：宽 × 厚 × 高。报纸按对折 A3 取 0.30 × 0.42。
+_PROP_SIZE = {"paper": (0.30, 0.012, 0.42), "cup": (0.092, 0.092, 0.13),
+              "plate": (0.075, 0.012, 0.15), "cyl": (0.05, 0.05, 0.60)}
+# 机位到道具的距离：按"竖直视野 = 24/lens × dist"倒推
+_PROP_DIST = {"paper": 1.35, "cup": 0.62, "plate": 0.66, "cyl": 1.10}
+_PROP_COVER = 0.40      # 道具在画幅里占的比例：留出杯子/手/背景，别让纸糊满全屏
+_PROP_Z = 1.12          # 手持高度（胸前）：攥杯子/举报纸的落点
+
+
+def _prop_kind(name: str) -> str:
+    n = (name or "").lower()
+    for kind, words in _PROP_KIND:
+        if any(w in n for w in words):
+            return kind
+    return "box"
+
+
+def _props(shot, people: list[dict]) -> list[dict]:
+    """本镜该出现的道具体块。
+
+    除了 props_json，还收 blocking 里提到、但拆解层没列进 props_json 的常见道具——
+    第 4 镜的「咖啡杯」就只在 blocking 里（"旧报纸平铺在咖啡杯口"），漏掉它 previz
+    就只剩一张纸，机位照样对不准"杯口"这个关系。
+    """
+    try:
+        names = [str(x).strip() for x in json.loads(getattr(shot, "props_json", "") or "[]")
+                 if str(x).strip()]
+    except Exception:
+        names = []
+    blk = str(getattr(shot, "blocking", "") or "")
+    for w in ("咖啡杯", "纸杯", "杯子", "奶茶", "手机", "雨伞"):
+        if w in blk and not any(w in nm for nm in names):
+            names.append(w)
+    if not names:
+        return []
+    ys = [float(p["y"]) for p in people] or [2.0]
+    base_y = round(sum(ys) / len(ys) + 0.32, 3)   # 人前 0.32m（相机侧）
+    out = []
+    for nm in names:
+        kind = _prop_kind(nm)
+        w, d, h = _PROP_SIZE.get(kind, (0.16, 0.10, 0.16))
+        x = 0.0
+        li, ri = blk.find("左"), blk.find("右")
+        if li >= 0 or ri >= 0:
+            # 与人物同一套符号约定：blocking 的"左"= 世界 +X（相机在 +Y 朝 -Y 看）
+            x = 0.35 if (li >= 0 and (ri < 0 or li < ri)) else -0.35
+        z = _PROP_Z
+        if any(k in blk for k in ("桌上", "桌面", "吧台", "柜台")):
+            z = 0.78 + h / 2
+        elif any(k in blk for k in ("地面", "地上", "脚下")):
+            z = 0.06 + h / 2
+        elif kind == "cup":
+            z = _PROP_Z - 0.10          # 杯子压在纸下方：报纸是"搭在杯口"
+        out.append({"name": nm, "kind": kind, "x": x, "y": base_y, "z": round(z, 3),
+                    "dims": [w, d, h]})
+    # "报纸搭在杯口"这类组合：杯子要往镜头侧挪 3cm，否则整只杯子被纸挡住，
+    # previz 里看不出"纸是插在杯子里"这层关系，机位也没法按这个关系取景。
+    if any(p["kind"] == "paper" for p in out):
+        for p in out:
+            if p["kind"] in ("cup", "plate"):
+                p["y"] = round(p["y"] + 0.03, 3)
+    return out
+
+
 # 姿势档：与前端 MPFB_POSE_PRESETS 逐字一致（单位=度，键=MPFB 骨名，__ 开头是控制键）。
 # previz 渲图时按这个把人摆成"坐着/靠着/看手机"，导出 GLB 前会复位成 bind 姿态——
 # GLB 里必须保持站姿，否则前端视口里"站姿"档会变成第二个坐姿（rest 已经被烘成坐姿了）。
@@ -267,10 +343,31 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
     # 上半张全是空墙。取"坐姿占比过半"就压到 1.05。
     if people and sum(1 for p in people if p.get("pose") == "sit") * 2 > len(people):
         aim_z = min(aim_z, 1.05)
+    # 道具特写镜：aim 从人脸挪到道具，机位距离按道具尺寸定。
+    # 只在这类镜里挪——普通特写对话镜（"她眼睛一红"）还是要瞄脸。
+    props = _props(shot, people)
+    blk = str(getattr(shot, "blocking", "") or "")
+    prop_focus = bool(props) and (any(k in size for k in ("特写", "微距"))
+                                  or "画面中央" in blk)
+    aim_xy = None
+    if prop_focus:
+        # 有纸就瞄纸（"带字纸"是本项目最容易糊的主体），否则瞄第一个道具
+        prim = next((p for p in props if p["kind"] == "paper"), props[0])
+        aim_z = float(prim["z"])
+        aim_xy = [float(prim["x"]), float(prim["y"])]
+        dist = float(_PROP_DIST.get(prim["kind"], 0.90))
+        # 焦距按道具尺寸反算：道具在画幅里占约 88%，纵向/横向都装得下取小的一档。
+        # 不能沿用景别焦距——"特写"的 70mm 是给人头定的，对着 0.42m 的纸会把纸缩成
+        # 画面中间一小块；也不能让 _lens_fit 按人站位的横向跨度往下压（那条会压成广角）。
+        _sw_mm = 24.0 * (float(w) / float(h))
+        _pw, _ph = float(prim["dims"][0]), float(prim["dims"][2])
+        lens = round(min(24.0 * dist * _PROP_COVER / max(_ph, 0.02),
+                         _sw_mm * dist * _PROP_COVER / max(_pw, 0.02)), 1)
     return {
         "w": int(w), "h": int(h), "out": str(out_png), "glb": glb or "",
         "scene_kind": _scene_kind(str(getattr(shot, "scene_name", "") or "")),
         "people": people, "aim_z": aim_z,
+        "props": props, "prop_focus": prop_focus, "aim_xy": aim_xy,
         "poses": POSE_PRESETS,
         "dist": dist, "lens": lens, "cam_dz": dz, "pitch": pitch,
         "wide": any(k in size for k in ("全景", "远景")),
@@ -283,6 +380,7 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
 #   _SCRIPT_HEAD    渲染器/着色/世界/体块工具      —— 与镜头无关
 #   _SCRIPT_SCENE   按场景类型搭空间（bus/tunnel/room）
 #   _SCRIPT_PEOPLE  摆人形替身 + 建 aim 空物体
+#   _SCRIPT_PROPS   道具体块（纸/杯/手机……），道具特写镜的机位靠它落地
 #   _SCRIPT_STILL   固定机位渲静帧（原 previz 行为，一字节不动）
 # 拼接顺序不变，老调用方（render_previz）行为完全一致；相机模块只取前三段再挂自己的动画相机。
 _SCRIPT_HEAD = r'''
@@ -545,9 +643,34 @@ for p in P["people"]:
 pts = P["people"]
 tx = sum(p["x"] for p in pts) / len(pts)
 ty = sum(p["y"] for p in pts) / len(pts)
+# 道具特写镜由 build_params 直接指定瞄准点（道具中心），不按人群均值瞄
+if P.get("aim_xy"):
+    tx, ty = float(P["aim_xy"][0]), float(P["aim_xy"][1])
 tgt = bpy.data.objects.new("aim", None)
 sc.collection.objects.link(tgt)
 tgt.location = (tx, ty, (P.get("aim_z") or 1.05) + P["cam_dz"])
+'''
+
+# 道具体块：纸=薄板、杯=圆柱、手机/钥匙=小砖块。灰度比人体深一档，
+# 渲出来能一眼分清"这是道具不是人"。纸面另存投影四边形，供首帧做纸面合成。
+_SCRIPT_PROPS = r'''
+PROP_OBJS = {}
+for pr in (P.get("props") or []):
+    _k = pr.get("kind") or "box"
+    _d = pr.get("dims") or [0.16, 0.10, 0.16]
+    _loc = (pr["x"], pr["y"], pr["z"])
+    if _k == "cup":
+        bpy.ops.mesh.primitive_cylinder_add(radius=_d[0] / 2.0, depth=_d[2], location=_loc)
+        o = bpy.context.object
+        o.color = (0.30, 0.31, 0.34, 1)
+    else:
+        o = box("prop_" + str(pr.get("name") or "x"), _d, _loc)
+        # 纸要浅、要能看出"一张纸"的正面；其他道具有个疙瘩就够
+        o.color = (0.90, 0.89, 0.86, 1) if _k == "paper" else (0.36, 0.37, 0.40, 1)
+    o.name = "prop_" + str(pr.get("name") or "x")
+    if _k == "paper":
+        o.rotation_euler = (math.radians(-7.0), 0, 0)   # 稍后仰，正面朝相机
+    PROP_OBJS[str(pr.get("name") or "")] = o
 '''
 
 # 固定机位静帧：原 previz 行为（车厢退不到位的焦距补偿也留在这里）
@@ -562,6 +685,9 @@ sc.collection.objects.link(cam)
 # 会各自顶到画框边（s9 就是这样把人头切掉的），拉远一半才装得下。
 _n = max(1, len(P["people"]))
 dist = P["dist"] * (1.0 + 0.5 * (_n - 1))
+# 道具特写镜不按人数往外拉：那套补偿是为了"装下两个人"，而这里人要退成背景
+if P.get("prop_focus"):
+    dist = P["dist"]
 cz = (P.get("aim_z") or 1.05) + P["cam_dz"] + P["pitch"] * dist
 # 相机永远站在人物的 +Y 侧朝 -Y 看（车厢里就是"从车尾看向车头"）。
 # 早期版本站在 -Y 侧，结果整台相机嵌进了驾驶台里，渲染出一张纯灰。
@@ -579,8 +705,13 @@ if _actual > 0.05 and _actual < dist:
 # （间距 1.4m）就会被切到画框外——s3 渲出来一个人都没有，就是这个原因。
 # 装不下时只能压焦距（广角补），因为车厢里退不动了。
 _sw = 24.0 * (float(P["w"]) / float(P["h"]))   # sensor_fit=VERTICAL 下的等效横向片幅
-_half_w = max([abs(p["x"] - tx) for p in P["people"]] + [0.0]) + 0.32
-if _half_w > 0.05 and _actual > 0.05:
+if P.get("prop_focus") and P.get("props"):
+    # 道具镜横向只装道具：还按"人站到走道两侧"算，会把焦距压成广角、道具缩回画面中央一小块
+    _half_w = max(abs(float(pr["x"]) - tx) + float(pr["dims"][0]) / 2.0
+                  for pr in P["props"]) + 0.06
+else:
+    _half_w = max([abs(p["x"] - tx) for p in P["people"]] + [0.0]) + 0.32
+if _half_w > 0.05 and _actual > 0.05 and not P.get("prop_focus"):
     _lens_fit = _sw * 0.5 * _actual / _half_w
     if _lens_fit < camp.lens:
         camp.lens = round(max(10.0, _lens_fit), 1)
@@ -610,14 +741,58 @@ if P.get("glb"):
         print("GLB_EXPORT_FAILED", _e)
 
 # 附带一份机位元数据，便于事后核对（不参与出图）
+# props 里每张"纸"带一组屏幕坐标四边形：首帧出图后按这个四边形把道具主图的纸面
+# 透视贴回去，字形只来自资产图，不再让模型重画一遍汉字（P10 s4 的视频就是被重画
+# 成伪字的）。四边形缺失时合成那条会直接跳过，不影响出图。
+_quads = []
+_occl = []
+try:
+    from bpy_extras.object_utils import world_to_camera_view as _w2c
+
+    def _proj(_v):
+        _uv = _w2c(sc, cam, _v)
+        return [_uv.x * float(P["w"]), (1.0 - _uv.y) * float(P["h"])]
+
+    for _pr in (P.get("props") or []):
+        _ob = PROP_OBJS.get(str(_pr.get("name") or ""))
+        if _ob is None:
+            continue
+        if _pr.get("kind") != "paper":
+            # 非纸道具（杯子/手机）当"前景遮挡"：合成纸面时要把这块挖掉，
+            # 否则纸面会把画面里那只杯子整块盖住，"报纸插在杯口"的关系就没了。
+            _bb = [_proj(_ob.matrix_world @ Vector(c)) for c in _ob.bound_box]
+            _occl.append({"name": _pr.get("name"),
+                          "rect": [round(min(p[0] for p in _bb), 1),
+                                   round(min(p[1] for p in _bb), 1),
+                                   round(max(p[0] for p in _bb), 1),
+                                   round(max(p[1] for p in _bb), 1)]})
+            continue
+        # 取"朝镜头那一面"必须用**局部坐标**的 +Y（纸的薄轴就是 Y）：
+        # 纸为了接光会绕 X 转几度，此时世界 Y 最大的 4 个角落在同一条**边**上，
+        # 投出来是一条 2px 的横线（实测就是这么废的）。局部 +Y 的 4 个角才是那张纸面。
+        _face = [c for c in _ob.bound_box if c[1] > 0] or list(_ob.bound_box)[:4]
+        _pts = [_proj(_ob.matrix_world @ Vector(c)) for c in _face]
+        _cx = sum(p[0] for p in _pts) / 4.0
+        _cy = sum(p[1] for p in _pts) / 4.0
+        _pts.sort(key=lambda p: math.atan2(p[1] - _cy, p[0] - _cx))
+        _k0 = min(range(4), key=lambda i: _pts[i][0] + _pts[i][1])   # 从左上起头
+        _pts = _pts[_k0:] + _pts[:_k0]
+        _quads.append({"name": _pr.get("name"), "quad": [[round(p[0], 1), round(p[1], 1)]
+                                                        for p in _pts]})
+except Exception as _e:
+    print("PROP_PROJ_FAILED", _e)
+
 with open(P["out"].rsplit(".", 1)[0] + ".json", "w", encoding="utf-8") as f:
     json.dump({"camera": [round(c, 3) for c in cam.location],
                "aim": [round(tx, 3), round(ty, 3), round((P.get("aim_z") or 1.05) + P["cam_dz"], 3)],
-               "lens_mm": round(camp.lens, 2), "pitch": P["pitch"], "people": pts}, f, ensure_ascii=False)
+               "lens_mm": round(camp.lens, 2), "pitch": P["pitch"], "people": pts,
+               "props": P.get("props") or [], "prop_focus": bool(P.get("prop_focus")),
+               "prop_quads": _quads, "prop_occluders": _occl}, f, ensure_ascii=False)
 '''
 
-# 老入口保持原样：四段拼回去，等价于拆分前的单块脚本
-_SCRIPT = _SCRIPT_HEAD + _SCRIPT_SCENE + _SCRIPT_PEOPLE + _SCRIPT_STILL
+# 老入口保持原样：五段拼回去，等价于拆分前的单块脚本（中间多了道具体块）
+_SCRIPT = (_SCRIPT_HEAD + _SCRIPT_SCENE + _SCRIPT_PEOPLE + _SCRIPT_PROPS
+           + _SCRIPT_STILL)
 
 
 def render_previz(shot, out_png: str | Path, w: int, h: int,
