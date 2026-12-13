@@ -344,14 +344,35 @@ _GARMENT_WORDS = ("sweater", "hoodie", "shirt", "blazer", "suit", "jacket", "coa
                   "t-shirt", "tee", "uniform", "vest", "trench")
 # 【#239】VL 用中文答（"黑色连帽衫"），资产槽位是英文（"black oversized sweater"）。
 # 形制比对必须做中英对照，否则"毛衣 vs 连帽衫"这种同义/近义永远判不像（s1 实测误杀）。
-_GARMENT_CN = {"sweater": ("毛衣", "针织衫", "卫衣", "连帽衫"),
-               "hoodie": ("连帽衫", "卫衣", "连帽卫衣"),
+_GARMENT_CN = {"sweater": ("毛衣", "针织衫", "针织", "卫衣", "连帽衫", "长袖", "套头", "毛衫", "上衣"),
+               "hoodie": ("连帽衫", "卫衣", "连帽卫衣", "长袖"),
                "shirt": ("衬衫", "衬衣"), "blazer": ("西装", "西服外套", "西装外套"),
-               "suit": ("西装", "套装"), "jacket": ("夹克", "外套", "外衣", "皮衣"),
+               "suit": ("西装", "套装"), "jacket": ("夹克", "外套", "外衣", "皮衣", "冲锋衣"),
                "coat": ("大衣", "外套", "风衣"), "dress": ("连衣裙", "裙子"),
                "t-shirt": ("T恤", "体恤"), "tee": ("T恤",),
                "uniform": ("制服", "校服", "工作服"), "vest": ("马甲", "背心"),
                "trench": ("风衣",)}
+# 【#247】服装形制"归一"：VL 只有一句口头描述（"黑色长袖"），资产槽位写的是
+# "black oversized sweater"。原实现拿 "毛衣" 去子串匹配 "黑色长袖"，同一个人被判换了衣。
+# 这里给每个形制配一组"等价说法"，任一命中即视为相符（上衣类通用词放进来，
+# 但冷暖季/正式度差异大的（西装 vs 卫衣）仍分开，避免把制服换成毛衣也放过）。
+_GARMENT_SYN = {
+    "sweater": ("毛衣", "针织", "长袖", "套头", "毛衫", "卫衣", "连帽",
+                "oversized", "knit", "sweater", "hoodie"),
+    "hoodie": ("连帽", "卫衣", "长袖", "hoodie"),
+    "shirt": ("衬衫", "衬衣", "shirt"),
+    "blazer": ("西装", "西服", "jacket", "blazer"),
+    "suit": ("西装", "套装", "suit"),
+    "jacket": ("夹克", "外套", "外衣", "皮衣", "冲锋衣", "jacket", "coat"),
+    "coat": ("大衣", "风衣", "外套", "coat"),
+    "dress": ("连衣裙", "裙子", "dress"),
+    "t-shirt": ("t恤", "体恤", "短袖", "tee"),
+    "tee": ("t恤", "短袖", "tee"),
+    "uniform": ("制服", "校服", "工作服", "uniform"),
+    "vest": ("马甲", "背心", "vest"),
+    "trench": ("风衣", "trench"),
+}
+_GENERIC_TOPS = ("上衣", "上装", "衣服", "短袖", "长袖")
 
 
 def _colors_in(text: str) -> set[str]:
@@ -366,10 +387,11 @@ def _colors_in(text: str) -> set[str]:
 def _look_expect(db, shot) -> dict:
     """角色槽位 → 质检比对面的期望值（六层圣经里的可判层）。
 
-    【#239】只取第一个角色：多人镜里 VL 描述的是"最显眼的那个人"，
-    拿全员的槽位去比必然误判。
-    【#241】改走 `character_bible.bible_of()`：分层逻辑与生成侧共用同一份实现，
-    否则"生成时按上衣/下装分槽、质检时又按另一套规则切分"必然对不上。
+    【#247】改成**返回本镜所有角色的期望**，判定时"命中任意一个"即算相符。
+    原因（P11 实测）：s5/s6 里 VL 描述的是林晚（黑色短发/黑上衣），
+    但 `_char_names(shot)[0]` 取到的是老陈（灰发/蓝上衣）→ 每镜必判"不像"。
+    单人镜只有一个角色，行为不变；多人镜不再因为"先写了谁"而误杀。
+    【#241】分层走 `character_bible.bible_of()`，与生成侧共用同一份实现。
     """
     try:
         from sqlalchemy import select
@@ -379,29 +401,42 @@ def _look_expect(db, shot) -> dict:
         names = _char_names(shot)
         if not names or db is None:
             return {}
-        c = db.scalars(select(Character).where(
-            Character.project_id == shot.project_id, Character.name == names[0])).first()
-        if c is None:
+        rows = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id,
+            Character.name.in_(names[:4]))).all()
+        by_name = {c.name: c for c in rows}
+        chars = []
+        for nm in names[:4]:
+            c = by_name.get(nm)
+            if c is None:
+                continue
+            try:
+                slots = json.loads(c.prompt_json or "{}")
+            except Exception:
+                slots = {}
+            if not isinstance(slots, dict) or not slots:
+                continue
+            bible = cb.bible_of(slots)
+            top, bottom, shoe = bible.get("top") or "", bible.get("bottom") or "", \
+                bible.get("shoe") or ""
+            clo = " ".join(x for x in (top, bottom, shoe) if x)
+            garments = [w for w in _GARMENT_WORDS if w in clo.lower()]
+            chars.append({"name": nm,
+                          "hair_color": list(_colors_in(bible.get("hair") or "")),
+                          "top_color": list(_colors_in(top)),
+                          "bottom_color": list(_colors_in(bottom)),
+                          "shoe_color": list(_colors_in(shoe)),
+                          "garments": garments[:3],
+                          "garment_cn": [cn for g in garments[:3] for cn in _GARMENT_CN.get(g, ())],
+                          "layers": {"hair": bible.get("hair") or "", "top": top,
+                                     "bottom": bottom, "shoe": shoe,
+                                     "accessory": bible.get("accessory") or "",
+                                     "palette": bible.get("palette") or ""}})
+        if not chars:
             return {}
-        slots = json.loads(c.prompt_json or "{}")
-        if not isinstance(slots, dict):
-            return {}
-        bible = cb.bible_of(slots)
-        top, bottom, shoe = bible.get("top") or "", bible.get("bottom") or "", \
-            bible.get("shoe") or ""
-        clo = " ".join(x for x in (top, bottom, shoe) if x)
-        garments = [w for w in _GARMENT_WORDS if w in clo.lower()]
-        return {"hair_color": list(_colors_in(bible.get("hair") or "")),
-                "top_color": list(_colors_in(top)),
-                "bottom_color": list(_colors_in(bottom)),
-                "shoe_color": list(_colors_in(shoe)),
-                "garments": garments[:3],
-                "garment_cn": [cn for g in garments[:3] for cn in _GARMENT_CN.get(g, ())],
-                # #241：把六层的原文也带上，报错时能说清"哪一层不对"
-                "layers": {"hair": bible.get("hair") or "", "top": top,
-                           "bottom": bottom, "shoe": shoe,
-                           "accessory": bible.get("accessory") or "",
-                           "palette": bible.get("palette") or ""}}
+        first = dict(chars[0])
+        first["chars"] = chars
+        return first
     except Exception:
         return {}
 
@@ -600,7 +635,14 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
 # （seen_people=None），老写法于是把整项判成"无可判比例"，纸像海报也能 100 分过。
     # 现在只要本镜有道具 + q5 取到了证，就照 q5 判；真取证失败（q5 为空）才跳过。
     _tmp_props = [p for p in expect_props if p and p not in ("无", "None")]
-    if _tmp_props and seen_people != 0:
+    # 【#247】道具根本没入画时不能再判比例：③ 已经因为"缺道具"扣过 18 分，
+    # 这里再拿一个不存在的道具判"像海报"是二次扣分（P11 s20–22 实测 46 分就是这么来的）。
+    _prop_missing = bool(expect_props) and any(
+        not _prop_hit(p, seen_props) for p in expect_props)
+    # VL 没报道具时会填空话（"无"/"none"），不能拿它当道具名去比尺寸
+    _prop5_real = bool(_prop5) and _prop5.strip().lower() not in (
+        "无", "none", "没有", "无道具", "null", "-", "n/a")
+    if _tmp_props and seen_people != 0 and not _prop_missing and _prop5_real:
         hand_ok = q5.get("hand_ok")
         covers = str(q5.get("covers") or "").strip()
         hand_ok = str(hand_ok).strip().lower() in ("true", "1", "yes", "是")
@@ -636,8 +678,12 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             items.append({"k": "prop_scale", "ok": True,
                           "why": f"{_prop5 or _tmp_props[0]} 尺寸可手持（遮住：{covers or '很少'}{_r}）"})
     else:
-        items.append({"k": "prop_scale", "ok": True,
-                      "why": "本镜没有可判的「道具与人的比例」（空镜或无指定道具）"})
+        _why = "本镜没有可判的「道具与人的比例」（空镜或无指定道具）"
+        if expect_props and _prop_missing:
+            _why = "道具未入画，比例不另判（缺道具已在③扣分）"
+        elif expect_props and not _prop5_real:
+            _why = "视觉模型没报出道具，比例不另判"
+        items.append({"k": "prop_scale", "ok": True, "why": _why})
 
     # ⑧ 人物与角色资产是否一致（#239 新增）
     # 用户第 N 次反馈"分镜里的人和资产图不像"之后补的：前七项没有一项看脸/衣着，
@@ -655,30 +701,52 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             items.append({"k": "identity", "ok": False, "why": "角色没入画（画面里找不到人）"})
             issues.append("角色没入画：这一镜要的人没有出现在画面里")
         else:
-            bad = []
-            for key, label, sk in (("hair_color", "发型发色", "hair"),
-                                   ("top_color", "上衣", "top"),
-                                   ("bottom_color", "下装", "bottom")):
-                want = set(_exp.get(key) or ())
-                if not want:
-                    continue
-                seen_set = _colors_in(_seen[sk])
-                if seen_set and not (want & seen_set):
-                    bad.append(f"{label}要{'/'.join(sorted(want))}，画面是{_seen[sk] or '?'}")
-            garments = [g for g in (_exp.get("garments") or []) if g]
-            _gcn = [g for g in (_exp.get("garment_cn") or []) if g]
             seen_all = " ".join(x for x in _seen.values() if x)
-            if garments and seen_all and not bad:
-                _hit = any(g in seen_all.lower() for g in garments) or any(g in seen_all for g in _gcn)
-                if not _hit:
-                    bad.append(f"服装形制对不上（要{'/'.join(_gcn[:2] or garments[:2])}，画面是{seen_all[:16]}）")
-            if bad:
-                items.append({"k": "identity", "ok": False, "why": "与资产不像：" + "；".join(bad[:2])})
+            _chars = _exp.get("chars") or [(_exp if _exp.get("hair_color") else {})]
+            _chars = [c for c in _chars if c]
+            best_bad = None      # 记下"最少不符"的那个角色，全体不符时报它
+            matched = None
+            for _ch in _chars:
+                bad = []
+                for key, label, sk in (("hair_color", "发型发色", "hair"),
+                                       ("top_color", "上衣", "top"),
+                                       ("bottom_color", "下装", "bottom")):
+                    want = set(_ch.get(key) or ())
+                    if not want:
+                        continue
+                    seen_set = _colors_in(_seen[sk])
+                    # 【#247】颜色只判"说了、且明确不是期望色"。VL 常只写"黑色长袖"
+                    # 不写发色，此时 seen_set 为空 —— 不能当"不符"。
+                    if seen_set and not (want & seen_set):
+                        bad.append(f"{label}要{'/'.join(sorted(want))}，画面是{_seen[sk] or '?'}")
+                garments = [g for g in (_ch.get("garments") or []) if g]
+                _gcn = [g for g in (_ch.get("garment_cn") or []) if g]
+                if garments and seen_all and not bad:
+                    # 【#247】形制按"同义组"判：毛衣/针织/长袖/卫衣 都算同一件上衣，
+                    # 只有明显换了类别（西装 vs 毛衣）才判不符。
+                    syn = set()
+                    for g in garments:
+                        syn.update(_GARMENT_SYN.get(g, ()))
+                    _low = seen_all.lower()
+                    _hit = any(s in _low for s in syn) or any(s in seen_all for s in _gcn)
+                    if not _hit and not any(w in seen_all for w in _GENERIC_TOPS):
+                        bad.append(f"服装形制对不上（要{'/'.join(_gcn[:2] or garments[:2])}，"
+                                   f"画面是{seen_all[:16]}）")
+                if not bad:
+                    matched = _ch
+                    break
+                if best_bad is None or len(bad) < len(best_bad[1]):
+                    best_bad = (_ch, bad)
+            if matched is not None:
+                _nm = matched.get("name") or "主角"
+                items.append({"k": "identity", "ok": True,
+                              "why": f"外观与资产一致（{_nm}：{_seen['hair'] or '?'} / {_seen['top'] or '?'}）"})
+            else:
+                _nm, bad = (best_bad or ({}, ["外观对不上"]))
+                items.append({"k": "identity", "ok": False,
+                              "why": "与资产不像：" + "；".join(bad[:2])})
                 issues.append(f"人物与角色资产不一致（{'；'.join(bad[:2])}），"
                               "这一帧会让观众认不出是同一个人")
-            else:
-                items.append({"k": "identity", "ok": True,
-                              "why": f"外观与资产一致（{_seen['hair'] or '?'} / {_seen['top'] or '?'}）"})
     else:
         items.append({"k": "identity", "ok": True,
                       "why": "未做同人比对（空镜/无角色参考图/取证未取到）"})
