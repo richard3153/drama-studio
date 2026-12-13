@@ -1232,6 +1232,11 @@ def _prop_subject_shot(shot: Shot) -> bool:
                  if str(x).strip()]
     except Exception:
         names = []
+    # 【#247】多人镜一律不拿道具图当 init：s7/s8 是"3 人 + 车票"的近景，
+    # 原判据只看 blocking 冒号前缀里有没有角色名，前缀写"画面中央"就判成物件镜，
+    # 于是拿一张车票资产图当底图 → 人物根本画不进来（QC 连续两轮"角色没入画"）。
+    if len(names) > 1:
+        return False
     return not any(n in head for n in names)
 
 
