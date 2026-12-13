@@ -1361,11 +1361,16 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                   onClick={() => gen(s.id, 'frame', { frame_type: 'first' })}>
                   {busy[s.id] === 'frame' ? '提交中…' : '🖼 首帧'}
                 </button>
-                <button className="small ghost" disabled={!!busy[s.id]}
-                  title="出 2 张候选首帧（不同种子），逐张过视觉质检按分排序，出完在左栏「候选」里点选；比 AI 自己判通过更可靠，比分流重跑省一半算力"
-                  onClick={() => gen(s.id, 'frame', { frame_type: 'first', candidates: 2 })}>
-                  🂠 2候选
-                </button>
+                {/* 【#255】候选抽卡：火山「剧创」的单镜最多 4 个候选，我们后端本来就
+                    已经按 max(1,min(4,…)) 收口，只是 UI 一直只给了 2 这一档。
+                    双人镜、打斗镜这种"一次很难蒙对"的，直接抽 4 张再挑。 */}
+                {[2, 3, 4].map(n => (
+                  <button key={n} className="small ghost" disabled={!!busy[s.id]}
+                    title={`出 ${n} 张候选首帧（不同种子），逐张过视觉质检按分排序，出完在左栏「候选」里点选；比 AI 自己判通过更可靠，比分流重跑省算力`}
+                    onClick={() => gen(s.id, 'frame', { frame_type: 'first', candidates: n })}>
+                    🂠 {n}候选
+                  </button>
+                ))}
                 {!!s.needs_end_frame &&
                   <button className="small ghost" disabled={!!busy[s.id]}
                     onClick={() => gen(s.id, 'frame', { frame_type: 'end' })}>尾帧</button>}

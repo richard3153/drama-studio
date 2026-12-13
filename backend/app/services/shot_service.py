@@ -2482,6 +2482,32 @@ def _scene_anchor(db, shot: Shot, save_root: Path | None = None) -> str | None:
     return None
 
 
+def _style_lock_text(preset: str | None) -> str:
+    """项目风格锁原句（`style_presets` 里的 style_lock）。取不到返回空串。"""
+    try:
+        from ..style_presets import get_style
+        s = get_style(preset or "anime_2d") or {}
+        return (s.get("style_lock") or "").strip()
+    except Exception:
+        return ""
+
+
+def _force_style_head(text: str, lock: str, *, window: int = 140) -> str:
+    """【#250】把风格锁钉成本次提示词的第一个词。
+
+    现场：ep9 里 8 个镜头的提示词是「one single cinematic frame, exactly two people…」
+    开头，风格词在 700~900 字符之后 —— 扩散模型只认前几句，于是这几镜全部漂成写实 CG，
+    跟赛璐璐的镜头剪在一起不是一部片。这里不再依赖上游某条分支"记得加风格头"，
+    凡是过 Qwen 的首帧，进来先补一遍。
+    """
+    if not text or not lock:
+        return text
+    first = lock.split(",")[0].strip().lower()
+    if first and first in (text or "").lower()[:window]:
+        return text
+    return f"{lock}, {text}"
+
+
 def _qwen_hires(w: int, h: int, target: int = 1344) -> tuple[int, int]:
     """Qwen 的出图尺寸：长边拉到 1344（约 1MP）再缩回项目画幅。
 
@@ -2557,6 +2583,30 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                       f"{_sp_txt[:60]}", flush=True)
     except Exception as _e:
         print(f"[#198] 场景词兜底失败 s{shot.idx}: {_e}", flush=True)
+    # 【#250】风格硬锁：项目 style_lock 必须是第一个词，见 _force_style_head 的现场记录。
+    _lk = _style_lock_text(getattr(project, "style_preset", None))
+    if _lk:
+        _before = prompt
+        prompt = _force_style_head(prompt, _lk)
+        if prompt != _before:
+            print(f"[#250] s{shot.idx} 风格锁补到最前：{_lk[:60]}", flush=True)
+    # 【#253】实体记忆的 retriever：把**前面镜头已经确认过的状态**带到这一镜。
+    # 镜头卡是拆解时定死的静态文本，但片中人物会倒下、会淋湿、道具会换手——
+    # 没有这一层，每一镜都在独立想象状态（上镜右手持棍、下镜左手、再下镜没了）。
+    try:
+        from .entity_state import retrieve as _state_retrieve
+        _nm0 = [str(x).strip() for x in (json.loads(shot.characters_json or "[]")
+                                         if isinstance(shot.characters_json, str)
+                                         else (shot.characters_json or [])) if str(x).strip()]
+        _pp0 = [str(x).strip() for x in (json.loads(shot.props_json or "[]")
+                                         if isinstance(shot.props_json, str)
+                                         else (shot.props_json or [])) if str(x).strip()]
+        _cont = _state_retrieve(db, shot, _nm0, _pp0)
+        if _cont:
+            prompt = _cont + prompt
+            print(f"[#253] s{shot.idx} 连续性前缀：{_cont[:90]}", flush=True)
+    except Exception as _e:
+        print(f"[#253] 状态账本取用失败 s{shot.idx}: {_e}", flush=True)
     # 【#198】落库的 prompt 必须等于**实际发给模型的这一串**。
     # 原来 `_record_frame` 记的是 `shot.image_prompt`（拆解落库的原始值），
     # 而运行时兜底（场景词/外形锚词/站位词/特效词/室内天气摘除）全都是在它之后
@@ -3109,8 +3159,23 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 _sc = None
                 _prop_ref = None
                 print(f"[#241] s{shot.idx} 身份修复：参考图只留人脸 {len(refs)} 张", flush=True)
+        # 【#254】DyRef 式的"参考图分角色"：再补一张**只负责画风与色板**的参考图。
+        # 现场问题：风格一直靠提示词里的文字锁（#250 把它顶到最前），但文字只能"请求"
+        # 画风；场景设计板本身就是这个项目用同一个底模画出来的，它带的线宽、上色方式、
+        # 调色板是**像素级**证据。喂它当 style 槽，比任何形容词都硬。
+        # 只在"有人物 + 非特写道具镜 + 参考图还没满 3 张"时补，避免多图互相稀释。
+        _sty = None
+        if _nchar >= 1 and not _prop_ref and len(refs) < 3:
+            try:
+                _sty = _scene_anchor(db, shot, save_root)
+            except Exception:
+                _sty = None
+            if _sty and (str(_sty) in [str(x) for x in refs] or not Path(_sty).exists()):
+                _sty = None
+            if _sty:
+                refs = list(refs) + [str(_sty)]
+                print(f"[#254] s{shot.idx} 补画风参考图 {Path(_sty).name}", flush=True)
         if refs:
-            # #184：把实际喂进去的参考图打印出来，便于事后核对"到底用的哪几张"
             print(f"[#184] s{shot.idx} 首帧参考图 {len(refs)} 张: "
                   + " | ".join(Path(str(x)).name for x in refs), flush=True)
         _multi_names: list[str] = []
@@ -3130,6 +3195,8 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 n = Path(str(p)).name.lower()
                 if _sc and str(p) == str(_sc):
                     kinds.append("scene")
+                elif _sty and str(p) == str(_sty):
+                    kinds.append("style")
                 elif _prop_ref and str(p) == str(_prop_ref):
                     kinds.append("prop")
                 elif "face" in n:
@@ -3179,7 +3246,24 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 elif k == "prop":
                     segs.append(f"the {w_ord} reference image defines this exact object: same shape, "
                                 "same size proportions, same material, same color, same surface wear")
-            _ref_txt = "; ".join(segs) + "; "
+                elif k == "style":
+                    # 【#254】style 槽只给"怎么画"，不给"画什么"：必须明写忽略它的内容，
+                    # 否则模型会把场景板的构图一起抄进这一镜。
+                    segs.append(f"the {w_ord} reference image defines ONLY the rendering style and "
+                                "the color palette: same linework, same shading technique, same "
+                                "palette, same level of detail; ignore its layout, its framing and "
+                                "everything depicted inside it")
+            # 【#254】DyRef 的核心不是"多喂图"，而是**每张图各有分工**：subject/pose/
+            # background/lighting/style 各司其职，模型才不会把三张图平均成一张。
+            # 这里在逐图说明之前先给一张"角色分工表"，让 image_1..n 的身份一目了然。
+            _ROLE = {"face": "identity (face and hair only)",
+                     "body": "outfit and body build",
+                     "scene": "location and lighting",
+                     "prop": "this exact object",
+                     "style": "rendering style and colour palette only"}
+            _roles = "; ".join(f"image_{i + 1} = {_ROLE.get(k, 'reference')}"
+                               for i, k in enumerate(kinds))
+            _ref_txt = f"reference roles: {_roles}. " + "; ".join(segs) + "; "
             if _prop_ref:
                 prompt = (_ref_txt + "reproduce that object as the main subject, ignore the "
                           "reference's background and framing, " + prompt)
@@ -3191,18 +3275,53 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 neg = (neg + ", different face, different hairstyle, different person, "
                               "different clothes, different outfit, white background, "
                               "plain white backdrop, studio backdrop") if neg else neg
-        wf = comfy.apply_overrides(comfy.load_template("char_portrait_qwen.json"), {
-            "positive_text": prompt, "negative_text": neg,
-            "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
-            "KSampler.seed": seed,
-            "UNETLoader.unet_name": model["weight"],
-        })
+        # 【#252】首帧按底模家族选模板：qwen_image 走 TextEncodeQwenImage21（文生图 +
+        # images 列表），qwen_image_edit 走 TextEncodeQwenImageEditPlus（image1/image2 编辑）。
+        # 后者就是 2511 的通道，它把"参考图直灌"做成模型级能力，不再靠提示词求它像。
+        _fam = str((model or {}).get("family") or "qwen_image")
+        if _fam == "qwen_image_edit":
+            # 【#252 实测】2511 的编辑通道会连**构图**一起抄：喂一张正面胸像脸锁，
+            # 出来的首帧就是"正面胸像居中大头"，跟镜头卡要的景别/机位无关。
+            # 直灌身份是它强的地方，照抄版式是它危险的地方，必须在指令最前面拆开。
+            prompt = ("compose a brand new frame, the reference image supplies ONLY the "
+                      "identity and the outfit of the person in it: do not copy its framing, "
+                      "its crop, its camera distance, its pose or its background; "
+                      + prompt)
+            neg = (neg + ", " if neg else "") + ("copy of the reference image framing, same pose as "
+                                                 "the reference portrait, blank background")
+        _tpl = ("char_qwen_edit_multi.json" if _fam == "qwen_image_edit"
+                else "char_portrait_qwen.json")
+        _ov: dict = {"EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
+                     "KSampler.seed": seed,
+                     "UNETLoader.unet_name": model["weight"]}
+        if _tpl == "char_qwen_edit_multi.json":
+            _ov["TextEncodeQwenImageEditPlus.prompt"] = prompt
+            _ov.setdefault("KSampler.steps", int((model or {}).get("steps") or 20))
+            _ov.setdefault("KSampler.cfg", float((model or {}).get("cfg") or 2.5))
+            if neg:
+                # 模板里负向是 ConditioningZeroOut（cfg 2.5 下等于"不做负向"）。
+                # 要负向就换成 CLIPTextEncode 并把 12 号节点的输入改成它。
+                _ov["CLIPTextEncode.text"] = neg
+                _ov["ConditioningZeroOut.conditioning"] = ["20", 0]
+        else:
+            _ov.update({"positive_text": prompt, "negative_text": neg})
+        if (model or {}).get("clip_weight"):
+            _ov["CLIPLoader.clip_name"] = model["clip_weight"]
+        if (model or {}).get("vae_weight"):
+            _ov["VAELoader.vae_name"] = model["vae_weight"]
+        wf = comfy.apply_overrides(comfy.load_template(_tpl), _ov)
         if refs:
             idx = comfy.index_by_class(wf)
-            enc = (idx.get("TextEncodeQwenImage21") or [None])[0]
+            enc = (idx.get("TextEncodeQwenImage21")
+                   or idx.get("TextEncodeQwenImageEditPlus") or [None])[0]
+            _edit = bool(idx.get("TextEncodeQwenImageEditPlus"))
             imgs: dict[str, list] = {}
             nid = 20
             for i, p in enumerate(refs, start=1):
+                if _edit and i > 3:
+                    # 本机 TextEncodeQwenImageEditPlus 的 schema 是 image1/image2/image3 三个槽
+                    # （comfy_extras/nodes_qwen.py 实测），第 4 张起没有位置，喂了也会被丢。
+                    break
                 try:
                     up = await comfy.upload_image(p)
                 except Exception:
@@ -3211,10 +3330,28 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 imgs[f"image_{i}"] = [str(nid), 0]
                 nid += 1
             if enc and imgs:
-                # resolution=0：参考图按自身分辨率拼进序列；1024 会把脸压糊，
-                # 实测同一提示词下 res=0 的五官明显更贴资产板。
-                wf[enc]["inputs"]["images"] = imgs
-                wf[enc]["inputs"]["resolution"] = 0
+                if _edit:
+                    for k, v in imgs.items():
+                        wf[enc]["inputs"][k] = v
+                    # 模板里 image2 默认挂着 placeholder_b.png：只喂 1~2 张时必须把没用的
+                    # 槽和它的 LoadImage 节点一起摘掉，否则 ComfyUI 校验直接 400
+                    # （Invalid image file: placeholder_b.png），整镜出图失败。
+                    for k in ("image1", "image2", "image3"):
+                        if k in imgs:
+                            continue
+                        wf[enc]["inputs"].pop(k, None)
+                    _used = {v[0] for v in imgs.values()}
+                    for nid_s in [n for n in list(wf) if wf[n].get("class_type") == "LoadImage"]:
+                        if nid_s in _used:
+                            continue
+                        # 只删"还在用占位名"的节点：模型侧真实传入的图不许误删
+                        if str(wf[nid_s]["inputs"].get("image", "")).startswith("placeholder"):
+                            wf.pop(nid_s, None)
+                else:
+                    # resolution=0：参考图按自身分辨率拼进序列；1024 会把脸压糊，
+                    # 实测同一提示词下 res=0 的五官明显更贴资产板。
+                    wf[enc]["inputs"]["images"] = imgs
+                    wf[enc]["inputs"]["resolution"] = 0
                 _src = ("每人一张脸" if _multi_names
                         else "脸锁 + 立绘" if len(imgs) > 1
                         else "单张脸锁" if kinds and kinds[0] == "face"
@@ -4024,8 +4161,22 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
         parts.append("only these two people are in the frame, no third person, the "
                      "foreground figure is seen only from behind with the face not visible")
     else:
-        parts = ["one single cinematic frame, exactly two people, no third person, "
-                 "a medium two-shot, both people in the same frame at the same size"]
+        # 【#251】原来这一句是全场统一的 "a medium two-shot, both people in the same
+        # frame at the same size" —— 9 个双人镜的下发指令头一模一样，模型自然交出
+        # 同一张"两人并排站车厢"。现在景别跟镜头卡走，纵深关系按镜号轮换：
+        # 一前一后 / 一左一右带斜角 / 一个坐着一个站着，避免整集同构图。
+        _sz = str(getattr(shot, "shot_size", "") or "")
+        _fw = ("medium close-up" if any(k in _sz for k in ("近景", "特写"))
+               else "wide" if any(k in _sz for k in ("全景", "远景")) else "medium")
+        _v = int(getattr(shot, "idx", 0) or 0) % 3
+        _arr = (
+            "one figure stands slightly in front of the other, clear depth separation",
+            "the two figures stand at a slight diagonal to each other, bodies angled "
+            "towards the centre of the frame",
+            "one figure is seated and the other stands over them, different heights",
+        )[_v]
+        parts = [f"one single cinematic frame, exactly two people, no third person, "
+                 f"a {_fw} two-shot, {_arr}"]
     if g1:
         parts.append(f"the {ga} on the {side_a} wears {g1}")
     else:
@@ -4060,7 +4211,9 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
     _act = _restage_action(names, bk_raw, getattr(shot, "subject_action", "") or "",
                            side_map, {a: ga, b: gb} if len(names) > 1 else {a: ga})
     if _act:
-        parts.append(f"action: {_act}")
+        # 【#251】动作句原先挂在指令末尾（第 8~9 句），合成器读到那里已经只剩"两人
+        # 并排站着"的先验；挪到第 2 句，让姿势先于服装/道具生效。
+        parts.insert(1, f"action: {_act}")
     # 道具：合成器会把"只在其中一张单图里出现过"的东西当杂物删掉（s17 的黄报告、
     # s20 的对讲机都是这么丢的），所以必须点名 + 交代它跟谁的关系。
     # 但**只点名这一镜真正用到的道具**：s24 的 props_json 也挂着"DNA 报告单"（全片
@@ -4145,7 +4298,7 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
             parts.append("the prop stays clearly visible and in proportion to the hand holding "
                          "it, it never covers either person's face, both people stay fully visible")
     parts.append("same subway interior, one light source from the ceiling, "
-                 "thick-paint anime style, cinematic color grading, "
+                 "one consistent rendering style across the whole frame, "
                  "single seamless frame, no collage, no split panels")
     # 【#199】多人镜也要吃微表情。这条合成路径**不走** `_gen_frame` 的兜底链，
     # 所以 skill_tokens 在这里原本完全不生效——P9 s9 重跑后落库提示词里一个表情词
@@ -4369,14 +4522,18 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     out = []
     _mp = _compose_prompt(names, shot, looks, _post, _props_all,
                           _genders, _papers_all, db=db) + _merge_tail
-    # 【#248】风格头必须补在最前：合成指令里只有句中的 "thick-paint anime style"，
-    # 两张单人图 + 场景图一起喂时，模型会按写实 CG 先验落笔（s7 00003 出了写实人像，
-    # 与前 22 镜的赛璐璐动画完全不是一部片）。这里取本镜 image_prompt 的**前两段**
-    # （就是项目风格锁的词）原样放到最前，等于把整片风格钉死。
-    _style_head = ", ".join([x.strip() for x in
-                             (getattr(shot, "image_prompt", "") or "").split(",")[:2] if x.strip()])
-    if _style_head and _style_head.lower() not in _mp.lower()[:120]:
-        _mp = f"{_style_head}, {_mp}"
+    # 【#248/#250】风格头必须补在最前：合成指令里只有句中的厚涂描述，
+    # 两张单人图 + 场景图一起喂时，模型会按写实 CG 先验落笔（s7 00003 出了写实人像）。
+    # #250 起不再从 `shot.image_prompt` 抠前两段（那两段本身就可能是空的或不是风格词），
+    # 直接用项目风格锁原句，缺了就补。
+    _lk = _style_lock_text(getattr(project, "style_preset", None))
+    if _lk:
+        _mp = _force_style_head(_mp, _lk)
+    elif (getattr(shot, "image_prompt", "") or "").strip():
+        _style_head = ", ".join([x.strip() for x in
+                                 (shot.image_prompt or "").split(",")[:2] if x.strip()])
+        if _style_head and _style_head.lower() not in _mp.lower()[:140]:
+            _mp = f"{_style_head}, {_mp}"
     # 【#199 / #198 补漏】合成路径此前从不写 `_sent_prompt`，`_record_frame` 于是
     # 一直记 `shot.image_prompt`（拆解原值）——多人镜的"实际发了什么"根本查不到。
     shot._sent_prompt = _mp
@@ -5226,6 +5383,23 @@ async def generate_shot_qc(db, task, params: dict) -> dict:
         shot.qc_note = qc_summary(res)
         shot.qc_json = json.dumps(res, ensure_ascii=False)
         db.commit()
+        # 【#253】writer：把这一镜**画面实际呈现**的状态写进实体账本（供后续镜头取用）。
+        # 证据来自质检已经拿到的 VL 动作描述，不额外调用模型、不多烧显存。
+        try:
+            from .entity_state import record as _state_record
+            _ev = (res.get("evidence") or {})
+            _desc = " ".join(str(_ev.get(k) or "") for k in ("action", "prop_item"))
+            _nm = [str(x) for x in (json.loads(shot.characters_json or "[]")
+                                    if isinstance(shot.characters_json, str)
+                                    else (shot.characters_json or []))]
+            _pp = [str(x) for x in (json.loads(shot.props_json or "[]")
+                                    if isinstance(shot.props_json, str)
+                                    else (shot.props_json or []))]
+            _n = _state_record(db, shot, _desc, _nm, _pp)
+            if _n:
+                print(f"[#253] s{shot.idx} 实体状态回写 {_n} 条", flush=True)
+        except Exception as _e:
+            print(f"[#253] 状态回写失败 s{shot.idx}: {_e}", flush=True)
         if res.get("verdict") != "fail" or attempt >= retry:
             break
         update_progress(db, task, 0.75, f"不合格，重跑（{attempt + 1}/{retry}）：{(res.get('note') or '')[:40]}")
@@ -5293,6 +5467,12 @@ def backfill_shot_characters(db, episode_id: int) -> int:
             cur = [str(n).strip() for n in cur if str(n).strip()]
             src = " ".join(str(getattr(s, k, "") or "") for k in
                            ("subject_action", "blocking"))
+            # 【#251】动作行明写"空镜/无人/没有人物"时不许回填：s15 的动作是
+            # "空镜在末班地铁车厢，中景"，blocking 却抄了一句"左侧林晚、右侧中年男子"，
+            # 于是被补成 2 人 → 空镜画成了两人并排站，跟 s14/s17 撞成同一张构图。
+            _act0 = str(getattr(s, "subject_action", "") or "")
+            if re.search(r"空镜|无人|没有人|无人物|空场|空无一人", _act0):
+                continue
             found = [n for n in names if n in src and n not in cur]
             if not found:
                 continue
