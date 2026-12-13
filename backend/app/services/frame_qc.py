@@ -54,10 +54,13 @@ QC_NUM_PREDICT = 800
 # 一旦 ComfyUI 还占着显存、2b 被挤到 34/37 层跑 CPU，实测单问就要 3~6 分钟（P10 s2 实测
 # 361 秒耗尽两次 read timeout）。这种时候再问下去也没有结果，到点直接判 error 让上层继续，
 # 别把「应用到视频」的第 ② 步拖成十分钟。
-QC_TOTAL_BUDGET = 120.0
+# 【#247】120 → 240：出图任务里的单镜质检是"紧接着生成"跑的，ComfyUI 刚跑完 Qwen，
+# 2b 要先等它卸模型；120s 预算下实测只答完 1/5 项就判 error，repair 直接是空的
+# （P11 s6 实测：score 82、verdict error、repair None，等于定点修复没触发）。
+QC_TOTAL_BUDGET = 240.0
 # ComfyUI 释放显存后要等 vram_free 真的涨上来再问：/free 是异步卸载，立刻请求 ollama
 # 会撞在"模型已卸但显存还没还"的窗口上，2b 被判成放不下、退化成 CPU 推理。
-QC_VRAM_WAIT = 15.0
+QC_VRAM_WAIT = 30.0
 QC_VRAM_NEED_GB = 3.2
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
