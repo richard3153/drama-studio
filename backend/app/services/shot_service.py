@@ -4947,6 +4947,9 @@ async def qc_episode_frames(db, task, params: dict) -> dict:
     rows = db.scalars(select(Shot).where(Shot.episode_id == eid).order_by(Shot.idx)).all()
     todo = [s for s in rows if (s.first_frame_path or "").strip()
             and Path(s.first_frame_path).is_file()
+            # 【#247】道具定格镜（程序画的道具静态图）不送 VL：没有生成误差，
+            # 送检只会让模型在纸面上"看出"一个人/一堆字，把好帧标红。
+            and not _still_prop_spec(s)
             and (not only_missing or not (s.qc_status or "").strip())]
     stat = {"total": len(todo), "pass": 0, "fail": 0, "error": 0, "skipped": len(rows) - len(todo)}
     if not todo:

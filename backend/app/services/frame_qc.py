@@ -487,7 +487,7 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # 只在这种镜头里放宽，普通镜头多一个人照样 fail。
     _crowd_src = " ".join(str(getattr(shot, k, "") or "") for k in
                           ("subject_action", "blocking", "state"))
-    _crowd = bool(re.search(r"众|人群|乘客们|所有人|一起|multiple|several|crowd|passengers",
+    _crowd = bool(re.search(r"众|人群|群众|乘客|众人|围观|一群|许多人|所有人|一起|multiple|several|crowd|passengers",
                             _crowd_src))
     # 【#202】景别按**起幅**判，不是整镜的 shot_size。
     # 现场（P9 s19）：shot_size=远景、framing_start=中景、framing_end=远景，
@@ -642,6 +642,8 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # VL 没报道具时会填空话（"无"/"none"），不能拿它当道具名去比尺寸
     _prop5_real = bool(_prop5) and _prop5.strip().lower() not in (
         "无", "none", "没有", "无道具", "null", "-", "n/a")
+    # 【#247】先给默认值：跳过比例判据的分支也要写 evidence，不能留未绑定变量
+    hand_ok, covers, covered = None, "", False
     if _tmp_props and seen_people != 0 and not _prop_missing and _prop5_real:
         hand_ok = q5.get("hand_ok")
         covers = str(q5.get("covers") or "").strip()
