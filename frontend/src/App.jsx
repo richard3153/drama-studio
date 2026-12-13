@@ -970,6 +970,9 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   const [openId, setOpenId] = useState(null)
   const [genMsg, setGenMsg] = useState('')
   const [grids, setGrids] = useState({})     // shotId -> cells[]
+  // 【#245】候选制：shotId -> [{path,score,verdict,note,selected}]
+  // 一镜多张，逐张质检打分，点哪张哪张就是首帧（后端 select-candidate 落库）
+  const [cands, setCands] = useState({})
   const [meshes, setMeshes] = useState({})   // shotId -> true（本镜 previz 已导出 GLB，可开 3D 视口）
   const [previz, setPreviz] = useState({})   // shotId -> Blender previz asset_id
   const [meshFor, setMeshFor] = useState(null)   // 正在 3D 视口里看的镜头
@@ -1155,6 +1158,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
       const rows = await get(`/episodes/${episodeId}/shots`)
       setShots(rows)
       loadGrids(rows)
+      loadCands(rows)
       get(`/episodes/${episodeId}/previz3d`).then(r => {
         const m = {}, g = {}
         ;(r.items || []).forEach(it => { m[it.shot_id] = it.asset_id; if (it.has_mesh) g[it.shot_id] = true })
@@ -1171,6 +1175,24 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
       } catch (e) { /* 无宫格忽略 */ }
     }))
     setGrids(g)
+  }
+  // 【#245】候选条：只对出过图的镜拉候选（没候选的镜不占位）
+  const loadCands = async (rows) => {
+    const m = {}
+    await Promise.all((rows || []).filter(s => s.first_frame_path).map(async s => {
+      try {
+        const r = await get(`/shots/${s.id}/candidates`)
+        if (r && (r.candidates || []).length > 1) m[s.id] = r.candidates
+      } catch (e) { /* 忽略 */ }
+    }))
+    setCands(m)
+  }
+  const pickCand = async (s, path) => {
+    try {
+      await post(`/shots/${s.id}/select-candidate`, { path })
+      setGenMsg(`第 ${s.idx} 镜已选定候选：${path.split('\\').pop()}（可作为首帧出视频）`)
+      load()
+    } catch (e) { setGenMsg('选定失败：' + e.message) }
   }
   useEffect(() => { load() }, [episodeId])
   const onChange = async (id, body) => {
@@ -1294,6 +1316,27 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     ))}
                   </div>
                 </div>) : null}
+              {/* 【#245】候选条：同一镜多张候选并列，分数在下方，点哪张哪张当选 */}
+              {cands[s.id] ? (
+                <div className="shot-thumb-wrap" style={{ maxWidth: 236 }}>
+                  <div title="同镜多张候选，逐张已过视觉质检，按分数排序；点缩略图即定为该镜首帧">候选 {cands[s.id].length} 张 · 点选</div>
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                    {cands[s.id].map((c, i) => (
+                      <div key={i} style={{ textAlign: 'center' }}>
+                        <img
+                          src={`/api/shots/${s.id}/candidate-file?path=${encodeURIComponent(c.path)}&v=${encodeURIComponent(c.path.split('\\').pop())}`}
+                          title={`${c.score} 分 · ${c.verdict === 'pass' ? '质检通过' : c.verdict === 'fail' ? '质检不通过' : '质检异常'}${c.note ? '：' + c.note : ''}`}
+                          onClick={() => pickCand(s, c.path)}
+                          style={{ width: 68, display: 'block', borderRadius: 4, cursor: 'pointer',
+                            border: c.selected ? '2px solid var(--accent-strong)' : '1px solid var(--border)',
+                            boxShadow: c.selected ? '0 0 0 1px rgba(90,160,255,.35)' : 'none' }} />
+                        <div style={{ fontSize: 10, color: c.selected ? 'var(--accent-strong)' : 'var(--dim)' }}>
+                          {c.selected ? '✔ ' : ''}{c.score}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>) : null}
             </div>
 
             <div className="shot-thumb-wrap">
@@ -1317,6 +1360,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                 <button className="small" disabled={!!busy[s.id]}
                   onClick={() => gen(s.id, 'frame', { frame_type: 'first' })}>
                   {busy[s.id] === 'frame' ? '提交中…' : '🖼 首帧'}
+                </button>
+                <button className="small ghost" disabled={!!busy[s.id]}
+                  title="出 2 张候选首帧（不同种子），逐张过视觉质检按分排序，出完在左栏「候选」里点选；比 AI 自己判通过更可靠，比分流重跑省一半算力"
+                  onClick={() => gen(s.id, 'frame', { frame_type: 'first', candidates: 2 })}>
+                  🂠 2候选
                 </button>
                 {!!s.needs_end_frame &&
                   <button className="small ghost" disabled={!!busy[s.id]}

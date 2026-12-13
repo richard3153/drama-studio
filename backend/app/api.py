@@ -3057,6 +3057,9 @@ class ShotGenBody(BaseModel):
     # img2img 底图重出首帧 —— 站位/朝向/机位由 3D 锁死，材质与五官交给提示词重画。
     previz_init: bool | None = None       # True = 用 previz 当底图
     previz_denoise: float | None = None   # 重绘强度，默认 0.82（守住站位、重画材质）
+    # 【#245】候选制：本次出 N 张（1–4）不同种子的候选，逐张质检按分排序，
+    # 最高分自动当选写回首帧，其余留 candidates_json 供人挑。默认 1。
+    candidates: int | None = None
 
 
 @router.post("/shots/{sid}/frame")
@@ -3086,6 +3089,7 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "qc_retry": 1 if b.qc_retry is None else b.qc_retry,
                                                "previz_init": bool(b.previz_init),
                                                "previz_denoise": b.previz_denoise,
+                                               "candidates": max(1, min(4, int(b.candidates or 1))),
                                                "frame_engine": b.frame_engine},
                                               ensure_ascii=False))
         db.add(t)
@@ -4449,6 +4453,10 @@ class BatchIn(BaseModel):
     chain: bool = True              # 批量首帧链式接力（上镜末帧→下镜首帧）
     from_idx: int | None = None     # 向后重链起始镜号
     model_key: str | None = None    # 视频模型显式指定（如 vid_h3_turbo 提速档；缺省走全局默认）
+    # 【#245】候选制：每镜出 N 张（1–4），逐张质检取最高分当选，其余留档可选
+    candidates: int = 1
+    # 【#245】redo=True：不跳过已有首帧（换管线/换模型后整集重出）
+    redo: bool = False
     # [2026-12-07] 批量视频是否先补尾帧再走双帧 i2v。实测 8G 卡上 H3 双帧约 5 分钟/条、
     # 单帧 i2v 约 2 分钟/条；3 秒短镜用单帧已经够稳，默认关掉可以省一半时间。
     with_end_frame: bool = True
@@ -4463,7 +4471,9 @@ async def episode_batch_frames(eid: int, body: BatchIn = None):
             raise HTTPException(404, "剧集不存在")
         params = {"episode_id": eid, "project_id": ep.project_id,
                   "ipa_weight": body.ipa_weight if body else None,
-                  "chain": body.chain if body else True}
+                  "chain": body.chain if body else True,
+                  "candidates": max(1, min(4, int(body.candidates or 1))) if body else 1,
+                  "redo": bool(body.redo) if body else False}
         t = task_queue.create_task(db, "batch_frames", params)
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id, "task_type": "batch_frames"}

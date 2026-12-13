@@ -110,7 +110,10 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
     eid = params["episode_id"]
     shots = _collect(db, eid)
     use_chain = params.get("chain", True)
-    todo = [s for s in shots if not _ok(s.first_frame_path, s.project_id)]
+    # redo=True：不跳过已有首帧（换新管线/换模型后整集重出时用）
+    redo = bool(params.get("redo"))
+    n_cand = int(params.get("candidates") or 1)
+    todo = [s for s in shots if redo or not _ok(s.first_frame_path, s.project_id)]
     update_progress(db, t, 0.02, f"批量首帧：待生成 {len(todo)}/{len(shots)} 镜")
     failed, chained, standalone = [], 0, 0
     prev_by_idx = {s.idx: s for s in shots}
@@ -129,7 +132,8 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
                 err = await _run_step(db, t, f"首帧 s{sh.idx}", i, len(todo),
                                       shot_service.generate_shot_frame(
                                           db, t, {"shot_id": sh.id, "frame_type": "first",
-                                                  "ipa_weight": params.get("ipa_weight")}))
+                                                  "ipa_weight": params.get("ipa_weight"),
+                                                  "candidates": n_cand}))
             else:
                 chained += 1
         else:
@@ -137,7 +141,8 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
             err = await _run_step(db, t, f"首帧 s{sh.idx}", i, len(todo),
                                   shot_service.generate_shot_frame(
                                       db, t, {"shot_id": sh.id, "frame_type": "first",
-                                              "ipa_weight": params.get("ipa_weight")}))
+                                              "ipa_weight": params.get("ipa_weight"),
+                                              "candidates": n_cand}))
         if err:
             failed.append({"shot_idx": sh.idx, "error": err})
     update_progress(db, t, 1.0,
