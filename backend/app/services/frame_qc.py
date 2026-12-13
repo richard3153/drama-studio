@@ -866,6 +866,7 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         _q6 = Q6_TMPL if _names6 else ""
         _expect_look = _look_expect(db, shot) if _names6 else {}
         _prop_ratio, _prop_name, _prop_cls = _prop_expect(db, shot)
+        q6 = None   # 【#247】空镜没有 _q6，不预置会 UnboundLocalError（P11 s3/s9/s15 实测）
         async with httpx.AsyncClient(timeout=QC_TIMEOUT) as c:
             for slot, question in (("q1", Q1),
                                    ("q2", Q2_TMPL.replace("__PROPS__", cand)),
