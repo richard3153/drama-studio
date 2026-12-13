@@ -3379,6 +3379,43 @@ def _prop_main_ref(db, shot: Shot, limit: int = 1) -> list[str]:
         return []
 
 
+def _prop_en_short(db, shot: Shot) -> list[tuple[str, str]]:
+    """本镜道具的英文短名（#247 用）。返回 [(中文名, 英文短名)]。
+
+    "道具没入画"这类失败换种子没用，得在提示词里**点名**再画一遍；点名要用英文短名
+    （SDXL/Qwen 都认），否则又变成"the hand grips the 车票"。
+    """
+    try:
+        names = json.loads(shot.props_json or "[]") \
+            if isinstance(shot.props_json, str) else (shot.props_json or [])
+        names = [str(x.get("name") if isinstance(x, dict) else x).strip() for x in names]
+        names = [n for n in names if n and n not in ("无", "None")]
+        if not names:
+            return []
+        from ..db import Prop
+        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+        by_name = {p.name: p for p in rows}
+        out = []
+        for nm in names:
+            rep = PROP_SHORT_EN.get(nm)
+            if not rep:
+                obj = by_name.get(nm)
+                if obj is not None:
+                    try:
+                        pj = json.loads(obj.prompt_json or "{}")
+                    except Exception:
+                        pj = {}
+                    subj = str((pj or {}).get("subject") or obj.description or "")
+                    words = [w for w in re.split(r"[,\s]+", subj)
+                             if w and w.lower() not in ("a", "an", "the")]
+                    rep = " ".join(words[:5])
+            if rep:
+                out.append((nm, rep.strip()))
+        return out
+    except Exception:
+        return []
+
+
 def _prop_scale_tokens(db, shot: Shot, prompt: str) -> str:
     """道具物理尺寸尺度句（#242）：把"这东西到底多大"写成确定性约束。
 
@@ -4372,6 +4409,31 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         _ib = ("the person's face is copied from the reference image and must stay identical "
                "to it, do not change the facial features, do not beautify, ")
         prompt = _ib + prompt
+    # 【#247】道具没入画 / 缺人：这两类换种子基本掷不出来，必须在提示词里**点名**。
+    # · prop_boost：把道具写成"拿在手里、完整在画面内、不被身体挡"
+    # · people_boost：把人数和"一个都不能少"写成硬约束
+    if params.get("prop_boost"):
+        _pe = _prop_en_short(db, shot)
+        if _pe:
+            _en = " and ".join(x[1] for x in _pe[:2])
+            _pb = (f"the {_en} is clearly visible and held in the character's hand at chest height, "
+                   f"fully inside the frame, in front of the body, not cropped, not hidden, ")
+            prompt = _pb + prompt
+            neg += (", missing prop, empty hands, no prop in frame, prop out of frame, "
+                    "prop behind the body")
+    if params.get("people_boost"):
+        try:
+            _cn = json.loads(shot.characters_json or "[]") \
+                if isinstance(shot.characters_json, str) else (shot.characters_json or [])
+            _cn = [str(c).strip() for c in _cn if str(c).strip()]
+        except Exception:
+            _cn = []
+        if len(_cn) >= 2:
+            _pb2 = (f"exactly {len(_cn)} people in frame, all of them visible, none cropped, "
+                    f"none hidden behind another person, none missing, ")
+            prompt = _pb2 + prompt
+            neg += (", missing person, only one person, empty frame, cropped person, "
+                    "person out of frame")
     if params.get("neg_boost"):
         neg += (", extra person, extra hands, extra pair of hands, third arm, duplicated "
                 "limbs, duplicated face, floating object, object floating in mid-air, "
@@ -5158,6 +5220,14 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                 if "neg_boost" in repair:
                     p2["neg_boost"] = True
                     acts.append("结构负面")
+                if "prop_boost" in repair:
+                    # 【#247】道具没入画：点名 + 手里/画面内硬约束，光加负面永远掷不出来
+                    p2["prop_boost"] = True
+                    acts.append("道具点名入画")
+                if "people_boost" in repair:
+                    p2["people_boost"] = True
+                    p2["identity_boost"] = True
+                    acts.append("全员入画")
                 if "framing_boost" in repair:
                     p2["framing_boost"] = True
                     acts.append("构图重插")

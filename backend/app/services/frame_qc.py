@@ -764,8 +764,8 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # 而不是一律"换颗种子重掷"。identity 要动参考图/身份句，prop_scale 要动体块或尺度句，
     # people/extra 要加负面，size 要改构图句——换种子对这几类基本无效。
     _ACT = {"identity": "identity_boost", "prop_scale": "prop_rescale",
-            "people": "neg_boost", "extra": "neg_boost",
-            "size": "framing_boost", "text": "text_route", "props": "neg_boost"}
+            "people": "people_boost", "extra": "neg_boost",
+            "size": "framing_boost", "text": "text_route", "props": "prop_boost"}
     repair = []
     for it in fails:
         act = _ACT.get(it["k"])
