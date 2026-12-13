@@ -1769,8 +1769,20 @@ def _closeup_no_face(shot: Shot, text: str) -> bool:
     low = (text or "").lower()
     size = str(getattr(shot, "shot_size", "") or "")
     close = any(k in size for k in ("特写", "近景", "close", "detail"))
-    return ("hand" in low or "key object" in low or close) and not any(
-        k in low for k in _FACEFUL)
+    # 【#239】只按"特写且没有面部动作词"判无脸，误伤太狠：P11 s1 是**林晚躲闪的特写**，
+    # 只因动作句里没写 face/eyes，就被当成"手握笔"那类物件特写 → hair/face 锚词全被裁掉，
+    # 生成的脸只能靠底模先验（用户看到的就是"和资产完全不像"）。
+    # 而且原来的 `"hand" in low` 连 "handrail"（扶手）都算命中，特写镜几乎必中。
+    # 现在的口径：只有"景别近 + 画面主体确实是手/物件"才算无脸；
+    # 人物特写一律保留五官锚词。
+    _obj = re.search(r"\b(hands?|fingers?|palm|wrist|pen|key object|ticket|receipt|"
+                     r"newspaper|paper|document|phone|screen|cup|glass|badge|button)\b", low)
+    try:
+        _props = json.loads(getattr(shot, "props_json", "") or "[]") \
+            if isinstance(getattr(shot, "props_json", ""), str) else (getattr(shot, "props_json", "") or [])
+    except Exception:
+        _props = []
+    return bool(close and (_obj or _props) and not any(k in low for k in _FACEFUL))
 
 
 def _outfit_ref_for(face_path: str) -> str | None:
@@ -3339,6 +3351,46 @@ def _prop_main_ref(db, shot: Shot, limit: int = 1) -> list[str]:
         return []
 
 
+def _identity_block(db, shot: Shot, name: str, ref_label: str = "image_1") -> str:
+    """「同一个人」硬锚句：性别年龄国籍 + 五官 + 发型 + 服装，并显式指向参考图。
+
+    【#239 为什么必须在生成时查库】拆解发生在资产确认**之前**：P11 全部 23 镜的
+    `char_looks_json` 都是空数组（资产生成时角色行还不存在），于是 `solo_prompts_json`
+    里一个人的外观词都没有，两条单人提示词甚至一模一样。单人图只能靠底模先验画人
+    ——用户看到的"分镜里的人和资产图完全不像"就是这么来的。
+    资产库才是唯一真相：生成时直接从 `characters.prompt_json` 取槽位，不回读拆解缓存。
+    """
+    try:
+        c = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id, Character.name == name)).first()
+        if c is None:
+            return ""
+        try:
+            slots = json.loads(c.prompt_json or "{}")
+        except Exception:
+            slots = {}
+        if not isinstance(slots, dict):
+            slots = {}
+        ident = str(slots.get("identity") or "")
+        low = ident.lower()
+        g = "woman" if "female" in low else ("man" if "male" in low else "")
+        m = re.search(r"\b(\d{1,2})\b", ident)
+        eth = str(slots.get("ethnicity") or "").strip().lower()
+        who = " ".join(x for x in (f"{m.group(1)}-year-old" if m else "", eth, g) if x)
+        bits: list[str] = []
+        for key, n in (("face_visual", 14), ("hair", 6), ("clothing", 12)):
+            raw = str(slots.get(key) or "")
+            seg = " ".join([x.strip() for x in raw.split(",") if x.strip()][:3])
+            seg = " ".join(seg.split()[:n]).strip()
+            if seg:
+                bits.append(seg)
+        head = f"the same {who or 'person'} as {ref_label}, same face and same hair"
+        return ", ".join([head] + bits)
+    except Exception as e:
+        print(f"[#239] 身份锚句生成失败 {name}: {e}", flush=True)
+        return ""
+
+
 def _refs_for_name(db, shot: Shot, name: str) -> list[str]:
     """单人参考图：[面部特写, 同版正面立绘]（与 `_face_ref_paths` 同一取法）。"""
     c = db.scalars(select(Character).where(
@@ -3907,6 +3959,37 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
                              _POSTURE_EN_S.get(str(_post.get(nm) or ""), ""))
             p = _solo_prompt(p, looks, i, names, getattr(shot, "blocking", "") or "",
                              _POSTURE_EN_S.get(str(_post.get(nm) or ""), ""))
+        # 【#239】单人图必须**明确只画这一个人、且长得和资产一样**。
+        # ① 先摘掉"另一个人的名字"：拆解缓存为空时两条单人提示词会一模一样
+        #    （P11 s2 的乘客1 那条直接写着 "Lin Wan left"），生成的就是主角的脸。
+        _al = _name_en_map(db, shot.project_id)
+        _segs = [x.strip() for x in p.split(",") if x.strip()]
+        _keep_segs = []
+        for _sg in _segs:
+            _low = _sg.lower()
+            _drop_it = False
+            for _other in names:
+                if _other == nm:
+                    continue
+                for _alias in [_other] + list(_al.get(_other, [])):
+                    _alias = str(_alias).strip().lower()
+                    if _alias and re.search(rf"\b{re.escape(_alias)}\b", _low):
+                        _drop_it = True
+                        break
+                if _drop_it:
+                    break
+            if not _drop_it:
+                _keep_segs.append(_sg)
+        p = ", ".join(_keep_segs)
+        # ② 身份锚句（性别年龄+五官+发型+服装+指向参考图）
+        _idb = _identity_block(db, shot, nm, ref_label="image_1")
+        if _idb:
+            p = p.rstrip(" ,.") + ", " + _idb
+        # ③ 场景锚词：单人图背景必须和主镜一致（P11 s2 单人生成成了"夜景街道"，
+        #    合成时两张单人图的背景对不上，合成只能靠场景参考图硬拉）。
+        _senv = _scene_env_tokens(db, shot)
+        if _senv and _senv[:16].lower() not in p.lower():
+            p = p.rstrip(" ,.") + ", " + _senv
         # 纸面道具的单人图同样要"空白纸"：主角单人图里那张报告，是合成时唯一
         # 的道具依据，若单图阶段就糊满伪字，合成只会把伪字一起搬过去。
         # 【#195】单人图必须让"脸"进画：补性别词 + 明确正面/四分之三侧脸。
@@ -3955,7 +4038,10 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     for _i, _nm in enumerate(names[:2]):
         _lk = str(looks[_i]).strip() if _i < len(looks) and looks[_i] else ""
         _gd = _gender_word(db, shot, _nm)
-        _desc = ", ".join([x for x in (_gd, _lk) if x])
+        # 【#239】拆解缓存 char_looks_json 可能是空的（拆解早于资产确认），
+        # 空的时候合成指令里只剩"female"一个词，两张脸必然被平均。改为回查资产槽位。
+        _idb = "" if _lk else _identity_block(db, shot, _nm, ref_label=f"image_{_i + 1}")
+        _desc = ", ".join([x for x in (_gd, _lk or _idb) if x])
         _side = "frame right" if _i == 0 else "frame left"
         _who += f"; the figure on {_side} is {_nm} ({_desc}), face from its own reference"
     _merge_tail = (", two distinctly different people with different faces, different "
@@ -5784,7 +5870,10 @@ def _auto_video_model(shot, params: dict):
         return key
     if (params.get("prefer_tier") or "").strip():
         return None                      # 用户按档位点名，别抢
-    if app_settings.get("models", "ltx_short_shot_enabled", True) is False:
+    if app_settings.get("models", "ltx_short_shot_enabled", False) is False:
+        # 默认关：2026-12-13 用户拍板「默认 vid_h3_turbo，只在特殊需求时用 LTX」。
+        # LTX distilled 单条实测 30–60 分钟（cfg=1 无负向通道，人物/字形都偏糊），
+        # 比 H3 turbo 更慢，所以自动优先档默认停用；要 LTX 请按镜传 model_key。
         return default_video_model()
     try:
         thr = float(app_settings.get("models", "ltx_short_shot_max") or 3.0)

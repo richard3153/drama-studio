@@ -46,7 +46,10 @@ QC_MODEL_DEFAULT = "qwen3-vl:2b"
 # VL 读（那是程序贴字的活），这里只看"有没有字、是不是规范中文"。
 QC_MAX_SIDE = 560
 QC_TIMEOUT = 150.0
-QC_NUM_PREDICT = 300
+# 【#239】300 → 800：qwen3-vl 的 thinking 通道关不掉（think:false 只影响输出字段），
+# 六个问题里 q1（人数/景别）最容易把预算全花在思考上，落到程序里就是
+# "模型未给出人数/景别无法比对"——所有景别判据等于失效（P11 s1 实测）。
+QC_NUM_PREDICT = 800
 # 【2026-12-12】单镜质检总预算：四次分问改成一问一次出全量后，正常 2b 全上 GPU 只要 3~8 秒。
 # 一旦 ComfyUI 还占着显存、2b 被挤到 34/37 层跑 CPU，实测单问就要 3~6 分钟（P10 s2 实测
 # 361 秒耗尽两次 read timeout）。这种时候再问下去也没有结果，到点直接判 error 让上层继续，
@@ -142,7 +145,12 @@ async def _ask(client: httpx.AsyncClient, model: str, b64: str, question: str,
         "stream": False,
         "think": False,
         "format": "json",
-        "messages": [{"role": "user", "content": question, "images": [b64]}],
+        # 【#239】`/no_think` 软开关是唯一真正关掉 qwen3-vl 思考通道的办法：
+        # `think:false` 只改输出字段，思考照样把 num_predict 吃光（q1 实测 800 token
+        # 全花在思考上，content 为空 → 所有景别/人数判据静默失效）。
+        # 加上这句之后同一问题 3.2 秒给出 {"people":8,"size":"全景"}。
+        "messages": [{"role": "user", "content": "/no_think " + question,
+                      "images": (b64 if isinstance(b64, list) else [b64])}],
         "options": {"temperature": 0, "num_ctx": 4096, "num_predict": QC_NUM_PREDICT},
     }
     last_err = None
@@ -166,10 +174,8 @@ async def _ask(client: httpx.AsyncClient, model: str, b64: str, question: str,
 
 
 Q1 = (
-    "看这张图，只输出一个 JSON，不要任何分析过程：\n"
-    '{"people": 画面里清晰可辨的人物数量(整数，只数看得清的人，模糊背景群众不算),'
-    ' "size": "人物在画面中的大小，从 大特写/特写/近景/中景/全景/远景 里选一个；'
-    '画面里没有人物时选 空镜"}'
+    "只输出JSON，不写分析：{\"people\": 人数整数, \"size\": \"大特写/特写/近景/中景/全景/远景 选一个，"
+    "没人填空镜\"}"
 )
 
 Q2_TMPL = (
@@ -203,8 +209,17 @@ Q5_TMPL = (
 )
 
 
-# 【2026-12-12】合并成一问的尝试已回退：qwen3-vl 的思考通道会随问题变长而拉长，8 个字段
-# 一次问完实测直接超时（比四次分问更慢）。现在的做法是四次分问 + 总预算 + 部分取证。
+# 【#239】第 6 问：人物与角色资产是不是同一个人。
+# 为什么单独问：七项质检里没有一项看"脸"，于是 P11 s2 里两个人和资产板完全不像，
+# 质检照样 100 分放行，用户只能靠肉眼一张张挑。做法是把**角色脸参考图**一起喂给
+# VL，让它做"同人比对"而不是"凭记忆猜长相"。
+Q6_TMPL = (
+    "看这张图，只输出一个 JSON，不要任何分析过程：\n"
+    '{"present": 画面里有没有清晰可辨的人物(true/false),'
+    ' "hair": "主要人物的发型和发色，6字内，如 黑色短发",'
+    ' "top": "主要人物上衣的颜色和类型，8字内，如 黑色连帽衫",'
+    ' "bottom": "主要人物下装的颜色和类型，8字内，如 灰色紧身裤"}'
+)
 
 
 # ---------------------------------------------------------------- 判定
@@ -279,6 +294,32 @@ def _char_names(shot) -> list[str]:
     return out
 
 
+def _face_ref_path(db, shot, name: str) -> str:
+    """取角色脸参考图（质检同人比对用）：face_lock → 资产 kind=face_ref → 整张设计板。
+
+    【#239】比对必须喂"这张脸"本身，不能喂整张三视图设计板——板上还有正面/侧面/背面
+    和色卡，2b 级 VL 会把"版式"当成人来比，判什么都说像。
+    """
+    try:
+        from sqlalchemy import select
+
+        from ..db import AssetImage, Character
+        c = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id, Character.name == name)).first()
+        if c is None:
+            return ""
+        p = str(getattr(c, "face_lock_path", "") or "")
+        if p and Path(p).exists():
+            return p
+        r = db.scalars(select(AssetImage).where(
+            AssetImage.character_id == c.id,
+            AssetImage.kind.in_(("face_ref", "portrait"))).order_by(AssetImage.id.desc())).first()
+        p = str(getattr(r, "file_path", "") or "") if r else ""
+        return p if p and Path(p).exists() else ""
+    except Exception:
+        return ""
+
+
 def _prop_names(shot) -> list[str]:
     try:
         raw = json.loads(shot.props_json or "[]")
@@ -293,14 +334,84 @@ def _prop_names(shot) -> list[str]:
     return out
 
 
+_COLOR_EN2CN = {"black": "黑", "white": "白", "grey": "灰", "gray": "灰", "silver": "银",
+                "navy": "深蓝", "blue": "蓝", "brown": "棕", "red": "红", "green": "绿",
+                "beige": "米", "khaki": "卡其", "olive": "军绿", "pink": "粉", "yellow": "黄"}
+_COLOR_CN = set(_COLOR_EN2CN.values()) | {"黑", "白", "灰", "蓝", "棕", "红", "绿", "米", "卡其"}
+_GARMENT_WORDS = ("sweater", "hoodie", "shirt", "blazer", "suit", "jacket", "coat", "dress",
+                  "t-shirt", "tee", "uniform", "vest", "trench")
+# 【#239】VL 用中文答（"黑色连帽衫"），资产槽位是英文（"black oversized sweater"）。
+# 形制比对必须做中英对照，否则"毛衣 vs 连帽衫"这种同义/近义永远判不像（s1 实测误杀）。
+_GARMENT_CN = {"sweater": ("毛衣", "针织衫", "卫衣", "连帽衫"),
+               "hoodie": ("连帽衫", "卫衣", "连帽卫衣"),
+               "shirt": ("衬衫", "衬衣"), "blazer": ("西装", "西服外套", "西装外套"),
+               "suit": ("西装", "套装"), "jacket": ("夹克", "外套", "外衣", "皮衣"),
+               "coat": ("大衣", "外套", "风衣"), "dress": ("连衣裙", "裙子"),
+               "t-shirt": ("T恤", "体恤"), "tee": ("T恤",),
+               "uniform": ("制服", "校服", "工作服"), "vest": ("马甲", "背心"),
+               "trench": ("风衣",)}
+
+
+def _colors_in(text: str) -> set[str]:
+    """从中文/英文描述里抽出颜色词（"黑色短发" → {黑}；"black sweater" → {黑}）。"""
+    t = (text or "").lower()
+    out = {cn for en, cn in _COLOR_EN2CN.items() if en in t}
+    out |= {cn for cn in _COLOR_CN if cn in (text or "")}
+    # "深蓝" 同时含 "蓝"，保留具体色即可，不必再补上位色
+    return out
+
+
+def _look_expect(db, shot) -> dict:
+    """角色槽位 → 质检比对面的期望值（发色/上衣色/下装色/服装形制）。
+
+    【#239】只取第一个角色：多人镜里 VL 描述的是"最显眼的那个人"，
+    拿全员的槽位去比必然误判。
+    """
+    try:
+        from sqlalchemy import select
+
+        from ..db import Character
+        names = _char_names(shot)
+        if not names or db is None:
+            return {}
+        c = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id, Character.name == names[0])).first()
+        if c is None:
+            return {}
+        slots = json.loads(c.prompt_json or "{}")
+        if not isinstance(slots, dict):
+            return {}
+        hair = str(slots.get("hair") or "")
+        clo = str(slots.get("clothing") or "")
+        segs = [x.strip() for x in re.split(r"[;,]|\s-\s", clo) if x.strip()]
+        top = segs[0] if segs else ""
+        bottom = segs[1] if len(segs) > 1 else ""
+        garments = [w for w in _GARMENT_WORDS if w in clo.lower()]
+        return {"hair_color": list(_colors_in(hair)),
+                "top_color": list(_colors_in(top)),
+                "bottom_color": list(_colors_in(bottom)),
+                "garments": garments[:3],
+                "garment_cn": [cn for g in garments[:3] for cn in _GARMENT_CN.get(g, ())]}
+    except Exception:
+        return {}
+
+
 def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
-          q4: dict | None = None, q5: dict | None = None, free_comfy: bool = True) -> dict:
+          q4: dict | None = None, q5: dict | None = None, q6: dict | None = None,
+          expect_look: dict | None = None, free_comfy: bool = True) -> dict:
     """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
     items: list[dict] = []
     issues: list[str] = []
 
     names = _char_names(shot)
     expect_people = len(names)
+    # 【#239】人群镜不按精确人数判：镜头卡写的就是"整车乘客一起举手"，
+    # 背景群众本来就该在画面里（P11 s2 实测 VL 数到 8 人）。
+    # 只在这种镜头里放宽，普通镜头多一个人照样 fail。
+    _crowd_src = " ".join(str(getattr(shot, k, "") or "") for k in
+                          ("subject_action", "blocking", "state"))
+    _crowd = bool(re.search(r"众|人群|乘客们|所有人|一起|multiple|several|crowd|passengers",
+                            _crowd_src))
     # 【#202】景别按**起幅**判，不是整镜的 shot_size。
     # 现场（P9 s19）：shot_size=远景、framing_start=中景、framing_end=远景，
     # 动作是"镜头拉远"——首帧本来就该是中景，可判据拿 shot_size 去比，
@@ -328,6 +439,9 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     elif size_is_closeup and expect_people == 1 and seen_people == 0:
         # 特写/近景可能只拍到局部（手、半张脸），VL 数不到人属正常，不判错
         items.append({"k": "people", "ok": True, "why": "特写只拍局部，未识别人物可接受"})
+    elif _crowd and seen_people >= expect_people:
+        items.append({"k": "people", "ok": True,
+                      "why": f"人群镜：主角 {expect_people} 人在画，背景群众 {seen_people} 人不作硬判"})
     else:
         ok = seen_people == expect_people
         items.append({"k": "people", "ok": ok,
@@ -467,10 +581,55 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         items.append({"k": "prop_scale", "ok": True,
                       "why": "本镜没有可判的「道具与人的比例」（空镜或无指定道具）"})
 
+    # ⑧ 人物与角色资产是否一致（#239 新增）
+    # 用户第 N 次反馈"分镜里的人和资产图不像"之后补的：前七项没有一项看脸/衣着，
+    # 于是"两个人都不像资产"的帧照样满分过。
+    # 做法是**取证 + 程序比对**（与整个模块口径一致）：让 VL 只描述主角的发型/上衣/
+    # 下装，程序再拿它跟角色槽位比对。不让 2b 直接下"像不像"的结论——实测双图问法
+    # 它会去比"场景和姿势"，P11 s1 直接给 same=false（其实那张脸是对的）。
+    q6 = q6 if isinstance(q6, dict) else {}
+    _exp = expect_look if isinstance(expect_look, dict) else {}
+    if q6 and _exp:
+        _present = str(q6.get("present")).strip().lower() in ("true", "1", "yes", "是")
+        _seen = {"hair": str(q6.get("hair") or ""), "top": str(q6.get("top") or ""),
+                 "bottom": str(q6.get("bottom") or "")}
+        if not _present:
+            items.append({"k": "identity", "ok": False, "why": "角色没入画（画面里找不到人）"})
+            issues.append("角色没入画：这一镜要的人没有出现在画面里")
+        else:
+            bad = []
+            for key, label, sk in (("hair_color", "发型发色", "hair"),
+                                   ("top_color", "上衣", "top"),
+                                   ("bottom_color", "下装", "bottom")):
+                want = set(_exp.get(key) or ())
+                if not want:
+                    continue
+                seen_set = _colors_in(_seen[sk])
+                if seen_set and not (want & seen_set):
+                    bad.append(f"{label}要{'/'.join(sorted(want))}，画面是{_seen[sk] or '?'}")
+            garments = [g for g in (_exp.get("garments") or []) if g]
+            _gcn = [g for g in (_exp.get("garment_cn") or []) if g]
+            seen_all = " ".join(x for x in _seen.values() if x)
+            if garments and seen_all and not bad:
+                _hit = any(g in seen_all.lower() for g in garments) or any(g in seen_all for g in _gcn)
+                if not _hit:
+                    bad.append(f"服装形制对不上（要{'/'.join(_gcn[:2] or garments[:2])}，画面是{seen_all[:16]}）")
+            if bad:
+                items.append({"k": "identity", "ok": False, "why": "与资产不像：" + "；".join(bad[:2])})
+                issues.append(f"人物与角色资产不一致（{'；'.join(bad[:2])}），"
+                              "这一帧会让观众认不出是同一个人")
+            else:
+                items.append({"k": "identity", "ok": True,
+                              "why": f"外观与资产一致（{_seen['hair'] or '?'} / {_seen['top'] or '?'}）"})
+    else:
+        items.append({"k": "identity", "ok": True,
+                      "why": "未做同人比对（空镜/无角色参考图/取证未取到）"})
+
     fails = [it for it in items if not it["ok"]]
     verdict = "fail" if fails else ("pass" if len(items) >= 5 else "error")
     # 评分：fail 项按严重度扣（人数/道具/比例扣满，其它扣 10 分）
-    score = 100 - sum(18 if it["k"] in ("people", "props", "extra", "prop_scale") else 10
+    score = 100 - sum(18 if it["k"] in ("people", "props", "extra", "prop_scale",
+                                        "identity") else 10
                       for it in fails)
     score = max(30, min(100, score))
     return {"verdict": verdict, "items": items, "issues": issues, "score": score,
@@ -562,6 +721,11 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         budget_hit = False
         _prop5 = _prop_names(shot)
         _q5 = Q5_TMPL.replace("__PROP__", (_prop5[0] if _prop5 else "道具"))
+        # 【#239】同人比对：单图取证（只描述主角外观），比对交给 judge 的程序规则。
+        # 双图问法实测被 2b 模型理解成"这两张图是不是同一张照片"，一律回 same=false。
+        _names6 = _char_names(shot)
+        _q6 = Q6_TMPL if _names6 else ""
+        _expect_look = _look_expect(db, shot) if _names6 else {}
         async with httpx.AsyncClient(timeout=QC_TIMEOUT) as c:
             for slot, question in (("q1", Q1),
                                    ("q2", Q2_TMPL.replace("__PROPS__", cand)),
@@ -581,6 +745,13 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
                     q4 = got
                 else:
                     q5 = got
+            # ⑧ 同人比对放在最后：它是"锦上添花"的一项，预算不够就跳过，
+            # 不能因为它把前面几项已经拿到的证据浪费掉。
+            if _q6:
+                try:
+                    q6 = await _as_budget(_ask(c, model, b64, _q6), t0)
+                except Exception:
+                    q6 = None
     except Exception as e:
         return {"verdict": "error", "note": f"质检模型调用失败：{type(e).__name__} {e}",
                 "issues": [], "items": [], "score": 0, "model": model,
@@ -596,7 +767,7 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
                 "elapsed": round(time.time() - t0, 1)}
 
     answered = sum(1 for x in (q1, q2, q3, q4, q5) if x)
-    res = judge(shot, q1, q2, q3, q4, q5)
+    res = judge(shot, q1, q2, q3, q4, q5, q6, expect_look=_expect_look)
     if budget_hit:
         res["note"] = ((res.get("note") or "") +
                        f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/5 项）").strip("；")
@@ -604,7 +775,8 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
             res["verdict"] = "error"
     res.update({"model": model, "elapsed": round(time.time() - t0, 1), "image": str(image_path),
                 "people_expected": len(_char_names(shot)), "props_expected": _prop_names(shot)})
-    res["evidence"].update({"raw_q1": q1, "raw_q2": q2, "raw_q3": q3, "raw_q4": q4, "raw_q5": q5})
+    res["evidence"].update({"raw_q1": q1, "raw_q2": q2, "raw_q3": q3, "raw_q4": q4,
+                            "raw_q5": q5, "raw_q6": q6, "expect_look": _expect_look})
     return res
 
 

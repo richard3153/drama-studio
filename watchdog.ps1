@@ -51,15 +51,19 @@ function Save-State($s) {
     $s | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StateF -Encoding UTF8
 }
 
-function Test-BackendStarting {
-    # 冷启动要 20-40 秒，这期间 8766 还没监听。若只看端口，会连着拉起好几个
-    # 后端实例（实测 04:18-04:25 连起三次，互相抢 8766，任务被来回打断）。
-    # 所以先看进程命令行里有没有已经存在的 uvicorn app.main:app。
+function Get-BackendProcs {
+    # 只看**本项目的** uvicorn：机器上还跑着别的项目（bazi-paipan 也开
+    # `-m uvicorn app.main:app`，端口 8001）。之前只匹配 "uvicorn app.main:app"
+    # 会把它当成本项目的后端 → 永远"已有后端在启动"，8766 再也起不来（实测卡 16 分钟）。
     $procs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue
-    foreach ($p in $procs) {
-        if ($p.CommandLine -and $p.CommandLine -match 'uvicorn\s+app\.main:app') { return $true }
-    }
-    return $false
+    return @($procs | Where-Object {
+        $_.CommandLine -and $_.CommandLine -match 'uvicorn\s+app\.main:app' -and
+        ($_.CommandLine -match '8766' -or $_.CommandLine -match 'drama-studio')
+    })
+}
+
+function Test-BackendStarting {
+    return ((Get-BackendProcs).Count -gt 0)
 }
 
 function Start-Backend {
@@ -91,17 +95,36 @@ $RESUMABLE = @("full_pipeline", "rechain_from", "batch_frames", "batch_videos",
                "batch_transitions", "bake", "export_final", "tts", "breakdown", "script", "outline")
 
 Log "watchdog 启动（pid=$PID）"
+$script:beWait = 0
 
 while ($true) {
     try {
         $beUp = Test-Http "http://127.0.0.1:8766/api/projects"
         if (-not $beUp) {
-            Start-Backend
+            $bp = Get-BackendProcs
+            if ($bp.Count -gt 0) {
+                # 进程在、端口不在：可能是冷启动，也可能是僵死的 uvicorn。
+                # 连续 6 轮（≈4.5 分钟）都不响应就强杀重来，否则会永久卡住。
+                $script:beWait = $script:beWait + 1
+                if ($script:beWait -ge 6) {
+                    Log "[kill] 后端进程存在但 8766 不响应，强杀重启"
+                    $bp | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                    $script:beWait = 0
+                    Start-Sleep -Seconds 2
+                } else {
+                    Log "[wait] 后端进程在启动（第 $script:beWait 轮等待）"
+                }
+            } else {
+                $script:beWait = 0
+            }
+            if ((Get-BackendProcs).Count -eq 0) { Start-Backend }
             # 给冷启动留足时间，别在 30 秒内又判死
             for ($i = 0; $i -lt 12; $i++) {
                 Start-Sleep -Seconds 5
-                if (Test-Http "http://127.0.0.1:8766/api/projects") { $beUp = $true; Log "[ok] 后端就绪"; break }
+                if (Test-Http "http://127.0.0.1:8766/api/projects") { $beUp = $true; $script:beWait = 0; Log "[ok] 后端就绪"; break }
             }
+        } else {
+            $script:beWait = 0
         }
 
         $cfUp = Test-Http "http://127.0.0.1:8188/system_stats"
