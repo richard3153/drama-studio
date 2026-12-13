@@ -196,7 +196,8 @@ Q3 = (
 
 Q4 = (
     "看这张图，只输出一个 JSON，不要任何分析过程：\n"
-    '{"action": "画面里主要人物在做什么，一句中文20字内",'
+    '{"action": "画面里每个人各在做什么，按 谁+动作+朝向 写，一句中文30字内；'
+    '没有人物就写 无主要人物",'
     ' "extra": [画面里明显突兀、像多余出现的东西，中文；没有就空数组]}'
 )
 
@@ -699,14 +700,20 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         _s = re.sub(r"[，,。.;；：:\s]", "", seen_action)
         _grams = {_w[i:i + 2] for i in range(max(0, len(_w) - 1))}
         _hit = {g for g in _grams if g in _s}
-        if not _hit and len(_w) >= 6:
+        # 【#249】VL 只回"画面里主要人物在站立"这类**无动作细节**的句子时，不判内容不符。
+        # 本镜图是对的（s21 第 00016 版：老陈握警棍、林晚正视前方，只差"身体前倾"），
+        # 2b 级视觉模型对着合成帧就爱给这种笼统回答；把它当"画面讲了另一件事"去毙，
+        # 是拿取证模型的懒惰当画面错误。判据改成：描述必须先有细节（≥12 字且不是纯站立句），
+        # 才有资格判"内容无关"；否则记为证据不足，放行。
+        _generic = len(_s) < 14 and bool(re.search(r"站立|站着|站在|静止|不动|看向|看着", _s))
+        if not _hit and len(_w) >= 6 and len(_s) >= 12 and not _generic:
             items.append({"k": "content", "ok": False,
                           "why": f"画面内容与镜头卡无关：卡写「{want[:20]}」，画面是「{seen_action[:20]}」"})
             issues.append("画面内容与动作不符：这一帧拍的不是镜头卡写的事（措辞差异除外）")
         else:
             items.append({"k": "action", "ok": True,
                           "why": f"画面：{seen_action[:24]}" if _hit else
-                                 f"画面：{seen_action[:24]}（措辞不同，仅供参考）"})
+                                 f"画面：{seen_action[:24]}（取证描述过于笼统，内容判据放行）"})
     else:
         items.append({"k": "action", "ok": True, "why": seen_action or "未取证"})
 
