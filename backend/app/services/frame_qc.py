@@ -205,7 +205,9 @@ Q5_TMPL = (
     "看这张图，只输出一个 JSON，不要任何分析过程：\n"
     '{"item": "画面里的 __PROP__ 是什么，5字内；没有就填 无",'
     ' "hand_ok": 这样东西的尺寸，是不是一只手或两只手能自然拿住的(true/false),'
-    ' "covers": "它遮住了人物的多少，从 很少/半个上身/整个上身及以上 里选一个；画面没人填 无"}'
+    ' "covers": "它遮住了人物的多少，从 很少/半个上身/整个上身及以上 里选一个；画面没人填 无",'
+    ' "height_ratio": 这个东西的高度大约占画面里那个人身高的几分之几，'
+    '给 0 到 1 之间的小数（例如占三分之一填 0.33，跟人一样高填 1.0）；画面没人或看不出填 -1}'
 )
 
 
@@ -362,15 +364,18 @@ def _colors_in(text: str) -> set[str]:
 
 
 def _look_expect(db, shot) -> dict:
-    """角色槽位 → 质检比对面的期望值（发色/上衣色/下装色/服装形制）。
+    """角色槽位 → 质检比对面的期望值（六层圣经里的可判层）。
 
     【#239】只取第一个角色：多人镜里 VL 描述的是"最显眼的那个人"，
     拿全员的槽位去比必然误判。
+    【#241】改走 `character_bible.bible_of()`：分层逻辑与生成侧共用同一份实现，
+    否则"生成时按上衣/下装分槽、质检时又按另一套规则切分"必然对不上。
     """
     try:
         from sqlalchemy import select
 
         from ..db import Character
+        from . import character_bible as cb
         names = _char_names(shot)
         if not names or db is None:
             return {}
@@ -381,24 +386,61 @@ def _look_expect(db, shot) -> dict:
         slots = json.loads(c.prompt_json or "{}")
         if not isinstance(slots, dict):
             return {}
-        hair = str(slots.get("hair") or "")
-        clo = str(slots.get("clothing") or "")
-        segs = [x.strip() for x in re.split(r"[;,]|\s-\s", clo) if x.strip()]
-        top = segs[0] if segs else ""
-        bottom = segs[1] if len(segs) > 1 else ""
+        bible = cb.bible_of(slots)
+        top, bottom, shoe = bible.get("top") or "", bible.get("bottom") or "", \
+            bible.get("shoe") or ""
+        clo = " ".join(x for x in (top, bottom, shoe) if x)
         garments = [w for w in _GARMENT_WORDS if w in clo.lower()]
-        return {"hair_color": list(_colors_in(hair)),
+        return {"hair_color": list(_colors_in(bible.get("hair") or "")),
                 "top_color": list(_colors_in(top)),
                 "bottom_color": list(_colors_in(bottom)),
+                "shoe_color": list(_colors_in(shoe)),
                 "garments": garments[:3],
-                "garment_cn": [cn for g in garments[:3] for cn in _GARMENT_CN.get(g, ())]}
+                "garment_cn": [cn for g in garments[:3] for cn in _GARMENT_CN.get(g, ())],
+                # #241：把六层的原文也带上，报错时能说清"哪一层不对"
+                "layers": {"hair": bible.get("hair") or "", "top": top,
+                           "bottom": bottom, "shoe": shoe,
+                           "accessory": bible.get("accessory") or "",
+                           "palette": bible.get("palette") or ""}}
     except Exception:
         return {}
 
 
+def _prop_expect(db, shot) -> tuple[float, str, str]:
+    """本镜主角道具的尺寸期望：(允许占身高比例上限, 道具名, 尺寸档位)。
+
+    【#242】治"一张 21×15cm 的通报被画成挡半身的海报"：设定里本来就写了物理尺寸，
+    质检不再只靠"一只手能不能拿住"这种主观判断，而是拿 VL 报出的 `height_ratio`
+    跟档位上限做数值比较。取不到道具就返回 (0, "", "")。
+    """
+    try:
+        from sqlalchemy import select
+
+        from ..db import Prop
+        from . import character_bible as cb
+        names = _prop_names(shot)
+        if not names or db is None:
+            return 0.0, "", ""
+        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+        by_name = {p.name: p for p in rows}
+        obj = by_name.get(names[0])
+        if obj is None:
+            return 0.0, names[0], ""
+        try:
+            pj = json.loads(obj.prompt_json or "{}")
+        except Exception:
+            pj = {}
+        subj = str((pj or {}).get("subject") or obj.description or obj.base_prompt or "")
+        cls, ratio = cb.prop_size_class(subj)
+        return float(ratio), names[0], cls
+    except Exception:
+        return 0.0, "", ""
+
+
 def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
           q4: dict | None = None, q5: dict | None = None, q6: dict | None = None,
-          expect_look: dict | None = None, free_comfy: bool = True) -> dict:
+          expect_look: dict | None = None, free_comfy: bool = True,
+          expect_prop_ratio: float = 0.0) -> dict:
     """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
     items: list[dict] = []
     issues: list[str] = []
@@ -563,20 +605,36 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         covers = str(q5.get("covers") or "").strip()
         hand_ok = str(hand_ok).strip().lower() in ("true", "1", "yes", "是")
         covered = bool(re.search(r"整个上身|全身|一半|多半", covers))
+        # 【#242】量化判据：VL 报"道具高度占人物身高几分之几"，跟资产设定的物理尺寸档位比。
+        # 这是把"看着像海报"从主观感受变成数值：一辆 A5 通报上限 0.30，占 0.5 就一定错。
+        _ratio = -1.0
+        try:
+            _ratio = float(q5.get("height_ratio"))
+        except Exception:
+            _ratio = -1.0
+        _limit = float(expect_prop_ratio or 0)
+        # 容差：特写镜里道具本来就占画面大（镜头怼着票面拍），不能按全景的比例尺判。
+        # 所以取 max(1.5×上限, 0.45) 当阈值——0.45 以下一律不判错，避免误杀真实特写。
+        over_size = bool(_limit and _ratio > 0 and _ratio > max(_limit * 1.5, 0.45))
         if not q5:
             items.append({"k": "prop_scale", "ok": True, "why": "比例未取证，跳过"})
-        elif not hand_ok or covered:
-            why = f"道具尺寸不合理（{_prop5 or _tmp_props[0]}：" \
-                  + ("一只手拿不住" if not hand_ok else "") \
-                  + ("，" if not hand_ok and covered else "") \
-                  + (f"遮住{covers}" if covered else "") + "）"
+        elif not hand_ok or covered or over_size:
+            _bits = []
+            if not hand_ok:
+                _bits.append("一只手拿不住")
+            if covered:
+                _bits.append(f"遮住{covers}")
+            if over_size:
+                _bits.append(f"占身高 {_ratio:.0%}（上限 {_limit:.0%}）")
+            why = f"道具尺寸不合理（{_prop5 or _tmp_props[0]}：" + "，".join(_bits) + "）"
             items.append({"k": "prop_scale", "ok": False, "why": why})
             issues.append(f"道具比例失真：{_prop5 or _tmp_props[0]} 看着像大尺寸海报"
-                          f"（{covers or '一只手拿不住'}），"
+                          f"（{'，'.join(_bits)}），"
                           "把道具画成海报的帧在出片之前就该被退回去")
         else:
+            _r = f"，占身高 {_ratio:.0%}" if _ratio > 0 else ""
             items.append({"k": "prop_scale", "ok": True,
-                          "why": f"{_prop5 or _tmp_props[0]} 尺寸可手持（遮住：{covers or '很少'}）"})
+                          "why": f"{_prop5 or _tmp_props[0]} 尺寸可手持（遮住：{covers or '很少'}{_r}）"})
     else:
         items.append({"k": "prop_scale", "ok": True,
                       "why": "本镜没有可判的「道具与人的比例」（空镜或无指定道具）"})
@@ -632,7 +690,20 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                                         "identity") else 10
                       for it in fails)
     score = max(30, min(100, score))
+    # 【#241】"先分类、再定点修"（DramaAgent 的做法）：把失败项翻成**修复动作**，
+    # 而不是一律"换颗种子重掷"。identity 要动参考图/身份句，prop_scale 要动体块或尺度句，
+    # people/extra 要加负面，size 要改构图句——换种子对这几类基本无效。
+    _ACT = {"identity": "identity_boost", "prop_scale": "prop_rescale",
+            "people": "neg_boost", "extra": "neg_boost",
+            "size": "framing_boost", "text": "text_route", "props": "neg_boost"}
+    repair = []
+    for it in fails:
+        act = _ACT.get(it["k"])
+        if act and act not in repair:
+            repair.append(act)
     return {"verdict": verdict, "items": items, "issues": issues, "score": score,
+            "repair": repair,
+            "fail_cats": [it["k"] for it in fails],
             "note": "；".join(issues[:3]) or "七项全部通过",
             "evidence": {"people": seen_people, "size": seen_size,
                          "props": seen_props, "has_text": has_text, "text_ok": text_ok,
@@ -726,6 +797,7 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         _names6 = _char_names(shot)
         _q6 = Q6_TMPL if _names6 else ""
         _expect_look = _look_expect(db, shot) if _names6 else {}
+        _prop_ratio, _prop_name, _prop_cls = _prop_expect(db, shot)
         async with httpx.AsyncClient(timeout=QC_TIMEOUT) as c:
             for slot, question in (("q1", Q1),
                                    ("q2", Q2_TMPL.replace("__PROPS__", cand)),
@@ -767,7 +839,8 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
                 "elapsed": round(time.time() - t0, 1)}
 
     answered = sum(1 for x in (q1, q2, q3, q4, q5) if x)
-    res = judge(shot, q1, q2, q3, q4, q5, q6, expect_look=_expect_look)
+    res = judge(shot, q1, q2, q3, q4, q5, q6, expect_look=_expect_look,
+                expect_prop_ratio=_prop_ratio)
     if budget_hit:
         res["note"] = ((res.get("note") or "") +
                        f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/5 项）").strip("；")

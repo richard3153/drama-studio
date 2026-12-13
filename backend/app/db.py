@@ -240,6 +240,10 @@ class Shot(Base):
     qc_status: Mapped[str] = mapped_column(String(12), default="")   # ""=未检 / pass / fail / error
     qc_note: Mapped[str] = mapped_column(Text, default="")           # 一句话中文结论（前端徽标直接用）
     qc_json: Mapped[str] = mapped_column(Text, default="{}")         # 完整判定：items/issues/score/elapsed/model
+    # 【#245】候选制（candidates → selected，借鉴 Plotloom 的仓库式工作流）：
+    # 同一镜出 N 个候选，逐张质检，AI 按分数排序、人再一眼挑定。存的是
+    # [{"path","seed","score","verdict","note","selected"}]，选中那张同时写进 first_frame_path。
+    candidates_json: Mapped[str] = mapped_column(Text, default="[]")
     status: Mapped[str] = mapped_column(String(24), default="planned")   # planned/first_ready/end_ready/video_ready
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
@@ -417,6 +421,7 @@ def _migrate():
             ("qc_status", "VARCHAR(12) DEFAULT ''"),
             ("qc_note", "TEXT DEFAULT ''"),
             ("qc_json", "TEXT DEFAULT '{}'"),
+            ("candidates_json", "TEXT DEFAULT '[]'"),
             ("camera_motivation", "TEXT DEFAULT ''"),
             ("impact_at", "FLOAT DEFAULT 0"),
             ("axis_left", "VARCHAR(40) DEFAULT ''"),

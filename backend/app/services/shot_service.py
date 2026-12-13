@@ -27,6 +27,7 @@ from ..scheduler.vram import pick_model, registry
 from ..style_presets import ANTI_OVER_RENDER_NEG, anti_over_render_neg, style_family
 from .dialects import clamp_duration, negative_for as dialect_negative, wrap_video_prompt
 from .prompt_templates import neg_for
+from . import character_bible as cbible
 
 logger = logging.getLogger(__name__)
 
@@ -2493,7 +2494,8 @@ def _qwen_hires(w: int, h: int, target: int = 1344) -> tuple[int, int]:
 
 async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, neg: str,
                       frame_type: str, save_root: Path, prefix: str,
-                      w: int, h: int, seed: int, comfy, prop_blank: bool = False) -> Path:
+                      w: int, h: int, seed: int, comfy, prop_blank: bool = False,
+                      identity_boost: bool = False) -> Path:
     """人物中近景 / 特写首帧走 Qwen-Image —— 与角色设计板同底模、同风格锁。
 
     【为什么】角色资产 100% 走 `img_qwen_image`（设计板 5 格同族才可能严格同脸），
@@ -3015,8 +3017,11 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # 换脸风险远小于构图风险，所以这一档只保留立绘（定服装、配色、体型）。
         _outfit_only = False
         if _wide and len(refs) >= 2 and not _multi_ref:
-            refs = refs[1:2]
-            _outfit_only = True
+            # 【#241】原来这里只留立绘（`refs[1:2]`），把面部参考整个丢掉 ——
+            # 全景/远景恰恰是人脸只有几十像素、最容易被底模自由发挥的景别。
+            # 用户的投诉正是从全景镜开始的（"人小、脸完全不是资产那个人"）。
+            # 现在保留"脸 + 立绘"两张：脸定身份，立绘定服装配色体型。
+            refs = refs[:2]
         # 【2026-12-08】场景设计图进 Qwen 参考序列（全景/远景先开门）。
         # 现场证据：s2 全景 vs `p7_scene2_main_1298487580.png` —— 资产图里
         # "暖黄顶灯对撞冷蓝车窗"的冷暖反差在分镜里整个消失，整片被压成灰暗。
@@ -3032,19 +3037,38 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             if _sc and Path(_sc).exists():
                 if init_from == "场景资产图":
                     # init 已经是这张场景图了，再当参考图喂一遍等于"空镜强化"，
-                    # 人物会被环境吞掉（出成空车厢）。这时参考图改成喂立绘，
-                    # 让编码器知道"要往这个空间里放这样一个人"。
-                    refs = _face_ref_paths(db, shot, limit=2)
-                    if len(refs) >= 2:
-                        refs = refs[1:2]
-                    _outfit_only = True
+                    # 人物会被环境吞掉（出成空车厢）。这时参考图只喂人物，且**保留脸**。
+                    refs = _face_ref_paths(db, shot, limit=2)[:2]
+                    _outfit_only = False
                     _sc = None
                 else:
-                    refs = [str(_sc)]
+                    # 【#241】原来这里是 `refs = [str(_sc)]` —— 把人物参考**整段覆盖**，
+                    # 全景镜于是变成"只有场景图、一张人脸参考都没有"，身份彻底交给文字。
+                    # 改为：人物参考在前（image_1..n，位置越靠前影响力越大），场景在后。
+                    refs = (refs[:2] if refs else []) + [str(_sc)]
                     _outfit_only = False
             else:
                 _sc = None
         refs = _keep_project_refs(shot.project_id, refs, "首帧")
+        # 【#241】身份修复档：参考图只留人脸（多人=每人一张脸），把场景/立绘全部撤掉。
+        # 依据是这一档的失败原因是"脸不像"，不是"场景不像"——参考图越杂，
+        # 编码器越倾向于把几张图平均成一个"中间人"。
+        if identity_boost:
+            try:
+                _nb = len([x for x in json.loads(shot.characters_json or "[]") if str(x).strip()])
+            except Exception:
+                _nb = 1
+            try:
+                _fb = _multi_face_refs(db, shot, max_people=3) if _nb > 1 \
+                    else _face_ref_paths(db, shot, limit=1)
+            except Exception as _e:
+                _fb = []
+                print(f"[#241] 身份修复取脸失败 s{shot.idx}: {_e}", flush=True)
+            if _fb:
+                refs = _fb
+                _sc = None
+                _prop_ref = None
+                print(f"[#241] s{shot.idx} 身份修复：参考图只留人脸 {len(refs)} 张", flush=True)
         if refs:
             # #184：把实际喂进去的参考图打印出来，便于事后核对"到底用的哪几张"
             print(f"[#184] s{shot.idx} 首帧参考图 {len(refs)} 张: "
@@ -3076,9 +3100,13 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             for i, k in enumerate(kinds):
                 w_ord = _ORD[i] if i < len(_ORD) else f"image {i + 1}"
                 if k == "face":
-                    seg = (f"the {w_ord} reference image defines this character's face exactly: "
-                           "same facial features, same eye shape, same eyebrows, same jawline, "
-                           "same hairstyle")
+                    # 【#241】把"身份来自这张图"写成硬约束：模型对 "same face" 的服从度
+                    # 远低于 "do not redesign"。行业做法（Moyin 6 层锚点 / ArcReel 角色 DNA）
+                    # 都是先把参考图钉成唯一身份来源，再谈别的。
+                    seg = (f"the {w_ord} reference image is the identity of this character, "
+                           "copy that exact face: same facial proportions, same eye shape, "
+                           "same eyebrows, same jawline, same hairstyle, same age; do not "
+                           "redesign, restyle or beautify the face")
                     if _multi_names and _multi_ref and i < len(_multi_names):
                         # #184：多人镜每人一张脸，必须逐张指认，否则模型把两张脸
                         # 平均成一个"既不像 A 也不像 B"的人。
@@ -3351,14 +3379,69 @@ def _prop_main_ref(db, shot: Shot, limit: int = 1) -> list[str]:
         return []
 
 
+def _prop_scale_tokens(db, shot: Shot, prompt: str) -> str:
+    """道具物理尺寸尺度句（#242）：把"这东西到底多大"写成确定性约束。
+
+    【为什么不能只靠提示词里的形容词】用户的原话是"这个实物应该一只手就能拿的东西，
+    为什么做的像海报大小，都挡整个身体了"。模型对 "a small notice" 的理解完全是概率的，
+    同一句话在 A5 与海报之间随机落点。行业里治这个病靠**几何锚**（DramaDirector 检索
+    真实镜头的 depth+pose 当首帧条件），我们没有那条支路，就退一步用**物理尺寸**锚：
+    道具设定里本来就写着 "roughly 10x6 cm" / "70 cm"，按它换算成"占人物身高最多几分之几"，
+    写进提示词前段。同一句话在任何景别下都指向同一个物理量，比"small"稳定得多。
+    """
+    try:
+        from ..db import Prop
+        names = json.loads(shot.props_json or "[]") \
+            if isinstance(shot.props_json, str) else (shot.props_json or [])
+        names = [str(x.get("name") if isinstance(x, dict) else x).strip() for x in names]
+        names = [n for n in names if n]
+        if not names:
+            return ""
+        # 空镜没有人体参照物，尺度句没有意义
+        chars = json.loads(shot.characters_json or "[]") \
+            if isinstance(shot.characters_json, str) else (shot.characters_json or [])
+        if not [c for c in chars if str(c).strip()]:
+            return ""
+        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+        by_name = {p.name: p for p in rows}
+        _act = " ".join(str(getattr(shot, k, "") or "") for k in
+                        ("subject_action", "blocking", "beat")).lower()
+        low_prompt = (prompt or "").lower()
+        for n in names:
+            obj = by_name.get(n)
+            if obj is None:
+                continue
+            try:
+                _pj = json.loads(obj.prompt_json or "{}")
+            except Exception:
+                _pj = {}
+            subj = str((_pj or {}).get("subject") or obj.description or obj.base_prompt or "")
+            if not subj:
+                continue
+            # 只在本镜真的用得上这个道具时注入：名字出现在提示词里，或动作里在用它。
+            # 否则会给"掐喉特写"这类镜头平白塞一句"这张纸多大"，把无关道具招回画面。
+            if (n.lower() in low_prompt) or _prop_in_action(subj, _act):
+                return cbible.prop_scale_clause(subj)
+        return ""
+    except Exception as e:
+        print(f"[#242] 道具尺度句生成失败: {e}", flush=True)
+        return ""
+
+
 def _identity_block(db, shot: Shot, name: str, ref_label: str = "image_1") -> str:
-    """「同一个人」硬锚句：性别年龄国籍 + 五官 + 发型 + 服装，并显式指向参考图。
+    """「同一个人」硬锚句（#241 升级为角色圣经六层）。
 
     【#239 为什么必须在生成时查库】拆解发生在资产确认**之前**：P11 全部 23 镜的
     `char_looks_json` 都是空数组（资产生成时角色行还不存在），于是 `solo_prompts_json`
     里一个人的外观词都没有，两条单人提示词甚至一模一样。单人图只能靠底模先验画人
     ——用户看到的"分镜里的人和资产图完全不像"就是这么来的。
     资产库才是唯一真相：生成时直接从 `characters.prompt_json` 取槽位，不回读拆解缓存。
+
+    【#241 与旧版的差别】旧版只写 `same face and same hair` + 三段形容词，属于"文字复述"。
+    新版走 `character_bible.bible_prompt()`：先把身份钉在参考图上（"不得重新设计这张脸"），
+    再按 脸/发/上衣/下装/鞋/配饰/色板 逐层点名——每层都对应质检的一项，
+    这样"哪一层不像"能被定位，而不是笼统地"像不像"。
+    全景/远景不塞五官（会把远处的人顶成大头，历史实测），只留发型与服装。
     """
     try:
         c = db.scalars(select(Character).where(
@@ -3371,21 +3454,15 @@ def _identity_block(db, shot: Shot, name: str, ref_label: str = "image_1") -> st
             slots = {}
         if not isinstance(slots, dict):
             slots = {}
-        ident = str(slots.get("identity") or "")
-        low = ident.lower()
-        g = "woman" if "female" in low else ("man" if "male" in low else "")
-        m = re.search(r"\b(\d{1,2})\b", ident)
-        eth = str(slots.get("ethnicity") or "").strip().lower()
-        who = " ".join(x for x in (f"{m.group(1)}-year-old" if m else "", eth, g) if x)
-        bits: list[str] = []
-        for key, n in (("face_visual", 14), ("hair", 6), ("clothing", 12)):
-            raw = str(slots.get(key) or "")
-            seg = " ".join([x.strip() for x in raw.split(",") if x.strip()][:3])
-            seg = " ".join(seg.split()[:n]).strip()
-            if seg:
-                bits.append(seg)
-        head = f"the same {who or 'person'} as {ref_label}, same face and same hair"
-        return ", ".join([head] + bits)
+        _size = str(getattr(shot, "shot_size", "") or "") + \
+            str(getattr(shot, "framing_start", "") or "")
+        _wide = any(k in _size for k in ("全景", "远景", "wide", "establishing"))
+        bible = cbible.bible_of(slots)
+        txt = cbible.bible_prompt(bible, ref_label=ref_label, wide=_wide)
+        if txt:
+            return txt
+        # 槽位全空时的最后兜底：至少把"这是参考图里的人"说清楚
+        return f"the exact same person as {ref_label}, identical face and hair"
     except Exception as e:
         print(f"[#239] 身份锚句生成失败 {name}: {e}", flush=True)
         return ""
@@ -4216,6 +4293,15 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             prompt = prompt + ", " + etok
     # 中文道具名 → 英文主体词（道具改名后镜头卡里会残留中文名，SDXL 不认）
     prompt = _localize_props(db, shot, prompt)
+    # 【#242】道具物理尺寸锚：按道具设定里的真实 cm 数，写成"占人物身高最多几分之几"。
+    # 插在前段（第 3 位）—— 构图类约束排在句尾等于没写（CLIP 77 token 截尾）。
+    _psc = _prop_scale_tokens(db, shot, prompt)
+    if _psc and _psc[:32].lower() not in (prompt or "").lower():
+        _pparts = [p.strip() for p in prompt.split(",") if p.strip()]
+        if len(_pparts) >= 3:
+            prompt = ", ".join(_pparts[:2] + [_psc] + _pparts[2:])
+        else:
+            prompt = prompt + ", " + _psc
     # 【2026-12-07】多人镜的空间关系写成词。SDXL 那边已经有站位深度图当结构 hint，
     # 但 Qwen 通道没有任何 ControlNet，「谁在左谁在右、谁离机位近」只能靠提示词承；
     # 而且双方同时有词也不会打架——depth 管几何，词管语义，方向一致时互相加强。
@@ -4278,6 +4364,26 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             prompt = ", ".join([_parts[0], _blank] + _parts[1:])
         else:
             prompt = _blank
+    # 【#241】质检分类 → 定点修复的三个开关（不再是"一律换种子重掷"）
+    # · identity_boost：身份不对 → 身份句顶到最前 + 参考图只留脸（见 _qwen_frame）
+    # · neg_boost：多手/多人/悬浮物 → 负面加结构类硬排除
+    # · framing_boost：景别偏了 → 构图句再插一次（模型对尾部服从度最低，重复前段仍有收益）
+    if params.get("identity_boost"):
+        _ib = ("the person's face is copied from the reference image and must stay identical "
+               "to it, do not change the facial features, do not beautify, ")
+        prompt = _ib + prompt
+    if params.get("neg_boost"):
+        neg += (", extra person, extra hands, extra pair of hands, third arm, duplicated "
+                "limbs, duplicated face, floating object, object floating in mid-air, "
+                "disconnected body parts, merged bodies")
+    if params.get("framing_boost"):
+        _fs = str(getattr(shot, "framing_start", "") or getattr(shot, "shot_size", "") or "")
+        if any(k in _fs for k in ("特写", "近景", "close")):
+            prompt = _insert_comp(prompt, "tight framing, the subject fills the frame, "
+                                          "no wide background, no full body")
+        else:
+            prompt = _insert_comp(prompt, "full spatial layout readable, the subject stands "
+                                          "small within the space, no face fills the frame")
     # 【2026-12-08】这里不再写底模名。上面 `pick_model` 选的是 SDXL 池里的模型，
     # 但真正走哪条通道要到下面 `_qwen_frame_ok` 才定；原来把 {model_key} 写进进度，
     # 于是 Qwen 任务在任务列表里显示"生成首帧（img_animaginexl）"，
@@ -4291,6 +4397,14 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     aneg = _action_tokens(shot, "negative")
     if aneg:
         neg += f", {aneg}"
+    # 【#242】道具尺度/结构防线（用户点名的三类画面病：物品像海报、多一双手、杯子悬空）
+    # 正向已经写死了物理尺寸，负向再挡一遍"尺度失控 + 结构断裂"：
+    # 悬浮物、没人拿的物体、多出来的手臂/手、物体与手分离。
+    if _psc:
+        neg += (", oversized prop, prop as large as a poster, prop bigger than the torso, "
+                "prop floating in the air, object floating unsupported, prop detached from "
+                "the hand, object not held by any hand, extra hands, extra pair of hands, "
+                "third arm, disembodied hand, duplicated arms, object merged into the body")
     # 【#230】纸面合成镜：画面里不许有纸，纸由合成贴（见上面 prop_blank 段）
     if params.get("prop_blank"):
         neg += (", newspaper, paper sheet, sheet of paper, document, printed report, "
@@ -4353,7 +4467,9 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
                              # 【#232】纸面合成镜的标志必须显式传下去：靠 shot 上的瞬态属性
                              # 不保险（00029 又冒出一条印着"陈默车祸现场 2014"的纸带，
                              # 说明参考图还是被喂了）。
-                             prop_blank=bool(params.get("prop_blank")))
+                             prop_blank=bool(params.get("prop_blank")),
+                             # 【#241】身份修复：参考图只留脸、且脸排第一
+                             identity_boost=bool(params.get("identity_boost")))
 
 
 def grade_to_scene_anchor(db, shot: Shot, img_path: str, alpha: float = 0.7) -> bool:
@@ -4846,6 +4962,113 @@ async def qc_episode_frames(db, task, params: dict) -> dict:
     return stat
 
 
+def backfill_char_looks(db, episode_id: int) -> int:
+    """用角色圣经把空掉的 `char_looks_json` 补回来（#243 资产先行门禁的一部分）。
+
+    【为什么需要】拆解发生在资产确认之前，`char_looks_json` 天然会是 `[]`；
+    一旦它空了，`solo_prompts_json` 里的单人描述、站位词、`_look_tokens` 全都跟着空，
+    生成时只能靠底模先验编人。P11 的 23 镜全军覆没就是这个原因。
+    修法不是"让拆解重新跑一遍"（要花几十分钟），而是**开跑前把空的地方从资产库补齐**：
+    角色圣经本来就有全部外观信息，回填是纯本地操作，零成本、幂等。
+    """
+    fixed = 0
+    try:
+        shots = db.scalars(select(Shot).where(Shot.episode_id == episode_id)
+                           .order_by(Shot.idx)).all()
+        chars = db.scalars(select(Character).where(
+            Character.project_id == shots[0].project_id)).all() if shots else []
+        by_name = {c.name: c for c in chars}
+        for s in shots:
+            try:
+                names = json.loads(s.characters_json or "[]") \
+                    if isinstance(s.characters_json, str) else (s.characters_json or [])
+            except Exception:
+                names = []
+            names = [str(n).strip() for n in names if str(n).strip()]
+            if not names:
+                continue
+            try:
+                cur = json.loads(s.char_looks_json or "[]") \
+                    if isinstance(s.char_looks_json, str) else (s.char_looks_json or [])
+            except Exception:
+                cur = []
+            cur = [str(x) for x in cur if str(x).strip()]
+            if len(cur) >= len(names):
+                continue
+            size = str(getattr(s, "shot_size", "") or "") + \
+                str(getattr(s, "framing_start", "") or "")
+            wide = any(k in size for k in ("全景", "远景", "wide", "establishing"))
+            looks = []
+            for n in names:
+                c = by_name.get(n)
+                if c is None:
+                    looks.append("")
+                    continue
+                try:
+                    slots = json.loads(c.prompt_json or "{}")
+                except Exception:
+                    slots = {}
+                looks.append(cbible.bible_looks(cbible.bible_of(slots), wide=wide))
+            s.char_looks_json = json.dumps(looks, ensure_ascii=False)
+            fixed += 1
+        if fixed:
+            db.commit()
+    except Exception as e:
+        print(f"[#243] char_looks 回填失败: {e}", flush=True)
+    return fixed
+
+
+def preflight_episode(db, episode_id: int) -> dict:
+    """开跑前体检（#243「资产先行」硬门禁）。
+
+    【为什么要门禁】ArcReel / Toonflow 都把"资产库"放在分镜之前当硬前置；我们的
+    拆解却可以早于资产确认，于是"角色行还不存在"这件事一路静默传到最后出图，
+    变成 23 镜全部换脸。等到出图才发现，已经烧掉几十分钟 GPU。
+    门禁只挡**没有它就必然错**的东西（角色缺资产/缺脸锁），场景锚图与道具板缺了只警告
+    ——那两类还有文字兜底，不该拦着整集不跑。
+
+    返回：{"ok": bool, "blockers": [...], "warnings": [...], "looks_filled": n}
+    """
+    from ..db import Scene
+    shots = db.scalars(select(Shot).where(Shot.episode_id == episode_id)
+                       .order_by(Shot.idx)).all()
+    if not shots:
+        return {"ok": False, "blockers": ["本集还没有分镜，先拆解"], "warnings": [],
+                "looks_filled": 0}
+    project_id = shots[0].project_id
+    chars = db.scalars(select(Character).where(Character.project_id == project_id)).all()
+    by_name = {c.name: c for c in chars}
+    scenes = db.scalars(select(Scene).where(Scene.project_id == project_id)).all()
+    used_chars, blockers, warnings = set(), [], []
+    for s in shots:
+        try:
+            names = json.loads(s.characters_json or "[]") \
+                if isinstance(s.characters_json, str) else (s.characters_json or [])
+        except Exception:
+            names = []
+        for n in [str(x).strip() for x in names if str(x).strip()]:
+            used_chars.add(n)
+        sname = str(getattr(s, "scene_name", "") or "").strip()
+        if sname and not any((sc.name or "") and ((sc.name in sname) or (sname in sc.name))
+                             for sc in scenes):
+            warnings.append(f"s{s.idx} 场景「{sname}」不在场景资产库里（只能靠文字兜底）")
+    for n in sorted(used_chars):
+        c = by_name.get(n)
+        if c is None:
+            blockers.append(f"角色「{n}」不在资产库里（先确认角色资产再拆解/出图）")
+            continue
+        face = str(getattr(c, "face_lock_path", "") or "")
+        if not face:
+            blockers.append(f"角色「{n}」没有脸锁参考图（角色圣经缺图，出图必换脸）")
+        elif not Path(face).is_file():
+            blockers.append(f"角色「{n}」的脸锁文件不存在：{Path(face).name}")
+    looks_filled = backfill_char_looks(db, episode_id)
+    if looks_filled:
+        warnings.append(f"已从角色圣经回填 {looks_filled} 镜的外观锚词（char_looks 原本为空）")
+    return {"ok": not blockers, "blockers": blockers, "warnings": warnings,
+            "looks_filled": looks_filled, "characters": sorted(used_chars)}
+
+
 async def generate_shot_frame(db, task, params: dict) -> dict:
     """params: shot_id, frame_type=first|end
 
@@ -4899,9 +5122,10 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                     break
                 # 【#229】"道具像海报"这种错换种子重掷没用——它是机位/体块定死的。
                 # 正确做法是退回去把道具体块按画幅占比调小、重渲 previz，再出图。
-                _bad = [it for it in (res.get("items") or [])
-                        if it.get("k") == "prop_scale" and not it.get("ok")]
-                if _bad and not params.get("prop_scale_fixed"):
+                # 【#241】把"一律换种子"升级成"按分类定点修"（DramaAgent 的思路）：
+                # 每一类失败对应一个**不同的**旋钮，换种子只对"偶发构图崩坏"有用。
+                repair = list(res.get("repair") or [])
+                if "prop_rescale" in repair and not params.get("prop_scale_fixed"):
                     try:
                         _old = blender_previz.prop_cover()
                         blender_previz.set_prop_cover(round(_old * 0.72, 3))
@@ -4920,18 +5144,95 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                         continue
                     except Exception as _e:
                         print(f"[qc] 比例回退失败：{_e}", flush=True)
-                update_progress(db, task, 0.95,
-                                f"首帧不合格，重跑（{attempt + 1}/{tries}）：{(res.get('note') or '')[:40]}")
                 p2 = dict(params)
                 p2.pop("seed", None)          # 换一颗种子重掷，别再掷出同一张
                 p2["fixed_seed"] = False
+                acts: list[str] = []
+                if "identity_boost" in repair:
+                    # 脸不像：参考图只留人脸 + 身份句顶前，这一档**不能**靠换种子
+                    p2["identity_boost"] = True
+                    acts.append("身份加强")
+                if "neg_boost" in repair:
+                    p2["neg_boost"] = True
+                    acts.append("结构负面")
+                if "framing_boost" in repair:
+                    p2["framing_boost"] = True
+                    acts.append("构图重插")
+                if "text_route" in repair:
+                    # 伪字/字不清：有纸面合成目标就转"空手 + 程序贴字"，否则只压伪字
+                    _pt = None
+                    try:
+                        _pt = paper_target(db, shot)
+                    except Exception:
+                        _pt = None
+                    if _pt:
+                        p2["prop_blank"] = True
+                        acts.append("转纸面合成")
+                    else:
+                        p2["neg_boost"] = True
+                        acts.append("压伪字")
+                update_progress(db, task, 0.95,
+                                f"不合格 → 定点修复（{'/'.join(acts) or '换种子'}），"
+                                f"第 {attempt + 1}/{tries} 次：{(res.get('note') or '')[:36]}")
                 path = await _produce_frame(db, task, shot, project, frame_type, p2)
                 _record_frame(db, shot, frame_type, path)
                 result["path"] = str(path)
                 result["qc_retry"] = attempt + 1
+                result["repair"] = acts or ["seed"]
         except Exception as e:
             print(f"[qc] skip: {e}")
             result["qc"] = {"verdict": "error", "note": f"质检异常：{e}"}
+
+    # —— 候选制（#245，借鉴 Plotloom 的 candidates/ → selected.*）——
+    # 一镜出 N 张（不同种子），逐张质检，按分数排序，最高分自动当选并写回镜头卡，
+    # 其余候选留在 `shots.candidates_json` 里等人一眼挑定（"AI 判 pass"永远不如"人看一眼"）。
+    # 默认 N=1（不额外烧算力），需要时显式传 candidates=2/3。
+    try:
+        _n_cand = max(1, min(4, int(params.get("candidates") or 1)))
+    except Exception:
+        _n_cand = 1
+    if frame_type == "first" and _n_cand > 1 and not _still:
+        try:
+            from .frame_qc import qc_frame as _qc_again
+            cands: list[dict] = []
+
+            def _rec(p, r, sel=False):
+                return {"path": str(p), "score": int((r or {}).get("score") or 0),
+                        "verdict": (r or {}).get("verdict") or "error",
+                        "note": (r or {}).get("note") or "", "selected": sel,
+                        "_res": r}
+
+            cands.append(_rec(path, result.get("qc"), True))
+            for k in range(2, _n_cand + 1):
+                update_progress(db, task, 0.96, f"候选 {k}/{_n_cand}（换种子重出，逐张质检）")
+                pk = dict(params)
+                pk.pop("seed", None)
+                pk["fixed_seed"] = False
+                pk["qc_retry"] = 0
+                pk.pop("candidates", None)
+                _p = await _produce_frame(db, task, shot, project, frame_type, pk)
+                _record_frame(db, shot, frame_type, _p)
+                _r = await _qc_again(db, shot, str(_p))
+                cands.append(_rec(_p, _r, False))
+            best = max(cands, key=lambda c: (c["score"], c["verdict"] == "pass"))
+            for c in cands:
+                c["selected"] = (c["path"] == best["path"])
+            shot.candidates_json = json.dumps(
+                [{kk: vv for kk, vv in c.items() if kk != "_res"} for c in cands],
+                ensure_ascii=False)
+            shot.first_frame_path = best["path"]
+            shot.qc_status = (best["verdict"] or "error")[:12]
+            shot.qc_note = (best["note"] or "")[:400]
+            if best.get("_res"):
+                shot.qc_json = json.dumps(best["_res"], ensure_ascii=False)
+            db.commit()
+            result["path"] = best["path"]
+            result["candidates"] = len(cands)
+            result["qc"] = best.get("_res") or result.get("qc")
+            update_progress(db, task, 0.98,
+                            f"候选 {len(cands)} 张，选中 {best['score']} 分那张")
+        except Exception as _e:
+            print(f"[#245] 候选制失败（保留首张，不影响出图）：{_e}", flush=True)
     return result
 
 

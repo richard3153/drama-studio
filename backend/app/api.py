@@ -3897,6 +3897,73 @@ async def pick_grid_cell(sid: int, body: GridPickBody):
         return await shot_service.pick_grid_cell(db, None, {"shot_id": sid, "cell_path": body.cell_path})
 
 
+@router.get("/shots/{sid}/candidates")
+def shot_candidates(sid: int):
+    """候选列表（#245）：每张候选的分数/判定/是否选中。"""
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404)
+        try:
+            rows = json.loads(s.candidates_json or "[]")
+        except Exception:
+            rows = []
+        for r in rows:
+            if isinstance(r, dict):
+                r["url"] = f"/api/shots/{sid}/candidate-file?path={r.get('path', '')}"
+                r["name"] = Path(str(r.get("path") or "")).name
+        return {"shot_id": sid, "selected": s.first_frame_path or "", "candidates": rows}
+
+
+@router.get("/shots/{sid}/candidate-file")
+def shot_candidate_file(sid: int, path: str = ""):
+    """按路径取候选图（只允许本项目产物目录内的文件）。"""
+    from .scope_middleware import path_allowed
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404)
+    raw = (path or "").strip()
+    if not raw or not Path(raw).is_file():
+        raise HTTPException(404, "候选图不存在")
+    ok, why = path_allowed(s.project_id, raw)
+    if not ok:
+        print(f"[#245] 拦下跨项目候选图：{Path(raw).name} — {why}")
+        raise HTTPException(404, "该文件不属于本项目")
+    return FileResponse(Path(raw), headers=_NO_STORE)
+
+
+class CandidatePickIn(BaseModel):
+    path: str = ""
+
+
+@router.post("/shots/{sid}/select-candidate")
+def shot_select_candidate(sid: int, body: CandidatePickIn):
+    """把某张候选定为这一镜的首帧（原候选全部保留，可来回切）。"""
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404)
+        try:
+            rows = json.loads(s.candidates_json or "[]")
+        except Exception:
+            rows = []
+        hit = next((r for r in rows if str(r.get("path")) == body.path), None)
+        if hit is None:
+            raise HTTPException(400, "这张不是本镜的候选")
+        if not Path(body.path).is_file():
+            raise HTTPException(400, "候选文件已丢失")
+        for r in rows:
+            r["selected"] = (str(r.get("path")) == body.path)
+        s.candidates_json = json.dumps(rows, ensure_ascii=False)
+        s.first_frame_path = body.path
+        s.qc_status = str(hit.get("verdict") or "pass")[:12]
+        s.qc_note = (str(hit.get("note") or "") + "（人工选定候选）")[:400]
+        s.status = "first_ready"
+        db.commit()
+        return {"shot_id": sid, "selected": body.path}
+
+
 @router.get("/shots/{sid}/frame-file")
 def shot_frame_file(sid: int, which: str = "first"):
     from .scope_middleware import path_allowed
@@ -4528,6 +4595,17 @@ async def episode_rechain_from(eid: int, body: BatchIn = None):
     return {"task_id": t.id, "task_type": "rechain_from", "from_idx": from_idx}
 
 
+@router.get("/episodes/{eid}/preflight")
+def episode_preflight(eid: int):
+    """开跑前体检（#243）：角色资产/脸锁缺失会拦下整集，char_looks 会就地回填。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        res = shot_service.preflight_episode(db, eid)
+    return res
+
+
 @router.post("/episodes/{eid}/full-pipeline")
 async def episode_full_pipeline(eid: int, body: BatchIn = None):
     """一键全流程：缺首帧 → 缺视频（自动补尾帧）→ TTS → 成片合成。"""
@@ -4535,13 +4613,18 @@ async def episode_full_pipeline(eid: int, body: BatchIn = None):
         ep = db.get(Episode, eid)
         if not ep:
             raise HTTPException(404, "剧集不存在")
+        # 【#243】资产先行门禁：角色缺资产/缺脸锁时直接拦下，不要烧几十分钟 GPU
+        # 之后才发现 23 镜全是别人。场景锚图/道具板缺失只警告，不阻断。
+        pf = shot_service.preflight_episode(db, eid)
+        if not pf.get("ok"):
+            raise HTTPException(409, "资产未就绪：" + "；".join(pf.get("blockers") or [])[:300])
         params = {"episode_id": eid, "project_id": ep.project_id,
                   "ipa_weight": body.ipa_weight if body else None,
                   "duration": body.duration if body else None,
                   "model_key": body.model_key if body else None}
         t = task_queue.create_task(db, "full_pipeline", params)
     task_queue.spawn_bg(_run_bg(t.id))
-    return {"task_id": t.id, "task_type": "full_pipeline"}
+    return {"task_id": t.id, "task_type": "full_pipeline", "preflight": pf}
 
 
 @router.post("/episodes/{eid}/export-jianying")

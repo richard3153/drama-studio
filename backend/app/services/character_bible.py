@@ -1,0 +1,267 @@
+"""角色圣经（Character Bible）—— 把 `characters.prompt_json` 的散槽位规范化成
+**可独立校验的六层锚点**，并生成"参考图直灌"用的强身份句。
+
+【为什么要有这一层（2026-12-13）】
+用户第 N 次投诉"分镜里的人和角色资产图不像"。当时的做法是运行时从槽位里
+拼一句 `the same 28-year-old chinese woman as image_1, same face and same hair`，
+再接三段五官/发型/服装——这是**文字复述**，模型收到的是形容词，不是身份。
+
+行业里做得好的项目（Moyin Creator 的「角色圣经 + 6 层身份锚点」、ArcReel 的
+「角色设计图先行、每张分镜都以它为基准」）都指向同一件事：一致性要拆成
+**一层一层的可核对项**，每层都能单独被判"对/不对"，而不是一句笼统的"像不像"。
+
+六层（对齐 Moyin 的分法，按我们能拿到的槽位落地）：
+    ① face   脸型/五官        slots.face + face_visual
+    ② hair   发型/发色        slots.hair
+    ③ top    上衣             slots.clothing 第 1 段
+    ④ bottom 下装             slots.clothing 第 2 段
+    ⑤ shoe   鞋               slots.clothing 第 3 段
+    ⑥ extra  配饰/色板/身形   slots.accessories / palette / appearance
+
+本模块不依赖 fastapi/sqlalchemy，任何层都能安全 import（shot_service 与
+frame_qc 都要用，避免循环依赖）。
+"""
+from __future__ import annotations
+
+import re
+
+# 六层的展示名（质检文案与 UI 用中文）
+LAYER_CN = {"face": "脸型五官", "hair": "发型发色", "top": "上衣",
+            "bottom": "下装", "shoe": "鞋", "extra": "配饰色板身形"}
+
+_SHOE_WORDS = ("sneaker", "boot", "shoe", "heel", "sandal", "loafer", "slipper",
+               "鞋", "靴")
+_BOTTOM_WORDS = ("legging", "jean", "pant", "trouser", "skirt", "short", "slack",
+                 "裤", "裙")
+_TOP_WORDS = ("sweater", "hoodie", "shirt", "blazer", "suit", "jacket", "coat",
+              "dress", "tee", "t-shirt", "uniform", "vest", "trench", "cardigan",
+              "毛衣", "卫衣", "衬衫", "西装", "外套", "大衣", "连衣裙", "T恤", "制服",
+              "马甲", "风衣", "针织")
+
+
+def _seg_clothing(clothing: str) -> dict:
+    """把 `clothing` 串拆成 上衣 / 下装 / 鞋 三槽。
+
+    资产槽位的书写惯例是 `black oversized sweater - high-waisted grey leggings -
+    white sneakers`（` - ` 分隔），也见过 `/`、`,`、`·`。没有明确分隔时按关键词归类，
+    归不进去的一律算上衣（上衣永远存在）。
+    """
+    raw = str(clothing or "").strip()
+    if not raw:
+        return {"top": "", "bottom": "", "shoe": ""}
+    segs = [s.strip() for s in re.split(r"\s+-\s+|\s*/\s*|\s*·\s*|；|;", raw) if s.strip()]
+    if len(segs) < 2:
+        segs = [s.strip() for s in raw.split(",") if s.strip()] or [raw]
+    out = {"top": "", "bottom": "", "shoe": ""}
+    for s in segs:
+        low = s.lower()
+        if any(w in low or w in s for w in _SHOE_WORDS):
+            out["shoe"] = out["shoe"] or s
+        elif any(w in low or w in s for w in _BOTTOM_WORDS):
+            out["bottom"] = out["bottom"] or s
+        elif any(w in low or w in s for w in _TOP_WORDS):
+            out["top"] = out["top"] or s
+        else:
+            # 归不进去：上衣还空着就补上衣，否则当下装
+            key = "top" if not out["top"] else ("bottom" if not out["bottom"] else "shoe")
+            out[key] = out[key] or s
+    if not out["top"] and segs:
+        out["top"] = segs[0]
+    return out
+
+
+def _split_cn(s: str, n: int) -> str:
+    """取前 n 个逗号分段（槽位里常写成 "a, b, c"，全要塞进提示词会顶掉别的词）。"""
+    parts = [x.strip() for x in str(s or "").split(",") if x.strip()]
+    return ", ".join(parts[:n])
+
+
+def bible_of(slots) -> dict:
+    """槽位字典 → 六层圣经。槽位缺项就留空，绝不编造。"""
+    if not isinstance(slots, dict):
+        slots = {}
+    clo = _seg_clothing(str(slots.get("clothing") or ""))
+    ident = str(slots.get("identity") or "")
+    low = ident.lower()
+    gender = "woman" if re.search(r"\b(female|woman|girl|lady)\b", low) or "女" in ident \
+        else ("man" if re.search(r"\b(male|man|boy)\b", low) or "男" in ident else "")
+    age = ""
+    m = re.search(r"\b(\d{1,2})\b", ident)
+    if m:
+        age = m.group(1)
+    return {
+        "who": " ".join(x for x in (
+            f"{age}-year-old" if age else "",
+            str(slots.get("ethnicity") or "").strip().lower(),
+            gender) if x),
+        "face": " ".join(x for x in (_split_cn(slots.get("face_visual"), 3),
+                                     _split_cn(slots.get("face"), 2)) if x),
+        "hair": _split_cn(slots.get("hair"), 3),
+        "top": clo["top"],
+        "bottom": clo["bottom"],
+        "shoe": clo["shoe"],
+        "accessory": _split_cn(slots.get("accessories"), 2),
+        "palette": _split_cn(slots.get("palette"), 2),
+        "build": _split_cn(slots.get("appearance"), 2),
+        "expression": _split_cn(slots.get("expression"), 1),
+    }
+
+
+def filled_layers(bible: dict) -> list[str]:
+    """这本圣经里真正有内容的层（质检只判这些层，缺项不当错）。"""
+    if not bible:
+        return []
+    return [k for k in ("face", "hair", "top", "bottom", "shoe") if bible.get(k)]
+
+
+def bible_looks(bible: dict, *, wide: bool = False) -> str:
+    """给 `char_looks_json` / 单人提示词用的短外观串（一行）。
+    全景/远景不带五官（会把"人小"顶成大头，历史实测）。
+    """
+    if not bible:
+        return ""
+    bits = []
+    if not wide:
+        bits.append(bible.get("face") or "")
+        bits.append(bible.get("hair") or "")
+    else:
+        bits.append(bible.get("hair") or "")
+    bits += [bible.get("top") or "", bible.get("bottom") or "", bible.get("shoe") or ""]
+    return ", ".join([b for b in bits if b])
+
+
+def bible_prompt(bible: dict, ref_label: str = "image_1", *, wide: bool = False) -> str:
+    """「参考图直灌」强身份句。
+
+    与旧版（`same face and same hair` + 三段形容词）的区别：
+    ① 先钉死"身份来自参考图、不得重新设计"，再给特征当**核对项**，不是当创作依据；
+    ② 分层点名（脸/发/上衣/下装/鞋），每层都对应质检的一项，改哪层能被立刻定位；
+    ③ 全景不塞五官（会把远处的人顶成大头），只留发型与服装。
+    """
+    if not bible:
+        return ""
+    who = bible.get("who") or "person"
+    head = (f"the exact same {who} as {ref_label}, identical person, "
+            "the face and the hairstyle are copied from the reference image without any "
+            "redesign: identical facial proportions, identical eye shape, identical "
+            "eyebrows, identical jawline, identical hairstyle, do not restyle or "
+            "re-imagine the face")
+    bits = []
+    if not wide and bible.get("face"):
+        bits.append(f"face: {bible['face']}")
+    if bible.get("hair"):
+        bits.append(f"hair: {bible['hair']}")
+    for k, label in (("top", "top"), ("bottom", "bottom"), ("shoe", "footwear")):
+        if bible.get(k):
+            bits.append(f"{label}: {bible[k]}")
+    if bible.get("accessory"):
+        bits.append(f"accessory: {bible['accessory']}")
+    if bible.get("palette"):
+        bits.append(f"color palette: {bible['palette']}")
+    return ", ".join([head] + bits)
+
+
+def bible_expect(bible: dict) -> dict:
+    """质检期望值（frame_qc 用）：每层的颜色词与服装形制。"""
+    if not bible:
+        return {}
+    return {"hair": bible.get("hair") or "",
+            "top": bible.get("top") or "",
+            "bottom": bible.get("bottom") or "",
+            "shoe": bible.get("shoe") or "",
+            "accessory": bible.get("accessory") or "",
+            "palette": bible.get("palette") or ""}
+
+
+# ── 道具物理尺寸（治"一张 A5 通报画成海报大"）───────────────────────────────
+# 只做三档：hand（一只手能拿）/ sheet（双手捧着的纸张）/ large（必须靠墙、靠人抬）。
+# 依据是道具设定里本来就写着的物理尺寸（"roughly 10x6 cm"、"70 cm"），
+# 没有写尺寸时才退回到类目先验。
+_ROD_WORDS = ("baton", "棍", "棒", "stick", "rod", "umbrella", "伞", "pole", "杆",
+              "pipe", "管", "sword", "刀", "knife", "枪", "rifle")
+_PANEL_WORDS = ("poster", "海报", "banner", "横幅", "board", "告示", "billboard",
+                "map", "地图", "flag", "旗")
+_SHEET_WORDS = ("report", "通报", "document", "文件", "letter", "信", "photo", "照片",
+                "book", "册", "menu", "单页", "form", "声明", "notice")
+_CATEGORY_HINT = (
+    ("ticket|票|card|卡|coin|钥匙|key|phone|手机|cup|杯|pen|笔|watch|表|ring|戒指",
+     "hand", 0.16),
+    ("report|通报|document|文件|letter|信|photo|照片|book|册|menu|单页|form|声明",
+     "sheet", 0.30),
+    ("poster|海报|banner|横幅|board|告示|map|地图", "large", 0.55),
+)
+
+
+def _max_dim_cm(text: str) -> float:
+    """从描述里抽最大物理尺寸（cm）。"10x6 cm" → 10；"70 cm" → 70；抽不到返回 0。"""
+    t = str(text or "").lower()
+    best = 0.0
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(?:x|×|\*)\s*(\d+(?:\.\d+)?)\s*cm", t):
+        best = max(best, float(m.group(1)), float(m.group(2)))
+    if best:
+        return best
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*cm\b", t):
+        best = max(best, float(m.group(1)))
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(?:mm|毫米)", t):
+        best = max(best, float(m.group(1)) / 10.0)
+    return best
+
+
+def prop_size_class(text: str) -> tuple[str, float]:
+    """道具描述 → (档位, 允许占人物身高的最大比例)。
+
+    档位：`hand` 一只手能拿 / `sheet` 双手捧的纸 / `rod` 棍棒类细长物 /
+    `large` 必须架着或两人抬的大板。
+
+    返回的比例是**上限**：超过它，这一帧的"道具/人"尺度就一定错了
+    （A5 通报占身高 30% 已经是双手捧到胸前的极限，占到 50% 就是海报了）。
+
+    优先级：先看**真实尺寸**（设定里本来就写了 "roughly 10x6 cm"、"70 cm"），
+    抽不到才退到类目先验——这样同一张"通报"换了尺寸描述，判定会跟着变。
+    """
+    t = str(text or "").lower()
+    dim = _max_dim_cm(t)
+    is_rod = any(w in t for w in _ROD_WORDS)
+    if dim:
+        if dim >= 45:
+            return ("rod" if is_rod else "large"), (0.85 if is_rod else 0.55)
+        if dim >= 18:
+            return "sheet", 0.30
+        return "hand", 0.16
+    for pat, cls, ratio in _CATEGORY_HINT:
+        if re.search(pat, t):
+            return cls, ratio
+    if is_rod:
+        return "rod", 0.85
+    if any(w in t for w in _PANEL_WORDS):
+        return "large", 0.55
+    if any(w in t for w in _SHEET_WORDS):
+        return "sheet", 0.30
+    return "hand", 0.16
+
+
+def prop_scale_clause(subject: str) -> str:
+    """写进正向提示词的尺度约束（确定性一句话，不靠模型自己猜）。
+
+    `subject` 传道具设定里的**英文主体描述**（"a rectangular paper ticket ... 10x6 cm"），
+    中文道具名不进英文提示词，但尺寸关键词三种语言都认。
+    """
+    txt = str(subject or "")
+    cls, ratio = prop_size_class(txt)
+    # 抽一个最短的英文名词短语做主语（取到第一个逗号）
+    noun = (txt.split(",")[0] or "the object").strip()[:90]
+    if not noun.lower().startswith(("a ", "an ", "the ")):
+        noun = "the " + noun
+    if cls == "hand":
+        return (f"{noun} is a small hand-held object, no larger than the palm of one hand, "
+                f"it occupies at most about one sixth of the character's body height")
+    if cls == "sheet":
+        return (f"{noun} is a sheet about the size of a hand-held form, it occupies at most "
+                f"about one third of the character's body height, held in two hands at chest "
+                "height, never covering the whole torso and never bigger than the character's "
+                "shoulders")
+    if cls == "rod":
+        return (f"{noun} is a long slim object held by its grip in one hand, it extends "
+                "along the arm and never stands as wide as a panel")
+    return (f"{noun} is a large flat panel, clearly wider than the character's shoulders, "
+            "held with both arms")
