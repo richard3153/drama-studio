@@ -4412,6 +4412,9 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 【#247】道具没入画 / 缺人：这两类换种子基本掷不出来，必须在提示词里**点名**。
     # · prop_boost：把道具写成"拿在手里、完整在画面内、不被身体挡"
     # · people_boost：把人数和"一个都不能少"写成硬约束
+    # 注意：负面 `neg` 要到下面 0.15 进度之后才定义，这里只能先攒着，稍后统一追加
+    # （P11 s7/s8 实测：直接 `neg +=` 会 UnboundLocalError，整镜出图挂掉）。
+    _ext_neg: list[str] = []
     if params.get("prop_boost"):
         _pe = _prop_en_short(db, shot)
         if _pe:
@@ -4419,8 +4422,8 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             _pb = (f"the {_en} is clearly visible and held in the character's hand at chest height, "
                    f"fully inside the frame, in front of the body, not cropped, not hidden, ")
             prompt = _pb + prompt
-            neg += (", missing prop, empty hands, no prop in frame, prop out of frame, "
-                    "prop behind the body")
+            _ext_neg.append("missing prop, empty hands, no prop in frame, prop out of frame, "
+                            "prop behind the body")
     if params.get("people_boost"):
         try:
             _cn = json.loads(shot.characters_json or "[]") \
@@ -4429,15 +4432,18 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         except Exception:
             _cn = []
         if len(_cn) >= 2:
-            _pb2 = (f"exactly {len(_cn)} people in frame, all of them visible, none cropped, "
-                    f"none hidden behind another person, none missing, ")
+            _pb2 = (f"exactly {len(_cn)} people in frame standing close together, all of them "
+                    f"visible, none cropped, none hidden behind another person, none missing, ")
             prompt = _pb2 + prompt
-            neg += (", missing person, only one person, empty frame, cropped person, "
-                    "person out of frame")
+            # 只加"别缺人"不够：实测 s7 从 0 人变 11 人（把车厢路人全画进来了）。
+            # 缺人镜的修法是"限定这几位、别招背景群众"，不是"多画人"。
+            _ext_neg.append("missing person, only one person, empty frame, cropped person, "
+                            "person out of frame, crowd, background crowd, many background "
+                            "passengers, extra people")
     if params.get("neg_boost"):
-        neg += (", extra person, extra hands, extra pair of hands, third arm, duplicated "
-                "limbs, duplicated face, floating object, object floating in mid-air, "
-                "disconnected body parts, merged bodies")
+        _ext_neg.append("extra person, extra hands, extra pair of hands, third arm, duplicated "
+                        "limbs, duplicated face, floating object, object floating in mid-air, "
+                        "disconnected body parts, merged bodies")
     if params.get("framing_boost"):
         _fs = str(getattr(shot, "framing_start", "") or getattr(shot, "shot_size", "") or "")
         if any(k in _fs for k in ("特写", "近景", "close")):
@@ -4456,6 +4462,8 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     w, h = _res(project)
     save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
     neg = _shot_neg("shot_first_frame", preset, negative_for(preset), genre=genre)
+    if _ext_neg:
+        neg = (neg + ", " + ", ".join(_ext_neg)) if neg else ", ".join(_ext_neg)
     aneg = _action_tokens(shot, "negative")
     if aneg:
         neg += f", {aneg}"
