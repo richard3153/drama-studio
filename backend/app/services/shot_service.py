@@ -2520,6 +2520,12 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     """
     model_key, model = await pick_model("scene", "high", model_key="img_qwen_image",
                                         allowed_families=frozenset(("qwen_image",)))
+    # 【#247】"key object" 是拆解层英语化时的意译（本意"画面主体"），模型照字面画了一把钥匙
+    # ——p11 s3 的镜头卡是"雨水顺着车窗玻璃流下"，连续两版首帧都是"一只手捏着钥匙"。
+    # 这类"翻译造成的实体幻觉"在出图前就地消掉：主体词一律改成 main subject。
+    if prompt:
+        prompt = re.sub(r"\bkey\s+(object|element|subject|item)\b", "main subject",
+                        prompt, flags=re.I)
     task.model_key = model_key
     task.vram_gb = model["vram_gb"]
     qw, qh = _qwen_hires(w, h)
@@ -2588,6 +2594,26 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     _PANEL_NEG = ("multiple panels, split screen, two panels, collage, contact sheet, "
                   "storyboard grid, frame border, inset image, picture in picture, "
                   "duplicate character, two heads, duplicated face, mirrored image")
+    # 【#247】空镜不分景别都要压人形：p11 s3 的镜头卡是"雨水顺着倾斜的车窗玻璃蜿蜒而下"
+    # （特写、无角色），旧逻辑只在 _wide 分支压人，于是特写在 00005/00007 两版里
+    # 都画成了一个男人的大头 —— 空镜不给人形否定，Qwen 必塞一个人。
+    if not _wide:
+        try:
+            _nc = len([x for x in json.loads(shot.characters_json or "[]") if str(x).strip()])
+        except Exception:
+            _nc = 0
+        _src_empty = " ".join(str(getattr(shot, k, "") or "") for k in
+                              ("subject_action", "blocking", "state"))
+        _local_hand = bool(re.search(r"手|手臂|指节", _src_empty))
+        _crowd_hint = bool(re.search(r"众|人群|群众|乘客|围观|一群|许多人", _src_empty))
+        if _nc == 0 and not _local_hand and not _crowd_hint:
+            prompt = _insert_comp(
+                prompt, "empty scene, no people at all, unoccupied space, only the environment "
+                        "and the objects in frame, still and quiet")
+            _empty_neg = (", person, people, human, figure, silhouette, face, portrait, "
+                          "man, woman, head, bust, close-up portrait, hand, hands, arm, "
+                          "sleeve, fingers, palm")
+            neg = (neg + _empty_neg) if neg else _PANEL_NEG + _empty_neg
     if _wide:
         # 【2026-12-09 五修】空镜（无人物）走同一支时必须换词：上面那句"character stands
         # small within a large space"会硬塞一个远小人进来 —— Qwen 对"环境 + 有人"的
@@ -5040,6 +5066,46 @@ async def qc_episode_frames(db, task, params: dict) -> dict:
     return stat
 
 
+def backfill_shot_characters(db, episode_id: int) -> int:
+    """把"站位里写了人、名单里没有"的角色补回 `characters_json`（#247）。
+
+    【为什么需要】拆解偶尔只把角色名写进 `blocking`（"左侧：林晚（站立），
+    右侧：中年男子（倒地/挣扎）"），`characters_json` 却是 `[]`。后果是双向的：
+    出图时名单为空 → 单人描述/脸锁一个都不注入；质检时又按 0 人判 →
+    "空镜里出现了 2 人"（P11 s15 实测）。补回名单后，出图与质检看到的是同一份角色表。
+    只按**项目角色表里的名字**精确匹配，不猜、不造人；幂等。
+    """
+    fixed = 0
+    try:
+        shots = db.scalars(select(Shot).where(Shot.episode_id == episode_id)
+                           .order_by(Shot.idx)).all()
+        if not shots:
+            return 0
+        chars = db.scalars(select(Character).where(
+            Character.project_id == shots[0].project_id)).all()
+        names = [c.name for c in chars if c.name]
+        for s in shots:
+            try:
+                cur = json.loads(s.characters_json or "[]") \
+                    if isinstance(s.characters_json, str) else (s.characters_json or [])
+            except Exception:
+                cur = []
+            cur = [str(n).strip() for n in cur if str(n).strip()]
+            src = " ".join(str(getattr(s, k, "") or "") for k in
+                           ("subject_action", "blocking"))
+            found = [n for n in names if n in src and n not in cur]
+            if not found:
+                continue
+            s.characters_json = json.dumps(cur + found, ensure_ascii=False)
+            fixed += 1
+        if fixed:
+            db.commit()
+            print(f"[#247] characters_json 回填 {fixed} 镜", flush=True)
+    except Exception as e:
+        print(f"[#247] characters_json 回填失败: {e}", flush=True)
+    return fixed
+
+
 def backfill_char_looks(db, episode_id: int) -> int:
     """用角色圣经把空掉的 `char_looks_json` 补回来（#243 资产先行门禁的一部分）。
 
@@ -5140,7 +5206,10 @@ def preflight_episode(db, episode_id: int) -> dict:
             blockers.append(f"角色「{n}」没有脸锁参考图（角色圣经缺图，出图必换脸）")
         elif not Path(face).is_file():
             blockers.append(f"角色「{n}」的脸锁文件不存在：{Path(face).name}")
+    chars_filled = backfill_shot_characters(db, episode_id)
     looks_filled = backfill_char_looks(db, episode_id)
+    if chars_filled:
+        warnings.append(f"已从站位文案回填 {chars_filled} 镜的角色名单（characters 原本为空）")
     if looks_filled:
         warnings.append(f"已从角色圣经回填 {looks_filled} 镜的外观锚词（char_looks 原本为空）")
     return {"ok": not blockers, "blockers": blockers, "warnings": warnings,

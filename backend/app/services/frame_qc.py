@@ -299,6 +299,22 @@ def _char_names(shot) -> list[str]:
     return out
 
 
+def _staged_chars(shot) -> list[str]:
+    """【#247】这一镜**真正排进画面**的角色。
+
+    characters_json 是全镜涉及名单，blocking 才是站位。P11 s7/s8 名单里有 3 人，
+    blocking 只写"前景：老陈（左），中景偏右：中年男子"——林晚根本不在画里，
+    拿 3 人去判人数，这两镜永远判"缺人"，VL 怎么数都不对。
+    规则：blocking 里点到的才算；一个都没点到（blocking 只描述动作）时退回全名单。
+    """
+    names = _char_names(shot)
+    if len(names) <= 1:
+        return names
+    blk = str(getattr(shot, "blocking", "") or "")
+    staged = [n for n in names if n and n in blk]
+    return staged or names
+
+
 def _face_ref_path(db, shot, name: str) -> str:
     """取角色脸参考图（质检同人比对用）：face_lock → 资产 kind=face_ref → 整张设计板。
 
@@ -323,6 +339,23 @@ def _face_ref_path(db, shot, name: str) -> str:
         return p if p and Path(p).exists() else ""
     except Exception:
         return ""
+
+
+def _staged_props(shot) -> list[str]:
+    """【#247】这一镜**排进画面**的道具：动作或站位里点到名的才算。
+
+    props_json 是"本镜涉及的道具"清单，转场镜里常挂着上一镜留下的物件。
+    P11 s7（老陈被扯手腕）清单里有车票，但动作/站位里一个字没提车票，
+    判"缺车票"就是拿清单当构图，重跑多少轮都补不出来。
+    一个道具名都没点到时按"本镜不用道具"处理，省掉一次注定失败的判据。
+    """
+    names = _prop_names(shot)
+    if not names:
+        return []
+    src = " ".join(str(getattr(shot, k, "") or "") for k in
+                   ("subject_action", "blocking", "state", "props_note"))
+    staged = [p for p in names if p and p in src]
+    return staged
 
 
 def _prop_names(shot) -> list[str]:
@@ -379,9 +412,17 @@ _GENERIC_TOPS = ("上衣", "上装", "衣服", "短袖", "长袖")
 
 
 def _colors_in(text: str) -> set[str]:
-    """从中文/英文描述里抽出颜色词（"黑色短发" → {黑}；"black sweater" → {黑}）。"""
+    """从中文/英文描述里抽出颜色词（"黑色短发" → {黑}；"black sweater" → {黑}）。
+
+    【#247】英文必须按**单词边界**匹配：老写法 `en in t` 让 "tatte**red** denim jacket"
+    抽出"红"，于是 s18 每轮都判"上衣要红、画面是黑色牛仔夹克"，重出多少版都过不去。
+    同类坑：greyed/blackish 里的 red、black；hereditary 里的 red。
+    """
     t = (text or "").lower()
-    out = {cn for en, cn in _COLOR_EN2CN.items() if en in t}
+    out = set()
+    for en, cn in _COLOR_EN2CN.items():
+        if re.search(r"(?<![a-z])" + en + r"(?![a-z])", t):
+            out.add(cn)
     out |= {cn for cn in _COLOR_CN if cn in (text or "")}
     # "深蓝" 同时含 "蓝"，保留具体色即可，不必再补上位色
     return out
@@ -483,7 +524,7 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     items: list[dict] = []
     issues: list[str] = []
 
-    names = _char_names(shot)
+    names = _staged_chars(shot)
     expect_people = len(names)
     # 【#239】人群镜不按精确人数判：镜头卡写的就是"整车乘客一起举手"，
     # 背景群众本来就该在画面里（P11 s2 实测 VL 数到 8 人）。
@@ -511,9 +552,19 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     if seen_people is None:
         items.append({"k": "people", "ok": True, "why": "模型未给出人数，跳过"})
     elif is_empty_shot:
-        ok = seen_people == 0
+        # 【#247】空镜里只出现"手/手臂/局部"不算违规：镜头卡写的就是"手攥住车票"
+        # （P11 s9），VL 数到"1 人"其实是那只手。物件镜（本镜有道具）且 VL 没描述头发
+        # （只有手没有头）时同样放过——道具不可能自己悬空，必然有一只手。
+        _local = re.search(r"手|手臂|指节|局部|背影|脚尖",
+                           " ".join(str(getattr(shot, k, "") or "") for k in
+                                    ("subject_action", "blocking")))
+        _prop_hand = (bool(expect_props) and seen_people <= 1
+                      and not str((q6 or {}).get("hair") or "").strip())
+        ok = seen_people == 0 or bool(_local) or _prop_hand
         items.append({"k": "people", "ok": ok,
-                      "why": "空镜应无人" if ok else f"空镜里出现了 {seen_people} 人"})
+                      "why": "空镜应无人" if seen_people == 0 else
+                             (f"空镜只拍局部（手/物件），识别到 {seen_people} 人不作硬判"
+                              if ok else f"空镜里出现了 {seen_people} 人")})
         if not ok:
             issues.append(f"本镜是空镜，画面却有 {seen_people} 人")
     elif size_is_closeup and expect_people == 1 and seen_people == 0:
@@ -522,6 +573,12 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     elif _crowd and seen_people >= expect_people:
         items.append({"k": "people", "ok": True,
                       "why": f"人群镜：主角 {expect_people} 人在画，背景群众 {seen_people} 人不作硬判"})
+    elif expect_people >= 2 and seen_people > expect_people:
+        # 【#247】多人镜不因"多出来的人"判死：VL 把背景路人/模型自加的路人算进人数是常态
+        # （P11 s7 期望 3 人、VL 数到 4 人，重跑两轮都是 4 人）。主角齐了就算过，
+        # 缺人（seen < expect）仍然 fail —— 那才是主角被挤出画面的真错。
+        items.append({"k": "people", "ok": True,
+                      "why": f"多人镜：{expect_people} 位主角已在画（VL 共数到 {seen_people} 人，多出的按背景路人处理）"})
     else:
         ok = seen_people == expect_people
         items.append({"k": "people", "ok": ok,
@@ -549,7 +606,7 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             issues.append(f"景别偏了：要 {shot_size}，画面接近 {seen_size}")
 
     # ③ 道具
-    expect_props = _prop_names(shot)
+    expect_props = _staged_props(shot)
     seen_props = _norm_props((q2 or {}).get("seen") or (q2 or {}).get("props"))
     # 【#195】Q2 问的是"画面里有哪些道具"，带字纸几乎必然漏报——VL 只把它当"一张纸"
     # 或在特写里被手挡住（P9 s11 实测：名单就在画面正中，Q2 仍返回空数组，判 fail）。
@@ -662,7 +719,10 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         _limit = float(expect_prop_ratio or 0)
         # 容差：特写镜里道具本来就占画面大（镜头怼着票面拍），不能按全景的比例尺判。
         # 所以取 max(1.5×上限, 0.45) 当阈值——0.45 以下一律不判错，避免误杀真实特写。
-        over_size = bool(_limit and _ratio > 0 and _ratio > max(_limit * 1.5, 0.45))
+        # 【#247】特写/近景一律不算"占身高"：画面里没有完整人体，VL 只能拿局部估比例，
+        # s12（车票特写）报"占身高 50%"就是拿半张脸当身高算出来的。
+        over_size = bool(_limit and _ratio > 0 and _ratio > max(_limit * 1.5, 0.45)
+                         and not size_is_closeup)
         if not q5:
             items.append({"k": "prop_scale", "ok": True, "why": "比例未取证，跳过"})
         elif not hand_ok or covered or over_size:
@@ -703,8 +763,17 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         _seen = {"hair": str(q6.get("hair") or ""), "top": str(q6.get("top") or ""),
                  "bottom": str(q6.get("bottom") or "")}
         if not _present:
-            items.append({"k": "identity", "ok": False, "why": "角色没入画（画面里找不到人）"})
-            issues.append("角色没入画：这一镜要的人没有出现在画面里")
+            # 【#247】镜头卡自己写了"只拍局部"（"前景模糊处可见林晚的手部轮廓"）时，
+            # VL 找不到人属正常（P11 s13 因此连判两轮"角色没入画"）。
+            _local_shot = re.search(r"手部|手指|手臂|局部|轮廓|背影|脚",
+                                    " ".join(str(getattr(shot, k, "") or "") for k in
+                                             ("subject_action", "blocking")))
+            if _local_shot and len(_char_names(shot)) <= 1:
+                items.append({"k": "identity", "ok": True,
+                              "why": "本镜只拍角色局部（手/轮廓），未识别到人脸属正常"})
+            else:
+                items.append({"k": "identity", "ok": False, "why": "角色没入画（画面里找不到人）"})
+                issues.append("角色没入画：这一镜要的人没有出现在画面里")
         else:
             seen_all = " ".join(x for x in _seen.values() if x)
             _chars = _exp.get("chars") or [(_exp if _exp.get("hair_color") else {})]
@@ -713,6 +782,7 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             matched = None
             for _ch in _chars:
                 bad = []
+                soft = []       # 只算"提示级"的不符：记进理由，但不扣分
                 for key, label, sk in (("hair_color", "发型发色", "hair"),
                                        ("top_color", "上衣", "top"),
                                        ("bottom_color", "下装", "bottom")):
@@ -722,8 +792,15 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                     seen_set = _colors_in(_seen[sk])
                     # 【#247】颜色只判"说了、且明确不是期望色"。VL 常只写"黑色长袖"
                     # 不写发色，此时 seen_set 为空 —— 不能当"不符"。
-                    if seen_set and not (want & seen_set):
-                        bad.append(f"{label}要{'/'.join(sorted(want))}，画面是{_seen[sk] or '?'}")
+                    if not seen_set or (want & seen_set):
+                        continue
+                    # 【#247】深发色不硬判：棕/灰发在暗部（地铁车厢、夜戏）VL 一律报"黑色"，
+                    # s7/s8/s18 连续三轮都卡在"要灰/棕、画面是黑"。期望里没有纯黑时，
+                    # 黑色描述只当参考，不当不认识这个人。
+                    if key == "hair_color" and seen_set == {"黑"} and not (want & {"黑"}):
+                        soft.append(f"{label}偏深（要{'/'.join(sorted(want))}，画面读作黑）")
+                        continue
+                    bad.append(f"{label}要{'/'.join(sorted(want))}，画面是{_seen[sk] or '?'}")
                 garments = [g for g in (_ch.get("garments") or []) if g]
                 _gcn = [g for g in (_ch.get("garment_cn") or []) if g]
                 if garments and seen_all and not bad:
@@ -735,8 +812,9 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                     _low = seen_all.lower()
                     _hit = any(s in _low for s in syn) or any(s in seen_all for s in _gcn)
                     if not _hit and not any(w in seen_all for w in _GENERIC_TOPS):
-                        bad.append(f"服装形制对不上（要{'/'.join(_gcn[:2] or garments[:2])}，"
-                                   f"画面是{seen_all[:16]}）")
+                        # 【#247】形制只算提示级：VL 把"深蓝制服外套"读成"蓝色衬衫"是常态
+                        # （P11 s20 实测），而颜色对得上就说明衣服没换。形制单独不符不判死。
+                        soft.append(f"服装形制读作{seen_all[:12]}，与要的{'/'.join(_gcn[:2] or garments[:2])}接近")
                 if not bad:
                     matched = _ch
                     break
