@@ -4662,11 +4662,29 @@ def episode_export_files(eid: int):
             raise HTTPException(404, "剧集不存在")
         export_dir = voice_service.ASSETS_ROOT / str(ep.project_id) / "export"
         files = {}
-        jy = export_dir / f"jianying_ep{eid}_draft_content.json"
+        # #246 起草稿是目录形态（draft_content.json + draft_meta_info.json），兼容老的单文件
+        jy = export_dir / f"jianying_ep{eid}" / "draft_content.json"
+        if not jy.exists():
+            jy = export_dir / f"jianying_ep{eid}_draft_content.json"
+        jy_meta = export_dir / f"jianying_ep{eid}" / "draft_meta_info.json"
         fx = export_dir / f"ep{eid}.fcpxml"
         files["jianying"] = f"/api/episodes/{eid}/jianying-file" if jy.exists() else ""
+        files["jianying_meta"] = f"/api/episodes/{eid}/jianying-meta-file" if jy_meta.exists() else ""
+        files["jianying_dir"] = str(jy.parent) if jy.exists() else ""
         files["fcpxml"] = f"/api/episodes/{eid}/fcpxml-file" if fx.exists() else ""
         return files
+
+
+@router.get("/episodes/{eid}/jianying-meta-file")
+def episode_jianying_meta_file(eid: int):
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        f = voice_service.ASSETS_ROOT / str(ep.project_id) / "export" / f"jianying_ep{eid}" / "draft_meta_info.json"
+    if f.exists():
+        return FileResponse(f, media_type="application/json", filename="draft_meta_info.json")
+    raise HTTPException(404, "草稿元信息尚未导出")
 
 
 @router.get("/episodes/{eid}/jianying-file")
@@ -4675,7 +4693,10 @@ def episode_jianying_file(eid: int):
         ep = db.get(Episode, eid)
         if not ep:
             raise HTTPException(404, "剧集不存在")
-        f = voice_service.ASSETS_ROOT / str(ep.project_id) / "export" / f"jianying_ep{eid}_draft_content.json"
+        base = voice_service.ASSETS_ROOT / str(ep.project_id) / "export"
+        f = base / f"jianying_ep{eid}" / "draft_content.json"
+        if not f.exists():
+            f = base / f"jianying_ep{eid}_draft_content.json"
     if f.exists():
         return FileResponse(f, media_type="application/json", filename=f"ep{eid}_draft_content.json")
     raise HTTPException(404, "剪映草稿尚未导出")

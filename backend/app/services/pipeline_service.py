@@ -458,8 +458,41 @@ def _seg_duration(p: Path, fallback: float) -> float:
         return fallback
 
 
+def _jianying_canvas(db, project_id: int) -> tuple[int, int]:
+    """按项目画幅定剪映画布（#246）：以前硬编码 1080×1920，16:9/1:1 项目导进去会变形。"""
+    from .db import Project
+    try:
+        pj = db.get(Project, project_id)
+        ratio = (getattr(pj, "aspect_ratio", "") or "9:16").strip()
+    except Exception:
+        ratio = "9:16"
+    table = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080),
+             "4:5": (1080, 1350), "3:4": (1080, 1440), "4:3": (1440, 1080),
+             "2.35:1": (1920, 817), "21:9": (1920, 823)}
+    return table.get(ratio, (1080, 1920))
+
+
+def _jianying_draft_root() -> Path | None:
+    """本机剪映草稿根目录（存在才用）。不存在就只落本项目的 export 目录。"""
+    cands = [
+        Path.home() / "AppData/Local/JianyingPro/User Data/Projects/com.lveditor.draft",
+        Path("D:/JianyingPro Drafts"),
+        Path("D:/剪映草稿"),
+    ]
+    for c in cands:
+        try:
+            if c.is_dir():
+                return c
+        except Exception:
+            continue
+    return None
+
+
 def export_jianying(db, t: TaskRecord, params: dict) -> dict:
-    """剪映草稿（draft_content.json 最小可用版）：视频轨按镜序 + 台词文本轨。"""
+    """剪映草稿（#246 升级）：draft_content.json + draft_meta_info.json 双文件，
+    画布按项目画幅、视频轨按镜序、台词文本轨；若找到本机剪映草稿根目录则同时投一份进去。"""
+    import shutil
+    import time as _time
     eid = params["episode_id"]
     shots = _collect(db, eid)
     segs = [s for s in shots if _ok(s.video_path, s.project_id)]
@@ -495,21 +528,58 @@ def export_jianying(db, t: TaskRecord, params: dict) -> dict:
                                "target_timerange": {"start": start, "duration": span}})
         cursor_us += dur_us
 
+    cw, ch = _jianying_canvas(db, params["project_id"])
+    draft_name = f"DramaStudio_ep{eid}"
     draft = {
         "draft_id": f"drama_ep{eid}",
         "duration": cursor_us,
         "fps": 30,
-        "canvas": {"width": 1080, "height": 1920},
+        "canvas": {"width": cw, "height": ch},
+        "canvas_config": {"width": cw, "height": ch, "ratio": "original"},
         "materials": {"videos": videos, "texts": texts},
         "tracks": [
             {"type": "video", "segments": v_segs},
             {"type": "text", "segments": t_segs},
         ],
     }
-    out = voice_service._proj_dir(params["project_id"]) / "export" / f"jianying_ep{eid}_draft_content.json"
+    out_dir = voice_service._proj_dir(params["project_id"]) / "export" / f"jianying_ep{eid}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / "draft_content.json"
     out.write_text(json.dumps(draft, ensure_ascii=False, indent=1), encoding="utf-8")
-    update_progress(db, t, 1.0, f"剪映草稿导出：{len(segs)} 段 / {cursor_us / 1e6:.1f}s")
-    return {"file": str(out), "segments": len(segs), "duration_s": round(cursor_us / 1e6, 1)}
+
+    now_us = int(_time.time() * 1_000_000)
+    meta = {
+        "draft_id": draft["draft_id"],
+        "draft_name": draft_name,
+        "draft_fold_path": out_dir.as_posix(),
+        "draft_root_path": out_dir.parent.as_posix(),
+        "draft_timeline_materials_size": sum(
+            Path(x["path"]).stat().st_size for x in videos if Path(x["path"]).is_file()),
+        "tm_draft_create": now_us,
+        "tm_draft_modified": now_us,
+        "tm_duration": cursor_us,
+    }
+    (out_dir / "draft_meta_info.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    # 若本机有剪映草稿根目录，同步投一份（打开剪映即能看到）
+    jy_copy = ""
+    root = _jianying_draft_root()
+    if root:
+        try:
+            dst = root / draft_name
+            dst.mkdir(parents=True, exist_ok=True)
+            for fn in ("draft_content.json", "draft_meta_info.json"):
+                shutil.copy2(out_dir / fn, dst / fn)
+            jy_copy = str(dst)
+        except Exception as e:
+            print(f"[#246] 投递剪映草稿目录失败（仅保留 export 副本）：{e}")
+
+    update_progress(db, t, 1.0,
+                    f"剪映草稿导出：{len(segs)} 段 / {cursor_us / 1e6:.1f}s / {cw}×{ch}")
+    return {"file": str(out), "meta": str(out_dir / "draft_meta_info.json"),
+            "jianying_dir": jy_copy, "canvas": f"{cw}x{ch}",
+            "segments": len(segs), "duration_s": round(cursor_us / 1e6, 1)}
 
 
 def export_fcpxml(db, t: TaskRecord, params: dict) -> dict:
