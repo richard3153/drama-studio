@@ -76,6 +76,51 @@ def _split_cn(s: str, n: int) -> str:
     return ", ".join(parts[:n])
 
 
+def _age_clause(age: str, gender: str, build: str) -> str:
+    """年龄/体态锚（#248）：**多人合成本身不认年龄**，第二个人只吃到脸图 + 外观词，
+    模型默认按二三十岁画。老陈设定 50 岁，s21/s22 里被画成小伙子就是这个原因。
+    这里把"多大年纪 + 该有的岁月痕迹"写成确定性英文句，进提示词前段并进负面。
+    """
+    try:
+        a = int(age)
+    except Exception:
+        a = 0
+    bits = []
+    if a:
+        bits.append(f"{a}-year-old")
+    if gender:
+        bits.append(gender)
+    if a >= 60:
+        bits.append("elderly, deeply lined face, sagging skin, white or grey hair")
+    elif a >= 45:
+        bits.append("middle-aged, mature weathered face, visible nasolabial folds and "
+                    "forehead lines, slightly sagging jawline")
+    elif a >= 30:
+        bits.append("adult, mature face, faint age lines at the eyes")
+    if build:
+        bits.append(build)
+    return ", ".join([b for b in bits if b])
+
+
+# 年龄锚的负面：>=40 岁的角色禁止被画年轻
+def age_neg(bible: dict) -> str:
+    m = re.search(r"\b(\d{1,2})-year-old\b", str((bible or {}).get("who") or ""))
+    if not m:
+        return ""
+    try:
+        a = int(m.group(1))
+    except Exception:
+        return ""
+    if a >= 60:
+        return "young face, youthful skin, smooth skin, teenage, twenty-year-old"
+    if a >= 45:
+        return ("young man, young face, youthful skin, teenager, college student, "
+                "smooth wrinkle-free face")
+    if a >= 35:
+        return "teenager, high school student, child"
+    return ""
+
+
 def bible_of(slots) -> dict:
     """槽位字典 → 六层圣经。槽位缺项就留空，绝不编造。"""
     if not isinstance(slots, dict):
@@ -94,6 +139,7 @@ def bible_of(slots) -> dict:
             f"{age}-year-old" if age else "",
             str(slots.get("ethnicity") or "").strip().lower(),
             gender) if x),
+        "age": _age_clause(age, gender, _split_cn(slots.get("appearance"), 2)),
         "face": " ".join(x for x in (_split_cn(slots.get("face_visual"), 3),
                                      _split_cn(slots.get("face"), 2)) if x),
         "hair": _split_cn(slots.get("hair"), 3),
@@ -120,7 +166,8 @@ def bible_looks(bible: dict, *, wide: bool = False) -> str:
     """
     if not bible:
         return ""
-    bits = []
+    # 【#248】年龄锚放最前：多人合成里它是唯一能压住"默认画年轻人"的一句话
+    bits = [bible.get("age") or ""]
     if not wide:
         bits.append(bible.get("face") or "")
         bits.append(bible.get("hair") or "")
@@ -147,6 +194,11 @@ def bible_prompt(bible: dict, ref_label: str = "image_1", *, wide: bool = False)
             "eyebrows, identical jawline, identical hairstyle, do not restyle or "
             "re-imagine the face")
     bits = []
+    if bible.get("age"):
+        # 【#248】年龄与岁月痕迹必须写在参考图指令之后、五官之前：合成时不带这一句，
+        # 50 岁的保安会被画成二十几岁的小伙（P11 s21/s22 实测）。
+        bits.append(f"age and build: {bible['age']}, keep this age exactly, "
+                    "do not rejuvenate the face")
     if not wide and bible.get("face"):
         bits.append(f"face: {bible['face']}")
     if bible.get("hair"):

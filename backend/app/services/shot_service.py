@@ -2607,12 +2607,21 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         _local_hand = bool(re.search(r"手|手臂|指节", _src_empty))
         _crowd_hint = bool(re.search(r"众|人群|群众|乘客|围观|一群|许多人", _src_empty))
         if _nc == 0 and not _local_hand and not _crowd_hint:
+            # 空镜不能留"主体置中"这种**英雄物件**句式：s3 的镜头卡是"雨水在车窗上流"，
+            # 提示词里那句 "main subject centered" 会让模型硬塞一个居中大物件（还带手）。
+            prompt = re.sub(r",?\s*main subject centered", "", prompt or "", flags=re.I)
             prompt = _insert_comp(
                 prompt, "empty scene, no people at all, unoccupied space, only the environment "
-                        "and the objects in frame, still and quiet")
+                        "and the objects in frame, still and quiet, a study of texture and light "
+                        "on the surface, no single hero object centered")
             _empty_neg = (", person, people, human, figure, silhouette, face, portrait, "
                           "man, woman, head, bust, close-up portrait, hand, hands, arm, "
-                          "sleeve, fingers, palm")
+                          "sleeve, fingers, palm, "
+                          # 【#248】00011 实测：写"雨水在车窗玻璃上流"被画成一只手举着雨刷器
+                          # ——玻璃 + 往下流 + 竖画幅，Qwen 的先验就是"抓着刮水器擦玻璃"。
+                          # 空镜负向必须把"手持工具/器械"整条压掉，否则每版都会长出个杆状物。
+                          "windshield wiper, wiper blade, squeegee, mechanical arm, robot arm, "
+                          "pole, stick, tool, device, gadget, held object")
             neg = (neg + _empty_neg) if neg else _PANEL_NEG + _empty_neg
     if _wide:
         # 【2026-12-09 五修】空镜（无人物）走同一支时必须换词：上面那句"character stands
@@ -3447,6 +3456,23 @@ def _prop_en_short(db, shot: Shot) -> list[tuple[str, str]]:
         return []
 
 
+def _prop_subject(db, shot: Shot, name: str) -> str:
+    """道具的英文主体描述（合成指令点名 + 尺寸句用）。"""
+    try:
+        from ..db import Prop
+        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+        for p in rows:
+            if p.name == name:
+                try:
+                    pj = json.loads(p.prompt_json or "{}")
+                except Exception:
+                    pj = {}
+                return str((pj or {}).get("subject") or p.description or p.base_prompt or "")
+    except Exception:
+        pass
+    return ""
+
+
 def _prop_scale_tokens(db, shot: Shot, prompt: str) -> str:
     """道具物理尺寸尺度句（#242）：把"这东西到底多大"写成确定性约束。
 
@@ -3533,6 +3559,21 @@ def _identity_block(db, shot: Shot, name: str, ref_label: str = "image_1") -> st
         return f"the exact same person as {ref_label}, identical face and hair"
     except Exception as e:
         print(f"[#239] 身份锚句生成失败 {name}: {e}", flush=True)
+        return ""
+
+
+def _age_clause_of(db, shot: Shot, name: str) -> str:
+    """角色年龄/体态锚（#248）。合成阶段每人都要带一句，否则默认画年轻人。"""
+    try:
+        c = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id, Character.name == name)).first()
+        if c is None:
+            return ""
+        slots = json.loads(c.prompt_json or "{}")
+        if not isinstance(slots, dict):
+            return ""
+        return cbible.bible_of(slots).get("age") or ""
+    except Exception:
         return ""
 
 
@@ -3832,11 +3873,63 @@ def _side_of(name: str, blocking: str) -> str:
         m = re.search(re.escape(k) + r"[^,;]{0,30}?(frame left|frame right|left side|right side)", low)
         if m:
             return "left" if "left" in m.group(1) else "right"
+    # 【#248】拆解的 blocking 是中文（"左侧：老陈（左），中景偏右：中年男子"），
+    # 上面那套英文正则一个都匹配不到，于是 _who 里退回硬编码的"第一个人在右"，
+    # 和 _compose_prompt 的默认"第一个人在左"直接打架 —— s21 的合成指令里
+    # 同一个林晚同时被写成"左侧女性"和"右侧人物"，模型只能瞎猜。
+    # 中文站位：看名字前后 10 个字内出现"左/右"（排掉同时出现的情况）。
+    for m in re.finditer(re.escape(name), blocking or ""):
+        seg = (blocking or "")[max(0, m.start() - 10):m.end() + 10]
+        has_l, has_r = "左" in seg, "右" in seg
+        if has_l and not has_r:
+            return "left"
+        if has_r and not has_l:
+            return "right"
     return ""
 
 
+_ZH_CACHE: dict[str, str] = {}
+
+
+def _zh_to_en(text: str, timeout: float = 25.0) -> str:
+    """中文句子 → 英文动作句（合成指令用）。
+
+    【#248 为什么必须翻】Qwen-Image 的中文理解集中在"画什么"，对**动作关系**的
+    服从度明显低于英文（s7 "抓住手腕用力拉扯" 出了"两人握手"，s21 "手中警棍"
+    出了"空手并排站"）。合成指令是英文语境，夹一句中文动作模型只当装饰。
+    """
+    t = str(text or "").strip()
+    if not t or not re.search(r"[\u4e00-\u9fff]", t):
+        return t
+    if t in _ZH_CACHE:
+        return _ZH_CACHE[t]
+    try:
+        import httpx
+        from ..config import OLLAMA_URL
+        payload = {"model": "qwen3.5:4b", "stream": False, "think": False,
+                   "messages": [{"role": "system", "content":
+                                 "You translate Chinese shot descriptions into one short English "
+                                 "sentence. Keep character names as-is (Chinese characters are "
+                                 "fine). Keep concrete body parts, directions and props. "
+                                 "No explanation, output the sentence only."},
+                                {"role": "user", "content": t}],
+                   "options": {"temperature": 0, "num_predict": 120}}
+        with httpx.Client(timeout=timeout) as c:
+            r = c.post(f"{OLLAMA_URL.rstrip('/')}/api/chat", json=payload)
+            r.raise_for_status()
+            out = str(((r.json() or {}).get("message") or {}).get("content") or "").strip()
+        out = re.sub(r"^[\"'“”]|[\"'“”]$", "", out).strip()
+        if out and re.search(r"[a-zA-Z]{3,}", out):
+            _ZH_CACHE[t] = out
+            return out
+    except Exception as e:
+        print(f"[#248] 动作翻译失败，退回原文: {e}", flush=True)
+    return t
+
+
 def _restage_action(names: list[str], blocking: str, action: str,
-                    side_map: dict[str, str]) -> str:
+                    side_map: dict[str, str],
+                    genders: dict[str, str] | list[str] | None = None) -> str:
     """把 subject_action 改写成"画面里的位置"说法，供合成指令使用。
 
     原句是拆解层产出的英文（`passenger tilts the report closer to Lin Mo's face`），
@@ -3847,11 +3940,16 @@ def _restage_action(names: list[str], blocking: str, action: str,
     txt = str(action or "").strip()
     if not txt:
         return ""
+    # 【#248】中文动作先翻成英文再换名：中文留在英文合成指令里时模型基本不执行
+    # （s7 "抓住手腕拉扯" → "两人握手"）。翻译失败（ollama 掉线）才退回原文。
+    txt = _zh_to_en(txt)
     for nm in names:
         side = side_map.get(nm, "")
         if not side:
             continue
-        rep = f"the man on the {side}"
+        _g = (genders or {}).get(nm) if isinstance(genders, dict) else ""
+        _w = "woman" if _g == "female" else ("man" if _g == "male" else "person")
+        rep = f"the {_w} on the {side}"
         for k in [nm] + list(_NAME_ALIAS.get(nm, ())):
             txt = re.sub(re.escape(k), rep, txt, flags=re.I)
     return txt.strip(" ,.")
@@ -3860,7 +3958,8 @@ def _restage_action(names: list[str], blocking: str, action: str,
 def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None,
                     post: dict | None = None, props: list[str] | None = None,
                     genders: list[str] | None = None,
-                    papers: list[tuple] | None = None) -> str:
+                    papers: list[tuple] | None = None,
+                    db=None) -> str:
     """合成指令：一张图里恰好两个人；每人的服装按名字点名，禁止互相串。
 
     【2026-12-08 三次试错记录】
@@ -3958,7 +4057,8 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
                  "do not blend their clothing")
     # 动作句：老版本合成指令里**一个动作词都没有**，模型直接照抄其中一张单人立绘
     # （s17 实测：一版只画林默抱着纸，一版只画乘客站过道，两次人数都是 1）。
-    _act = _restage_action(names, bk_raw, getattr(shot, "subject_action", "") or "", side_map)
+    _act = _restage_action(names, bk_raw, getattr(shot, "subject_action", "") or "",
+                           side_map, {a: ga, b: gb} if len(names) > 1 else {a: ga})
     if _act:
         parts.append(f"action: {_act}")
     # 道具：合成器会把"只在其中一张单图里出现过"的东西当杂物删掉（s17 的黄报告、
@@ -3969,10 +4069,24 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
     # 道具"被单人握持"时点名最稳（s20 对讲机一次就对）；"在两人之间/正在递交"时
     # 不写死归属人，只说它悬在两人之间、贴近另一人的脸——写"某人手里"会让合成器
     # 把另一个人整个省掉（s17 `00008`/`00009` 两次都只剩林默）。
+    # 【#248】道具"这一镜用不用"必须用**中文道具名**跟中文动作比：`props` 传进来的是
+    # 英文外观短句（"black telescopic baton"），`_prop_in_action` 只认 ASCII 词，
+    # 跟中文动作永远比不上 —— s21 的警棍因此从来没进过合成指令，VL 只能判"缺警棍"。
+    # 先按 props_json 的中文名匹配，命中了再用它拿英文名与尺寸句；匹配不上再退回旧逻辑。
+    _names_cn: list[str] = []
+    try:
+        _names_cn = [str(x).strip() for x in json.loads(shot.props_json or "[]") if str(x).strip()]
+    except Exception:
+        _names_cn = []
+    _pr_cn = [n for n in _names_cn if n in _low_all]
     _pr = [str(p).strip() for p in (props or [])
            if str(p).strip() and _prop_in_action(str(p), _low_all)]
-    if _pr:
+    _p0 = ""
+    if _pr_cn:
+        _p0 = _pr_cn[0]
+    elif _pr:
         _p0 = _pr[0]
+    if _p0:
         if any(k in _low_all for k in ("floor", "ground", "dropped", "fallen")):
             rel = "lying on the floor between them"
         elif any(k in _low_all for k in ("between", "hands it", "passes", "hand over",
@@ -3983,20 +4097,53 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
             rel = ("raised between the two people, held out from the foreground hand toward "
                    "the figure who faces the camera")
         else:
-            rel = f"held by the {ga} on the {side_a}"
+            # 【#248】道具归属不能按"主角在左"硬写：s21 的警棍在老陈手里（右侧男性），
+            # 旧逻辑写成 "held by the female on the left"，模型就把警棍塞进林晚手边、
+            # 缩成一小截，VL 直接判"警棍没入画"。改为按动作原文里"离道具最近的那个人"定归属。
+            _act_raw = str(getattr(shot, "subject_action", "") or "")
+            _pi = _act_raw.find(str(_p0))
+            _owner, _best = "", 10 ** 6
+            for _nm in names[:2]:
+                for _m in re.finditer(re.escape(_nm), _act_raw):
+                    if _pi >= 0 and _m.start() <= _pi and (_pi - _m.start()) < _best:
+                        _best, _owner = _pi - _m.start(), _nm
+            if _owner:
+                _os = side_map.get(_owner) or ("left" if _owner == a else "right")
+                _og = "female" if _owner == a and ga == "female" else (
+                    "male" if (_owner == a and ga == "male") or (_owner == b and gb == "male") else "person")
+                rel = f"held by the {_og} on the {_os} side"
+            else:
+                rel = f"held by the {ga} on the {side_a}"
         # 【#196】纸类道具不再要求空白：把原文写进去，让模型直接渲染（与首帧同一口径）。
+        _is_paper = bool(_PAPER_EN_RE.search(str(_p0))) or any(
+            k in str(_p0) for k in ("票", "纸", "名单", "单据", "报表", "信", "册", "照片"))
         if _DEVICE_SCREEN_RE.search(str(_p0)):
             _blank = _paper_blank(_p0)
-        else:
+        elif _is_paper:
             _pw = papers or []
             _ptxt0 = _pw[0][1] if _pw else ""
             _blank = (f'the paper sheet carries legible Chinese characters "{_ptxt0[:12]}", '
                       "characters correct and sharp, following the paper surface"
                       ) if _ptxt0 else "a plain paper sheet"
-        parts.append(f"keep the main prop in the frame: {_blank}, small as a hand, {rel}, "
+        else:
+            # 【#248】非纸类道具（s21 警棍）原来也走这条分支，被写成 "a plain paper sheet"
+            # ——模型真就画了一张纸，警棍彻底消失。改为用道具自己的英文短名 + 物理尺寸句。
+            _en = dict(_prop_en_short(db, shot)).get(_p0, "") if db is not None else ""
+            _subj = (_prop_subject(db, shot, _p0) if db is not None else "")
+            _blank = (f"the {_en or _p0}" +
+                      (f" ({_subj.split(',')[0][:40]})" if _subj else ""))
+            if _subj:
+                _sc = cbible.prop_scale_clause(_subj)
+                if _sc:
+                    _blank += ", " + _sc
+        parts.append(f"keep the main prop in the frame: {_blank}, {rel}, "
                      "same shape and color as in the source image")
-        parts.append("only one single sheet is in the frame, the prop is small and never "
-                     "covers or replaces either person, both people stay fully visible")
+        if _is_paper or _DEVICE_SCREEN_RE.search(str(_p0)):
+            parts.append("only one single sheet is in the frame, the prop is small and never "
+                         "covers or replaces either person, both people stay fully visible")
+        else:
+            parts.append("the prop stays clearly visible and in proportion to the hand holding "
+                         "it, it never covers either person's face, both people stay fully visible")
     parts.append("same subway interior, one light source from the ceiling, "
                  "thick-paint anime style, cinematic color grading, "
                  "single seamless frame, no collage, no split panels")
@@ -4057,10 +4204,22 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     if len(names) < 2:
         raise ComfyUIError("多人合成通道要求至少两个角色")
     try:
-        looks = json.loads(getattr(shot, "char_looks_json", "") or "[]")
+        _looks_raw = json.loads(getattr(shot, "char_looks_json", "") or "[]")
     except Exception:
-        looks = []
-    looks = [str(x) for x in looks] if isinstance(looks, list) else []
+        _looks_raw = []
+    _looks_raw = [str(x) for x in _looks_raw] if isinstance(_looks_raw, list) else []
+    _look_map = {nm: (_looks_raw[i] if i < len(_looks_raw) else "")
+                 for i, nm in enumerate(names)}
+    # 【#248】角色名单按"这一镜真的在场"重排：拆解常把全片主角塞进 characters_json，
+    # 而站位只写了两个人（s7 名单=林晚/老陈/中年男子，blocking 只有老陈+中年男子）。
+    # 旧逻辑取 names[:2] → 单人图出的是**林晚 + 老陈**，跟镜头卡动作（中年男子拽老陈）
+    # 根本不是一回事，出图只能变成"女性扶着男性"。先按站位/动作过滤，再取两人。
+    if len(names) > 2:
+        _bk_txt = f"{getattr(shot, 'blocking', '') or ''} {getattr(shot, 'subject_action', '') or ''}"
+        _hit = [n for n in names if n and n in _bk_txt]
+        if len(_hit) >= 2:
+            names = _hit
+    looks = [_look_map.get(nm, "") for nm in names]
 
     # 道具英文短句（props.prompt_json.subject 首段）：合成指令要点名，
     # 否则"只在一张单图里出现过"的道具会被当杂物删掉。
@@ -4180,14 +4339,26 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     # 【#195】多图参考最容易犯的错是"把两张参考的脸平均成一张"（P9 s9 实测两人同脸）。
     # 解法是把"谁站在哪一侧、各是什么性别/发型/衣着"逐人写死，并明确两个人不一样。
     _who = ""
+    # 【#248】站位必须只从 blocking 解析一次，左右两段话共用同一份映射。
+    # 旧代码这里是 `"frame right" if _i == 0 else "frame left"`——第一个人硬写成在右，
+    # 而 `_compose_prompt` 里同一人默认在左（blocking 是中文、"左侧：林晚"解析不出来时），
+    # s21 的合成指令于是同时出现"左侧女性"和"右侧林晚"，模型只能各画一半。
+    _bk_all = getattr(shot, "blocking", "") or ""
+    _sA = _side_of(names[0], _bk_all) or "left"
+    _sB = _side_of(names[1], _bk_all) or ("right" if _sA == "left" else "left") \
+        if len(names) > 1 else "right"
     for _i, _nm in enumerate(names[:2]):
         _lk = str(looks[_i]).strip() if _i < len(looks) and looks[_i] else ""
         _gd = _gender_word(db, shot, _nm)
         # 【#239】拆解缓存 char_looks_json 可能是空的（拆解早于资产确认），
         # 空的时候合成指令里只剩"female"一个词，两张脸必然被平均。改为回查资产槽位。
         _idb = "" if _lk else _identity_block(db, shot, _nm, ref_label=f"image_{_i + 1}")
-        _desc = ", ".join([x for x in (_gd, _lk or _idb) if x])
-        _side = "frame right" if _i == 0 else "frame left"
+        # 【#248】年龄锚无论如何都要进合成指令：`looks` 是缓存，老数据没有这一层，
+        # 而"50 岁的保安"正是靠这句才不会在合成时被画成二十几岁。
+        _age = _age_clause_of(db, shot, _nm)
+        _has_age = bool(_age) and str(_age.split(",")[0]).lower() in (_lk or "").lower()
+        _desc = ", ".join([x for x in ("" if _has_age else _age, _gd, _lk or _idb) if x])
+        _side = f"frame {_sA}" if _i == 0 else f"frame {_sB}"
         _who += f"; the figure on {_side} is {_nm} ({_desc}), face from its own reference"
     _merge_tail = (", two distinctly different people with different faces, different "
                    "hairstyles and different clothing" + _who +
@@ -4197,7 +4368,15 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     _papers_all = _paper_texts(db, shot)
     out = []
     _mp = _compose_prompt(names, shot, looks, _post, _props_all,
-                          _genders, _papers_all) + _merge_tail
+                          _genders, _papers_all, db=db) + _merge_tail
+    # 【#248】风格头必须补在最前：合成指令里只有句中的 "thick-paint anime style"，
+    # 两张单人图 + 场景图一起喂时，模型会按写实 CG 先验落笔（s7 00003 出了写实人像，
+    # 与前 22 镜的赛璐璐动画完全不是一部片）。这里取本镜 image_prompt 的**前两段**
+    # （就是项目风格锁的词）原样放到最前，等于把整片风格钉死。
+    _style_head = ", ".join([x.strip() for x in
+                             (getattr(shot, "image_prompt", "") or "").split(",")[:2] if x.strip()])
+    if _style_head and _style_head.lower() not in _mp.lower()[:120]:
+        _mp = f"{_style_head}, {_mp}"
     # 【#199 / #198 补漏】合成路径此前从不写 `_sent_prompt`，`_record_frame` 于是
     # 一直记 `shot.image_prompt`（拆解原值）——多人镜的"实际发了什么"根本查不到。
     shot._sent_prompt = _mp
@@ -4446,6 +4625,27 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 注意：负面 `neg` 要到下面 0.15 进度之后才定义，这里只能先攒着，稍后统一追加
     # （P11 s7/s8 实测：直接 `neg +=` 会 UnboundLocalError，整镜出图挂掉）。
     _ext_neg: list[str] = []
+    # 【#248】年龄锚负面：>=45 岁的角色，正面写"别变年轻"不够，负面也要点名。
+    # 多人合成里第二个人没有这一句时会被按默认先验画成二十几岁（老陈 s21/s22 实测）。
+    try:
+        _cn_age = json.loads(shot.characters_json or "[]") \
+            if isinstance(shot.characters_json, str) else (shot.characters_json or [])
+        _cn_age = [str(c).strip() for c in _cn_age if str(c).strip()]
+    except Exception:
+        _cn_age = []
+    for _nm in _cn_age[:4]:
+        try:
+            _ch = db.scalars(select(Character).where(
+                Character.project_id == shot.project_id, Character.name == _nm)).first()
+            if _ch is None:
+                continue
+            _sl = json.loads(_ch.prompt_json or "{}")
+            _bp = cbible.bible_of(_sl) if isinstance(_sl, dict) else {}
+            _an = cbible.age_neg(_bp)
+            if _an:
+                _ext_neg.append(_an)
+        except Exception:
+            continue
     if params.get("prop_boost"):
         _pe = _prop_en_short(db, shot)
         if _pe:
@@ -5137,8 +5337,10 @@ def backfill_char_looks(db, episode_id: int) -> int:
             except Exception:
                 cur = []
             cur = [str(x) for x in cur if str(x).strip()]
-            if len(cur) >= len(names):
-                continue
+            # 【#248】不再"已满就跳过"：外观串里没有年龄锚（"50-year-old"）的一律重算。
+            # 老数据是 #241 回填的，那时候还没有年龄层，直接跳过会让老陈继续年轻化。
+            _need_age = len(cur) < len(names) or any(
+                "year-old" not in x.lower() for x in cur)
             size = str(getattr(s, "shot_size", "") or "") + \
                 str(getattr(s, "framing_start", "") or "")
             wide = any(k in size for k in ("全景", "远景", "wide", "establishing"))
@@ -5153,8 +5355,9 @@ def backfill_char_looks(db, episode_id: int) -> int:
                 except Exception:
                     slots = {}
                 looks.append(cbible.bible_looks(cbible.bible_of(slots), wide=wide))
-            s.char_looks_json = json.dumps(looks, ensure_ascii=False)
-            fixed += 1
+            if json.dumps(looks, ensure_ascii=False) != json.dumps(cur, ensure_ascii=False):
+                s.char_looks_json = json.dumps(looks, ensure_ascii=False)
+                fixed += 1
         if fixed:
             db.commit()
     except Exception as e:

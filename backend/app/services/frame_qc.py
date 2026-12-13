@@ -542,6 +542,8 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                  or (shot.shot_size or "").strip() or "中景")
     size_is_closeup = any(k in shot_size for k in ("特写", "近景"))
     is_empty_shot = expect_people == 0
+    # 【#247】道具期望与人数校验同层使用，必须先于 ① 求值
+    expect_props = _staged_props(shot)
 
     # ① 人数
     seen_people = q1.get("people") if isinstance(q1, dict) else None
@@ -606,7 +608,6 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             issues.append(f"景别偏了：要 {shot_size}，画面接近 {seen_size}")
 
     # ③ 道具
-    expect_props = _staged_props(shot)
     seen_props = _norm_props((q2 or {}).get("seen") or (q2 or {}).get("props"))
     # 【#195】Q2 问的是"画面里有哪些道具"，带字纸几乎必然漏报——VL 只把它当"一张纸"
     # 或在特写里被手挡住（P9 s11 实测：名单就在画面正中，Q2 仍返回空数组，判 fail）。
@@ -647,11 +648,12 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         issues.append(f"道具载体错了：本镜要纸质的{'、'.join(paper_names) or '道具'}，"
                       f"画面里却是「{carrier}」（带着模型自造的伪字）")
     elif has_text and not text_ok and not want_paper:
-        if not expect_props_all:
-            # 【#202 口径·用户确认"接受环境贴纸"】本镜没有任何指定道具，画面里的字只能
+        if not want_paper:
+            # 【#202 口径·用户确认"接受环境贴纸"】本镜没有任何**带字道具**，画面里的字只能
             # 来自模型自发的环境装饰（车厢告示、站牌、海报、广告位）。这类字不该判 fail：
             # 它不是资产库里要求"必须有真实内容"的纸类道具，压掉它反而会伤到构图与材质。
-            # 证据仍留在 carrier 里，回查是哪一版开始出现不用重新跑 VL。
+            # 【#248】口径扩到"有道具但不是纸"的镜：s21 只有警棍，车顶告示被 VL 读成伪字，
+            # 于是 2 人 + 警棍全对的帧仍被扣 18 分。只有"本镜要纸类道具却没给对载体"才判死。
             items.append({"k": "text", "ok": True,
                           "why": f"环境装饰文字（{carrier or '非指定载体'}），本镜无文字道具，按口径接受"})
         else:
@@ -676,13 +678,35 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     else:
         items.append({"k": "extra", "ok": True, "why": "没有明显多余物"})
 
-    # ⑥ 动作（只做"有没有说到"的粗匹配，不苛求措辞）
+    # ⑥ 动作（#248 起从"仅供参考"改成真判据）
+    # 旧写法无论如何都 ok=True，于是"镜头卡是车窗外雨痕、画面是一团带手臂的怪东西"
+    # 能拿 100 分（P11 s3 实测）。现在拿 VL 的复述句跟镜头卡动作做 2-gram 实体比对：
+    # **一个二元片段都不重合**才算"画面讲的是另一件事"，措辞不同不影响（阈值故意极松，
+    # 只拦"完全无关"，不拦同义改写）。
     seen_action = str((q4 or {}).get("action") or "").strip()
     want = (shot.subject_action or "").strip()
-    if want and seen_action:
-        hit = any(want[i:i + 2] in seen_action for i in range(max(0, len(want) - 1)))
-        items.append({"k": "action", "ok": True, "why": f"画面：{seen_action[:24]}"} if hit
-                     else {"k": "action", "ok": True, "why": f"画面：{seen_action[:24]}（措辞不同，仅供参考）"})
+    # 【#248】空镜的 VL 复述只有"无主要人物"这一句（问的是"画面里的人在做什么"，
+    # 本来就没人在做）。s3（雨痕车窗）重出正确后仍被判 content fail 54→82 就是这么来的：
+    # 图对了，取证问错了对象。空镜只要 VL 报"无人"就不再用动作判据，
+    # 改看它有没有跟动作/场景对得上的名词（雨/玻璃/车厢…），对不上也只记提示。
+    _empty_desc = bool(re.search(r"无主要人物|没有人物|无人|无人物|看不到人|only the (scene|environment)",
+                                 seen_action))
+    if is_empty_shot and (_empty_desc or len(seen_action) < 8):
+        items.append({"k": "content", "ok": True,
+                      "why": "空镜：VL 未描述画面内容（问的是人物动作），内容判据不适用"})
+    elif want and seen_action:
+        _w = re.sub(r"[，,。.;；：:\s]", "", want)
+        _s = re.sub(r"[，,。.;；：:\s]", "", seen_action)
+        _grams = {_w[i:i + 2] for i in range(max(0, len(_w) - 1))}
+        _hit = {g for g in _grams if g in _s}
+        if not _hit and len(_w) >= 6:
+            items.append({"k": "content", "ok": False,
+                          "why": f"画面内容与镜头卡无关：卡写「{want[:20]}」，画面是「{seen_action[:20]}」"})
+            issues.append("画面内容与动作不符：这一帧拍的不是镜头卡写的事（措辞差异除外）")
+        else:
+            items.append({"k": "action", "ok": True,
+                          "why": f"画面：{seen_action[:24]}" if _hit else
+                                 f"画面：{seen_action[:24]}（措辞不同，仅供参考）"})
     else:
         items.append({"k": "action", "ok": True, "why": seen_action or "未取证"})
 
@@ -838,7 +862,7 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     verdict = "fail" if fails else ("pass" if len(items) >= 5 else "error")
     # 评分：fail 项按严重度扣（人数/道具/比例扣满，其它扣 10 分）
     score = 100 - sum(18 if it["k"] in ("people", "props", "extra", "prop_scale",
-                                        "identity") else 10
+                                        "identity", "content") else 10
                       for it in fails)
     score = max(30, min(100, score))
     # 【#241】"先分类、再定点修"（DramaAgent 的做法）：把失败项翻成**修复动作**，
