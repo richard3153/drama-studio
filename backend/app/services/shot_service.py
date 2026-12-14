@@ -3280,6 +3280,27 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # images 列表），qwen_image_edit 走 TextEncodeQwenImageEditPlus（image1/image2 编辑）。
         # 后者就是 2511 的通道，它把"参考图直灌"做成模型级能力，不再靠提示词求它像。
         _fam = str((model or {}).get("family") or "qwen_image")
+        # 【#257】把 2511 真正接进首帧。
+        # 上一轮只改了 `models.yaml` 的 `defaults.default_models.image_edit`，而本函数开头
+        # 第 2547 行是**硬编码** `model_key="img_qwen_image"` + 白名单 `{"qwen_image"}` ——
+        # 2511 属于 `qwen_image_edit` 家族，被白名单整条挡在门外。于是 #252 写好的
+        # EditPlus 分支（含"别抄参考构图"的拆解句）从上线起就是**死代码**，
+        # 实测 p11 s20 任务记录 `model_key=img_qwen_image` 是铁证。
+        # 只在"有脸参考图、纯文生图"这一档切过去：这是它被实测验证过的场景
+        # （探针 480×832 / 20 步 / 173 秒 / 赛璐璐正确）；带 init 的 img2img 与
+        # 道具定格镜仍走轻模型，避免 19GB fp8 在 8GB 卡上重演历史上那次 20 分钟超时。
+        _has_face = any("face" in Path(str(p)).name.lower() for p in (refs or []))
+        if _fam == "qwen_image" and _has_face and not identity_boost:
+            try:
+                _e2511 = (registry().get("models") or {}).get("img_qwen_edit_2511")
+                if _e2511:
+                    model = dict(_e2511)
+                    _fam = "qwen_image_edit"
+                    model_key = "img_qwen_edit_2511"
+                    print(f"[#257] s{shot.idx} 首帧切 2511 编辑通道"
+                          f"（参考图 {len(refs)} 张，含脸）", flush=True)
+            except Exception as _e:
+                print(f"[#257] 2511 取档失败，沿用 qwen_image：{_e}", flush=True)
         if _fam == "qwen_image_edit":
             # 【#252 实测】2511 的编辑通道会连**构图**一起抄：喂一张正面胸像脸锁，
             # 出来的首帧就是"正面胸像居中大头"，跟镜头卡要的景别/机位无关。
