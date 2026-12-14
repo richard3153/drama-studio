@@ -25,6 +25,34 @@ PROXY = LIB / "media_proxy"
 
 TRACK_NAMES = {"bgm": "BGM 音乐", "amb": "场景环境音", "voice": "人声反应", "sfx": "动作打击音"}
 
+# 大类：取 slug 的第一段（Pixabay 的分类前缀），共 70 种，前 8 种覆盖 99%，
+# 长尾统一归「其他」，避免下拉里出现几十个只含 1 条的英文分类。
+CAT_NAMES = {"nature": "自然", "film": "影视特效", "musical": "音乐", "people": "人声",
+             "city": "城市", "horror": "恐怖", "household": "家居", "technology": "科技"}
+DUR_NAMES = [("short", "短音 <3s"), ("mid", "3–10s"), ("long", "10–30s"),
+             ("xlong", ">30s"), ("none", "时长未知")]
+
+
+def cat_of(slug: str) -> str:
+    p = str(slug or "").split("-")[0].strip().lower()
+    return p if p in CAT_NAMES else ("other" if p else "")
+
+
+def dur_of(d) -> str:
+    try:
+        d = float(d)
+    except (TypeError, ValueError):
+        return "none"
+    if d <= 0:
+        return "none"
+    if d < 3:
+        return "short"
+    if d < 10:
+        return "mid"
+    if d < 30:
+        return "long"
+    return "xlong"
+
 # 关键词优先级：amb 强词（自然/场所/ambience）→ voice → sfx → bgm → 兜底 sfx
 # 注意 bgm 里不能放 ambient（环境音的英文描述几乎都写 “ambient sound”，会整片错判成 BGM）
 _KW = {
@@ -103,6 +131,8 @@ def rows() -> list[dict]:
             "author": it.get("author") or "",
             "tags": [str(t) for t in (it.get("tags") or [])][:6],
             "track": track_of(it),
+            "cat": cat_of(it.get("slug")),
+            "dur": dur_of(it.get("duration")),
             "file": f,
             "ext": it.get("ext") or (p.suffix if p else ""),
             "size": size,
@@ -126,15 +156,20 @@ def stats() -> dict:
 
 
 def query(q: str = "", track: str = "", page: int = 1, size: int = 20,
-          max_dur: float = 0) -> dict:
+          max_dur: float = 0, cat: str = "", dur: str = "") -> dict:
     rs = rows()
     q = (q or "").strip().lower()
     if q:
         rs = [r for r in rs if q in r["name"].lower() or q in r["desc"].lower()
               or q in r["author"].lower() or any(q in t.lower() for t in r["tags"])
               or q in r["id"]]
+    base = rs                       # 下拉计数用关键词筛过的集合，选了一层不会把别的候选清空
     if track:
         rs = [r for r in rs if r["track"] == track]
+    if cat:
+        rs = [r for r in rs if r["cat"] == cat]
+    if dur:
+        rs = [r for r in rs if r["dur"] == dur]
     if max_dur:
         rs = [r for r in rs if (r["duration"] or 999) <= max_dur]
     rs = sorted(rs, key=lambda r: (-1 if r["downloaded"] else 0, -(r["duration"] or 0)))
@@ -144,7 +179,24 @@ def query(q: str = "", track: str = "", page: int = 1, size: int = 20,
     page = max(1, min(pages, int(page or 1)))
     start = (page - 1) * size
     return {"total": total, "page": page, "pages": pages, "size": size,
-            "stats": stats(), "items": rs[start:start + size]}
+            "stats": stats(), "facets": _facets(base), "items": rs[start:start + size]}
+
+
+def _facets(base: list[dict]) -> dict:
+    def cnt(getter, names=None):
+        c: dict = {}
+        for r in base:
+            v = getter(r)
+            if v:
+                c[v] = c.get(v, 0) + 1
+        return [{"key": k, "name": (names or {}).get(k, k), "count": n}
+                for k, n in sorted(c.items(), key=lambda kv: -kv[1])]
+
+    return {
+        "track": cnt(lambda r: r["track"], TRACK_NAMES),
+        "cat": cnt(lambda r: r["cat"], dict(CAT_NAMES, other="其他")),
+        "dur": cnt(lambda r: r["dur"], dict(DUR_NAMES)),
+    }
 
 
 def find(sid: str) -> dict | None:

@@ -3833,15 +3833,23 @@ function SettingsModal({ open, onClose }) {
   const [libQ, setLibQ] = useState('')
   const [libGender, setLibGender] = useState('')
   const [libCat, setLibCat] = useState('')
+  const [libAge, setLibAge] = useState('')
+  const [libLang, setLibLang] = useState('')
+  const [libJob, setLibJob] = useState('')
+  const [libScene, setLibScene] = useState('')
+  const [libTone, setLibTone] = useState('')
   const [libBusy, setLibBusy] = useState('')
   const [libMsg, setLibMsg] = useState('')
   // 分页口径：每页 5 条，翻页条一次显示 10 个页码（前后页按钮逐个翻，页数不设上限）
   const LIB_PAGE_SIZE = 5
   const LIB_PAGE_WINDOW = 10
+  const LIB_AGE_LABEL = { child: '儿童', teen: '少年', young: '青年', middle: '中年', senior: '老年' }
   // 本地音效库（Pixabay 免版税音效）：BGM / 场景音 / 人声 / 动作音分轨素材
   const [sfx, setSfx] = useState(null)
   const [sfxQ, setSfxQ] = useState('')
   const [sfxTrack, setSfxTrack] = useState('')
+  const [sfxCat, setSfxCat] = useState('')
+  const [sfxDur, setSfxDur] = useState('')
   const [sfxBusy, setSfxBusy] = useState('')
   const [sfxMsg, setSfxMsg] = useState('')
   const load = () => api('/settings').then(d => {
@@ -3860,14 +3868,21 @@ function SettingsModal({ open, onClose }) {
     if (!open) return
     setMsg(''); setVsMsg(''); setProbe(null); setLib(null); setLibMsg('')
     setSfx(null); setSfxMsg('')
-    load(); loadVs(); loadLib(1, '', '', ''); loadSfx(1, '', '')
+    load(); loadVs(); loadLib(1); loadSfx(1)
   }, [open])
-  const loadSfx = (page = 1, q = sfxQ, tr = sfxTrack) => {
+  const loadSfx = (page = 1, ov = {}) => {
+    const s = { q: sfxQ, track: sfxTrack, cat: sfxCat, dur: sfxDur, ...ov }
     setSfxBusy('load')
-    api(`/sfx?q=${encodeURIComponent(q)}&track=${encodeURIComponent(tr)}&page=${page}&size=20`)
+    api(`/sfx?q=${encodeURIComponent(s.q)}&track=${encodeURIComponent(s.track)}` +
+        `&cat=${encodeURIComponent(s.cat)}&dur=${encodeURIComponent(s.dur)}` +
+        `&page=${page}&size=${LIB_PAGE_SIZE}`)
       .then(d => setSfx(d))
       .catch(e => setSfxMsg('读取音效库失败：' + e.message))
       .finally(() => setSfxBusy(''))
+  }
+  const resetSfxFilters = () => {
+    setSfxQ(''); setSfxTrack(''); setSfxCat(''); setSfxDur('')
+    loadSfx(1, { q: '', track: '', cat: '', dur: '' })
   }
   // 点「用途」循环纠正分轨：BGM → 环境 → 人声 → 动作 → 自动（写回 index，混音即时生效）
   const SFX_TRACK_CYCLE = ['bgm', 'amb', 'voice', 'sfx', '']
@@ -3876,7 +3891,7 @@ function SettingsModal({ open, onClose }) {
     try {
       await put(`/sfx/${it.id}/track`, { track: next })
       setSfxMsg(next ? `「${it.name}」已改为 ${({ bgm: 'BGM', amb: '环境', voice: '人声', sfx: '动作' })[next]}` : `「${it.name}」已恢复自动归类`)
-      loadSfx(sfx?.page || 1, sfxQ, sfxTrack)
+      loadSfx(sfx?.page || 1)
     } catch (e) { setSfxMsg('改用途失败：' + e.message) }
   }
   if (!open) return null
@@ -3924,13 +3939,24 @@ function SettingsModal({ open, onClose }) {
       setVs(r); setVsMsg(`已删除音色「${label}」。已分配它的角色会回到未分配，去配音页重新选。`)
     } catch (e) { setVsMsg('删除失败：' + e.message) } finally { setVsBusy('') }
   }
-  const loadLib = (page = 1, q = libQ, g = libGender, c = libCat) => {
+  const loadLib = (page = 1, ov = {}) => {
+    // 七层筛选全部走查询串；ov 用于"下拉刚改、state 还没生效"时把新值直接带过去
+    const s = { q: libQ, gender: libGender, category: libCat, age: libAge,
+      lang: libLang, job: libJob, scene: libScene, tone: libTone, ...ov }
     setLibBusy('load')
-    api(`/voice-library?q=${encodeURIComponent(q)}&gender=${encodeURIComponent(g)}` +
-        `&category=${encodeURIComponent(c)}&page=${page}&size=${LIB_PAGE_SIZE}`)
+    api(`/voice-library?q=${encodeURIComponent(s.q)}&gender=${encodeURIComponent(s.gender)}` +
+        `&category=${encodeURIComponent(s.category)}&age=${encodeURIComponent(s.age)}` +
+        `&lang=${encodeURIComponent(s.lang)}&job=${encodeURIComponent(s.job)}` +
+        `&scene=${encodeURIComponent(s.scene)}&tone=${encodeURIComponent(s.tone)}` +
+        `&page=${page}&size=${LIB_PAGE_SIZE}`)
       .then(d => setLib(d))
       .catch(e => setLibMsg('读取音色库失败：' + e.message))
       .finally(() => setLibBusy(''))
+  }
+  const resetLibFilters = () => {
+    setLibQ(''); setLibGender(''); setLibCat(''); setLibAge('')
+    setLibLang(''); setLibJob(''); setLibScene(''); setLibTone('')
+    loadLib(1, { q: '', gender: '', category: '', age: '', lang: '', job: '', scene: '', tone: '' })
   }
   const addLibItem = async (code, name) => {
     setLibBusy('add:' + code)
@@ -4293,24 +4319,69 @@ function SettingsModal({ open, onClose }) {
                   </span>
                 </div>
                 <div className="lib-bar">
-                  <input className="cfg-input" placeholder="搜名称 / 编号 / 分类 / 标签"
+                  <input className="cfg-input" placeholder="搜名称 / 编号 / 职业 / 方言 / 标签"
                     value={libQ} onChange={e => setLibQ(e.target.value)}
                     onKeyDown={e => { if (e.key === 'Enter') loadLib(1) }} />
                   <select className="cfg-select" value={libGender}
-                    onChange={e => { setLibGender(e.target.value); loadLib(1, libQ, e.target.value, libCat) }}>
+                    onChange={e => { setLibGender(e.target.value); loadLib(1, { gender: e.target.value }) }}>
                     <option value="">全部性别</option>
                     <option value="f">女声</option>
                     <option value="m">男声</option>
                   </select>
                   <select className="cfg-select" value={libCat}
-                    onChange={e => { setLibCat(e.target.value); loadLib(1, libQ, libGender, e.target.value) }}>
+                    onChange={e => { setLibCat(e.target.value); loadLib(1, { category: e.target.value }) }}>
                     <option value="">全部分类</option>
                     {(lib?.stats.categories || []).map(c => (
                       <option key={c.key} value={c.key}>{c.name}（{c.count}）</option>
                     ))}
                   </select>
+                  <select className="cfg-select" value={libAge}
+                    onChange={e => { setLibAge(e.target.value); loadLib(1, { age: e.target.value }) }}>
+                    <option value="">全部年龄</option>
+                    {(lib?.facets?.age || []).map(o => (
+                      <option key={o.key} value={o.key}>{o.name}{o.count ? `（${o.count}）` : ''}</option>
+                    ))}
+                  </select>
+                  <select className="cfg-select" value={libLang}
+                    onChange={e => { setLibLang(e.target.value); loadLib(1, { lang: e.target.value }) }}>
+                    <option value="">全部语言/口音</option>
+                    {(lib?.facets?.lang || []).map(o => (
+                      <option key={o.key} value={o.key}>{o.name}（{o.count}）</option>
+                    ))}
+                    {!!(lib?.facets?.dialect || []).length && (
+                      <optgroup label="方言细选">
+                        {lib.facets.dialect.map(o => (
+                          <option key={'d:' + o.key} value={'d:' + o.key}>{o.name}（{o.count}）</option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                  <select className="cfg-select" value={libJob}
+                    onChange={e => { setLibJob(e.target.value); loadLib(1, { job: e.target.value }) }}>
+                    <option value="">全部职业/角色</option>
+                    {(lib?.facets?.job || []).map(o => (
+                      <option key={o.key} value={o.key}>{o.name}（{o.count}）</option>
+                    ))}
+                  </select>
+                  <select className="cfg-select" value={libScene}
+                    onChange={e => { setLibScene(e.target.value); loadLib(1, { scene: e.target.value }) }}>
+                    <option value="">全部使用场景</option>
+                    {(lib?.facets?.scene || []).map(o => (
+                      <option key={o.key} value={o.key}>{o.name}（{o.count}）</option>
+                    ))}
+                  </select>
+                  <select className="cfg-select" value={libTone}
+                    onChange={e => { setLibTone(e.target.value); loadLib(1, { tone: e.target.value }) }}>
+                    <option value="">全部情绪基调</option>
+                    {(lib?.facets?.tone || []).map(o => (
+                      <option key={o.key} value={o.key}>{o.name}（{o.count}）</option>
+                    ))}
+                  </select>
                   <button className="small" disabled={libBusy === 'load'} onClick={() => loadLib(1)}>
                     {libBusy === 'load' ? '读取中…' : '搜索'}
+                  </button>
+                  <button className="small ghost" disabled={libBusy === 'load'} onClick={resetLibFilters}>
+                    重置筛选
                   </button>
                 </div>
                 <div className="cfg-tip">
@@ -4325,7 +4396,13 @@ function SettingsModal({ open, onClose }) {
                         <code className="lib-code">{it.code}</code>
                         <span className="lib-name" title={it.sampleText || it.name}>{it.name}</span>
                         <span className="lib-gender">{it.gender === 'f' ? '女' : it.gender === 'm' ? '男' : '—'}</span>
-                        <span className="lib-cat">{it.categoryName} · {it.emotionName}</span>
+                        <span className="lib-cat" title={(it.tags || []).join(' / ')}>
+                          {it.categoryName} · {it.emotionName}
+                          {it.age ? ` · ${LIB_AGE_LABEL[it.age] || it.age}` : ''}
+                          {it.job ? ` · ${it.job}` : ''}
+                          {it.dialect ? ` · ${it.dialect}` : ''}
+                          {it.lang === 'foreign' ? ' · 外语' : ''}
+                        </span>
                         <span className={'lib-state' + (it.downloaded ? ' ok' : '')}>
                           {it.downloaded ? `${Math.round(it.size / 1024)}K` : '未下载'}
                         </span>
@@ -4392,14 +4469,31 @@ function SettingsModal({ open, onClose }) {
                     value={sfxQ} onChange={e => setSfxQ(e.target.value)}
                     onKeyDown={e => { if (e.key === 'Enter') loadSfx(1) }} />
                   <select className="cfg-select" value={sfxTrack}
-                    onChange={e => { setSfxTrack(e.target.value); loadSfx(1, sfxQ, e.target.value) }}>
+                    onChange={e => { setSfxTrack(e.target.value); loadSfx(1, { track: e.target.value }) }}>
                     <option value="">全部用途</option>
                     {((sfx && sfx.stats.tracks) || []).map(t => (
                       <option key={t.key} value={t.key}>{t.name}（{t.count}）</option>
                     ))}
                   </select>
+                  <select className="cfg-select" value={sfxCat}
+                    onChange={e => { setSfxCat(e.target.value); loadSfx(1, { cat: e.target.value }) }}>
+                    <option value="">全部大类</option>
+                    {((sfx && sfx.facets && sfx.facets.cat) || []).map(o => (
+                      <option key={o.key} value={o.key}>{o.name}（{o.count}）</option>
+                    ))}
+                  </select>
+                  <select className="cfg-select" value={sfxDur}
+                    onChange={e => { setSfxDur(e.target.value); loadSfx(1, { dur: e.target.value }) }}>
+                    <option value="">全部时长</option>
+                    {((sfx && sfx.facets && sfx.facets.dur) || []).map(o => (
+                      <option key={o.key} value={o.key}>{o.name}（{o.count}）</option>
+                    ))}
+                  </select>
                   <button className="small" disabled={sfxBusy === 'load'} onClick={() => loadSfx(1)}>
                     {sfxBusy === 'load' ? '读取中…' : '搜索'}
+                  </button>
+                  <button className="small ghost" disabled={sfxBusy === 'load'} onClick={resetSfxFilters}>
+                    重置筛选
                   </button>
                 </div>
                 <div className="cfg-tip">
@@ -4427,9 +4521,23 @@ function SettingsModal({ open, onClose }) {
                     ))}
                   </div>
                   <div className="lib-pager">
-                    <button className="small ghost" disabled={sfx.page <= 1} onClick={() => loadSfx(sfx.page - 1)}>上一页</button>
-                    <span>第 {sfx.page} / {sfx.pages} 页 · 共 {sfx.total} 条{(sfxQ || sfxTrack) ? '（已筛选）' : ''}</span>
-                    <button className="small ghost" disabled={sfx.page >= sfx.pages} onClick={() => loadSfx(sfx.page + 1)}>下一页</button>
+                    <button className="small ghost" disabled={sfxBusy === 'load' || sfx.page <= 1}
+                      onClick={() => loadSfx(sfx.page - 1)}>上一页</button>
+                    {(() => {
+                      const total = sfx.pages || 1
+                      const base = Math.floor((sfx.page - 1) / LIB_PAGE_WINDOW) * LIB_PAGE_WINDOW
+                      const nums = []
+                      for (let p = base + 1; p <= Math.min(base + LIB_PAGE_WINDOW, total); p++) nums.push(p)
+                      return nums.map(p => (
+                        <button key={p}
+                          className={'small ghost page-num' + (p === sfx.page ? ' cur' : '')}
+                          disabled={sfxBusy === 'load' || p === sfx.page}
+                          onClick={() => loadSfx(p)}>{p}</button>
+                      ))
+                    })()}
+                    <button className="small ghost" disabled={sfxBusy === 'load' || sfx.page >= sfx.pages}
+                      onClick={() => loadSfx(sfx.page + 1)}>下一页</button>
+                    <span>第 {sfx.page} / {sfx.pages} 页 · 共 {sfx.total} 条 · 每页 {LIB_PAGE_SIZE} 条{(sfxQ || sfxTrack || sfxCat || sfxDur) ? '（已筛选）' : ''}</span>
                   </div>
                 </>}
                 {sfxMsg && <div className="vs-probe ok">{sfxMsg}</div>}

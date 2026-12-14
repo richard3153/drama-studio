@@ -4249,10 +4249,12 @@ class VoiceLibraryAddIn(BaseModel):
 
 @router.get("/voice-library")
 def voice_library_list(q: str = "", gender: str = "", category: str = "",
-                       page: int = 1, size: int = 20):
-    """本地音色库分页查询：支持名称/编号/分类/标签/样本文案搜索 + 性别与分类筛选。"""
+                       page: int = 1, size: int = 20, age: str = "", lang: str = "",
+                       job: str = "", scene: str = "", tone: str = ""):
+    """本地音色库分页查询：关键词 + 性别/分类/年龄/语言口音/职业角色/使用场景/情绪七层筛选。"""
     from . import voice_library
-    return voice_library.query(q, gender, category, page, size)
+    return voice_library.query(q, gender, category, page, size,
+                               age=age, lang=lang, job=job, scene=scene, tone=tone)
 
 
 @router.get("/voice-library/{code}/audio")
@@ -4311,10 +4313,11 @@ def voice_library_remove_all():
 
 # ---------------------------------------------------------------- 音效库（分轨素材）
 @router.get("/sfx")
-def sfx_list(q: str = "", track: str = "", page: int = 1, size: int = 20, max_dur: float = 0):
-    """本地音效库：q 搜名称/描述/标签/作者，track 分类（bgm/amb/voice/sfx），按下载状态与时长排序。"""
+def sfx_list(q: str = "", track: str = "", page: int = 1, size: int = 20,
+             max_dur: float = 0, cat: str = "", dur: str = ""):
+    """本地音效库：关键词 + 用途(bgm/amb/voice/sfx) + 大类 + 时长段筛选，按下载状态与时长排序。"""
     from . import sfx_library
-    return sfx_library.query(q, track, page, size, max_dur)
+    return sfx_library.query(q, track, page, size, max_dur, cat=cat, dur=dur)
 
 
 @router.get("/sfx/{sid}/audio")
