@@ -25,3 +25,7 @@ frontend/dist/
 data/downloads/
 tmp_ref/
 backend/_backend_starting.lock
+
+# 本地 TTS 隔离依赖（transformers 4.49 等，可重装）
+.tts_deps/
+
