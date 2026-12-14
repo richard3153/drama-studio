@@ -227,6 +227,20 @@ Q6_TMPL = (
     ' "bottom": "主要人物下装的颜色和类型，8字内，如 灰色紧身裤"}'
 )
 
+# 【#258】第 9 项：人体比例（头身比）。
+# 为什么必须加：八项判据里没有一项量"人长得像不像人"。p11 s20 的首帧是"脸放大到
+# 肩宽两倍、头顶冲出画面"的漫画大头贴，八项全过、判 100 分 pass —— 因为①人数对、
+# ②景别对（镜头卡就写的特写）、③道具对、⑧脸也确实是老陈。唯一错的那件事，
+# 恰好没有任何一问在看。问法必须给**两个可量化的比例**，不能让 2b 概括"比例是否正常"
+# （它会答"正常"）；拿回来在程序里做除法，阈值才可控。
+Q7 = (
+    "看这张图，只输出一个 JSON，不要任何分析过程：\n"
+    '{"head_h": 画面正中那个人，从下巴到头顶的高度占画面高度的几分之几，0到1的小数，'
+    '画面里没有清晰的人物填 -1,'
+    ' "body_h": 同一个人从下巴到脚底的高度占画面高度的几分之几，0到1的小数，'
+    '脚或腿被画面切掉、看不到全身就填 -1}'
+)
+
 
 # ---------------------------------------------------------------- 判定
 
@@ -520,7 +534,7 @@ def _prop_expect(db, shot) -> tuple[float, str, str]:
 def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
           q4: dict | None = None, q5: dict | None = None, q6: dict | None = None,
           expect_look: dict | None = None, free_comfy: bool = True,
-          expect_prop_ratio: float = 0.0) -> dict:
+          expect_prop_ratio: float = 0.0, q7: dict | None = None) -> dict:
     """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
     items: list[dict] = []
     issues: list[str] = []
@@ -865,11 +879,41 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         items.append({"k": "identity", "ok": True,
                       "why": "未做同人比对（空镜/无角色参考图/取证未取到）"})
 
+    # ⑨ 人体比例（#258 新增）：头身比失真
+    # 只看"头 / 整个人"这一个比值，且**要求下巴到脚底都在画面里**才判——特写/近景
+    # 本来就把腿切在画外，那种帧 body_h 会是 -1，直接跳过，不会误杀真特写。
+    # 阈值定在 1:3.6（头占身高 28%）以上算畸形：正常成人 1:7~1:8，赛璐璐夸张也只到
+    # 1:5.5 左右；p11 s20 那张大头贴实测头几乎占身高四成，属于一眼能看出错的量级。
+    q7 = q7 if isinstance(q7, dict) else {}
+    try:
+        _hh = float(q7.get("head_h"))
+        _bh = float(q7.get("body_h"))
+    except Exception:
+        _hh = _bh = -1.0
+    if _hh <= 0 or _bh <= 0 or _hh > 0.95 or _bh > 1.2:
+        items.append({"k": "anatomy", "ok": True,
+                      "why": "比例未取证（没有完整人体，只拍到局部）"})
+    else:
+        _hr = _hh / max(0.02, _hh + _bh)
+        _heads = 1.0 / _hr if _hr > 0 else 0.0
+        if _hr > 0.28:
+            items.append({"k": "anatomy", "ok": False,
+                          "why": f"头身比失真：头约占身高 {_hr:.0%}，只有 {_heads:.1f} 头身"})
+            issues.append(f"人体比例失真：头大得离谱（约 {_heads:.1f} 头身，正常 7 头身左右），"
+                          "这种帧在出片之前就该退回")
+        elif _hr < 0.055:
+            items.append({"k": "anatomy", "ok": False,
+                          "why": f"头身比失真：头只占身高 {_hr:.0%}，约 {_heads:.0f} 头身"})
+            issues.append(f"人体比例失真：头小得不像人（约 {_heads:.0f} 头身）")
+        else:
+            items.append({"k": "anatomy", "ok": True,
+                          "why": f"头身比正常（约 {_heads:.1f} 头身）"})
+
     fails = [it for it in items if not it["ok"]]
     verdict = "fail" if fails else ("pass" if len(items) >= 5 else "error")
     # 评分：fail 项按严重度扣（人数/道具/比例扣满，其它扣 10 分）
     score = 100 - sum(18 if it["k"] in ("people", "props", "extra", "prop_scale",
-                                        "identity", "content") else 10
+                                        "identity", "content", "anatomy") else 10
                       for it in fails)
     score = max(30, min(100, score))
     # 【#241】"先分类、再定点修"（DramaAgent 的做法）：把失败项翻成**修复动作**，
@@ -877,7 +921,10 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # people/extra 要加负面，size 要改构图句——换种子对这几类基本无效。
     _ACT = {"identity": "identity_boost", "prop_scale": "prop_rescale",
             "people": "people_boost", "extra": "neg_boost",
-            "size": "framing_boost", "text": "text_route", "props": "prop_boost"}
+            "size": "framing_boost", "text": "text_route", "props": "prop_boost",
+            # 【#258】头身比失真多半是"特写 + 脸锚当构图"把脸放大了，
+            # 换构图句比换种子有效，跟 size 走同一个修复动作。
+            "anatomy": "framing_boost"}
     repair = []
     for it in fails:
         act = _ACT.get(it["k"])
@@ -886,13 +933,15 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     return {"verdict": verdict, "items": items, "issues": issues, "score": score,
             "repair": repair,
             "fail_cats": [it["k"] for it in fails],
-            "note": "；".join(issues[:3]) or "七项全部通过",
+            "note": "；".join(issues[:3]) or "全部判据通过",
             "evidence": {"people": seen_people, "size": seen_size,
                          "props": seen_props, "has_text": has_text, "text_ok": text_ok,
                          "carrier": carrier, "action": seen_action, "extra": extras,
                          "prop_item": _prop5, "prop_hand_ok": q5.get("hand_ok"),
                          "prop_covers": covers if _tmp_props and seen_people != 0 else "",
-                         "raw_q5": q5 or None}}
+                         "head_ratio": (round(_hh / max(0.02, _hh + _bh), 3)
+                                        if (_hh > 0 and _bh > 0) else None),
+                         "raw_q5": q5 or None, "raw_q7": q7 or None}}
 
 
 # ---------------------------------------------------------------- 主入口
@@ -970,7 +1019,7 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         # 【2026-12-12】仍然一问一答地取证（合并成一个大 JSON 会被 qwen3-vl 的思考通道吃掉
         # 预算，实测直接超时），但改成"拿多少算多少"：某一问超预算就停，用已经拿到的证据判，
         # 缺的那几项在 judge 里按"跳过"处理，不再整条判 error。
-        q1 = q2 = q3 = q4 = q5 = None
+        q1 = q2 = q3 = q4 = q5 = q7 = None
         budget_hit = False
         _prop5 = _prop_names(shot)
         _q5 = Q5_TMPL.replace("__PROP__", (_prop5[0] if _prop5 else "道具"))
@@ -984,7 +1033,7 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         async with httpx.AsyncClient(timeout=QC_TIMEOUT) as c:
             for slot, question in (("q1", Q1),
                                    ("q2", Q2_TMPL.replace("__PROPS__", cand)),
-                                   ("q3", Q3), ("q4", Q4), ("q5", _q5)):
+                                   ("q3", Q3), ("q4", Q4), ("q5", _q5), ("q7", Q7)):
                 try:
                     got = await _as_budget(_ask(c, model, b64, question), t0)
                 except Exception:
@@ -998,6 +1047,8 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
                     q3 = got
                 elif slot == "q4":
                     q4 = got
+                elif slot == "q7":
+                    q7 = got
                 else:
                     q5 = got
             # ⑧ 同人比对放在最后：它是"锦上添花"的一项，预算不够就跳过，
@@ -1014,19 +1065,19 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
     finally:
         await _unload_model(model)   # 用完即卸，别占着 ComfyUI 要用的显存
 
-    if not any((q1, q2, q3, q4, q5)):
+    if not any((q1, q2, q3, q4, q5, q7)):
         return {"verdict": "error",
                 "note": ("质检模型在总预算内一句话都没答出来（多半被挤到 CPU 推理）"
                          if budget_hit else "质检模型没给出可解析的 JSON"),
                 "issues": [], "items": [], "score": 0, "model": model,
                 "elapsed": round(time.time() - t0, 1)}
 
-    answered = sum(1 for x in (q1, q2, q3, q4, q5) if x)
+    answered = sum(1 for x in (q1, q2, q3, q4, q5, q7) if x)
     res = judge(shot, q1, q2, q3, q4, q5, q6, expect_look=_expect_look,
-                expect_prop_ratio=_prop_ratio)
+                expect_prop_ratio=_prop_ratio, q7=q7)
     if budget_hit:
         res["note"] = ((res.get("note") or "") +
-                       f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/5 项）").strip("；")
+                       f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/6 项）").strip("；")
         if answered <= 1:
             res["verdict"] = "error"
     res.update({"model": model, "elapsed": round(time.time() - t0, 1), "image": str(image_path),
@@ -1040,7 +1091,7 @@ def qc_summary(res: dict) -> str:
     """给 UI 用的一句话中文结论（分镜卡直接显示，前面不用再加"不合格："）。"""
     v = res.get("verdict")
     if v == "pass":
-        return f"七项通过（{res.get('score', 0)} 分）"
+        return f"全部判据通过（{res.get('score', 0)} 分）"
     if v == "fail":
         return res.get("note") or "不合格"
     return f"未完成：{res.get('note', '')}"
