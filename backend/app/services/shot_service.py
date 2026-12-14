@@ -2593,6 +2593,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 【#253】实体记忆的 retriever：把**前面镜头已经确认过的状态**带到这一镜。
     # 镜头卡是拆解时定死的静态文本，但片中人物会倒下、会淋湿、道具会换手——
     # 没有这一层，每一镜都在独立想象状态（上镜右手持棍、下镜左手、再下镜没了）。
+    _cont = ""
     try:
         from .entity_state import retrieve as _state_retrieve
         _nm0 = [str(x).strip() for x in (json.loads(shot.characters_json or "[]")
@@ -3000,7 +3001,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         return await _qwen_multi_compose(db, task, shot, project, prompt=prompt, neg=neg,
                                          frame_type=frame_type, save_root=save_root,
                                          prefix=prefix, w=w, h=h, seed=seed, comfy=comfy,
-                                         model=model, qw=qw, qh=qh)
+                                         model=model, qw=qw, qh=qh, state_prefix=_cont)
 
     if init:
         update_progress(db, task, 0.18,
@@ -4336,10 +4337,29 @@ def _side_by_side(solos: list, save_root, prefix: str, w: int, h: int):
     return p
 
 
+def _merge_img_model(model: dict) -> dict:
+    """多人合成专用底模：把 2511 edit 换回轻量 `img_qwen_image`。
+
+    【为什么必须分开（现场记录）】`defaults.default_models.image_edit` 切到 2511 之后，
+    多人合成路径也跟着加载 19GB 的 fp8 edit 权重；本机 8GB 显存要 offload 大半个模型，
+    历史实测（#194 注释：P9 s9 两次）20 分钟不返回，而 `_qwen_t2i` 的超时是 900 秒，
+    即"一镜最多白烧 15 分钟 × 9 个双人镜"。合成这一步的活是"把两张已经带好身份的单人图
+    收敛成一张"，不需要 2511 的身份直灌能力；单人图/单帧仍在 2511 上出，风格不受影响。
+    """
+    try:
+        if str(model.get("family") or "") == "qwen_image_edit":
+            light = (registry().get("models") or {}).get("img_qwen_image")
+            if light:
+                return dict(light)
+    except Exception as _e:
+        print(f"[#256] 合成换轻模型失败，沿用原档：{_e}", flush=True)
+    return model
+
+
 async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt: str, neg: str,
                              frame_type: str, save_root: Path, prefix: str,
                              w: int, h: int, seed: int, comfy, model,
-                             qw: int, qh: int) -> Path:
+                             qw: int, qh: int, state_prefix: str = "") -> Path:
     """多人镜：先每人出一张单人图，再用 Qwen-Image-Edit 合成成一张。
 
     【为什么绕这一圈（用户 2026-12-08 拍板的高成本路线）】
@@ -4356,6 +4376,8 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
         names = []
     if len(names) < 2:
         raise ComfyUIError("多人合成通道要求至少两个角色")
+    # 【#256】合成步骤换回轻模型（见 _merge_img_model 注释：避免一镜白烧 15 分钟）
+    model = _merge_img_model(model)
     try:
         _looks_raw = json.loads(getattr(shot, "char_looks_json", "") or "[]")
     except Exception:
@@ -4536,6 +4558,12 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
             _mp = f"{_style_head}, {_mp}"
     # 【#199 / #198 补漏】合成路径此前从不写 `_sent_prompt`，`_record_frame` 于是
     # 一直记 `shot.image_prompt`（拆解原值）——多人镜的"实际发了什么"根本查不到。
+    # 【#256】状态账本前缀在这里补回：`_qwen_frame` 早在进合成分支之前就算好了
+    # `_cont`（上镜倒下/淋湿/换手持棍），但合成路径**整句重建**提示词，旧代码把这层
+    # 直接丢了——双人镜恰恰是最需要"姿势与持有物承接"的镜。
+    if state_prefix:
+        _mp = state_prefix + _mp
+        print(f"[#256] s{shot.idx} 合成路径补连续性前缀", flush=True)
     shot._sent_prompt = _mp
     try:
         out = [await _qwen_t2i(comfy, model, _mp,
