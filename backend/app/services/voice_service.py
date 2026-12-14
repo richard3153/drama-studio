@@ -225,16 +225,29 @@ async def _tts_one(text: str, voice: str, out_path: Path, rate: str = "+0%",
     await c.save(str(out_path))
 
 
-async def _tts_local(text: str, voice: str, out_path: Path):
-    """本地 TTS 服务出音频。支持两种协议：
+def _tts_local_by_clone(voice: str) -> bool:
+    try:
+        from . import indextts_service
+    except Exception:
+        return False
+    return indextts_service.is_reference_voice(voice)
 
-    - gpt-sovits：POST {base}/tts，{text, text_lang, ref_audio_path=voice, media_type: mp3}
-      （GPT-SoVITS api_v2 `api_v2.py` 的标准入参；voice 填参考音频文件名或 speaker）
-    - openai：POST {base}/v1/audio/speech，{model, input, voice, response_format: mp3}
-      （Kokoro-FastAPI / openedai-speech 等 OpenAI 兼容服务）
+
+async def _tts_local(text: str, voice: str, out_path: Path):
+    """本地 TTS 出音频。三条通道按顺序试：
+
+    1. **IndexTTS-2 克隆**（voice 是本机参考音频文件，音色库加入的条目就是这种）：
+       常驻子进程 zero-shot，零训练、不联网，直接拿参考音的音色念台词。
+    2. gpt-sovits：POST {base}/tts，{text, text_lang, ref_audio_path=voice, media_type: mp3}
+    3. openai：POST {base}/v1/audio/speech，{model, input, voice, response_format: mp3}
 
     产物落地仍用上层给定的 .mp3 路径（文件名是成片混音的约定，不可变）。
     """
+    if _tts_local_by_clone(voice):
+        from . import indextts_service
+        await indextts_service.synthesize(text, voice, out_path)
+        return
+
     import httpx
     conf = voice_sources.local_conf()
     base, api, timeout = conf["url"].rstrip("/"), conf["api"], conf["timeout"]

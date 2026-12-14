@@ -3835,6 +3835,7 @@ function SettingsModal({ open, onClose }) {
   const [libCat, setLibCat] = useState('')
   const [libAge, setLibAge] = useState('')
   const [libLang, setLibLang] = useState('')
+  const [libLangName, setLibLangName] = useState('')
   const [libJob, setLibJob] = useState('')
   const [libScene, setLibScene] = useState('')
   const [libTone, setLibTone] = useState('')
@@ -3843,7 +3844,8 @@ function SettingsModal({ open, onClose }) {
   // 分页口径：每页 5 条，翻页条一次显示 10 个页码（前后页按钮逐个翻，页数不设上限）
   const LIB_PAGE_SIZE = 5
   const LIB_PAGE_WINDOW = 10
-  const LIB_AGE_LABEL = { child: '儿童', teen: '少年', young: '青年', middle: '中年', senior: '老年' }
+  const LIB_AGE_LABEL = { child: '儿童', teen: '少年', young: '青年', adult: '成年',
+    middle: '中年', senior: '老年' }
   // 本地音效库（Pixabay 免版税音效）：BGM / 场景音 / 人声 / 动作音分轨素材
   const [sfx, setSfx] = useState(null)
   const [sfxQ, setSfxQ] = useState('')
@@ -3942,11 +3944,12 @@ function SettingsModal({ open, onClose }) {
   const loadLib = (page = 1, ov = {}) => {
     // 七层筛选全部走查询串；ov 用于"下拉刚改、state 还没生效"时把新值直接带过去
     const s = { q: libQ, gender: libGender, category: libCat, age: libAge,
-      lang: libLang, job: libJob, scene: libScene, tone: libTone, ...ov }
+      lang: libLang, langName: libLangName, job: libJob, scene: libScene, tone: libTone, ...ov }
     setLibBusy('load')
     api(`/voice-library?q=${encodeURIComponent(s.q)}&gender=${encodeURIComponent(s.gender)}` +
         `&category=${encodeURIComponent(s.category)}&age=${encodeURIComponent(s.age)}` +
-        `&lang=${encodeURIComponent(s.lang)}&job=${encodeURIComponent(s.job)}` +
+        `&lang=${encodeURIComponent(s.lang)}&langName=${encodeURIComponent(s.langName)}` +
+        `&job=${encodeURIComponent(s.job)}` +
         `&scene=${encodeURIComponent(s.scene)}&tone=${encodeURIComponent(s.tone)}` +
         `&page=${page}&size=${LIB_PAGE_SIZE}`)
       .then(d => setLib(d))
@@ -3955,8 +3958,9 @@ function SettingsModal({ open, onClose }) {
   }
   const resetLibFilters = () => {
     setLibQ(''); setLibGender(''); setLibCat(''); setLibAge('')
-    setLibLang(''); setLibJob(''); setLibScene(''); setLibTone('')
-    loadLib(1, { q: '', gender: '', category: '', age: '', lang: '', job: '', scene: '', tone: '' })
+    setLibLang(''); setLibLangName(''); setLibJob(''); setLibScene(''); setLibTone('')
+    loadLib(1, { q: '', gender: '', category: '', age: '', lang: '', langName: '',
+      job: '', scene: '', tone: '' })
   }
   const addLibItem = async (code, name) => {
     setLibBusy('add:' + code)
@@ -4274,7 +4278,9 @@ function SettingsModal({ open, onClose }) {
                           <span className="vs-gender">{it.gender === 'f' ? '女' : it.gender === 'm' ? '男' : '—'}</span>
                           <span className={'vs-src' + (it.provider === 'local' ? ' local' : '')}>
                             {it.provider === 'local'
-                              ? (vsDraft?.provider === 'local_http' ? '本地·启用' : '本地·未启用')
+                              ? (/\.(wav|mp3|flac|m4a|ogg)$/i.test(String(it.voice || ''))
+                                  ? '本地·克隆'
+                                  : (vsDraft?.provider === 'local_http' ? '本地·启用' : '本地·未启用'))
                               : '在线'}
                           </span>
                           <button className="small ghost" onClick={() => previewVoice(it.voice)} title="试听">🔊</button>
@@ -4356,6 +4362,15 @@ function SettingsModal({ open, onClose }) {
                       </optgroup>
                     )}
                   </select>
+                  {!!(lib?.facets?.langName || []).length && (
+                    <select className="cfg-select" value={libLangName}
+                      onChange={e => { setLibLangName(e.target.value); loadLib(1, { langName: e.target.value }) }}>
+                      <option value="">全部语种</option>
+                      {lib.facets.langName.map(o => (
+                        <option key={o.key} value={o.key}>{o.name}（{o.count}）</option>
+                      ))}
+                    </select>
+                  )}
                   <select className="cfg-select" value={libJob}
                     onChange={e => { setLibJob(e.target.value); loadLib(1, { job: e.target.value }) }}>
                     <option value="">全部职业/角色</option>
@@ -4401,6 +4416,7 @@ function SettingsModal({ open, onClose }) {
                           {it.age ? ` · ${LIB_AGE_LABEL[it.age] || it.age}` : ''}
                           {it.job ? ` · ${it.job}` : ''}
                           {it.dialect ? ` · ${it.dialect}` : ''}
+                          {it.langName ? ` · ${it.langName}` : ''}
                           {it.lang === 'foreign' ? ' · 外语' : ''}
                         </span>
                         <span className={'lib-state' + (it.downloaded ? ' ok' : '')}>

@@ -35,8 +35,29 @@ _AGE_WORDS = [
     ("middle", ("中年", "壮年", "主妇", "35岁", "40岁", "45岁", "50岁")),
     ("young", ("青年", "年轻", "小姐姐", "男友", "女友", "男青年", "女青年", "元气")),
 ]
-_AGE_NAMES = [("child", "儿童"), ("teen", "少年"), ("young", "青年"),
+_AGE_NAMES = [("child", "儿童"), ("teen", "少年"), ("young", "青年"), ("adult", "成年"),
               ("middle", "中年"), ("senior", "老年")]
+
+# genderName 是源站受控字段（只有 7 个取值），比"名称里出现某词"可靠得多，优先采用。
+# 注意：男声/女声只说性别不说年龄 → 不给年龄（仍算未标注，不硬凑）。
+_GENDER_AGE = {
+    "少年儿童": "child", "少年男声": "teen", "少年女声": "teen",
+    "青年男声": "young", "青年女声": "young",
+    "成熟男声": "adult", "成熟女声": "adult",
+    "质感长者": "senior", "老年男声": "senior", "老年女声": "senior",
+}
+
+# 国际音色的具体语种（tags 里几乎逐条写明，可直接当一层筛选用）
+_LANG_TAGS = ("英语", "西班牙语", "阿拉伯语", "法语", "德语", "泰米尔语", "荷兰语", "葡萄牙语",
+              "孟加拉语", "意大利语", "斯瓦希里语", "乌尔都语", "韩语", "南非荷兰语",
+              "阿尔巴尼亚语", "阿姆哈拉语", "阿塞拜疆语", "波斯尼亚语", "保加利亚语",
+              "缅甸语", "加泰罗尼亚语", "克罗地亚语", "捷克语", "丹麦语", "爱沙尼亚语",
+              "菲律宾语", "芬兰语", "加利西亚语", "格鲁吉亚语", "希腊语", "古吉拉特语",
+              "希伯来语", "印地语", "匈牙利语", "冰岛语", "爱尔兰语", "日语", "爪哇语",
+              "卡纳达语", "哈萨克语", "高棉语", "老挝语", "拉脱维亚语", "立陶宛语",
+              "马其顿语", "马来语", "蒙古语", "尼泊尔语", "挪威语", "波兰语", "罗马尼亚语",
+              "俄语", "塞尔维亚语", "僧伽罗语", "斯洛伐克语", "斯洛文尼亚语", "瑞典语",
+              "泰语", "土耳其语", "乌克兰语", "越南语", "印尼语", "藏语", "维吾尔语")
 
 _DIALECT_WORDS = [
     ("粤语", ("粤语", "广东话", "广州话")),
@@ -90,16 +111,29 @@ _SCENE_NAMES = ["口播带货", "影视角色", "旁白宣传", "有声书", "�
                 "教学课件", "客服播报"]
 
 
-def _derive(name: str, gender_name: str, category: str, tags: list, emotion_name: str) -> dict:
-    """按词表推派生分类；推不出来留空，不做猜测性硬标。"""
-    text = " ".join([name or "", gender_name or "", " ".join(str(t) for t in (tags or []))])
+def _derive(name: str, gender_name: str, category: str, tags: list, emotion_name: str,
+            filename: str = "", sample_text: str = "") -> dict:
+    """按词表推派生分类；推不出来留空，不做猜测性硬标。
+
+    取值优先级：genderName（源站受控字段）> 名称/文件名词表 > 空。
+    """
+    text = " ".join([name or "", gender_name or "", filename or "",
+                     " ".join(str(t) for t in (tags or []))])
     low = text.lower()
 
-    age = ""
+    # 年龄：受控字段 genderName 为主，但名称里更细的写法（中年/少年/老年）不被它盖掉，
+    # 只有在两者互相矛盾时才信受控字段（如 "青年女声" 碰上名称里的 "儿童/萝莉"）。
+    age = _GENDER_AGE.get((gender_name or "").strip(), "")
+    by_name = ""
     for key, words in _AGE_WORDS:
         if any(w.lower() in low for w in words):
-            age = key
+            by_name = key
             break
+    if by_name:
+        _COARSE = {"young", "adult"}                     # 受控字段只粗到"青年/成年"
+        _FITS = {("teen", "young"), ("middle", "adult")}  # 细粒度与粗粒度相容的组合
+        if not age or (by_name not in _COARSE and (by_name, age) in _FITS):
+            age = by_name
 
     dialect = ""
     for dname, words in _DIALECT_WORDS:
@@ -109,7 +143,10 @@ def _derive(name: str, gender_name: str, category: str, tags: list, emotion_name
     if category == "dialect" and not dialect:
         dialect = "其他方言"
 
-    if category == "international" or any(w in text for w in _FOREIGN_WORDS):
+    lang_name = next((L for L in _LANG_TAGS if L in " ".join(str(t) for t in (tags or []))
+                      or L in (name or "")), "")
+
+    if category == "international" or lang_name or any(w in text for w in _FOREIGN_WORDS):
         lang = "foreign"
     elif dialect:
         lang = "dialect"
@@ -131,8 +168,8 @@ def _derive(name: str, gender_name: str, category: str, tags: list, emotion_name
     scenes = [s for s, words in _SCENE_WORDS.items()
               if any(w in text for w in words)]
 
-    return {"age": age, "lang": lang, "dialect": dialect, "job": job,
-            "scenes": scenes, "tone": emotion_name or ""}
+    return {"age": age, "lang": lang, "langName": lang_name, "dialect": dialect,
+            "job": job, "scenes": scenes, "tone": emotion_name or ""}
 
 
 def rows() -> list[dict]:
@@ -167,7 +204,8 @@ def rows() -> list[dict]:
             "downloaded": p.exists() and p.stat().st_size > 1024,
         }
         row.update(_derive(row["name"], row["genderName"], row["category"],
-                           row["tags"], row["emotionName"]))
+                           row["tags"], row["emotionName"],
+                           filename=fname, sample_text=row["sampleText"]))
         out.append(row)
     _cache.update(mtime=mtime, rows=out)
     return out
@@ -208,12 +246,13 @@ def _facet_list(base: list[dict], getter, names: dict | None = None,
 
 
 def facets(base: list[dict]) -> dict:
-    """四层筛选项 + 情绪 + 方言细目，计数以关键词筛过的集合为基准。"""
+    """筛选项 + 情绪 + 方言细目 + 语种细目，计数以关键词筛过的集合为基准。"""
     return {
         "age": _facet_list(base, lambda r: r["age"],
                            dict(_AGE_NAMES, none="未标注")),
         "lang": _facet_list(base, lambda r: r["lang"], {"std": "普通话", "dialect": "方言",
                                                         "foreign": "外语", "none": "未标注"}),
+        "langName": _facet_list([r for r in base if r["langName"]], lambda r: r["langName"]),
         "dialect": _facet_list([r for r in base if r["dialect"]], lambda r: r["dialect"]),
         "job": _facet_list(base, lambda r: r["job"], {"none": "未标注"}),
         "scene": _facet_list([r for r in base if r["scenes"]], lambda r: r["scenes"]),
@@ -226,15 +265,16 @@ AGE_CN = dict(_AGE_NAMES)
 
 def query(q: str = "", gender: str = "", category: str = "",
           page: int = 1, size: int = 20, age: str = "", lang: str = "",
-          job: str = "", scene: str = "", tone: str = "") -> dict:
+          job: str = "", scene: str = "", tone: str = "", lang_name: str = "") -> dict:
     rs = rows()
     q = (q or "").strip().lower()
     if q:
-        # 搜索覆盖派生层：输"东北""太监""老年""口播"都能命中，不必只靠原名
+        # 搜索覆盖派生层：输"东北""太监""老年""口播""英语"都能命中，不必只靠原名
         def hay(r):
             return " ".join([r["name"], r["code"], r["categoryName"], r["genderName"],
-                             r["job"], r["dialect"], AGE_CN.get(r["age"], ""), r["tone"],
-                             " ".join(r["scenes"]), " ".join(str(t) for t in r["tags"]),
+                             r["job"], r["dialect"], r["langName"], AGE_CN.get(r["age"], ""),
+                             r["tone"], " ".join(r["scenes"]),
+                             " ".join(str(t) for t in r["tags"]),
                              r["sampleText"]]).lower()
         rs = [r for r in rs if q in hay(r)]
     base = rs                      # 下拉计数用 q 筛过的集合，选了其他层也不会把候选清空
@@ -250,6 +290,8 @@ def query(q: str = "", gender: str = "", category: str = "",
             rs = [r for r in rs if r["dialect"] == lang[2:]]
         else:
             rs = [r for r in rs if r["lang"] == lang]
+    if lang_name:
+        rs = [r for r in rs if r["langName"] == lang_name]
     if job:
         rs = [r for r in rs if (not r["job"] if job == "none" else r["job"] == job)]
     if scene:

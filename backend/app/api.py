@@ -4250,11 +4250,12 @@ class VoiceLibraryAddIn(BaseModel):
 @router.get("/voice-library")
 def voice_library_list(q: str = "", gender: str = "", category: str = "",
                        page: int = 1, size: int = 20, age: str = "", lang: str = "",
-                       job: str = "", scene: str = "", tone: str = ""):
-    """本地音色库分页查询：关键词 + 性别/分类/年龄/语言口音/职业角色/使用场景/情绪七层筛选。"""
+                       job: str = "", scene: str = "", tone: str = "", langName: str = ""):
+    """本地音色库分页查询：关键词 + 性别/分类/年龄/语言口音/语种/职业角色/使用场景/情绪八层筛选。"""
     from . import voice_library
     return voice_library.query(q, gender, category, page, size,
-                               age=age, lang=lang, job=job, scene=scene, tone=tone)
+                               age=age, lang=lang, job=job, scene=scene, tone=tone,
+                               lang_name=langName)
 
 
 @router.get("/voice-library/{code}/audio")
