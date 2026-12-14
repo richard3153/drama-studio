@@ -2608,6 +2608,17 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             print(f"[#253] s{shot.idx} 连续性前缀：{_cont[:90]}", flush=True)
     except Exception as _e:
         print(f"[#253] 状态账本取用失败 s{shot.idx}: {_e}", flush=True)
+    # 【#263】人体结构兜底：只在正向里补一句"人站在地上"的约束。
+    # 老提示词里有"演什么"，没有一句写重心的落点/脚与地面的接触/手臂在躯干延长线上，
+    # 于是模型按画册里最抢眼的姿势画——反折腰、浮空、手穿过道具都是这么来的。
+    try:
+        from .physics_guard import apply_frame as _pg_frame
+        _pf = _pg_frame(prompt, shot)
+        if _pf != prompt:
+            prompt = _pf
+            print(f"[#263] s{shot.idx} 补人体结构约束", flush=True)
+    except Exception as _e:
+        print(f"[#263] 人体结构兜底失败 s{shot.idx}: {_e}", flush=True)
     # 【#198】落库的 prompt 必须等于**实际发给模型的这一串**。
     # 原来 `_record_frame` 记的是 `shot.image_prompt`（拆解落库的原始值），
     # 而运行时兜底（场景词/外形锚词/站位词/特效词/室内天气摘除）全都是在它之后
@@ -6872,6 +6883,30 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             logger.info("[#199] 镜 %s 提示词守卫：%s", getattr(shot, "id", "?"), _g)
     except Exception as e:
         logger.warning("一镜一动作守卫失败 %s: %s", getattr(shot, "id", "?"), e)
+    # 【#263】物理/风格双收口：动作段后补受力链，并把 style_lock 顶回第 1 句。
+    # 首帧侧 #250 已经锁了，视频侧还漏着——i2v 模型读到的第 1 句是 action beats，
+    # 风格词排在 400 字符之后，等于没写（ep9 成片里 s5/s6/s8/s10 漂成写实 CG 就是这个）。
+    try:
+        from .physics_guard import apply_video as _pg_video
+        _lk_v = _style_lock_text(getattr(project, "style_preset", None) if project else None)
+        _pv = _pg_video(prompt, shot, _lk_v)
+        if _pv != prompt:
+            logger.info("[#263] 镜 %s 视频提示词收口（物理句+风格锁）", getattr(shot, "id", "?"))
+            prompt = _pv
+    except Exception as e:
+        logger.warning("视频物理守卫失败 %s: %s", getattr(shot, "id", "?"), e)
+    # 【#263】镜间接力：同场景相邻镜继承运动方向（跨场景不补，转场是导演要的切）。
+    try:
+        from .physics_guard import handoff_clause as _pg_handoff
+        _prev = db.scalars(select(Shot).where(Shot.episode_id == shot.episode_id,
+                                             Shot.idx == shot.idx - 1)).first()
+        _ho = _pg_handoff(_prev, shot)
+        if _ho and "carry over from the previous shot" not in prompt.lower():
+            _segs = [x.strip() for x in prompt.split(",") if x.strip()]
+            prompt = ", ".join(_segs[:1] + [_ho] + _segs[1:])
+            logger.info("[#263] 镜 %s 补镜间接力句", getattr(shot, "id", "?"))
+    except Exception as e:
+        logger.warning("镜间接力句失败 %s: %s", getattr(shot, "id", "?"), e)
 
     update_progress(db, task, 0.1, f"上传首帧/尾帧（{model_key}，{duration}s / {length} 帧）")
     comfy = ComfyUIAdapter()
@@ -6879,11 +6914,18 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     start_name = await comfy.upload_image(shot.first_frame_path)
 
     seed = random.randint(0, 2**31 - 1)
+    # 【#263】结构类负面词（反折关节/多余肢体/悬空/穿模）：视频模型对这些尤其敏感。
+    _struct_neg = ""
+    try:
+        from .physics_guard import neg_extra as _pg_neg
+        _struct_neg = _pg_neg(shot)
+    except Exception:
+        _struct_neg = ""
     if is_ltx:
         # LTX-2.3：提示词进两个 CLIPTextEncode（模板里正/负各一，顺序固定），
         # 采样走 CFGGuider(cfg=1) + ManualSigmas 蒸馏步表，没有 KSampler 的 seed 字段，
         # 种子落在 RandomNoise。帧数同时喂给视频 latent 与音频 latent（形状必须一致）。
-        neg = dialect_negative(family, _shot_neg("shot_video", preset, genre=genre))
+        neg = dialect_negative(family, _shot_neg("shot_video", preset, extra=_struct_neg, genre=genre))
         overrides = {
             "LoadImage@0.image": start_name,
             "CLIPTextEncode@0.text": prompt,
@@ -6922,7 +6964,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             overrides["LoadImage@1.image"] = start_name
         wf = comfy.apply_overrides(wf, overrides)
     else:
-        neg = dialect_negative(family, _shot_neg("shot_video", preset, genre=genre))
+        neg = dialect_negative(family, _shot_neg("shot_video", preset, extra=_struct_neg, genre=genre))
         aneg = _action_tokens(shot, "negative")
         if aneg:
             neg += f", {aneg}"

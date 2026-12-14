@@ -178,7 +178,8 @@ async def _ask(client: httpx.AsyncClient, model: str, b64: str, question: str,
 
 Q1 = (
     "只输出JSON，不写分析：{\"people\": 人数整数, \"size\": \"大特写/特写/近景/中景/全景/远景 选一个，"
-    "没人填空镜\"}"
+    "没人填空镜\", "
+    "\"style\": \"这张图的画风，从 赛璐璐平涂/手绘插画/写实/3D 里选一个\"}"
 )
 
 Q2_TMPL = (
@@ -198,7 +199,10 @@ Q4 = (
     "看这张图，只输出一个 JSON，不要任何分析过程：\n"
     '{"action": "画面里每个人各在做什么，按 谁+动作+朝向 写，一句中文30字内；'
     '没有人物就写 无主要人物",'
-    ' "extra": [画面里明显突兀、像多余出现的东西，中文；没有就空数组]}'
+    ' "extra": [画面里明显突兀、像多余出现的东西，中文；没有就空数组],'
+    ' "pose_ok": 画面里的人姿势是否符合人体结构和物理常理（五官齐全、四肢数量正常、'
+    '关节不朝反方向弯、双脚踏实地不悬空、手不穿过道具），true/false,'
+    ' "pose_why": "不符合时指出错在哪，8字内，如 手臂反折/双脚悬空；正常填空"}'
 )
 
 # 【#229】第 5 问：道具与人的尺寸比例。
@@ -242,7 +246,29 @@ Q7 = (
 )
 
 
-# ---------------------------------------------------------------- 判定
+# 【#263】画风族：质检按"族"比，不按细分类比。
+# 2 级模型分不清"赛璐璐平涂"和"手绘插画"（同族），但能一眼分清"平涂 vs 照片一样的人脸"。
+VL_STYLE_FAMILY = {"赛璐璐平涂": "2d", "手绘插画": "2d", "写实": "photo", "3D": "3d"}
+STYLE_FAMILY_CN = {"2d": "2D 动画", "photo": "写实摄影", "3d": "3D 渲染"}
+
+
+def expect_style_family(preset: str | None) -> str:
+    """项目风格锁 → 画风族。取不到返回空串（judge 里按"未指定"跳过）。"""
+    p = (preset or "").strip()
+    if not p:
+        return ""
+    try:
+        from ..style_presets import get_style
+        s = get_style(p) or {}
+    except Exception:
+        s = {}
+    label = str(s.get("label") or "")
+    cat = str(s.get("category") or "")
+    if "3d" in p.lower() or "3D" in label:
+        return "3d"
+    if cat == "摄影写实" or p in ("photoreal", "cinematic_film"):
+        return "photo"
+    return "2d"
 
 _SIZE_ORDER = ["大特写", "特写", "近景", "中景", "全景", "远景"]
 
@@ -534,7 +560,8 @@ def _prop_expect(db, shot) -> tuple[float, str, str]:
 def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
           q4: dict | None = None, q5: dict | None = None, q6: dict | None = None,
           expect_look: dict | None = None, free_comfy: bool = True,
-          expect_prop_ratio: float = 0.0, q7: dict | None = None) -> dict:
+          expect_prop_ratio: float = 0.0, q7: dict | None = None,
+          expect_style: str = "") -> dict:
     """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
     items: list[dict] = []
     issues: list[str] = []
@@ -909,11 +936,47 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             items.append({"k": "anatomy", "ok": True,
                           "why": f"头身比正常（约 {_heads:.1f} 头身）"})
 
+    # ⑩ 画风一致性（#263 新增）：项目的风格锁有没有守住。
+    # 用户看 ep9 成片的第一句话就是"好几个分镜没锁死，写实 CG 穿插在赛璐璐里"。
+    # 九项判据里没有任何一项看画风——人数、景别、道具、脸全对，风格却已经换了一部片。
+    # 判据按**族**比，不按细分类比：赛璐璐平涂/手绘插画都算 2D，写实与 3D 各自成族，
+    # 只有跨族才判死（2D 片里冒出写实人脸 = 一眼能看出的错）。
+    _q1d = q1 if isinstance(q1, dict) else {}
+    _vl_style = str(_q1d.get("style") or "").strip()
+    _vl_fam = VL_STYLE_FAMILY.get(_vl_style, "")
+    if not expect_style or not _vl_fam:
+        items.append({"k": "style", "ok": True,
+                      "why": f"画风未取证（读作 {_vl_style or '?'}，期望 {expect_style or '未指定'}）"})
+    elif _vl_fam == expect_style:
+        items.append({"k": "style", "ok": True,
+                      "why": f"画风与风格锁一致（{_vl_style}）"})
+    else:
+        items.append({"k": "style", "ok": False,
+                      "why": f"画风跑偏：要 {STYLE_FAMILY_CN.get(expect_style, expect_style)}，"
+                             f"画面读作{_vl_style}"})
+        issues.append(f"画风与项目风格锁不一致（要{STYLE_FAMILY_CN.get(expect_style, expect_style)}，"
+                      f"画面是{_vl_style}），剪进成片会与其它镜头不是同一部片")
+
+    # ⑪ 姿势与人体结构（#263 新增）：光有头身比还不够。
+    # #258 只量了"头占身高多少"，治的是大头贴；用户说的"姿势怪异"是另一类错——
+    # 手臂反折、双脚悬空、手穿过道具、多一条腿。这些都不改变头身比，⑨ 全过。
+    _q4d = q4 if isinstance(q4, dict) else {}
+    _pose_ok = _q4d.get("pose_ok")
+    if _pose_ok is None or is_empty_shot:
+        items.append({"k": "pose", "ok": True, "why": "姿势未取证（空镜或模型没答）"})
+    elif bool(_pose_ok):
+        items.append({"k": "pose", "ok": True, "why": "姿势与人体结构正常"})
+    else:
+        _pw = str(_q4d.get("pose_why") or "结构不对").strip()[:12]
+        items.append({"k": "pose", "ok": False, "why": f"姿势不符合人体/物理：{_pw}"})
+        issues.append(f"姿势与人体结构不对（{_pw}），这种帧一动起来就是橡皮人")
+
     fails = [it for it in items if not it["ok"]]
     verdict = "fail" if fails else ("pass" if len(items) >= 5 else "error")
     # 评分：fail 项按严重度扣（人数/道具/比例扣满，其它扣 10 分）
     score = 100 - sum(18 if it["k"] in ("people", "props", "extra", "prop_scale",
-                                        "identity", "content", "anatomy") else 10
+                                        "identity", "content", "anatomy",
+                                        "style", "pose") else 10
                       for it in fails)
     score = max(30, min(100, score))
     # 【#241】"先分类、再定点修"（DramaAgent 的做法）：把失败项翻成**修复动作**，
@@ -924,7 +987,10 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             "size": "framing_boost", "text": "text_route", "props": "prop_boost",
             # 【#258】头身比失真多半是"特写 + 脸锚当构图"把脸放大了，
             # 换构图句比换种子有效，跟 size 走同一个修复动作。
-            "anatomy": "framing_boost"}
+            "anatomy": "framing_boost",
+            # 【#263】画风跑偏不是换种子能修的，要动风格头/负向；
+            # 姿势崩了则要动构图与人体约束句，跟 anatomy 走同一条修复动作。
+            "style": "neg_boost", "pose": "framing_boost"}
     repair = []
     for it in fails:
         act = _ACT.get(it["k"])
@@ -1073,8 +1139,17 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
                 "elapsed": round(time.time() - t0, 1)}
 
     answered = sum(1 for x in (q1, q2, q3, q4, q5, q7) if x)
+    # 【#263】期望画风族：从镜头所属项目的 style_preset 取。
+    _style_fam = ""
+    try:
+        from ..db import Project
+        _pid = getattr(shot, "project_id", None)
+        _proj = db.get(Project, _pid) if (_pid and db is not None) else None
+        _style_fam = expect_style_family(getattr(_proj, "style_preset", None))
+    except Exception:
+        _style_fam = ""
     res = judge(shot, q1, q2, q3, q4, q5, q6, expect_look=_expect_look,
-                expect_prop_ratio=_prop_ratio, q7=q7)
+                expect_prop_ratio=_prop_ratio, q7=q7, expect_style=_style_fam)
     if budget_hit:
         res["note"] = ((res.get("note") or "") +
                        f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/6 项）").strip("；")

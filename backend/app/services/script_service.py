@@ -1085,6 +1085,10 @@ def _carry_state(prev_state: str | None, cur_state: str | None = None,
     # 两者对不上。承接只在两镜有共同角色时才成立。
     _pn = [str(x) for x in (prev_names or []) if str(x).strip()]
     _cn = [str(x) for x in (names or []) if str(x).strip()]
+    # 【#263】本镜是空镜/纯道具镜，就没有"谁的什么状态"可承接——承接只会把上一镜的
+    # 人搬进空镜（ep9 的 s15 空车厢里站着两个人，就是这么来的）。
+    if not _cn:
+        return ""
     if _pn and _cn and not (set(_pn) & set(_cn)):
         return ""
     t = (prev_state or "").strip().strip(" ,.;")
@@ -1092,6 +1096,29 @@ def _carry_state(prev_state: str | None, cur_state: str | None = None,
         t = ""
     if not t and _state_has_person(prev_blocking or "", names):
         t = _blocking_brief(prev_blocking, nchar)
+    if not t:
+        return ""
+    # 【#263】承接句只继承"身外之物"，不继承"上镜的姿势"。
+    # 现场（ep9 成片）：连续几镜的首帧几乎一样，追下去是这里——
+    # state 常写成"坐在窗边/站在过道/手里攥着票"，整句搬成 "still Lin Wan sits by the
+    # window" 之后，下一镜的**构图主语**就变成了上一镜的动作，模型照着画同一张图，
+    # 只把镜头推近一点。承接应该带的是"票还在她手里/衣服还湿着"这类状态，
+    # 姿势属于本镜自己的动作句，不该由上一镜指定。
+    _POSE_V = re.compile(
+        r"\b(sits?|sitting|stands?|standing|walks?|walking|runs?|running|turns?|turning|"
+        r"looks?|looking|gazes?|leans?|leaning|kneels?|kneeling|lies?|lying|"
+        r"reaches?|lifting|lifts|raising|raises|stops?|stopping)\b", re.I)
+    _KEEP_V = re.compile(r"\b(holding|holds|grip\w*|clutch\w*|carrying|wearing|wear|"
+                         r"blood\w*|wet|damp|torn|bandage\w*)\b", re.I)
+    _FRAMEY = re.compile(r"\b(only|frame|capture|in shot|fills the frame|composition)\b", re.I)
+    _segs_keep = []
+    for _sg in [x.strip() for x in t.split(",") if x.strip()]:
+        if _FRAMEY.search(_sg):
+            continue
+        if _POSE_V.search(_sg) and not _KEEP_V.search(_sg):
+            continue
+        _segs_keep.append(_sg)
+    t = ", ".join(_segs_keep).strip(" ,.;")
     if not t:
         return ""
     # 只出现在特写里才看得清的部位（眼睛/脸/喉结/屏幕）不能当全景的承接锚：
