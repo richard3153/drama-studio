@@ -54,12 +54,21 @@ body {
 .layout { display: flex; flex: 1; min-height: 0; }
 
 /* ---------------- 左侧阶段导航 ---------------- */
+/* 固定：自身贴住视口顶部，右侧内容怎么滚都不动；窗口变矮时改为栏内自己滚，
+   不会再把「配置」和底部几项顶出画面。
+   sticky 而非 fixed：仍占 88px 布局宽，右侧内容不用额外让位，也不会在模态层之上。 */
 .stage-nav {
   width: 88px; flex: 0 0 88px; padding: 14px 10px;
   display: flex; flex-direction: column; gap: 4px;
   background: linear-gradient(180deg, #15181f, #11141a);
   border-right: 1px solid var(--border);
+  position: sticky; top: 0; align-self: flex-start;
+  height: 100%; max-height: 100vh;
+  overflow-y: auto; overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: none;              /* 88px 宽放不下滚动条，滚动条隐形但可滚 */
 }
+.stage-nav::-webkit-scrollbar { width: 0; height: 0; }
 .stage-item {
   position: relative; display: flex; flex-direction: column; align-items: center; gap: 3px;
   padding: 10px 4px; border-radius: 10px; cursor: pointer; color: var(--dim);
