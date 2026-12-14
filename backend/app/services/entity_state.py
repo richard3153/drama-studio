@@ -68,6 +68,16 @@ _HOLD_RE = re.compile(r"(?:手里|手中|手上)?(?:拿着|握着|攥着|抓着|
 
 
 def ensure(db) -> None:
+    """建表（只建一次）。**先查 sqlite_master，存在就直接返回** —— 原来无条件
+    `CREATE TABLE IF NOT EXISTS` + `commit()`，会在"取用状态"这一刻顺带把当前事务
+    里还没写完的 shot 字段一起提交掉（隐式早提交），属于最难查的那类副作用。"""
+    try:
+        r = db.execute(text("SELECT 1 FROM sqlite_master WHERE type='table' "
+                            "AND name='entity_states'")).first()
+    except Exception:
+        r = None
+    if r:
+        return
     db.execute(text(DDL))
     db.commit()
 

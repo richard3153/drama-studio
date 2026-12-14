@@ -3165,7 +3165,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # 调色板是**像素级**证据。喂它当 style 槽，比任何形容词都硬。
         # 只在"有人物 + 非特写道具镜 + 参考图还没满 3 张"时补，避免多图互相稀释。
         _sty = None
-        if _nchar >= 1 and not _prop_ref and len(refs) < 3:
+        if _nchar >= 1 and not _prop_ref and not identity_boost and len(refs) < 3:
             try:
                 _sty = _scene_anchor(db, shot, save_root)
             except Exception:
@@ -5389,13 +5389,15 @@ async def generate_shot_qc(db, task, params: dict) -> dict:
             from .entity_state import record as _state_record
             _ev = (res.get("evidence") or {})
             _desc = " ".join(str(_ev.get(k) or "") for k in ("action", "prop_item"))
-            _nm = [str(x) for x in (json.loads(shot.characters_json or "[]")
-                                    if isinstance(shot.characters_json, str)
-                                    else (shot.characters_json or []))]
-            _pp = [str(x) for x in (json.loads(shot.props_json or "[]")
-                                    if isinstance(shot.props_json, str)
-                                    else (shot.props_json or []))]
-            _n = _state_record(db, shot, _desc, _nm, _pp)
+
+            def _lst(v):
+                try:
+                    return [str(x) for x in (json.loads(v) if isinstance(v, str) else (v or []))]
+                except Exception:
+                    return []
+
+            _n = _state_record(db, shot, _desc, _lst(shot.characters_json),
+                               _lst(shot.props_json))
             if _n:
                 print(f"[#253] s{shot.idx} 实体状态回写 {_n} 条", flush=True)
         except Exception as _e:
