@@ -3835,6 +3835,9 @@ function SettingsModal({ open, onClose }) {
   const [libCat, setLibCat] = useState('')
   const [libBusy, setLibBusy] = useState('')
   const [libMsg, setLibMsg] = useState('')
+  // 分页口径：每页 5 条，翻页条一次显示 10 个页码（前后页按钮逐个翻，页数不设上限）
+  const LIB_PAGE_SIZE = 5
+  const LIB_PAGE_WINDOW = 10
   // 本地音效库（Pixabay 免版税音效）：BGM / 场景音 / 人声 / 动作音分轨素材
   const [sfx, setSfx] = useState(null)
   const [sfxQ, setSfxQ] = useState('')
@@ -3924,7 +3927,7 @@ function SettingsModal({ open, onClose }) {
   const loadLib = (page = 1, q = libQ, g = libGender, c = libCat) => {
     setLibBusy('load')
     api(`/voice-library?q=${encodeURIComponent(q)}&gender=${encodeURIComponent(g)}` +
-        `&category=${encodeURIComponent(c)}&page=${page}&size=20`)
+        `&category=${encodeURIComponent(c)}&page=${page}&size=${LIB_PAGE_SIZE}`)
       .then(d => setLib(d))
       .catch(e => setLibMsg('读取音色库失败：' + e.message))
       .finally(() => setLibBusy(''))
@@ -4336,9 +4339,24 @@ function SettingsModal({ open, onClose }) {
                     ))}
                   </div>
                   <div className="lib-pager">
-                    <button className="small ghost" disabled={lib.page <= 1} onClick={() => loadLib(lib.page - 1)}>上一页</button>
-                    <span>第 {lib.page} / {lib.pages} 页 · 共 {lib.total} 款{(libQ || libGender || libCat) ? '（已筛选）' : ''}</span>
-                    <button className="small ghost" disabled={lib.page >= lib.pages} onClick={() => loadLib(lib.page + 1)}>下一页</button>
+                    <button className="small ghost" disabled={libBusy === 'load' || lib.page <= 1}
+                      onClick={() => loadLib(lib.page - 1)}>上一页</button>
+                    {(() => {
+                      // 页码窗口：以当前页所在 10 页为一段，段内列出全部页码；跨段由前后页按钮推进
+                      const total = lib.pages || 1
+                      const base = Math.floor((lib.page - 1) / LIB_PAGE_WINDOW) * LIB_PAGE_WINDOW
+                      const nums = []
+                      for (let p = base + 1; p <= Math.min(base + LIB_PAGE_WINDOW, total); p++) nums.push(p)
+                      return nums.map(p => (
+                        <button key={p}
+                          className={'small ghost page-num' + (p === lib.page ? ' cur' : '')}
+                          disabled={libBusy === 'load' || p === lib.page}
+                          onClick={() => loadLib(p)}>{p}</button>
+                      ))
+                    })()}
+                    <button className="small ghost" disabled={libBusy === 'load' || lib.page >= lib.pages}
+                      onClick={() => loadLib(lib.page + 1)}>下一页</button>
+                    <span>第 {lib.page} / {lib.pages} 页 · 共 {lib.total} 款 · 每页 {LIB_PAGE_SIZE} 条{(libQ || libGender || libCat) ? '（已筛选）' : ''}</span>
                     <button className="small" disabled={!!libBusy} onClick={addLibBatch}>
                       {libBusy === 'batch' ? '加入中…' : `批量加入本页（${lib.items.length}）`}
                     </button>
