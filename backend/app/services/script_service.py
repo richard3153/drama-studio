@@ -2129,14 +2129,46 @@ _PROP_STOPWORDS = {"black", "white", "large", "small", "modern", "metal", "metal
 # roster / knife / phone 这类具名词）才算命中。
 _PROP_WEAK = {"ink", "seal", "stamp", "official", "torn", "tissue"}
 
+# 【#278b】道具兜底匹配的「手艺词」黑名单。
+# 踩过的坑（P12 实测，比 #275 的词表补丁更根本）：
+# 空 props 镜走兜底匹配，道具 subject 里的 frame / camera / body / from 会在
+# 「centered in frame」「camera pushes in」「arms clasped across chest body leans」
+# 这类纯摄影/形体描述里命中——于是泛黄照片被注进每一句带 "frame" 的镜头（手机被画成
+# 货架上的照片）、老式照相机被注进每一句带 "body/from/camera" 的镜头（s17–s25 凭空出相机）。
+# 这些词在影视语言里到处都是，判别力为零，必须整词剔除。
+_PROP_CRAFT = {"frame", "frames", "framed", "camera", "cameras", "shot", "shots",
+               "angle", "angles", "body", "from", "focus", "zoom", "lens", "light",
+               "shadow", "shadows", "reflection", "reflecting", "surface", "texture",
+               "scene", "background", "foreground", "profile", "closeup", "view",
+               "center", "centred", "motion", "movement", "facing", "toward", "towards"}
+# subject 里出现这些词之后的部分是"附加描述"（with/encased in…），不是道具本体
+_PROP_HEAD_BREAK = (" with ", " encased ", " wrapped ", " covered ", " attached ",
+                    " protruding ", " showing ", " displaying ", " holding ",
+                    " resting ", " sitting ", " hanging ", " mounted ", " in ", " of ")
+
+
+def _prop_head_nouns(subject: str) -> set[str]:
+    """取道具本体短语的尾部名词作为指纹（「rectangular vintage photograph」→ photograph）。
+
+    只看本体，不看 with/encased/attached 后面的附加部件描述——附加描述里的
+    frame/strap/body 全是可复用词。
+    """
+    s = (subject or "").lower()
+    for br in _PROP_HEAD_BREAK:
+        if br in s:
+            s = s.split(br)[0]
+            break
+    words = [w for w in re.findall(r"[a-z]{3,}", s)
+             if w not in _PROP_STOPWORDS and w not in _PROP_CRAFT]
+    return set(words[-3:])
+
 
 def _match_prop_names(texts: list[str], props_db: dict) -> list[str]:
-    """props_json 为空时的兜底：用道具 subject 槽位英文词在动作/走位文本里做词边界匹配。
+    """props_json 为空时的兜底：用道具**本体名词**在动作/走位文本里做词边界匹配。
 
-    拆解产出的动作文本是英文而道具名是中文，中文名永远匹配不上——
-    所以从道具槽位 subject 提英文关键词（≥3 字母，去通用材质/颜色词），
-    如「全息投影」→ holographic/mannequin、「签字笔」→ pen/ballpoint。
-    只用 subject 槽位（details/purpose 里的 blue/light/screen 等通用词会全局误匹配）。
+    【#278b】原来拿整个 subject 的所有词去匹配，frame/camera/body/from 这类
+    摄影与形体词会全局误命中（见 _PROP_CRAFT 上的说明）。现在只认本体名词，
+    且手艺词一律剔除；中文正文里的道具匹配走 _prop_hit_strict（_zh_core 剥前缀）。
     """
     blob = " ".join(t or "" for t in texts).lower()
     if not blob.strip():
@@ -2144,8 +2176,7 @@ def _match_prop_names(texts: list[str], props_db: dict) -> list[str]:
     hits: list[str] = []
     for n, row in props_db.items():
         slots = json.loads(getattr(row, "prompt_json", "{}") or "{}")
-        kws = [w for w in re.findall(r"[a-zA-Z]{3,}", (slots.get("subject") or "").lower())
-               if w not in _PROP_STOPWORDS]
+        kws = _prop_head_nouns(slots.get("subject") or "")
         _hits = [k for k in kws if re.search(rf"\b{re.escape(k)}\b", blob)]
         # 【#203b】只有弱词命中不算：道具描述里几乎每件纸都带 ink/seal/stamp/official，
         # 必须有一个具名强词，否则「红灯」就会把登记簿注进画面。
@@ -3326,6 +3357,12 @@ def _prop_hit_strict(name: str, text: str, prop_pool: dict) -> bool:
     nm = str(name)
     if nm in text:
         return True
+    # #278：道具名常带形容词前缀（`泛黄照片` / `过期牛奶`），动作句里只会写本体词。
+    # 不剥前缀的话这类道具永远补不进 props（P12 s2–s4 照片因此从图里消失），
+    # 而带前缀的英文槽位词在中文动作句里也匹配不到。
+    core = _zh_core(nm)
+    if core and core != nm and len(core) >= 2 and core in text:
+        return True
     low = text.lower()
     for w in _prop_visual_words(nm, prop_pool):
         for cand in (w.lower(),) + tuple(_EN_PROP_SYN.get(w.lower(), ())):
@@ -3608,6 +3645,220 @@ def _enforce_one_beat(all_shots: list[dict], assets: dict,
         prop_notes.setdefault("prop_refilled", []).extend(refilled)
     if duplicated:
         prop_notes.setdefault("duplicate_shot_removed", []).extend(duplicated)
+
+
+# ---------- #278 手持道具空间分离：一镜只许一件"在手里" ----------
+# 现场（P12 第 3 轮）：s2–s4 剧本写「手指伸向照片」，s5 起改成「手机屏幕亮起」，
+# s22–s24 手里又举回一张照片——成片里 s6–s16 那 11 镜的「手机」全被画成
+# 「举着一张货架照片」。模型只学会了一件事：「这个人手上有一张纸」，于是每镜都贴。
+# 加负向词（#275）已实测无效，所以从镜头卡上消除歧义：一镜最多一件近身手持物，
+# 多出来的写死放在平面上；上一镜的手持物不是本镜这件时，明说「已放下」。
+_HANDHELD_HINTS = (
+    "手机", "电话", "平板", "相机", "照相机", "摄像", "照片", "相片", "相框", "纸条",
+    "便签", "信", "信封", "名单", "登记簿", "文件", "票", "卡", "钱包", "钥匙",
+    "刀", "匕首", "枪", "杯", "瓶", "牛奶", "伞", "书", "本子", "笔记本", "对讲机",
+    "录音笔", "遥控", "药瓶", "剪刀", "手电",
+)
+_HAND_VERBS = ("拿", "握", "攥", "举", "捂", "抓", "按", "递", "托", "捏", "抱", "提", "夹")
+_SURFACE_WORDS = ("货架", "货箱", "柜台", "收银台", "台面", "桌面", "脚边", "地上")
+_PAPERISH_CORE = ("照片", "相片", "纸", "图纸", "名单", "信", "票", "登记簿", "文件", "资料", "报纸")
+
+# 中文道具名前面的修饰词：`泛黄照片` 在动作句里只会写成「照片」，不剥前缀就永远
+# 匹配不上——P12 s2–s4 的 props 因此是空的，照片既没进提示词也没进道具参考图。
+_ZH_PROP_PREFIX = ("泛黄的", "泛黄", "过期的", "过期", "老式的", "老式", "破旧的", "破旧",
+                   "陈旧的", "陈旧", "染血的", "染血", "带血的", "黑色的", "黑色", "白色的",
+                   "白色", "红色的", "红色", "蓝色的", "蓝色", "绿色的", "绿色", "银色的",
+                   "银色", "金色的", "金色", "木质的", "木质", "金属的", "金属", "塑料的",
+                   "塑料", "纸质的", "透明", "生锈的", "生锈", "褪色的", "褪色", "半瓶", "一瓶")
+
+
+def _zh_core(name: str) -> str:
+    """剥掉中文道具名前面的形容词，只留物体本体（`泛黄照片` → `照片`）。"""
+    s = str(name or "").strip()
+    for _ in range(2):
+        for p in _ZH_PROP_PREFIX:
+            if s.startswith(p) and len(s) - len(p) >= 2:
+                s = s[len(p):]
+                break
+    return s
+
+
+def _is_handheld_prop(name: str) -> bool:
+    nm = _s(name)
+    return bool(nm) and any(w in nm for w in _HANDHELD_HINTS)
+
+
+def _held_near(core: str, text: str) -> bool:
+    """动作句里是否把该道具写成「在手里」：本体词出现在手部动词 ±8 字内。"""
+    if not core or not text:
+        return False
+    for m in re.finditer(re.escape(core), text):
+        lo, hi = max(0, m.start() - 8), min(len(text), m.end() + 8)
+        window = text[lo:hi]
+        if any(v in window for v in _HAND_VERBS):
+            return True
+    return False
+
+
+def _held_in_shot(core: str, text: str) -> bool:
+    """这镜里该道具算不算「拿在手里」。
+
+    先看手部动词邻域；没有手部动词时，只要写成"手机屏幕亮起"这种直接作用于本体、
+    且邻域里没有平面词（货架/柜台/地上），也按在手里处理——否则
+    「手机屏幕突然亮起，冷光照亮林默的脸」会被判成空手，跨镜"已放下"交代永远不写。
+    """
+    if not core or not text:
+        return False
+    if _held_near(core, text):
+        return True
+    for m in re.finditer(re.escape(core), text):
+        window = text[max(0, m.start() - 8):m.end() + 8]
+        if not any(s in window for s in _SURFACE_WORDS):
+            return True
+    return False
+
+
+def _separate_handheld_props(all_shots: list[dict], prop_notes: dict) -> list[str]:
+    """一镜只留一件「手里拿着」的道具，其余挪到平面上，并显式交代「上一件已放下」。"""
+    changed: list[str] = []
+    prev_held: str | None = None
+    for sh in all_shots:
+        tag = f"s{sh.get('no', sh.get('idx', '?'))}"
+        props = [p for p in (sh.get("props") or []) if _s(p).strip()]
+        act = _get_act(sh)
+        bk = _s(sh.get("blocking"))
+        text = act + " " + bk
+        held = [p for p in props if _is_handheld_prop(p) and _held_in_shot(_zh_core(p), text)]
+        if len(held) >= 2:
+            focus = held[0]
+            surface = next((s for s in _SURFACE_WORDS if s in bk), "货架")
+            for p in held[1:]:
+                props.remove(p)
+                clause = f"{_zh_core(p)}放在{surface}上（不在手里，也不在画面中心）"
+                if clause in bk:      # 幂等：重复跑不叠句子
+                    continue
+                bk = (bk.rstrip("。，, ") + "；" + clause)
+                changed.append(f"{tag}·{p}→{surface}")
+            sh["props"] = props
+            sh["blocking"] = bk
+            held = [focus]
+        cur = held[0] if held else None
+        # 跨镜交接：上一镜手里是纸类（照片/名单…），本镜换了别的或空手 → 明说放下，
+        # 否则 i2v 会照着首帧继续把那张纸举在手里。
+        if prev_held and cur != prev_held and _zh_core(prev_held) in _PAPERISH_CORE:
+            clause = f"上一镜手里的{_zh_core(prev_held)}已放下（本镜不在手里）"
+            cur_bk = _s(sh.get("blocking"))
+            if clause in cur_bk:      # 幂等：重复跑不叠句子
+                prev_held = cur or prev_held
+                continue
+            sh["blocking"] = (cur_bk.rstrip("。，, ") + "；" + clause)
+            changed.append(f"{tag}·交代放下{prev_held}")
+        if cur:
+            prev_held = cur
+        elif any(_is_handheld_prop(p) for p in props) is False and act:
+            prev_held = None
+    if changed:
+        prop_notes.setdefault("handheld_separated", []).extend(changed)
+    return changed
+
+
+# ---------- #279 重互动镜：两人挤一镜 → 拆成「发起 + 结果」两镜 ----------
+# P12 s21「男人突然张开双臂，瞬间将林默完全包围在货架通道中央」只有 3 秒，
+# 却要在一个 i2v 里演完"逼近"和"被围住"两件事，成片里出的是三个人并排站着不动。
+# 一镜一个动作（与「一镜一事」同源），但这条针对的是**多人同框的重互动**：
+# 有对手戏字样 + 时长短 + 两个以上角色 → 切开，前镜给动作发起，后镜给结果/反应。
+_HEAVY_INTERACT = ("包围", "抱住", "扑", "掐", "扭打", "抓住", "拽", "推倒", "扇", "拉进",
+                   "张开双臂", "一把", "锁喉", "按在", "压在", "撞进", "同时")
+_MOVE_VERBS = ("走", "站", "伸", "张", "抬", "转", "冲", "扑", "退", "扑向", "逼近", "逼进")
+
+
+def _split_heavy_interaction_shots(all_shots: list[dict], prop_notes: dict) -> list[str]:
+    inserts: list[tuple[int, dict]] = []
+    for i, sh in enumerate(all_shots):
+        chars = [_s(c) for c in (sh.get("characters") or []) if _s(c).strip()]
+        act = _get_act(sh)
+        if len(set(chars)) < 2 or not act:
+            continue
+        if not any(k in act for k in _HEAVY_INTERACT):
+            continue
+        try:
+            dur = float(sh.get("duration") or 0)
+        except Exception:
+            dur = 0.0
+        if dur <= 0 or dur > 4.5:      # 长镜留够时间演完，不拆
+            continue
+        segs = [x.strip() for x in re.split(r"[，,；;。]", act) if x.strip()]
+        if len(segs) < 2:
+            continue
+        # 切点：第一段里出现了角色名或位移动词才切在它后面，否则往后找
+        cut = None
+        for k in range(1, len(segs)):
+            head = "，".join(segs[:k])
+            if any(c in head for c in chars) or any(v in head for v in _MOVE_VERBS):
+                cut = k
+                break
+        if cut is None:
+            continue
+        head, tail_segs = "，".join(segs[:cut]), segs[cut:]
+        # 丢掉纯修饰的开头段（「动作幅度极大」），它单独成镜没有主体
+        while tail_segs and not any(c in tail_segs[0] for c in chars) \
+                and not any(v in tail_segs[0] for v in _MOVE_VERBS):
+            tail_segs.pop(0)
+        if not tail_segs:
+            continue
+        tail = "，".join(tail_segs)
+        b = dict(sh)
+        for _k in [k for k in b if str(k).startswith("_row")]:
+            b.pop(_k, None)          # 拆出来的 B 是新镜，不能带 A 的持久化句柄
+        b["subject_action"] = tail
+        b["action"] = tail
+        b["shot_size"] = "全景" if any(w in tail for w in ("包围", "笼罩", "围住", "合围")) else "近景"
+        b["framing_start"] = b["shot_size"]
+        b["framing_end"] = b["shot_size"]
+        b["camera_move"] = "固定"
+        b["camera"] = "固定"
+        b["character_path"] = ""
+        b["end_action"] = ""
+        b["dialogue"] = ""
+        b["sfx"] = ""
+        b["needs_end_frame"] = False
+        b["transition_in"] = "承接"
+        b["blocking"] = _s(sh.get("blocking"))
+        if b["blocking"]:
+            b["blocking"] += "（承接上一镜的姿态与站位，不再重新走位）"
+        else:
+            b["blocking"] = "承接上一镜的姿态与站位（居中构图，人物不重新走位）"
+        _gap = ("包围", "笼罩", "合围", "围住", "环抱")
+        if any(g in tail for g in _gap) and any(g in _s(sh.get("blocking")) for g in _gap):
+            # A 镜只到起势，别让构图词把"已被包围"的终态写进起手帧
+            sh_block = _s(sh.get("blocking")).rstrip("；;，, ")
+            sh["blocking"] = (sh_block + "；本镜为起势，两人尚未贴身合围").strip("；")
+        try:
+            b["duration"] = max(2.0, round(dur / 2, 1))
+            sh["duration"] = max(2.0, round(dur - b["duration"], 1))
+        except Exception:
+            b["duration"] = 2.0
+        b["characters"] = chars          # 保留全部在场角色：动作句里常用称谓代替姓名
+        b["props"] = [p for p in (sh.get("props") or []) if _s(p)]
+        slots = dict(sh.get("image_slots") or {})
+        slots.update({"subject_action": tail, "shot_size": b["shot_size"],
+                      "framing_end": b["shot_size"]})
+        b["image_slots"] = slots
+        b["_split_from"] = True
+        _set_act(sh, head)
+        sh["_beat_cut"] = True
+        inserts.append((i, b))
+    if not inserts:
+        return []
+    done: list[str] = []
+    for i, b in reversed(inserts):
+        all_shots.insert(i + 1, b)
+        done.append(f"s{i + 1}·{_get_act(b)[:24]}")
+    for i, sh in enumerate(all_shots):
+        sh["idx"] = i + 1
+        sh["no"] = i + 1
+    prop_notes.setdefault("heavy_interaction_split", []).extend(done)
+    return done
 
 
 def _is_paper_prop(name: str, prop_pool: dict) -> bool:
@@ -4109,6 +4360,20 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     # 【2026-12-09 #167】一镜一事硬闸：道具必须真在本镜动作里（否则纸被凭空摆进画面），
     # 同镜最多一个入场事件（黑车滑入 + 司机持刀入场挤一镜 → 模型各画一半）。
     _enforce_one_beat(all_shots, assets, new_props, prop_notes)
+
+    # 【#279】多人同框的重互动镜（3 秒里又要逼近又要围住）拆成两镜：
+    # i2v 一镜只能演一件事，挤在一起就变成"三个人并排站着不动"。
+    _split = _split_heavy_interaction_shots(all_shots, prop_notes)
+    if _split:
+        update_progress(db, task, 0.9485,
+                        f"重互动镜拆分：{len(_split)} 处两人挤一镜已拆成「发起 + 结果」两镜")
+
+    # 【#278】一镜只许一件手持道具：两件以上挪到平面，跨镜交接明说"已放下"。
+    # 必须在拆镜之后——拆出来的结果镜继承了 props，要先拆完再统一分离。
+    _sep = _separate_handheld_props(all_shots, prop_notes)
+    if _sep:
+        update_progress(db, task, 0.949,
+                        f"手持道具分离：{len(_sep)} 处（同一镜不再同时拿着手机和照片）")
 
     # 【2026-12-09】单镜 3~6 秒硬钳：拆镜时"承接镜时长减半"会产出 2 秒镜
     # （task 696 的 s13 只有 2s）。用户口径是单镜 3~6 秒，这里兜底钳死。
