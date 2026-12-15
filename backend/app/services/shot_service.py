@@ -1272,6 +1272,25 @@ def _near_anchor_image(db, shot: Shot) -> str:
     _want = _cls(str(getattr(shot, "shot_size", "") or ""))
     if not _want:
         return ""
+
+    # 【#278d】锚图不能把**上一场手里那件道具**一起搬过来。
+    # P13 实测：s5 的动作是"手机屏幕突然亮起"，提示词里只有 smartphone，
+    # 但 near-anchor 选到 s4（林默举照片的特写，QC pass），denoise 0.6 一进一出，
+    # 手机镜里直接立起一张装框照片——这就是"手机被画成货架照片"的真正机制，
+    # 不是词表问题。规则：候选帧所在镜的道具里，只要有一件**手持类**不在本镜 props 里
+    # （照片 vs 手机），就不许拿它当锚；宁可退回场景弱锚（0.93），也不继承错道具。
+    def _handheld_cores(raw) -> set:
+        try:
+            names = [str(x).strip() for x in json.loads(raw or "[]") if str(x).strip()]
+        except Exception:
+            names = []
+        try:
+            from .script_service import _is_handheld_prop, _zh_core
+            return {_zh_core(n) for n in names if _is_handheld_prop(n)}
+        except Exception:
+            return set()
+
+    _cur_hh = _handheld_cores(getattr(shot, "props_json", ""))
     try:
         rows = db.scalars(select(Shot).where(
             Shot.project_id == shot.project_id,
@@ -1294,6 +1313,8 @@ def _near_anchor_image(db, shot: Shot) -> str:
             continue
         if _cls(str(getattr(r, "shot_size", "") or "")) != _want:
             continue
+        if _handheld_cores(getattr(r, "props_json", "")) - _cur_hh:
+            continue        # 候选帧手里拿着本镜没有的道具 → 换下一张
         p = str(getattr(r, "first_frame_path", "") or "")
         if p and Path(p).exists():
             return p
@@ -2956,6 +2977,27 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 只有把"屏幕显示 XX"这一动作改写成"屏幕泛光、不显示内容"，伪字才可能归零；
     # 真正的倒计时数字属于后期合成层（字幕/贴图），不归底模画。
     prompt = _screen_show_blank(prompt)
+    # 【#278e】手持道具的比例/解剖守卫。P13 实测：props 修对之后手机确实是手机了，
+    # 但 s7/s9 出的是"一只巨大的手托着一块悬浮的手机贴在画面上"——因为动作句写
+    # "turns phone screen toward camera"，模型就把道具当近景贴纸单独画一遍。
+    # 这里补一句解剖连续性约束，只在"有人 + 手持道具 + 不是纸类"时生效。
+    if _nchar_all >= 1 and not _papers:
+        try:
+            from .script_service import _is_handheld_prop
+            _hh_names = [str(x).strip() for x in json.loads(getattr(shot, "props_json", "") or "[]")
+                         if str(x).strip()]
+            _hh_hit = [x for x in _hh_names if _is_handheld_prop(x)]
+        except Exception:
+            _hh_hit = []
+        if _hh_hit:
+            prompt = (prompt.rstrip(" ,.") +
+                      ", the handheld object is held in one hand at natural human scale, "
+                      "the arm reads continuous from shoulder to fingertips, fingers wrap "
+                      "around the object instead of hovering beside it, hands proportional "
+                      "to the body, no cut-out or pasted-on object")
+            neg = (neg + ", oversized hand, giant fingers, floating object, cut-out sticker, "
+                          "object pasted on top of the frame, hand detached from the arm") \
+                if neg else neg
     # 同理，"突然的冷暖对比"这类叙事句不是光位（项目 7 s2）。这里再兜一次：
     # 存储的 image_prompt 是早前组装的，模板侧改了也追不到存量镜头。
     try:
@@ -2982,6 +3024,18 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     if _nchar_all > 1:
         neg = (neg + ", three people, four people, extra person, background person, "
                       "crowd, bystander, group photo, crowd of people") if neg else neg
+    # 【#279d】空镜（动作写"空镜/空无一人"且名单为空）里不许出现人。
+    # P13 s1/s18 两镜都是"空镜"卡，出图却站了一个人（模型把场景主图里的路人一起画进来）。
+    if _nchar_all == 0 and any(k in str(getattr(shot, "subject_action", "") or "")
+                               for k in ("空镜", "无人", "没有人", "空无一人", "空场")):
+        neg = (neg + ", person, people, human figure, silhouette of a person, face, "
+                      "shopper, background person, crowd") if neg else neg
+        # 【#279d 二修】P13 s18 加了负向人像词后，出图变成"半张脸怼镜头"——动漫底模
+        # 把 "close-up" 直接理解成"人物脸部特写"。空镜的 close-up 其实是"贴着货架拍"，
+        # 所以把景别词改写成不含人物的说法（s1 全景不受影响，s18 特写必中）。
+        if "close-up" in prompt:
+            prompt = re.sub(r"\bclose[- ]up\b", "tight framing on the empty shelving, "
+                                               "shallow depth of field", prompt)
     # 【2026-12-07】首帧默认**纯文生图**，不拿任何已有帧当 init。
     # 原来无条件"上一镜帧 → 本镜上一版"两级回退，导致一次坏图（分格/畸形）被
     # 逐版继承、越修越像，永远回不来：s5 的 00007/00008/00009 三版构图几乎逐像素一致，
@@ -3335,7 +3389,15 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 # 模板里负向是 ConditioningZeroOut（cfg 2.5 下等于"不做负向"）。
                 # 要负向就换成 CLIPTextEncode 并把 12 号节点的输入改成它。
                 _ov["CLIPTextEncode.text"] = neg
-                _ov["ConditioningZeroOut.conditioning"] = ["20", 0]
+                # 【#279e 真 bug】这里原来写死 ["20", 0]，但下面插参考图的 LoadImage
+                # 也从 20 号开始编号，直接把 CLIPTextEncode 覆盖成 LoadImage →
+                # ConditioningZeroOut 收到 IMAGE，ComfyUI 校验 400
+                # （P13 s19 实测：ConditioningZeroOut received_type(IMAGE) mismatch
+                # input_type(CONDITIONING)）。改为按模板里真实的 CLIPTextEncode 节点号接线。
+                _tpl_idx = comfy.index_by_class(comfy.load_template(_tpl))
+                _neg_nodes = _tpl_idx.get("CLIPTextEncode") or []
+                if _neg_nodes:
+                    _ov["ConditioningZeroOut.conditioning"] = [str(_neg_nodes[0]), 0]
         else:
             _ov.update({"positive_text": prompt, "negative_text": neg})
         if (model or {}).get("clip_weight"):
@@ -3349,7 +3411,9 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                    or idx.get("TextEncodeQwenImageEditPlus") or [None])[0]
             _edit = bool(idx.get("TextEncodeQwenImageEditPlus"))
             imgs: dict[str, list] = {}
-            nid = 20
+            # 【#279e】新节点号必须从模板现有最大号往后排：原来从 20 起，和模板里
+            # 20 号 CLIPTextEncode（负向）撞号，负向节点被 LoadImage 顶掉（见上）。
+            nid = max([int(k) for k in wf if str(k).isdigit()] or [0]) + 1
             for i, p in enumerate(refs, start=1):
                 if _edit and i > 3:
                     # 本机 TextEncodeQwenImageEditPlus 的 schema 是 image1/image2/image3 三个槽
@@ -3365,12 +3429,18 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             if enc and imgs:
                 if _edit:
                     for k, v in imgs.items():
-                        wf[enc]["inputs"][k] = v
+                        # 【#279e 二修】编辑节点的槽名是 image1/image2/image3（无下划线），
+                        # 原来按 image_1 写进去 → ComfyUI TypeError: unexpected keyword
+                        # argument 'image_1'（P13 s19 实测）。
+                        wf[enc]["inputs"][k.replace("image_", "image")] = v
                     # 模板里 image2 默认挂着 placeholder_b.png：只喂 1~2 张时必须把没用的
                     # 槽和它的 LoadImage 节点一起摘掉，否则 ComfyUI 校验直接 400
                     # （Invalid image file: placeholder_b.png），整镜出图失败。
+                    # 【#279e 三修】imgs 的键是 image_1（节点槽名是 image1），原来的
+                    # `if k in imgs` 永远不成立 → image1..3 全被弹掉，参考图静默丢失。
+                    _wired = {k.replace("image_", "image") for k in imgs}
                     for k in ("image1", "image2", "image3"):
-                        if k in imgs:
+                        if k in _wired:
                             continue
                         wf[enc]["inputs"].pop(k, None)
                     _used = {v[0] for v in imgs.values()}
@@ -4202,12 +4272,26 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
         _fw = ("medium close-up" if any(k in _sz for k in ("近景", "特写"))
                else "wide" if any(k in _sz for k in ("全景", "远景")) else "medium")
         _v = int(getattr(shot, "idx", 0) or 0) % 3
-        _arr = (
-            "one figure stands slightly in front of the other, clear depth separation",
-            "the two figures stand at a slight diagonal to each other, bodies angled "
-            "towards the centre of the frame",
-            "one figure is seated and the other stands over them, different heights",
-        )[_v]
+        # 【#279b】重互动镜不能套"两人并排/一前一后站着"的构图先验。
+        # P13 实测：s21 的动作是"突然张开双臂把林默完全包围"，合成器给出的还是
+        # 两人并排、正对镜头、双臂摊开——姿势僵硬、动作不成立。动作句里有接触类
+        # 动词时改成"面对面 + 已经贴上去"的中间态描述。
+        _act_zh = str(getattr(shot, "subject_action", "") or "")
+        _interact = any(k in _act_zh for k in (
+            "包围", "抱", "扑", "掐", "扭打", "抓住", "拽", "推倒", "扇", "拉进", "锁喉",
+            "按在", "压在", "撞进", "砸", "捂住", "贴近", "凑近", "拦住", "挡在"))
+        if _interact:
+            _arr = ("caught mid-interaction: the two figures face each other with bodies "
+                    "angled into the action, one figure already closing in on the other, "
+                    "weight shifted onto the front foot, arms and hands committing to the "
+                    "movement, neither figure standing square to the camera, no static pose")
+        else:
+            _arr = (
+                "one figure stands slightly in front of the other, clear depth separation",
+                "the two figures stand at a slight diagonal to each other, bodies angled "
+                "towards the centre of the frame",
+                "one figure is seated and the other stands over them, different heights",
+            )[_v]
         parts = [f"one single cinematic frame, exactly two people, no third person, "
                  f"a {_fw} two-shot, {_arr}"]
     if g1:
@@ -4330,7 +4414,20 @@ def _compose_prompt(names: list[str], shot: Shot, looks: list[str] | None = None
         else:
             parts.append("the prop stays clearly visible and in proportion to the hand holding "
                          "it, it never covers either person's face, both people stay fully visible")
-    parts.append("same subway interior, one light source from the ceiling, "
+    # 【#279c 真 bug】这一行原来写死 "same subway interior"——那是 P11「末班地铁」做
+    # 多人合成时留下的常量，从此**每一个多人镜**（不管哪个项目、哪个场景）都被要求
+    # 画成地铁车厢：P13 s21（便利店包围镜）合成出来是地铁双人对站。改成从场景行取
+    # 真实空间词；取不到时才用中性说法。
+    _sp_env, _sp_light = ("", "")
+    if db is not None:
+        try:
+            _sp_env, _sp_light = _scene_env_split(db, shot)
+        except Exception:
+            _sp_env, _sp_light = ("", "")
+    _env_sentence = (f"same {_sp_env}" if _sp_env else
+                     "the same location as the establishing shot")
+    parts.append(f"{_env_sentence}, one continuous setting across the whole frame, "
+                 "one consistent light direction, "
                  "one consistent rendering style across the whole frame, "
                  "single seamless frame, no collage, no split panels")
     # 【#199】多人镜也要吃微表情。这条合成路径**不走** `_gen_frame` 的兜底链，
