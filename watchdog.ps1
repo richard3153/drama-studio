@@ -55,10 +55,13 @@ function Get-BackendProcs {
     # 只看**本项目的** uvicorn：机器上还跑着别的项目（bazi-paipan 也开
     # `-m uvicorn app.main:app`，端口 8001）。之前只匹配 "uvicorn app.main:app"
     # 会把它当成本项目的后端 → 永远"已有后端在启动"，8766 再也起不来（实测卡 16 分钟）。
+    # 只认**本机 8766** 的 uvicorn：临时实例（--port 8767 等）也带 drama-studio 路径，
+    # 放宽到路径会把它当成"后端在启动"，8766 反而永远起不来（实测切换账户后卡死）。
     $procs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue
     return @($procs | Where-Object {
         $_.CommandLine -and $_.CommandLine -match 'uvicorn\s+app\.main:app' -and
-        ($_.CommandLine -match '8766' -or $_.CommandLine -match 'drama-studio')
+        ($_.CommandLine -match '(--port\s+|port=)8766(\s|$)' -or
+         ($_.CommandLine -match 'drama-studio' -and $_.CommandLine -notmatch '(--port|port=)\s*\d{4}'))
     })
 }
 

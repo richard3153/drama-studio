@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 # 一次性切换：把 Drama Studio 后端从「SYSTEM 账户的计划任务」改成「当前登录用户的计划任务」。
 #
 # 为什么需要管理员：SYSTEM 的那个计划任务（DramaStudioWatchdog）只有管理员能停用/删除，
