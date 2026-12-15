@@ -494,6 +494,7 @@ def task_desc(type_: str, params: dict) -> str:
         "scene_anchor": lambda: "场景锚图补齐（45° iso 布局图→设锚）",
         "tts": lambda: f"{ep}台词配音（edge-tts）",
         "stitch": lambda: f"{ep}成片合成（拼接/混音/烧字幕）",
+        "edit_render": lambda: f"{ep}剪辑工程成片（逐段 conform → 拼接/混音/字幕）",
         "batch_frames": lambda: f"{ep}批量首帧（链式接力）",
         "batch_transitions": lambda: f"{ep}批量转场镜（场景切换边界双帧过渡）",
         "batch_videos": lambda: f"{ep}批量视频",

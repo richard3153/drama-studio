@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select, func, or_
@@ -23,6 +23,7 @@ from .scheduler.vram import comfy_free_vram_gb, registry
 from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service
+from .services import edit_edl, edit_render
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
                             assemble_character_prompt,
@@ -775,6 +776,7 @@ async def _run_task(task_id: int):
             "grid9": lambda: shot_service.generate_grid_storyboard(db, t, params),
             "tts": lambda: voice_service.tts_episode(db, t, params),
             "stitch": lambda: asyncio.to_thread(voice_service.export_final, db, t, params),
+            "edit_render": lambda: asyncio.to_thread(edit_render.render, db, t, params),
             "batch_frames": lambda: pipeline_service.batch_frames(db, t, params),
             "batch_transitions": lambda: pipeline_service.batch_transitions(db, t, params),
             "batch_videos": lambda: pipeline_service.batch_videos(db, t, params),
@@ -4449,6 +4451,104 @@ async def episode_export_final(eid: int):
                                                   "project_id": ep.project_id})
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id, "task_type": "stitch"}
+
+
+# ---------- 剪辑工程（EDL）：成片侧的唯一事实来源（#264 第 0 轮） ----------
+
+class EdlUpgradeIn(BaseModel):
+    clip_ids: list[str] | None = None   # 留空 = 全部升级
+    all: bool = False
+
+
+@router.get("/episodes/{eid}/edl")
+async def episode_edl(eid: int):
+    """读剪辑工程：不存在时按分镜自动建一份。附时间轴换算与「素材可升级」清单。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        doc = edit_edl.load(db, ep.project_id, eid)
+        doc["_timeline"] = edit_edl.timeline(doc)
+        doc["_upgrades"] = edit_edl.upgrade_report(db, ep.project_id, eid)
+        return doc
+
+
+@router.put("/episodes/{eid}/edl")
+async def episode_edl_save(eid: int, body: dict = Body(...)):
+    """保存剪辑工程。只做数值/结构校验（区间、速度、重叠），不探测素材，可以频繁调用。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        doc = edit_edl.save(ep.project_id, eid,
+                            {**body, "episode_id": eid, "project_id": ep.project_id})
+        doc["_timeline"] = edit_edl.timeline(doc)
+        doc["_upgrades"] = edit_edl.upgrade_report(db, ep.project_id, eid)
+        return doc
+
+
+@router.post("/episodes/{eid}/edl/reset")
+async def episode_edl_reset(eid: int):
+    """按当前分镜重建剪辑工程（丢弃手改的入出点/变速/重叠）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        doc = edit_edl.build(db, ep.project_id, eid)
+        doc = edit_edl.save(ep.project_id, eid, doc)
+        doc["_timeline"] = edit_edl.timeline(doc)
+        doc["_upgrades"] = []
+        return doc
+
+
+@router.post("/episodes/{eid}/edl/apply-upgrade")
+async def episode_edl_apply_upgrade(eid: int, body: EdlUpgradeIn = None):
+    """把「已升级的镜头产物」写回 clip（用户点确认后才动，绝不自动替换）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        doc = edit_edl.load(db, ep.project_id, eid)
+        rep = {r["clip_id"]: r for r in edit_edl.upgrade_report(db, ep.project_id, eid)}
+        want = set((body.clip_ids if body and body.clip_ids else [])
+                   or (list(rep) if (not body or body.all) else []))
+        shots = {s.idx: s for s in db.scalars(
+            select(Shot).where(Shot.episode_id == eid)).all()}
+        applied = []
+        for c in doc.get("clips") or []:
+            r = rep.get(c.get("id"))
+            if not r or c.get("id") not in want:
+                continue
+            s = shots.get(c.get("shot_idx"))
+            dur = 0.0
+            if r.get("kind") == "video":
+                dur = voice_service._ffprobe_duration(Path(r["path"]))
+            else:
+                dur = max(float(s.duration or 0) or voice_service.SEG_STILL_DEFAULT, 1.0)
+            c["src"], c["src_ver"], c["kind"] = r["path"], r["new"], r.get("kind") or "video"
+            c["in"], c["out"] = 0.0, round(dur, 3)
+            applied.append(c.get("id"))
+        if applied:
+            doc = edit_edl.save(ep.project_id, eid, doc)
+        doc["_timeline"] = edit_edl.timeline(doc)
+        doc["_upgrades"] = edit_edl.upgrade_report(db, ep.project_id, eid)
+        return {"applied": applied, "doc": doc}
+
+
+@router.post("/episodes/{eid}/edl/render")
+async def episode_edl_render(eid: int):
+    """按剪辑工程渲染成片（两遍 ffmpeg：逐段 conform → 拼接/混音/烧字幕）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        doc = edit_edl.load(db, ep.project_id, eid)
+        if not doc.get("clips"):
+            raise HTTPException(400, "剪辑工程为空：本集还没有任何镜头视频或首帧")
+        t = task_queue.create_task(db, "edit_render", {"episode_id": eid,
+                                                       "project_id": ep.project_id})
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "task_type": "edit_render"}
 
 
 class BatchIn(BaseModel):
