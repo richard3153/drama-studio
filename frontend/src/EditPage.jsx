@@ -71,6 +71,11 @@ export default function EditPage({ project }) {
   const [bgmBusy, setBgmBusy] = useState('')
   const [bgmTick, setBgmTick] = useState(0)
 
+  /* ---- 第 3 轮：分轨导出 ---- */
+  const [tkRep, setTkRep] = useState(null)
+  const [tkBusy, setTkBusy] = useState(false)
+  const [tkTick, setTkTick] = useState(0)
+
   useEffect(() => {
     get('/sfx?track=bgm&size=60&dur=long').then(r => setBgmList(r?.items || []))
       .catch(() => { })
@@ -201,6 +206,16 @@ export default function EditPage({ project }) {
       setBgmAn(r.analysis); setBgmPlan(r.plan); setBgmTick(x => x + 1)
       setMsg(`BGM 已剪好：${r.track.dur}s / 锚点 ${r.plan.scenes.length} 个 / 平均偏差 ${r.plan.mean_err_ms}ms / 循环接缝 ${r.plan.seams.length} 处`)
     } catch (e) { setMsg('自动剪失败：' + e.message) } finally { setBgmBusy('') }
+  }
+
+  const TRACKS = [['voice', '台词'], ['bgm', 'BGM'], ['sfx', '音效'], ['amb', '环境音']]
+  const exportTracks = async () => {
+    setTkBusy(true); setMsg('')
+    try {
+      const r = await post(`/episodes/${eid}/tracks/export`, {})
+      setTkRep(r); setTkTick(x => x + 1)
+      setMsg(`分轨已导出：${r.total}s × 4 条${r.aligned_to_film ? '（长度对齐成片）' : ''}`)
+    } catch (e) { setMsg('分轨导出失败：' + e.message) } finally { setTkBusy(false) }
   }
 
   if (!eps.length) return <div className="page-sub">本项目还没有剧集。</div>
@@ -417,6 +432,74 @@ export default function EditPage({ project }) {
                   <span key={i} className={`edit-anchor ${s.kind}`}>{s.label} @ {Number(s.t).toFixed(2)}s
                     {s.grid === 'bar' ? ' · 小节线' : ' · 拍点'} {s.err_ms != null ? `（偏 ${s.err_ms}ms）` : ''}</span>
                 ))}
+              </div>
+            )}
+          </div>
+
+          <div className="section-head" style={{ marginTop: 18 }}>
+            <h3>分轨导出<em>（台词 / BGM / 音效 / 环境音 四条独立 WAV）</em></h3>
+            <span className="section-hint">四条长度一致、相加≈成片音轨，可直接拖进别的剪辑器重混</span>
+          </div>
+
+          <div className="edit-bgm">
+            <div className="edit-field">
+              <button className="small accent" disabled={tkBusy} onClick={exportTracks}>
+                {tkBusy ? '导出中…' : '📤 导出分轨（4 条 WAV）'}
+              </button>
+              {!!tkRep && (
+                <span className="edit-hint">
+                  长度 {tkRep.total}s（对齐成片）· 台词 {tkRep.lines} 句 ·
+                  闪避 {tkRep.duck.enabled ? `已开 -${tkRep.duck.amount_db}dB / ${tkRep.duck.intervals} 段` : '关'}
+                  {tkRep.planned !== tkRep.total ? ` · 计划 ${tkRep.planned}s` : ''}
+                </span>
+              )}
+            </div>
+
+            {!!tkRep && (
+              <div className="edit-tracks">
+                <div className="edit-track-row head">
+                  <span>轨</span><span>长度</span><span>峰值</span><span>RMS</span><span>试听 / 下载</span>
+                </div>
+                {TRACKS.map(([k, label]) => {
+                  const tr = tkRep.tracks?.[k]
+                  if (!tr) return null
+                  return (
+                    <div className={`edit-track-row ${tr.silent ? 'off' : ''}`} key={k}>
+                      <span className="nm">{label}</span>
+                      <span>{tr.dur}s</span>
+                      <span>{tr.silent ? '—' : `${tr.peak_db}dB`}</span>
+                      <span>{tr.silent ? '—' : `${tr.rms_db}dB`}</span>
+                      <span className="pl">
+                        {tr.silent
+                          ? <em>{tr.note || '整轨静音'}</em>
+                          : <>
+                            <audio key={`${k}${tkTick}`} controls preload="none"
+                              src={`/api/episodes/${eid}/track-file?name=${k}&t=${tkTick}`}
+                              style={{ height: 28, width: 240 }} />
+                            <a href={`/api/episodes/${eid}/track-file?name=${k}&t=${tkTick}`}
+                              download={`ep${eid}_${tr.name}`}>⬇ 下载</a>
+                          </>}
+                      </span>
+                    </div>
+                  )
+                })}
+                {!!tkRep.balance && tkRep.balance.buried > 0 && (
+                  <div className="edit-field">
+                    <span className="edit-label">电平</span>
+                    <span className="edit-hint" style={{ color: '#ffb44d' }}>
+                      台词有 {tkRep.balance.buried}/{tkRep.balance.lines} 句被环境音盖住（最差 {tkRep.balance.worst_delta}dB）——
+                      在「配音」页把环境音音量调低几档、或把闪避加深，再重渲染
+                    </span>
+                  </div>
+                )}
+                {!!tkRep.truncated_lines?.length && (
+                  <div className="edit-field">
+                    <span className="edit-label">注意</span>
+                    <span className="edit-hint">
+                      这些台词比镜尾长、被截断了：{tkRep.truncated_lines.join(' / ')}——要完整就在分镜页把该镜时长加长或把配音语速调慢
+                    </span>
+                  </div>
+                )}
               </div>
             )}
           </div>

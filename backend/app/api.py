@@ -23,7 +23,7 @@ from .scheduler.vram import comfy_free_vram_gb, registry
 from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service
-from .services import edit_edl, edit_render, edit_bgm
+from .services import edit_edl, edit_render, edit_bgm, edit_tracks
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
                             assemble_character_prompt,
@@ -4914,6 +4914,41 @@ def episode_bgm_file(eid: int):
     if f.exists():
         return FileResponse(f, media_type="audio/wav")
     raise HTTPException(404, "还没有自动剪过 BGM")
+
+
+TRACK_KEYS = {"voice": "01_台词.wav", "bgm": "02_BGM.wav",
+              "sfx": "03_音效.wav", "amb": "04_环境音.wav"}
+
+
+@router.post("/episodes/{eid}/tracks/export")
+async def episode_tracks_export(eid: int):
+    """分轨导出：台词 / BGM / 音效 / 环境音四条独立 WAV（长度=成片，加起来≈成片音轨）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        pid = ep.project_id
+        try:
+            return await asyncio.to_thread(edit_tracks.export_tracks, pid, eid, db)
+        except Exception as e:
+            raise HTTPException(400, f"分轨导出失败：{e}")
+
+
+@router.get("/episodes/{eid}/track-file")
+def episode_track_file(eid: int, name: str = "voice"):
+    """单条分轨下载/试听。name ∈ voice / bgm / sfx / amb。"""
+    fn = TRACK_KEYS.get(name)
+    if not fn:
+        raise HTTPException(404, f"未知轨道：{name}")
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        f = voice_service.ASSETS_ROOT / str(ep.project_id) / "export" / \
+            f"edit_ep{eid}" / "tracks" / fn
+    if f.exists():
+        return FileResponse(f, media_type="audio/wav", filename=f"ep{eid}_{fn}")
+    raise HTTPException(404, "这条轨还没导出（先点分轨导出）")
 
 
 @router.get("/episodes/{eid}/edit-file")
