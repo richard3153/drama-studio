@@ -29,3 +29,7 @@ backend/_backend_starting.lock
 # 本地 TTS 隔离依赖（transformers 4.49 等，可重装）
 .tts_deps/
 
+# 本地调试脚本与中间产物（_ 前缀，一律不入库；运行时有用的 lock/log 已在上面单独放行）
+/_*
+/backend/_*
+

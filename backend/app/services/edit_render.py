@@ -274,8 +274,38 @@ def _decode_stereo(path: Path, tempo: float = 1.0, gain_db: float = 0.0) -> "obj
     return y[: y.size // 2 * 2].reshape(-1, 2)
 
 
+VOICE_BOOST_DB = 2.0     # 台词整轨整体提 2dB（#271）
+VOICE_CEIL = 0.891       # 天花板 -1.0 dBFS（16bit 落盘还有余量，不削顶）
+VOICE_KNEE = 0.708       # 软限幅拐点 -3.0 dBFS，以下逐样本线性、不动动态
+
+
+def _soft_limit(bank, boost_db: float = VOICE_BOOST_DB,
+                ceil: float = VOICE_CEIL, knee: float = VOICE_KNEE):
+    """台词整轨提音量 + 软限幅（#271）。
+
+    「谁动我的票？」这类短句 + 底噪最响的镜，归一化后只领先环境音 5.5dB（判据 6dB）。
+    直接整轨 +2dB 会把已经接近 -1.5dBFS 的峰值顶出去，所以在拐点以上用 tanh 做软膝：
+    只吃掉峰值那几个 dB，RMS 基本不动——台词抬高、又不会削出方波。
+    """
+    import numpy as np
+    if not getattr(bank, "size", 0):
+        return bank
+    x = np.abs(bank) * (10.0 ** (boost_db / 20.0))
+    out = x.copy()
+    hi = x > knee
+    if bool(hi.any()):
+        span = max(float(ceil) - float(knee), 1e-6)
+        out[hi] = knee + span * np.tanh((x[hi] - knee) / span)
+    np.clip(out, 0.0, float(ceil), out=out)
+    return (np.sign(bank) * out).astype("f4")
+
+
 def voice_bank(plan: list[dict], total_dur: float) -> "object":
-    """按 line_plan 把台词铺成一条**样本级精确**的整轨（float32, N×2）。"""
+    """按 line_plan 把台词铺成一条**样本级精确**的整轨（float32, N×2）。
+
+    铺完再过一遍 `_soft_limit`：整轨 +2dB 并软限幅到 -1.0dBFS（#271）。
+    渲染器与分轨导出都吃这条 bank，所以两边听到的电平永远一致。
+    """
     import numpy as np
     bank = np.zeros((max(int(round(total_dur * SR)), 0), 2), dtype="f4")
     for ln in plan:
@@ -287,7 +317,7 @@ def voice_bank(plan: list[dict], total_dur: float) -> "object":
         end = min(bank.shape[0], st + y.shape[0])
         if end > st > -1:
             bank[st:end] += y[: end - st]
-    return bank
+    return _soft_limit(bank)
 
 
 def write_wav(path: Path, bank) -> Path:

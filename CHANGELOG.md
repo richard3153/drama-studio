@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **台词整轨 +2dB 软限幅（#271，2026-12-15）**：用户拍板采用「台词 bank 加 +2dB 软限幅」，替掉此前 64.31s「谁动我的票？」只领先环境音 5.5dB（<6dB 判据、界面亮 1/8 告警）的边界。
+  - **实现**：`edit_render._soft_limit(bank)` —— 整轨先 ×10^(2/20)，再把 **−3dBFS 拐点以上**按 `knee + span·tanh((x−knee)/span)` 软膝压到 **−1dBFS 天花板**，最后按原符号还原。拐点以下**逐样本线性**，所以只吃峰值那几个 dB、RMS 基本原样，不会削出方波也不会压小音量。`voice_bank()` 末尾统一套用，渲染器与分轨导出吃同一条 bank，两边电平永远一致。
+  - **为什么不逐句加**：`_voice_gain()` 已经按说话帧把每句归一到 −19dBFS、峰值顶到 −1.5dBFS；逐句再加 2dB 会让峰值集体越界、只能靠硬 clip。整轨软限幅是「先抬后收」，峰值被 tanh 收进天花板内，听感上是"人声更靠前"而不是"更响更破"。
+  - **实测（0.55 / −8dB 档）**：分轨对账 `buried=0`、`worst_delta` 从 **5.5dB → 7.5dB**，8 句领先量 7.5 / 8.2 / 8.3 / 8.9 / 16.2 / 18.9 / 19.4 / 22.9dB；台词轨峰值 −5.1dBFS（未被削顶）；重渲成片 task 1389 **21 秒**完成，90.686s，四条分轨相加 vs 成片音轨 **相关 0.9997、差 RMS −53.6dB**。
+
+- **临时脚本清理（#271，2026-12-15）**：仓库根目录与 `backend/` 下 **820 个 `_` 前缀调试脚本/中间产物**（`_t_*.py`、`_q_*.py`、`_chk_*.py`、`_regen*.py`、`_probe_res/`、多份 66MB `_t_*.glb`、录音/截图等）全部清掉，`.gitignore` 补两条规则（`/_*`、`/backend/_*`），以后这类文件不会再出现在 `git status` 里。
+  - **刻意保留**：`_watchdog.log` / `_watchdog.lock` / `_watchdog_state.json`（看门狗正在写）、`backend/_backend_starting.lock`（后端启动锁）、`backend/_server.out.log`（当前运行日志）、`backend/app/*.bak_white`（源码备份）、`backend/checkpoints/`、`backups/`（数据目录）。
+  - **保留的 26 个已入库验证脚本**（`backend/_test_*.py` / `_*_selftest.py`）：它们在 CHANGELOG 各条里被当作验证入口引用，删掉会让历史记录失去可复现的落点；不属于"临时产物"，故未动。
+
 - **全程序自查 + 全界面截图 + 文档补齐（#270，2026-12-15）**：用户要求「检查全部程序，截图每个界面，上传 GitHub 并更新 Readme」。自查全绿，抓到一个**从来没生效过**的真 bug。
   - **自查口径**：`python -m compileall app` 退出码 0；`app` 与 `app.services` 共 66 个模块逐个 import 成功；`npm run build` 通过（33 modules / 1.60s，dist 1.04MB js + 51.7KB css）；后端 156 条路由 vs 前端 22 处 `/api` 字面量对账，未匹配 0；9 个核心 GET + 分轨 Range 下载（`206 bytes 0-1023/15997124`）全通。
   - **pyflakes 抓到的真 bug**：`shot_service.py` 的 QC 分支（约 L5722）引用 `blender_previz`，而那个 `from . import blender_previz` 只写在 `generate_previz3d` 函数体内，于是 `NameError` 被外层 `except` 吞成一行「[qc] 比例回退失败」——也就是说「道具比例失真 → 缩体块重渲 previz」这条定点修复**一直静默失效**。修法：在该分支就地 import。修后 `undefined name` 复查为空，已重启 8766 生效。

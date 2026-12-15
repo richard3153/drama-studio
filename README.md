@@ -101,7 +101,7 @@
 | EDL 时间线（**粗剪**） | 分镜页负责"把镜头生出来"，剪辑页负责"把镜头剪成片"：每镜可调**入点 / 出点**（滑块 + 数字，源时长不换就只能裁）、**整段变速**（0.5× / 0.75× / 1× / 1.5× / 2×，成片时长随动）、**与上一镜叠化**时长（0→1s，第一镜无）、**前移 / 后移 / 删除这段**；时间轴按时长等比排布（宽∝时长），括号里的紫标即叠化/变速。所有编辑只改 EDL，不动源视频 | `edit_edl.py` · `GET/POST /api/episodes/{eid}/edl` |
 | 两遍渲染 | 第一遍按 EDL 算总时长、排 xfade 链（无叠化处硬切），第二遍才真编；`h264_nvenc` 硬编 + 字幕 SRT 烧录，产物落 `export/final_ep{eid}_edit.mp4` | `edit_render.py` · `POST /api/episodes/{eid}/edl/render` |
 | BGM 自动剪 | 选曲 → **跳节拍检测**（自相关估 BPM，ep9 实测 99.9 BPM）→ 按场景边界 / 台词入口找**锚点吸附**（偏差实测 110ms）→ 循环铺满全片 → 台词处**自动闪避**（duck 8dB，可回调）；不用手工对拍子 | `edit_bgm.py` · `GET/POST /api/episodes/{eid}/bgm` |
-| 台词落点与增益归一 | 8 句台词落在 8 个镜头的起播点（0.15s 起播 / 行间 0.35s / 越镜尾贴镜尾）：**20ms 帧只统计说话帧**的 RMS → 每条归一到 −19dBFS、峰值不越 −1.5dBFS、限幅 ±12dB；台词比镜尾长时 `atempo` 最多 **1.35×** 塞进镜头，塞不下才标 `truncated`（不再硬切） | `edit_render.line_plan()` · `_voice_gain()` |
+| 台词落点与增益归一 | 8 句台词落在 8 个镜头的起播点（0.15s 起播 / 行间 0.35s / 越镜尾贴镜尾）：**20ms 帧只统计说话帧**的 RMS → 每条归一到 −19dBFS、峰值不越 −1.5dBFS、限幅 ±12dB；整轨再 **+2dB 软限幅**（拐点 −3dBFS 以上 tanh、天花板 −1dBFS，只吃峰值不动 RMS）；台词比镜尾长时 `atempo` 最多 **1.35×** 塞进镜头，塞不下才标 `truncated`（不再硬切） | `edit_render.line_plan()` · `_voice_gain()` · `_soft_limit()` |
 | 四条分轨导出 | 台词 / BGM / 音效 / 环境音各出 16bit WAV（同长同采样率）+ `track_report.json`（逐句领先量、是否截断、削顶）+ 界面直接亮**「台词有 n/8 句被环境音盖住」**告警（判据 <6dB） | `edit_tracks.export_tracks()` · `POST /api/episodes/{eid}/tracks/export` · `GET /track-file?name=voice` |
 | 混音档 | 环境音 `volume 0.55` / 闪避 `duck_db 8` / BGM `0.22`，写在 `audio_mix/ep{eid}.json` 里随项目走；可用界面上调，改完重渲即生效 | `audio_mix.py` |
 
@@ -437,12 +437,12 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 |---|---|---|
 | 成片 | `final_ep9_edit.mp4` **90.686s**（EDL 计划 91.044s，差 0.36s 来自叠化补偿），NVENC 硬编 + SRT 烧录 | `backend/data/projects/11/export/final_ep9_edit.mp4` |
 | BGM 自动剪 | **99.9 BPM**，锚点 9 处，最大偏差 **110ms**，BGM 轨电平 −17.2 / −31.2 dBFS | `export/edit/ep9_bgm.wav` |
-| 台词增益 | 8 句全部领先环境音 **5.5–20.9dB**（7 句 ≥6.2dB），`truncated` 为空 | `tracks/track_report.json` |
+| 台词增益 | 8 句全部领先环境音 **7.5–22.9dB**（最差 64.31s 那句 7.5dB，0 句被盖），`truncated` 为空 | `tracks/track_report.json` |
 | 四条分轨 | 每条 **90.686s / 15,997,124 字节**；四条相加 vs 成片音轨 **相关 0.9998、差 RMS −54.7dB** | `export/edit_ep9/tracks/` |
 
 ### 已知边界（照实写）
 
-- 64.31s 那句「谁动我的票？」只领先环境音 **5.5dB**（短句 + 该镜底噪 −27.5dB 是全片最响），界面会亮「1/8 句被环境音盖住」。两个候选修法都还没落地：给台词 bank 加 +2dB 软限幅，或把 `duck_db` 从 8 回调到 10。
+- 64.31s 那句「谁动我的票？」一度只领先环境音 5.5dB（短句 + 该镜底噪 −27.5dB 是全片最响），界面会亮「1/8 句被环境音盖住」。已按「台词整轨 +2dB + 软限幅」修掉（`_soft_limit()`：拐点 −3dBFS 以下逐样本线性、以上 tanh 压到 −1dBFS 天花板，只吃峰值不动 RMS），修后最差 1 句从 5.5dB 抬到 **7.5dB**，8 句全部 ≥7.5dB、告警消失。
 - 音效轨目前是**占位静音轨**：ep9 没有可用音效素材，导出结构与对账已跑通，素材一进库即有声。
 - 特效层（特效镜 + 视频音频再细调）按计划延后，未开工。
 
