@@ -3756,6 +3756,113 @@ def _merge_character_aliases(all_shots: list[dict], assets: dict,
     return sorted({f"{a}→{_canon(a)}" for a in alias if _canon(a) in canon_names})
 
 
+async def _merge_character_aliases_llm(all_shots: list[dict], new_chars: list[dict],
+                                      assets: dict) -> list[str]:
+    """「同一个人被叫了两个互不包含的名字」交给本地 LLM 判并归并（#272）。
+
+    后缀规则（`_merge_character_aliases`）只能处理「乘客 / 隐形乘客」这种包含关系。
+    实测 P12 又撞到反例：同一集里同一个人先被写成「西装男」、后写成「男人」，两个名字
+    互不包含 → 被建成两个角色资产、各出一张脸，钩子里的反派因此有两副面孔。
+
+    做法：把候选名 + 它在镜头里的一次真实用法交给本地 LLM 判同指，只接受
+    「别名与规范名都在候选/已知角色里」的映射；任何异常（LLM 超时、JSON 不合法、
+    映射成环）都原样返回、绝不阻断拆解——这一步是锦上添花，不是必须项。
+    """
+    cand = [c for c in (new_chars or []) if _s(c.get("name")).strip()]
+    if len(cand) < 2:
+        return []
+    known = {_s(c.get("name")).strip() for c in (assets.get("characters") or []) if c.get("name")}
+    names = [_s(c.get("name")).strip() for c in cand]
+    # 每个名字给最多 3 条镜头用法当证据：只给一条时 4B 判不出「男人」就是「西装男」
+    uses: dict[str, list[str]] = {nm: [] for nm in names}
+    for i, sh in enumerate(all_shots):
+        cast = [_s(x) for x in (sh.get("characters") or [])]
+        for nm in cast:
+            if nm in uses and len(uses[nm]) < 3:
+                use = _s(sh.get("subject_action") or sh.get("state") or sh.get("blocking"))
+                others = "、".join(x for x in cast if x != nm) or "无"
+                uses[nm].append(f"镜{sh.get('idx') or i + 1}·{_s(sh.get('scene_name'))}"
+                                f"（同镜人物：{others}）：{use[:70]}")
+    ctx = {nm: "\n    ".join(v) for nm, v in uses.items()}
+    listing = "\n".join(f"- {nm}：\n    {ctx.get(nm) or '（镜头里没有动作描写）'}" for nm in names)
+    prompt = (f"下面是同一集短剧拆解出来的角色称谓，以及它们在镜头里的实际用法：\n\n"
+              f"{listing}\n\n"
+              "请判断哪些称谓其实是同一个人。判据两条：\n"
+              "1）同一场景、前后相邻的镜头里，两个称谓在做同一段戏的同一件事（例如镜17 写「穿着笔挺西装的男人"
+              "从阴影中走出」，几镜之后同一场景又写「男人张开双臂」，那是同一个人，应合并）；\n"
+              "2）两个称谓在同一镜的「同镜人物」里同时出现，说明他们同框，是两个人，绝不能合并。\n"
+              "只输出 JSON："
+              '{"same": [["别名", "规范名"], ...]}。'
+              "规范名必须是清单里已有的称谓；拿不准的不要合并，一个都合并不了就输出 {\"same\": []}。")
+    system = "你是影视剧的角色统筹，只做称谓归并，不发明新角色。只输出 JSON。"
+    try:
+        data = await _chat_json(prompt, system, num_ctx=4096, num_predict=512, retries=1)
+    except Exception as e:
+        print(f"[#272] 角色同指判定跳过（LLM 不可用：{type(e).__name__}）", flush=True)
+        return []
+    pairs = (data or {}).get("same") or []
+    valid = set(names) | known
+    alias: dict[str, str] = {}
+
+    # 规范名优先取信息量大的那个：「男人 / 西装男」保留「西装男」当角色名
+    generic = {"男人", "女人", "老人", "年轻人", "中年人", "孩子", "小孩", "陌生人",
+               "路人", "路人甲", "店员", "顾客", "乘客", "保安", "服务员", "男人甲", "女人甲"}
+
+    for pair in pairs:
+        try:
+            a, b = _s(pair[0]).strip(), _s(pair[1]).strip()
+        except Exception:
+            continue
+        if not (a and b and a != b):
+            continue
+        if b in generic and a not in generic:
+            a, b = b, a
+        if a in names and b in valid:
+            alias[a] = b
+    if not alias:
+        return []
+    # 解链 + 防环
+    def _canon(n: str) -> str:
+        seen = set()
+        while n in alias and n not in seen:
+            seen.add(n)
+            n = alias[n]
+        return n
+
+    for sh in all_shots:
+        if not sh.get("characters"):
+            continue
+        out, changed = [], False
+        for n in sh["characters"]:
+            c = _canon(_s(n).strip())
+            if c != _s(n).strip():
+                changed = True
+            if c and c not in out:
+                out.append(c)
+        if changed:
+            sh["characters"] = out
+    keep: dict[str, dict] = {}
+    order: list[str] = []
+    for c in cand:
+        nm = _canon(_s(c.get("name")).strip())
+        if not nm:
+            continue
+        if nm in keep:
+            d1 = _s(keep[nm].get("description"))
+            d2 = _s(c.get("description"))
+            if d2 and d2 not in d1:
+                keep[nm]["description"] = (d1 + "；" + d2)[:200]
+        else:
+            item = dict(c)
+            item["name"] = nm
+            keep[nm] = item
+            order.append(nm)
+    new_chars[:] = [keep[n] for n in order]
+    merged = sorted({f"{a}→{_canon(a)}" for a in alias})
+    print(f"[#272] 角色同指归并：{merged}", flush=True)
+    return merged
+
+
 def _promote_unknown(data: dict, assets: dict, scene_name: str = "",
                      shared_counts: dict | None = None) -> list[str]:
     """实体晋升（第二章道具三分类 + 核心叙事阈值）：
@@ -4011,6 +4118,16 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     merged_chars = _merge_character_aliases(all_shots, assets, new_chars)
     if merged_chars:
         prop_notes.setdefault("merged_characters", []).extend(merged_chars)
+
+    # 互不包含的同指称谓（「男人」/「西装男」）交给本地 LLM 判一次（#272）
+    update_progress(db, task, 0.935, "角色称谓查重：判断哪些是同一个人的不同叫法（本地 LLM）")
+    try:
+        merged_llm = await _merge_character_aliases_llm(all_shots, new_chars, assets)
+    except Exception as _e:     # 这一步只做提质，任何异常都不能毁掉整次拆解
+        merged_llm = []
+        print(f"[#272] 角色同指判定异常已忽略：{type(_e).__name__}: {_e}", flush=True)
+    if merged_llm:
+        prop_notes.setdefault("merged_characters", []).extend(merged_llm)
 
     # 没有任何镜头引用的场景候选 → 丢弃，不为它白跑一次场景板
     _finalize_scenes(all_shots, assets, new_scenes, prop_notes)
@@ -5496,6 +5613,49 @@ async def _fill_prop_visual(db, project_id: int, name: str, slots: dict | None,
     return slots
 
 
+_FOREIGN_MARKERS = {
+    "korean": ("韩国", "韩系", "财阀", "韩籍"),
+    "japanese": ("日本", "日系", "和服", "日籍"),
+    "american": ("美国", "美籍", "老外", "外国", "洋人"),
+    "european": ("欧洲", "欧美", "英国", "法国", "德国", "意大利"),
+    "indian": ("印度",),
+    "southeast asian": ("东南亚", "泰国", "越南", "缅甸"),
+    "middle eastern": ("中东", "阿拉伯", "迪拜"),
+    "latin": ("拉丁", "墨西哥", "巴西"),
+    "russian": ("俄罗斯", "俄籍", "苏联"),
+}
+
+
+def _harmonize_ethnicity(items: list[dict], out: dict) -> None:
+    """同一部剧的角色国家形象按多数票统一（就地改 out 里的 slots）。
+
+    剧本明写外国身份的角色（韩国财阀 / 印度程序员）保留自己那一个值。
+    """
+    chars = [(k, v) for k, v in out.items() if k[0] == "character"]
+    if len(chars) < 2:
+        return
+    votes: dict[str, int] = {}
+    for _, v in chars:
+        e = (v.get("ethnicity") or "").strip().lower()
+        if e:
+            votes[e] = votes.get(e, 0) + 1
+    if not votes:
+        return
+    best = ""
+    for e, n in votes.items():
+        if not best or n > votes[best] or (n == votes[best] and e == "chinese"):
+            best = e
+    for (etype, name), slots in chars:
+        cur = (slots.get("ethnicity") or "").strip().lower()
+        if not cur or cur == best:
+            continue
+        desc = next((it.get("description") or "" for it in items
+                     if (it.get("name") or "").strip() == name), "")
+        if any(m in desc for m in _FOREIGN_MARKERS.get(cur, ())):
+            continue
+        slots["ethnicity"] = best
+
+
 async def prefill_candidates_batch(db, project_id: int, items: list[dict],
                                    genre: str = "", style_hint: str = "",
                                    max_items: int = 8, max_lines: int = 8) -> dict:
@@ -5573,6 +5733,10 @@ async def prefill_candidates_batch(db, project_id: int, items: list[dict],
             slots = sanitize_asset_slots(k[0], _strip_unspecified(slots))
             if slots:
                 out[k] = slots
+    # 同一部剧的角色国家形象必须一致（实测 P12：林默=chinese、西装男=japanese，
+    # 同一场戏两张脸一半像中国人一半像日本人）。按多数票统一，剧本明写外国人（韩国财阀/
+    # 印度程序员）的保留原值。
+    _harmonize_ethnicity(items, out)
     # 道具主体词兜底：本地小模型对中文名词经常只回一个 category（实测「传票」→ 青铜钟），
     # 主体词站不住就单独再问一次「这件东西长什么样」，再落库组装提示词。
     for etype, name in keys:

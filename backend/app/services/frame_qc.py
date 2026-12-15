@@ -714,6 +714,18 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # ⑤ 多余元素（模型只报"突兀"的，命中期望清单的不算）
     extras = _norm_props((q4 or {}).get("extra"))
     extras = [e for e in extras if not any(_prop_hit(p, [e]) for p in expect_props)]
+    # 【#274】镜头卡正文里点到的东西不算多余。P12 s1 的动作就是"牛奶瓶从货架滑落"，
+    # 但 props 列表为空（牛奶是摆设不是核心道具），于是「倒牛奶瓶」被判成多余物。
+    # 判据放宽：这个词在 subject_action/blocking/composition/state 里出现过就放过。
+    _scene_text = "".join(str(getattr(shot, f, "") or "") for f in
+                          ("subject_action", "blocking", "composition", "state", "sfx", "task"))
+    if extras and _scene_text:
+        def _named_in_card(word: str) -> bool:
+            w = str(word or "").strip()
+            if len(w) < 2:
+                return False
+            return w in _scene_text or any(w[i:i + 2] in _scene_text for i in range(len(w) - 1))
+        extras = [e for e in extras if not _named_in_card(e)]
     if extras:
         items.append({"k": "extra", "ok": False, "why": "多出：" + "、".join(extras[:3])})
         issues.append("画面里多出镜头卡没写的东西：" + "、".join(extras[:3]))
@@ -917,7 +929,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         _bh = float(q7.get("body_h"))
     except Exception:
         _hh = _bh = -1.0
-    if _hh <= 0 or _bh <= 0 or _hh > 0.95 or _bh > 1.2:
+    # 【#274】近景/特写一律不判头身比。2B 视觉模型不会老实填 -1，它会给一个瞎估的
+    # body_h（P12 s1 实测 head 0.5 / body 0.7 → 判 2.4 头身），把本来正确的裁切帧判死、
+    # 触发换种子重跑白烧显卡。景别本身是特写就不可能拍到全身，这项判据在这里没有意义。
+    if size_is_closeup:
+        items.append({"k": "anatomy", "ok": True,
+                      "why": f"{shot_size}构图会切掉身体，头身比不判"})
+    elif _hh <= 0 or _bh <= 0 or _hh > 0.95 or _bh > 1.2 or _bh < 0.45:
         items.append({"k": "anatomy", "ok": True,
                       "why": "比例未取证（没有完整人体，只拍到局部）"})
     else:
