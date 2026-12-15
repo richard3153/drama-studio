@@ -210,11 +210,11 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
                 print(f"[#268] 环境音抽取失败（{e}），本条留空", flush=True)
     amb_cfg = mixcfg.get("ambient") or {}
     if amb_src and Path(amb_src).is_file() and bool(amb_cfg.get("enabled", True)):
-        vol = float(amb_cfg.get("volume") or 0.45)
+        vol = float(amb_cfg.get("volume") or 0.55)
         try:
-            amb_duck = max(0.0, min(float(amb_cfg.get("duck_db", 12.0)), 24.0))
+            amb_duck = max(0.0, min(float(amb_cfg.get("duck_db", 8.0)), 24.0))
         except (TypeError, ValueError):
-            amb_duck = 12.0
+            amb_duck = 8.0
         vol_arg = f"{vs._duck_gain_expr(vol, amb_duck, iv)}:eval=frame" if (iv and amb_duck > 0) else f"{vol}"
         _run(["-i", str(amb_src),
               "-af", f"aresample={SR},aformat=channel_layouts=stereo,volume={vol_arg},"

@@ -384,11 +384,11 @@ def _plan_and_mix(items: list[dict], vo_dir: Path, pid: int, eid: int,
     if ambient and bool(amb_cfg.get("enabled", True)):
         idx = len(inputs) + 1
         inputs.append({"path": ambient})
-        vol = float(amb_cfg.get("volume") or 0.45)
+        vol = float(amb_cfg.get("volume") or 0.55)
         try:
             # #269 调过默认值：原 0.6/-6dB 实测台词只领先 3dB，观众听成"糊在一起"。
-            # 现在 0.45/-12dB，台词窗内领先约 10dB，台词外环境音仍是正常房间底噪。
-            amb_duck = float(12.0 if amb_cfg.get("duck_db") is None else amb_cfg.get("duck_db"))
+            # 现取 0.55/-8dB —— 台词窗内仍领先约 6dB，同时保住雨声/车厢底噪的空间感。
+            amb_duck = float(8.0 if amb_cfg.get("duck_db") is None else amb_cfg.get("duck_db"))
         except (TypeError, ValueError):
             amb_duck = 6.0
         amb_duck = max(0.0, min(amb_duck, 24.0))
