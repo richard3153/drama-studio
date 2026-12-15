@@ -77,6 +77,17 @@ def ensure(db) -> None:
     except Exception:
         r = None
     if r:
+        # 【#263】补 episode_id 列：账本原来只按 project 建主键，而 shot_idx 是"集内序号"，
+        # 于是 ep1 的 s3 状态会被 ep10 的 s4 当成"上一镜"——冒烟测试 s6 手里凭空多出
+        # 一根警棍（ep1 里老陈的），就是这么串过去的。旧行补 0，按"不属于任何集"处理，
+        # 宁可不承接，也不能把别的集的道具搬进这一集。
+        try:
+            cols = [c[1] for c in db.execute(text("PRAGMA table_info(entity_states)")).all()]
+            if "episode_id" not in cols:
+                db.execute(text("ALTER TABLE entity_states ADD COLUMN episode_id INTEGER DEFAULT 0"))
+                db.commit()
+        except Exception:
+            pass
         return
     db.execute(text(DDL))
     db.commit()
@@ -142,6 +153,7 @@ def record(db, shot, desc: str, names: list[str], props: list[str]) -> int:
 def _upsert(db, shot, kind: str, name: str, st: dict, desc: str, now: str) -> None:
     pid = int(getattr(shot, "project_id", 0) or 0)
     idx = int(getattr(shot, "idx", 0) or 0)
+    epid = int(getattr(shot, "episode_id", 0) or 0)
     row = db.execute(text("SELECT shot_idx FROM entity_states WHERE project_id=:p AND kind=:k "
                           "AND name=:n"), {"p": pid, "k": kind, "n": name}).first()
     if row and int(row[0] or 0) > idx:
@@ -155,22 +167,23 @@ def _upsert(db, shot, kind: str, name: str, st: dict, desc: str, now: str) -> No
             wet=COALESCE(NULLIF(:we,''),wet),
             injury=COALESCE(NULLIF(:in,''),injury),
             place=COALESCE(NULLIF(:pl,''),place),
-            evidence=:ev, updated_at=:ts
+            evidence=:ev, updated_at=:ts, episode_id=:ep
             WHERE project_id=:p AND kind=:k AND name=:n"""),
                    {"i": idx, "st": st.get("stance") or "", "ho": st.get("holding") or "",
                     "ga": st.get("garment") or "", "we": st.get("wet") or "",
                     "in": st.get("injury") or "", "pl": st.get("place") or "",
-                    "ev": str(desc or "")[:300], "ts": now,
+                    "ev": str(desc or "")[:300], "ts": now, "ep": epid,
                     "p": pid, "k": kind, "n": name})
     else:
         db.execute(text("""INSERT INTO entity_states
             (project_id, kind, name, shot_idx, stance, holding, garment, wet, injury, place,
-             evidence, updated_at) VALUES (:p,:k,:n,:i,:st,:ho,:ga,:we,:in,:pl,:ev,:ts)"""),
+             evidence, updated_at, episode_id)
+            VALUES (:p,:k,:n,:i,:st,:ho,:ga,:we,:in,:pl,:ev,:ts,:ep)"""),
                    {"p": pid, "k": kind, "n": name, "i": idx,
                     "st": st.get("stance") or "", "ho": st.get("holding") or "",
                     "ga": st.get("garment") or "", "we": st.get("wet") or "",
                     "in": st.get("injury") or "", "pl": st.get("place") or "",
-                    "ev": str(desc or "")[:300], "ts": now})
+                    "ev": str(desc or "")[:300], "ts": now, "ep": epid})
 
 
 def retrieve(db, shot, names: list[str], props: list[str]) -> str:
@@ -183,8 +196,10 @@ def retrieve(db, shot, names: list[str], props: list[str]) -> str:
     idx = int(getattr(shot, "idx", 0) or 0)
     if not pid:
         return ""
+    epid = int(getattr(shot, "episode_id", 0) or 0)
     rows = db.execute(text("SELECT kind,name,shot_idx,stance,holding,garment,wet,injury,place "
-                           "FROM entity_states WHERE project_id=:p"), {"p": pid}).all()
+                           "FROM entity_states WHERE project_id=:p AND episode_id=:e"),
+                      {"p": pid, "e": epid}).all()
     bits: list[str] = []
     for r in rows:
         kind, name, sidx = r[0], r[1], int(r[2] or 0)
