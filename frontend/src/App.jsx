@@ -3,6 +3,7 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
+import EditPage from './EditPage.jsx'
 
 const API = '/api'
 const STAGES = [
@@ -13,6 +14,8 @@ const STAGES = [
   { key: 'canvas', ico: '🖼️', lbl: '画布', enabled: true },
   { key: 'voice', ico: '🎙️', lbl: '配音', enabled: true },
   { key: 'export', ico: '📤', lbl: '成片', enabled: true },
+  // #264 剪辑页：分镜出素材之后的粗剪（入出点/整镜变速/叠化）+ 按工程重渲染
+  { key: 'edit', ico: '✂️', lbl: '剪辑', enabled: true },
   // #199 十套导演/表演 Skill 的只读面板。不依赖项目，所以下面 StageNav 里单独放行。
   // 导航项宽度只够两个字，标签用「技能」，页内标题才是完整的「导演 / 表演能力库」。
   { key: 'skills', ico: '🧠', lbl: '技能', enabled: true },
@@ -7526,6 +7529,7 @@ export default function App() {
           {stage === 'canvas' && project && <CanvasPage project={project} key={`cv_${project.id}`} />}
           {stage === 'voice' && project && <ExportPage project={project} setStage={setStage} wizardStage="voice" key={`vo_${project.id}`} />}
           {stage === 'export' && project && <ExportPage project={project} setStage={setStage} key={`ex_${project.id}`} />}
+      {stage === 'edit' && project && <EditPage project={project} key={`ed_${project.id}`} />}
           {stage === 'skills' && <SkillsPage />}
         </div>
       </div>

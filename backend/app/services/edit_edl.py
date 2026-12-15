@@ -73,6 +73,7 @@ def _clip_from_shot(pid: int, eid: int, shot) -> dict | None:
         "src_ver": Path(src).name,
         "in": 0.0,
         "out": round(dur_hint, 3),
+        "src_dur": round(dur_hint, 3),   # 源文件总长：界面滑块的上界靠它，不靠 out（out 会被裁短）
         "speed": 1.0,
         "xfade": 0.0,          # 与上一镜的交叉淡化重叠时长；0 = 硬切
         "scene": shot.scene_name or "",
@@ -144,6 +145,11 @@ def normalize(doc: dict, db=None, pid: int | None = None) -> dict:
                 continue
             lines.append({"who": str(ln.get("who") or ""), "text": text,
                           "vo": str(ln.get("vo") or "")})
+        try:
+            src_dur = float(c.get("src_dur") or cout)
+        except (TypeError, ValueError):
+            src_dur = cout
+        src_dur = max(src_dur, cout)
         clips_out.append({
             "id": str(c.get("id") or f"c{i + 1}"),
             "shot_idx": int(c.get("shot_idx") or i + 1),
@@ -153,6 +159,7 @@ def normalize(doc: dict, db=None, pid: int | None = None) -> dict:
             "src_ver": str(c.get("src_ver") or Path(str(c.get("src") or "")).name),
             "in": round(cin, 3),
             "out": round(cout, 3),
+            "src_dur": round(src_dur, 3),
             "speed": round(speed, 3),
             "xfade": round(xf, 3),
             "scene": str(c.get("scene") or ""),

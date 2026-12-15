@@ -1,0 +1,297 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+
+/* 剪辑页（#264 第 1 轮）：粗剪 + 整镜变速 + 交叉淡化，改完按工程重渲染成片。
+ *
+ * 设计取舍（刻意不做的东西）：
+ * - 不做关键帧速度曲线：一镜内变速会让口型与字幕必然错位，第一版锁死「整镜等比」。
+ * - 不做拖拽排序：拖拽的命中判定在 4 秒一镜的密排条上很容易点错，
+ *   改成选中后用 ← → 移动，可靠且可预期。
+ * - 不做轨道内波形：音轨（台词/ BGM / 音效）在「成片」页配，这里只读展示位置。
+ */
+const EP_API = '/api'
+
+async function req(path, opts) {
+  const r = await fetch(EP_API + path, opts)
+  const t = await r.text()
+  if (!r.ok) {
+    try {
+      const j = JSON.parse(t)
+      if (j && j.detail) throw new Error(String(j.detail).slice(0, 300))
+    } catch (e) {
+      if (e instanceof SyntaxError) throw new Error(t.slice(0, 300))
+      throw e
+    }
+  }
+  try { return JSON.parse(t) } catch (e) { return null }
+}
+const get = (p) => req(p)
+const post = (p, b) => req(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b || {}) })
+const put = (p, b) => req(p, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })
+
+const FINAL = ['done', 'failed', 'interrupted', 'cancelled', 'paused']
+
+/* 与后端 edit_edl.timeline() 同一套算法，保证界面预算和渲染结果一致 */
+function timelineOf(clips) {
+  let cur = 0
+  return (clips || []).map((c, i) => {
+    const dur = Math.max(0.05, (Number(c.out) - Number(c.in)) / Number(c.speed || 1))
+    const xf = i ? Number(c.xfade || 0) : 0
+    const start = Math.max(0, cur - xf)
+    cur = start + dur
+    return { ...c, start, dur }
+  })
+}
+
+const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`
+
+export default function EditPage({ project }) {
+  const pid = project.id
+  const [eps, setEps] = useState([])
+  const [eid, setEid] = useState(null)
+  const [doc, setDoc] = useState(null)
+  const [sel, setSel] = useState(null)
+  const [busy, setBusy] = useState('')
+  const [msg, setMsg] = useState('')
+  const [prog, setProg] = useState(null)
+  const [tick, setTick] = useState(0)
+  const [dirty, setDirty] = useState(false)
+  const timer = useRef(null)
+  const pollRef = useRef(null)
+
+  useEffect(() => {
+    get(`/projects/${pid}/episodes`).then(list => {
+      setEps(list || [])
+      if (list && list.length) setEid(l => l || list[0].id)
+    }).catch(e => setMsg('剧集读取失败：' + e.message))
+  }, [pid])
+
+  const load = useCallback((id) => {
+    if (!id) return
+    setDoc(null); setSel(null); setDirty(false)
+    get(`/episodes/${id}/edl`).then(d => {
+      setDoc(d)
+      if (d.clips && d.clips.length) setSel(d.clips[0].id)
+    }).catch(e => setMsg('剪辑工程读取失败：' + e.message))
+  }, [])
+  useEffect(() => { load(eid) }, [eid, load])
+
+  const items = useMemo(() => (doc ? timelineOf(doc.clips) : []), [doc])
+  const total = items.length ? items[items.length - 1].start + items[items.length - 1].dur : 0
+  const maxDur = useMemo(() => Math.max(6, ...items.map(i => i.dur)), [items])
+
+  /* ---- 保存（防抖，拖滑块时不会每一帧都打后端） ---- */
+  const flush = useCallback((nextClips) => {
+    if (!eid || !nextClips) return
+    setDirty(true)
+    clearTimeout(timer.current)
+    timer.current = setTimeout(() => {
+      put(`/episodes/${eid}/edl`, { clips: nextClips, subtitles: { burn: true } })
+        .then(d => { if (d) setDoc({ ...d }); setDirty(false) })
+        .catch(e => setMsg('保存失败：' + e.message))
+    }, 450)
+  }, [eid])
+
+  const patchClip = (id, patch) => {
+    const clips = (doc.clips || []).map(c => (c.id === id ? { ...c, ...patch } : c))
+    setDoc({ ...doc, clips })
+    flush(clips)
+  }
+
+  const move = (idx, dir) => {
+    const clips = [...(doc.clips || [])]
+    const j = idx + dir
+    if (j < 0 || j >= clips.length) return
+    const [x] = clips.splice(idx, 1)
+    clips.splice(j, 0, x)
+    setDoc({ ...doc, clips })
+    flush(clips)
+  }
+
+  const remove = (idx) => {
+    const clips = (doc.clips || []).filter((_, k) => k !== idx)
+    setDoc({ ...doc, clips })
+    setSel(clips[Math.min(idx, clips.length - 1)]?.id || null)
+    flush(clips)
+  }
+
+  /* ---- 渲染 ---- */
+  const poll = (tid) => {
+    clearInterval(pollRef.current)
+    pollRef.current = setInterval(async () => {
+      try {
+        const t = await get(`/tasks/${tid}`)
+        setProg({ status: t.status, progress: t.progress || 0, stage: t.stage || '' })
+        if (FINAL.includes(t.status)) {
+          clearInterval(pollRef.current)
+          setBusy('')
+          if (t.status === 'done') {
+            setMsg(`渲染完成 ${t.result?.duration ?? ''}s`)
+            setTick(x => x + 1)
+            load(eid)
+          } else {
+            setMsg(`渲染${t.status}：${t.error || t.stage || ''}`)
+          }
+        }
+      } catch (e) { /* 网络抖动不打断轮询 */ }
+    }, 2500)
+  }
+  const render = async () => {
+    setBusy('render'); setMsg(''); setProg(null)
+    try {
+      const r = await post(`/episodes/${eid}/edl/render`, {})
+      if (r?.task_id) poll(r.task_id)
+      else { setBusy(''); setMsg('渲染任务没有返回 id') }
+    } catch (e) { setBusy(''); setMsg('渲染发起失败：' + e.message) }
+  }
+  useEffect(() => () => clearInterval(pollRef.current), [])
+
+  const reset = async () => {
+    if (!window.confirm('按当前分镜重建剪辑工程？手改的入出点、变速、叠化会被丢掉。')) return
+    try {
+      const d = await post(`/episodes/${eid}/edl/reset`, {})
+      setDoc(d); setSel(d.clips?.[0]?.id || null); setMsg('已按分镜重建')
+    } catch (e) { setMsg('重建失败：' + e.message) }
+  }
+  const applyAll = async () => {
+    try {
+      const r = await post(`/episodes/${eid}/edl/apply-upgrade`, { all: true })
+      setDoc(r.doc); setMsg(`已升级 ${r.applied?.length || 0} 个镜头到最新产物`)
+    } catch (e) { setMsg('升级失败：' + e.message) }
+  }
+
+  const cur = items.find(i => i.id === sel)
+  const curIdx = items.findIndex(i => i.id === sel)
+
+  if (!eps.length) return <div className="page-sub">本项目还没有剧集。</div>
+
+  return (
+    <div className="edit-page">
+      <div className="page-title">剪辑 · {project.name}</div>
+      <div className="page-sub">
+        分镜出素材 → 这里粗剪（入出点 / 整镜变速 / 镜间叠化）→ 渲染成片。
+        台词、BGM、音效在「成片」页配，这里只读展示。
+      </div>
+
+      <div className="row" style={{ alignItems: 'center', gap: 12 }}>
+        <label style={{ margin: 0 }}>剧集</label>
+        <select value={eid || ''} onChange={e => setEid(Number(e.target.value))} style={{ maxWidth: 420 }}>
+          {eps.map(e => <option key={e.id} value={e.id}>第 {e.idx} 集 · {e.title || '（未命名）'}</option>)}
+        </select>
+        <span className="edit-total">共 {fmt(total)} · {items.length} 段 · {dirty ? '保存中…' : '已保存'}</span>
+      </div>
+
+      {!!(doc?._upgrades || []).length && (
+        <div className="edit-upgrade">
+          <b>{doc._upgrades.length} 个镜头的素材已经更新</b>
+          <span>（画布/分镜里重出过图或视频）</span>
+          <button className="small ghost" onClick={applyAll}>全部换到最新</button>
+        </div>
+      )}
+
+      {!doc && <div className="page-sub">读取剪辑工程…</div>}
+
+      {doc && (
+        <>
+          <div className="edit-preview">
+            <video key={tick} controls src={`/api/episodes/${eid}/edit-file?t=${tick}`}
+              onError={e => { e.currentTarget.style.display = 'none' }} />
+            <div className="edit-preview-side">
+              <button className="small accent" disabled={!!busy || !items.length} onClick={render}>
+                {busy === 'render' ? '渲染中…' : '🎬 按工程渲染'}
+              </button>
+              <button className="small ghost" disabled={!!busy} onClick={reset}>↺ 按分镜重建</button>
+              {prog && (
+                <div className="edit-prog">
+                  <div className="edit-prog-bar"><i style={{ width: `${Math.round((prog.progress || 0) * 100)}%` }} /></div>
+                  <span>{Math.round((prog.progress || 0) * 100)}% · {prog.stage}</span>
+                </div>
+              )}
+              {msg && <div className="cfg-tip">{msg}</div>}
+              <div className="cfg-tip">
+                预览的是上一次渲染结果；改了入出点/变速/叠化后要重新渲染才会生效。
+              </div>
+            </div>
+          </div>
+
+          <div className="section-head" style={{ marginTop: 16 }}>
+            <h3>时间轴<em>（宽度≈时长，点一块改一块）</em></h3>
+            <span className="section-hint">紫条 = 台词；右上角徽标是变速/叠化</span>
+          </div>
+
+          <div className="edit-track">
+            {items.map((c, i) => (
+              <div key={c.id}
+                className={`edit-clip ${c.id === sel ? 'on' : ''} ${c.kind === 'still' ? 'still' : ''}`}
+                style={{ flexGrow: Math.max(0.35, c.dur / maxDur * 6) }}
+                title={`第 ${c.shot_idx} 镜 · ${c.dur.toFixed(2)}s · ${c.kind === 'still' ? '静图' : '视频'}`}
+                onClick={() => setSel(c.id)}>
+                <span className="edit-clip-idx">{c.shot_idx}</span>
+                {Math.abs(Number(c.speed) - 1) > 0.01 && <span className="edit-badge">{Number(c.speed).toFixed(2)}×</span>}
+                {Number(c.xfade) > 0 && <span className="edit-badge xf">叠{c.xfade}s</span>}
+                <span className="edit-clip-dur">{c.dur.toFixed(1)}s</span>
+                {!!(c.lines || []).length && <span className="edit-vo" />}
+              </div>
+            ))}
+          </div>
+
+          {cur && (
+            <div className="edit-inspector">
+              <div className="edit-ins-head">
+                <b>第 {cur.shot_idx} 镜</b>
+                <span>{cur.kind === 'still' ? '静图段' : '视频'}</span>
+                <span className="edit-src" title={cur.src}>{cur.src_ver}</span>
+                <span className="ops-div" />
+                <button className="small ghost" disabled={curIdx <= 0} onClick={() => move(curIdx, -1)}>← 前移</button>
+                <button className="small ghost" disabled={curIdx >= items.length - 1} onClick={() => move(curIdx, 1)}>后移 →</button>
+                <button className="small ghost" onClick={() => remove(curIdx)}>删除这段</button>
+              </div>
+
+              <div className="edit-field">
+                <span className="edit-label">入点</span>
+                <input type="range" min={0} max={Math.max(0.4, Number(cur.src_dur || cur.out) - 0.4)}
+                  step={0.05} value={cur.in}
+                  onChange={e => patchClip(cur.id, { in: Math.min(Number(e.target.value), Number(cur.out) - 0.4) })} />
+                <span className="edit-val">{Number(cur.in).toFixed(2)}s</span>
+                <span className="edit-label">出点</span>
+                <input type="range" min={Number(cur.in) + 0.4} max={Math.max(Number(cur.in) + 0.5, Number(cur.src_dur || cur.out))}
+                  step={0.05} value={cur.out}
+                  onChange={e => patchClip(cur.id, { out: Number(e.target.value) })} />
+                <span className="edit-val">{Number(cur.out).toFixed(2)}s</span>
+                <span className="edit-hint">源 {Number(cur.src_dur || cur.out).toFixed(2)}s</span>
+              </div>
+
+              <div className="edit-field">
+                <span className="edit-label">速度</span>
+                <input type="range" min={0.5} max={2} step={0.05} value={cur.speed}
+                  onChange={e => patchClip(cur.id, { speed: Number(e.target.value) })} />
+                <span className="edit-val">{Number(cur.speed).toFixed(2)}×</span>
+                {[0.5, 0.75, 1, 1.5, 2].map(v => (
+                  <button key={v} className="small ghost" onClick={() => patchClip(cur.id, { speed: v })}>{v}×</button>
+                ))}
+                <span className="edit-hint">整镜等比；成片时长 {(Math.max(0, cur.out - cur.in) / cur.speed).toFixed(2)}s</span>
+              </div>
+
+              <div className="edit-field">
+                <span className="edit-label">与上一镜叠化</span>
+                <input type="range" min={0} max={0.6} step={0.05} value={cur.xfade}
+                  disabled={curIdx <= 0}
+                  onChange={e => patchClip(cur.id, { xfade: Number(e.target.value) })} />
+                <span className="edit-val">{Number(cur.xfade).toFixed(2)}s</span>
+                <span className="edit-hint">{curIdx <= 0 ? '第一镜没有上一镜' : '0 = 硬切；>0 时本镜与上一镜重叠，总时长会变短'}</span>
+              </div>
+
+              {!!(cur.lines || []).length && (
+                <div className="edit-lines">
+                  <span className="edit-label">台词</span>
+                  {cur.lines.map((l, i) => (
+                    <span key={i} className="edit-line">{l.who ? `${l.who}：` : ''}{l.text}</span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}

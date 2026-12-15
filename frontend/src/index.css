@@ -1135,3 +1135,77 @@ button.small.accent {
 }
 .scope-warn b { color: var(--warn); font-weight: 600; white-space: nowrap; }
 .scope-warn span { color: var(--text-soft); }
+
+/* ============================================================
+   #264 剪辑页：时间轴条 + 检查面板
+   语义：紫=台词存在；琥珀描边=当前选中；虚线边=静图段
+   ============================================================ */
+.edit-page { padding-bottom: 24px; }
+.edit-total { color: var(--dim); font-size: 12.5px; }
+.edit-upgrade {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 10px 0; padding: 9px 12px; border-radius: var(--radius-sm);
+  border: 1px solid var(--accent2); background: rgba(91, 147, 255, .08);
+  font-size: 12.5px; color: var(--text-soft);
+}
+.edit-upgrade b { color: var(--accent2); font-weight: 600; }
+
+.edit-preview { display: flex; gap: 16px; align-items: flex-start; margin-top: 12px; flex-wrap: wrap; }
+.edit-preview video {
+  max-width: 380px; width: 100%; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: #000;
+}
+.edit-preview-side { display: flex; flex-direction: column; gap: 8px; min-width: 240px; max-width: 420px; }
+.edit-prog { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-soft); }
+.edit-prog-bar { height: 6px; border-radius: 3px; background: var(--panel3); overflow: hidden; }
+.edit-prog-bar i { display: block; height: 100%; background: var(--accent2); transition: width .3s; }
+
+.edit-track {
+  display: flex; gap: 3px; align-items: stretch; min-height: 62px;
+  padding: 6px; border-radius: var(--radius-sm);
+  background: var(--panel); border: 1px solid var(--border);
+}
+.edit-clip {
+  position: relative; flex: 1 1 0; min-width: 26px; cursor: pointer;
+  border-radius: 6px; overflow: hidden;
+  background: linear-gradient(180deg, #3b4657, #2b3341);
+  border: 1px solid transparent;
+  display: flex; flex-direction: column; justify-content: space-between;
+  padding: 4px 5px; font-size: 11px; color: var(--text-soft);
+  transition: filter .12s, transform .12s;
+}
+.edit-clip:hover { filter: brightness(1.15); transform: translateY(-1px); }
+.edit-clip.on { border-color: var(--accent); box-shadow: var(--ring); }
+.edit-clip.still { border-style: dashed; border-color: var(--border-strong); }
+.edit-clip-idx { font-weight: 600; color: var(--text); }
+.edit-clip-dur { font-size: 10px; color: var(--dim); }
+.edit-badge {
+  position: absolute; top: 3px; right: 3px;
+  background: var(--accent); color: #2b1b00; border-radius: 4px;
+  padding: 0 3px; font-size: 9.5px; font-weight: 700;
+}
+.edit-badge.xf { top: 17px; background: var(--accent2); color: #04122b; }
+.edit-vo {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 3px;
+  background: #9b6bff;
+}
+
+.edit-inspector {
+  margin-top: 12px; padding: 12px 14px; border-radius: var(--radius-sm);
+  background: var(--panel); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.edit-ins-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-soft); }
+.edit-ins-head b { color: var(--text); }
+.edit-src { color: var(--dim); font-size: 11.5px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.edit-field { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
+.edit-label { color: var(--dim); min-width: 84px; }
+.edit-val { color: var(--accent); font-variant-numeric: tabular-nums; min-width: 46px; }
+.edit-hint { color: var(--dim); font-size: 11.5px; }
+.edit-field input[type="range"] { width: 180px; }
+.edit-lines { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; font-size: 12.5px; }
+.edit-line {
+  padding: 2px 8px; border-radius: 999px;
+  background: rgba(155, 107, 255, .14); color: #d9c9ff;
+  border: 1px solid rgba(155, 107, 255, .35);
+}

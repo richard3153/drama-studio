@@ -4859,6 +4859,19 @@ def episode_final_file(eid: int):
     raise HTTPException(404, "成片尚未生成")
 
 
+@router.get("/episodes/{eid}/edit-file")
+def episode_edit_file(eid: int):
+    """剪辑工程渲染出来的成片（与「合成成片」的 final_ep{eid}.mp4 并存，互不覆盖）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        f = voice_service.ASSETS_ROOT / str(ep.project_id) / "export" / f"final_ep{eid}_edit.mp4"
+    if f.exists():
+        return FileResponse(f, media_type="video/mp4")
+    raise HTTPException(404, "剪辑成片尚未渲染")
+
+
 @router.get("/episodes/{eid}/final-mix-file")
 def episode_final_mix_file(eid: int):
     """分轨混音版（BGM/贴片音 + 台词，未烧字幕）：音轨已经调好、想自己再剪一版的场景用。"""
