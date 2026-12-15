@@ -177,46 +177,170 @@ def _ambient_track(auds: list[Path], out: Path, work: Path, any_sound: bool) -> 
 
 # ---------------------------------------------------------------- 音频与字幕
 
-def _plan_and_mix(items: list[dict], vo_dir: Path, pid: int, eid: int,
-                  novoice: Path, ambient: Path | None, total_dur: float,
-                  sub_w: int, sub_h: int, out: Path) -> tuple[Path, list[tuple], int]:
-    """台词按镜起点铺 → BGM 铺底 + 闪避 → 环境音 → 贴片音 → amix。
-    与 export_final 同一套口径（0.15s 起播、行间 0.35s 呼吸、越镜尾贴镜尾）。"""
-    filters, inputs, srt_rows = [], [], []
-    duck_iv: list[tuple] = []
-    fx_labels: list[str] = []
-    n = 0
+_GAIN_CACHE: dict = {}
+
+
+def _voice_gain(mp3: Path, target_rms_db: float = -19.0, ceil_peak_db: float = -1.5) -> float:
+    """这句配音该加多少 dB，才能不被环境音盖住（#269）。
+
+    只统计「说话帧」的能量（20ms 一帧、跳过前后静音），否则带长静音的文件会被算成
+    很轻、补偿过度。上限 ±12dB、并且不越过 -1.5dBFS 峰值，避免削波。
+    """
+    try:
+        key = (str(mp3), mp3.stat().st_mtime)
+    except OSError:
+        return 0.0
+    if key in _GAIN_CACHE:
+        return _GAIN_CACHE[key]
+    import numpy as np
+    r = subprocess.run([str(FFMPEG), "-v", "error", "-i", str(mp3), "-ac", "1",
+                        "-ar", "16000", "-f", "s16le", "-"], capture_output=True)
+    y = np.frombuffer(r.stdout, dtype="<i2").astype("f4") / 32768.0
+    g = 0.0
+    if y.size > 3200:
+        fr = y[: y.size // 320 * 320].reshape(-1, 320)
+        e = np.sqrt((fr ** 2).mean(1))
+        speech = fr[e > max(float(e.max()) * 0.15, 1e-4)]
+        if speech.size > 320:
+            rms = float(np.sqrt((speech ** 2).mean()))
+            peak = float(np.abs(speech).max())
+            g = target_rms_db - 20 * np.log10(max(rms, 1e-9))
+            g = min(g, ceil_peak_db - 20 * np.log10(max(peak, 1e-9)))
+            g = max(-12.0, min(12.0, g))
+    _GAIN_CACHE[key] = round(float(g), 2)
+    return _GAIN_CACHE[key]
+
+
+def line_plan(items: list[dict], vo_dir: Path, tempo_max: float = 1.35) -> list[dict]:
+    """每句台词在成片里的落点、语速修正与增益（#269）。
+
+    和渲染器、分轨导出共用这一份，避免「成片听到的」和「导出的分轨」两套口径。
+    - 落点：第一句 0.15s 起播、行间 0.35s 呼吸、越镜尾贴镜尾（原口径）
+    - 语速：句子比镜内可用时间还长时，先 atempo 加速塞进去（最多 1.35×，
+      再快就听得出变调了）；还不够才截断，并在 truncated 里标出来
+    - 增益：按说话帧 RMS 归一到 -19dBFS（峰值不超过 -1.5dBFS）
+    """
+    out = []
     for s in items:
         cursor, shot_end = float(s["start"]), float(s["end"])
         cur_line = cursor + 0.15
         for ln in (s.get("lines") or []):
-            mp3 = vo_dir / ln["vo"]
-            if not mp3.is_file():
+            mp3 = vo_dir / (ln.get("vo") or "")
+            if not ln.get("vo") or not mp3.is_file():
                 raise RuntimeError(f"缺少配音文件 {mp3.name}（先在配音页生成台词配音）")
             adur = _dur(mp3) or 2.0
             start = min(cur_line, max(cursor, shot_end - adur))
-            remain = max(shot_end - start, 0.5)
-            filters.append(
-                f"[{len(inputs) + 1}:a]aresample=44100,aformat=channel_layouts=stereo,"
-                f"adelay={int(start * 1000)}|{int(start * 1000)},atrim=0:{remain}[a{n}]")
-            inputs.append({"path": mp3})
-            text = ln["text"]
-            chunks = vs._split_subtitle_line(text, sub_w, sub_h)
-            span = min(start + adur, shot_end) - start
-            if len(chunks) == 1:
-                srt_rows.append((start, start + span, text))
-            else:
-                weights = [sum(vs._char_units(ch) for ch in ch) for ch in chunks]
-                tw = sum(weights) or 1
-                cur = start
-                for k, ch in enumerate(chunks):
-                    end_k = start + span if k == len(chunks) - 1 \
-                        else cur + span * weights[k] / tw
-                    srt_rows.append((cur, end_k, ch))
-                    cur = end_k
-            cur_line = start + adur + 0.35
-            duck_iv.append((start, min(start + adur, shot_end)))
-            n += 1
+            avail = max(shot_end - start, 0.5)
+            tempo = 1.0
+            if adur > avail + 0.05:
+                tempo = min(tempo_max, adur / max(avail - 0.05, 0.2))
+            dur_eff = adur / tempo
+            start = min(start, max(cursor, shot_end - dur_eff))
+            play = min(dur_eff, max(shot_end - start, 0.3))
+            out.append({"path": mp3, "start": round(start, 3), "adur": round(adur, 3),
+                        "tempo": round(tempo, 3), "play": round(play, 3),
+                        "gain_db": _voice_gain(mp3), "text": ln.get("text") or "",
+                        "who": ln.get("who") or "",
+                        "truncated": dur_eff > play + 0.02})
+            cur_line = start + play + 0.35
+    return out
+
+
+SR = 44100
+
+
+def _decode_stereo(path: Path, tempo: float = 1.0, gain_db: float = 0.0) -> "object":
+    """把一句配音解码成 44.1k / 双声道 / float32 数组（语速与增益在这一步做完）。
+
+    这里刻意不用 adelay+amix 拼：此版 ffmpeg（N-126386）在
+    `adelay` + `amix` 组合上会**偶发死锁**——同一条命令有时 0.2s 跑完、
+    有时永远不返回（`-nostdin` 也不管用）。单条 atempo 链本身是稳的，
+    所以只让 ffmpeg 处理单文件，落点由 numpy 按样本数摆。
+    """
+    import numpy as np
+    af = []
+    if abs(gain_db) > 0.01:
+        af.append(f"volume={gain_db}dB")
+    if tempo > 1.001:
+        af.append(f"atempo={min(max(tempo, 0.5), 4.0):.4f}")
+    cmd = [str(FFMPEG), "-v", "error", "-i", str(path)]
+    if af:
+        cmd += ["-filter:a", ",".join(af)]
+    cmd += ["-vn", "-ac", "2", "-ar", str(SR), "-f", "f32le", "-"]
+    r = subprocess.run(cmd, capture_output=True)
+    y = np.frombuffer(r.stdout, dtype="<f4").astype("f4")
+    if y.size < 2:
+        return np.zeros((0, 2), dtype="f4")
+    return y[: y.size // 2 * 2].reshape(-1, 2)
+
+
+def voice_bank(plan: list[dict], total_dur: float) -> "object":
+    """按 line_plan 把台词铺成一条**样本级精确**的整轨（float32, N×2）。"""
+    import numpy as np
+    bank = np.zeros((max(int(round(total_dur * SR)), 0), 2), dtype="f4")
+    for ln in plan:
+        y = _decode_stereo(ln["path"], float(ln["tempo"]), float(ln["gain_db"]))
+        if not y.size:
+            continue
+        y = y[: int(round(float(ln["play"]) * SR))]
+        st = int(round(float(ln["start"]) * SR))
+        end = min(bank.shape[0], st + y.shape[0])
+        if end > st > -1:
+            bank[st:end] += y[: end - st]
+    return bank
+
+
+def write_wav(path: Path, bank) -> Path:
+    """float32 整轨落成 16bit PCM WAV（标准库 wave，不经过 ffmpeg）。"""
+    import wave
+    import numpy as np
+    pcm = (np.clip(bank, -1.0, 1.0) * 32767.0).round().astype("<i2")
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+    return path
+
+
+def srt_rows_for(plan: list[dict], sub_w: int, sub_h: int) -> list[tuple]:
+    """台词 → 字幕行（长句按屏幕宽度折行，时间按字数分摊）。"""
+    rows = []
+    for ln in plan:
+        start, play, text = float(ln["start"]), float(ln["play"]), ln["text"]
+        chunks = vs._split_subtitle_line(text, sub_w, sub_h)
+        if len(chunks) == 1:
+            rows.append((start, start + play, text))
+            continue
+        weights = [sum(vs._char_units(ch) for ch in c) for c in chunks]
+        tw = sum(weights) or 1
+        cur = start
+        for k, ch in enumerate(chunks):
+            end_k = start + play if k == len(chunks) - 1 else cur + play * weights[k] / tw
+            rows.append((cur, end_k, ch))
+            cur = end_k
+    return rows
+
+
+def _plan_and_mix(items: list[dict], vo_dir: Path, pid: int, eid: int,
+                  novoice: Path, ambient: Path | None, total_dur: float,
+                  sub_w: int, sub_h: int, out: Path) -> tuple[Path, list[tuple], int]:
+    """台词铺成一条整轨 → BGM 铺底 + 闪避 → 环境音 → 贴片音 → amix。
+    与 export_final 同一套口径（0.15s 起播、行间 0.35s 呼吸、越镜尾贴镜尾）。"""
+    filters, inputs = [], []
+    fx_labels: list[str] = []
+    plan = line_plan(items, vo_dir)
+    srt_rows = srt_rows_for(plan, sub_w, sub_h)
+    duck_iv: list[tuple] = [(float(l["start"]), float(l["start"]) + float(l["play"])) for l in plan]
+    n = len(plan)
+    voice_label = None
+    vwav = None
+    if n:
+        vwav = out.with_name(f"_voice_ep{eid}.wav")
+        write_wav(vwav, voice_bank(plan, total_dur))
+        inputs.append({"path": vwav})
+        filters.append(f"[1:a]apad,atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS[voiceraw]")
+        voice_label = "[voiceraw]"
 
     try:
         from ..audio_mix import load as _load_mix
@@ -260,9 +384,11 @@ def _plan_and_mix(items: list[dict], vo_dir: Path, pid: int, eid: int,
     if ambient and bool(amb_cfg.get("enabled", True)):
         idx = len(inputs) + 1
         inputs.append({"path": ambient})
-        vol = float(amb_cfg.get("volume") or 0.6)
+        vol = float(amb_cfg.get("volume") or 0.45)
         try:
-            amb_duck = float(6.0 if amb_cfg.get("duck_db") is None else amb_cfg.get("duck_db"))
+            # #269 调过默认值：原 0.6/-6dB 实测台词只领先 3dB，观众听成"糊在一起"。
+            # 现在 0.45/-12dB，台词窗内领先约 10dB，台词外环境音仍是正常房间底噪。
+            amb_duck = float(12.0 if amb_cfg.get("duck_db") is None else amb_cfg.get("duck_db"))
         except (TypeError, ValueError):
             amb_duck = 6.0
         amb_duck = max(0.0, min(amb_duck, 24.0))
@@ -294,7 +420,7 @@ def _plan_and_mix(items: list[dict], vo_dir: Path, pid: int, eid: int,
                 f"atrim=0:{st + float(s['dur']):.3f},asetpts=PTS-STARTPTS[fx{k}]")
             fx_labels.append(f"[fx{k}]")
 
-    mix = [f"[a{i}]" for i in range(n)] + (["[bgmraw]"] if bgm_on else []) \
+    mix = ([voice_label] if voice_label else []) + (["[bgmraw]"] if bgm_on else []) \
         + ([amb_label] if amb_label else []) + fx_labels
     if not mix:
         return novoice, srt_rows, n          # 全片没台词也没音乐
@@ -312,6 +438,11 @@ def _plan_and_mix(items: list[dict], vo_dir: Path, pid: int, eid: int,
     cmd += ["-filter_complex", fc, "-map", "0:v", "-map", "[mixout]",
             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", str(out)]
     _run(cmd, "混音（台词" + note + (f" + {len(fx_labels)} 条贴片音" if fx_labels else "") + "）")
+    if vwav:
+        try:
+            vwav.unlink()
+        except OSError:
+            pass
     return out, srt_rows, n
 
 

@@ -861,11 +861,12 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
         if amb_path:
             idx = len(inputs) + 1
             inputs.append({"path": amb_path})
-            vol = float(amb_cfg.get("volume") or 0.6)
+            vol = float(amb_cfg.get("volume") or 0.45)
             try:
-                amb_duck = float(6.0 if amb_cfg.get("duck_db") is None else amb_cfg.get("duck_db"))
+                # #269：原 0.6/-6dB 实测台词只领先 3dB（糊在一起），改 0.45/-12dB
+                amb_duck = float(12.0 if amb_cfg.get("duck_db") is None else amb_cfg.get("duck_db"))
             except (TypeError, ValueError):
-                amb_duck = 6.0
+                amb_duck = 12.0
             amb_duck = max(0.0, min(amb_duck, 24.0))
             vol_arg = f"{vol}"
             if n > 0 and duck_iv and amb_duck > 0:

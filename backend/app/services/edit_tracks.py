@@ -35,36 +35,9 @@ def _dur(p) -> float:
     return vs._ffprobe_duration(Path(p))
 
 
-def line_plan(items: list[dict], vo_dir: Path) -> list[dict]:
-    """每句台词在成片里的落点。口径与 edit_render._plan_and_mix 完全一致。
-
-    不在渲染器里直接复用是因为那个函数顺手建 filtergraph；这里只要时间表，
-    公式抄一份但加了同口径断言（下面 self_check 会拿成片时长对账）。
-    """
-    out = []
-    for s in items:
-        cursor, shot_end = float(s["start"]), float(s["end"])
-        cur_line = cursor + 0.15
-        for ln in (s.get("lines") or []):
-            mp3 = vo_dir / (ln.get("vo") or "")
-            if not ln.get("vo") or not mp3.is_file():
-                continue
-            adur = _dur(mp3) or 2.0
-            start = min(cur_line, max(cursor, shot_end - adur))
-            remain = max(shot_end - start, 0.5)
-            out.append({"path": mp3, "start": round(start, 3),
-                        "play": round(min(adur, remain), 3), "adur": round(adur, 3),
-                        "shot_end": round(shot_end, 3),
-                        "text": ln.get("text") or "", "who": ln.get("who") or "",
-                        "truncated": adur > remain + 0.01})
-            cur_line = start + adur + 0.35
-    return out
-
-
 def _duck_iv(plan: list[dict]) -> list[tuple]:
-    """闪避区间 = 每句台词的实际发声段，截到镜尾（与渲染器 duck_iv 一致）。"""
-    return [(float(ln["start"]), min(float(ln["start"]) + float(ln["adur"]), float(ln["shot_end"])))
-            for ln in plan]
+    """闪避区间 = 每句台词的实际发声段（渲染器同一份 line_plan，含语速修正后的长度）。"""
+    return [(float(ln["start"]), float(ln["start"]) + float(ln["play"])) for ln in plan]
 
 
 def _fix_len(p: Path, total: float) -> dict:
@@ -103,15 +76,24 @@ def _db(x: np.ndarray) -> float:
 
 
 def _balance(voice: np.ndarray, amb: np.ndarray, iv: list[tuple]) -> dict:
-    """台词窗内 台词 vs 环境音 谁更响。环境音盖过台词 = 观众听不清，必须报出来。"""
+    """台词窗内 台词 vs 环境音 谁更响。环境音盖过台词 = 观众听不清，必须报出来。
+
+    台词按**说话帧**算（跳过句首句尾的静音），环境音按整窗算——否则一句 2 秒的话里
+    有 0.6 秒静音，RMS 会被拉低 6dB，看起来像"被盖住"其实没被盖。
+    """
     rows = []
     for s, e in iv:
         a, b = int(s * SR), int(e * SR)
-        if b <= a:
+        if b - a < SR * 0.05:
             continue
-        v, n = _db(voice[a:b]), _db(amb[a:b])
+        seg = voice[a:b]
+        fr = seg[: len(seg) // 320 * 320].reshape(-1, 320)
+        e_fr = np.sqrt((fr ** 2).mean(1)) if fr.size else np.zeros(1)
+        sp = fr[e_fr > max(float(e_fr.max()) * 0.15, 1e-4)] if fr.size else fr
+        v = _db(sp.ravel() if sp.size else seg)
+        n = _db(amb[a:b])
         rows.append({"t": round(s, 2), "voice_db": v, "amb_db": n, "delta": round(v - n, 1)})
-    bad = [r for r in rows if r["delta"] < 3.0]      # 台词只领先不到 3dB，就偏糊
+    bad = [r for r in rows if r["delta"] < 6.0]      # 台词领先不到 6dB，就偏糊
     return {"lines": len(rows), "buried": len(bad),
             "worst_delta": min([r["delta"] for r in rows], default=None),
             "rows": rows}
@@ -135,7 +117,7 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
     outdir.mkdir(parents=True, exist_ok=True)
     vo_dir = vs._proj_dir(pid) / "audio"
 
-    plan = line_plan(items, vo_dir)
+    plan = edit_render.line_plan(items, vo_dir)
     mixcfg = audio_mix.load(pid, eid)
     duck = mixcfg.get("duck") or {}
     try:
@@ -147,26 +129,18 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
 
     files: dict[str, Path] = {}
 
-    # ① 台词
+    print("[#269] 开始 台词轨", flush=True)
+    # ① 台词（直接复用渲染器的样本级铺轨：line_plan + voice_bank，
+    #    不再走 adelay+amix——此版 ffmpeg 那条路会偶发死锁）
     vp = outdir / "01_台词.wav"
     if plan:
-        args, fc = [], []
-        for i, ln in enumerate(plan):
-            args += ["-i", str(ln["path"])]
-            ms = int(ln["start"] * 1000)
-            fc.append(f"[{i}:a]aresample={SR},aformat=channel_layouts=stereo,"
-                      f"adelay={ms}|{ms},atrim=0:{ln['start'] + ln['play']:.3f},"
-                      f"asetpts=PTS-STARTPTS[v{i}]")
-        labels = "".join(f"[v{i}]" for i in range(len(plan)))
-        fc.append(f"{labels}amix=inputs={len(plan)}:duration=longest:normalize=0,"
-                  f"apad,atrim=0:{t},asetpts=PTS-STARTPTS[aout]")
-        _run(args + ["-filter_complex", ";".join(fc), "-map", "[aout]",
-                     "-t", t, "-ac", "2", "-c:a", "pcm_s16le", str(vp)], f"导出台词轨（{len(plan)} 句）")
+        edit_render.write_wav(vp, edit_render.voice_bank(plan, total))
     else:
         _run(["-f", "lavfi", "-i", f"anullsrc=r={SR}:cl=stereo", "-t", t,
               "-c:a", "pcm_s16le", str(vp)], "导出台词轨（空白）")
     files["voice"] = vp
 
+    print("[#269] 开始 BGM 轨", flush=True)
     # ② BGM（含闪避，等于成片里那条）
     bp = outdir / "02_BGM.wav"
     bgm = mixcfg.get("bgm") or {}
@@ -189,6 +163,7 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
               "-c:a", "pcm_s16le", str(bp)], "导出 BGM 轨（未配 BGM）")
     files["bgm"] = bp
 
+    print("[#269] 开始 音效轨", flush=True)
     # ③ 音效（每镜贴片音）
     fp = outdir / "03_音效.wav"
     shots = [s for s in items if (mixcfg.get("shots") or {}).get(str(s.get("shot_idx")))]
@@ -222,6 +197,7 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
               "-c:a", "pcm_s16le", str(fp)], "导出音效轨（本集没配贴片音）")
     files["sfx"] = fp
 
+    print("[#269] 开始 环境音轨", flush=True)
     # ④ 环境音（复用渲染器那一份 ambient.m4a；没有就从逐段 m4a 现抽）
     ap = outdir / "04_环境音.wav"
     amb_src = work / "ambient.m4a"
@@ -234,11 +210,11 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
                 print(f"[#268] 环境音抽取失败（{e}），本条留空", flush=True)
     amb_cfg = mixcfg.get("ambient") or {}
     if amb_src and Path(amb_src).is_file() and bool(amb_cfg.get("enabled", True)):
-        vol = float(amb_cfg.get("volume") or 0.6)
+        vol = float(amb_cfg.get("volume") or 0.45)
         try:
-            amb_duck = max(0.0, min(float(amb_cfg.get("duck_db", 6.0)), 24.0))
+            amb_duck = max(0.0, min(float(amb_cfg.get("duck_db", 12.0)), 24.0))
         except (TypeError, ValueError):
-            amb_duck = 6.0
+            amb_duck = 12.0
         vol_arg = f"{vs._duck_gain_expr(vol, amb_duck, iv)}:eval=frame" if (iv and amb_duck > 0) else f"{vol}"
         _run(["-i", str(amb_src),
               "-af", f"aresample={SR},aformat=channel_layouts=stereo,volume={vol_arg},"
@@ -252,6 +228,9 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
     report = {"episode_id": eid, "project_id": pid, "total": round(total, 3),
               "planned": round(plan_total, 3), "aligned_to_film": film_dur > 0.5,
               "lines": len(plan), "truncated_lines": [p["text"][:20] for p in plan if p["truncated"]],
+              "fixes": [{"t": p["start"], "gain_db": p["gain_db"], "tempo": p["tempo"],
+                         "text": p["text"][:16]}
+                        for p in plan if p["gain_db"] or p["tempo"] > 1.001],
               "duck": {"enabled": duck_on, "amount_db": duck_amt, "intervals": len(iv)},
               "tracks": {}}
     why = {"voice": "本集没有台词", "bgm": "混音配置里没选 BGM",
