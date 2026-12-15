@@ -8,7 +8,7 @@
 
 ## 标签 / Tags
 
-`local-first` `ai-video` `short-drama` `comfyui` `ollama` `fastapi` `qwen-image` `wan21` `minimax-h3` `infinitetalk` `image-to-video` `storyboard` `film-production` `low-vram` `rtx-4070` `prompt-engineering` `vertical-drama` `face-consistency` `scene-anchoring` `motion-control` `sdxl-refine`
+`local-first` `ai-video` `short-drama` `comfyui` `ollama` `fastapi` `qwen-image` `wan21` `minimax-h3` `infinitetalk` `image-to-video` `storyboard` `film-production` `low-vram` `rtx-4070` `prompt-engineering` `vertical-drama` `face-consistency` `scene-anchoring` `motion-control` `sdxl-refine` `edl-timeline` `audio-ducking` `stem-export`
 
 ---
 
@@ -19,6 +19,7 @@
 ```
 一句话创意 → 分集大纲 → 标准格式剧本 → 导演级分镜拆解 → 角色定妆照（三视图）
 → 场景/道具资产 → 首帧/尾帧 → AI 视频（i2v） → 口型对齐说话镜头 → 配音混音 → 字幕烧录 → 成片
+→ EDL 剪辑时间线（入出点 / 整速 / 叠化 / BGM 自动剪） → 四条分轨 + 混音成片
 ```
 
 适用于：竖屏短剧创作、AI 叙事视频实验、低成本动画/写实短剧生产、ComfyUI 工作流工程化实践。
@@ -92,6 +93,21 @@
 | 带文字道具 · 双本地文字模型 | 带文字道具按**要写的字**自动分流，两条都是本地权重、零云端：**中文 → MOSS-Image SFT INT8 + 8 步 DMD 蒸馏**（`img_moss_text`，768×1344 约 36–40 秒；毛笔竖排五字逐字准，皱纸 / 朱印 / 水墨 / 边缘光保真）；**英文 → Ideogram 4 fp8 双模型 + Qwen3-VL 8B 编码器**（`img_ideogram4_text`，`Ideogram4Scheduler` 20 步、`CFGOverride` 3.0（0.7–1.0）、`DualModelGuider` cfg 7、mu 0.0 / std 1.5，约 85 秒；`QING YUN SECT TOKEN` 逐字母准确）。**Ideogram 4 必须吃结构化 JSON caption**：自然语言 prompt 一律回灰底「Image blocked by safety filter」（连 "a red apple on a wooden table" 都被拦，int8 与 bf16 编码器均复现），换成 caption 结构立刻正常 —— 英文档由 `text_caption.build_caption()` 用槽位现拼 caption；两条硬经验：obj 描述里必须剔掉要写的同一串字（否则模型把文字画两遍、重叠错位），文字块要给"宽块 + 每词一行"（窄高块会把 `SECT` 压成 `SEC` 并混入中文伪字）。中文档反向强调"画面中只出现这几个字"，压掉周边装饰小字。分流位置 `asset_service.generate_asset`：`role=prop` + 有 `surface_text` + 未显式指定 `model_key` → `text_prop.detect_lang` 判语言 → 点名 `img_moss_text` / `img_ideogram4_text`（两档 `auto: false`，不会被自动选档误选）；文字档画幅强制 16 倍数（`Ideogram4Scheduler` / `EmptyFlux2LatentImage` 的硬约束）。 | `app/text_prop.py` · `app/text_caption.py` · `app/services/asset_service.py` · `workflows/prop_text_moss.json` · `workflows/prop_text_ideogram4.json` · `data/models.yaml` |
 | 光影 / 色彩滤镜预设 | 对齐 RHTV 图片/视频节点底部的"滤镜条"：18 条预设（**光线 12**：黄金时刻 / 蓝调时刻 / 阴天柔光 / 烛火暖光 / 月光冷调 / 霓虹夜 / 正午硬光 / 柔光棚拍 / 逆光剪影 / 底光诡异 / 窗棂光柱 / 薄雾漫射；**色彩 6**：青橙电影调 / 漂白高对比 / 胶片低饱和 / 国潮高饱和 / 黑白水墨 / 奶油柔粉），点选即把成套光影词塞进首帧提示词，一串镜头观感自动统一。**三级作用域**：单镜（导演台）> 全片（剧本页「全片光影 / 色彩」下拉）> 空（各镜自己的光位描述）。**纯提示词层，零 token、零云端调用**：写入即本地重算全项目提示词（不重跑 LLM），无后期 LUT、无额外模型；只进图片侧（首帧 / 尾帧 / 关键帧），不进 I2V 视频提示词（避免逐帧重新想象颜色导致闪烁）。分镜短模板只给 4 词短版词组，防止挤掉内容项 | `app/light_grades.py` · `GET /api/director/meta` · `POST /api/shots/{id}/director-apply` · `POST /api/projects/{pid}/light-grade` |
 | 后台配置 | 顶部四个选项卡管全部参数：**模型档位**（6 个模型档：生图 / 生视频主链路 / 写实参考生图 / 动漫参考生图 / **参考生视频（H3 turbo / Wan2.2 首尾帧 Q4 两档可选）** / 口型）、**LoRA 与加速**（LoRA 根目录、4 步蒸馏 LoRA 开关、注意力后端 PyTorch / SageAttention、WAN 采样步数）、**服务与路径**（ComfyUI / Ollama 地址与安装目录、extra_model_paths）、**音色源（本地）**（全局切 edge-tts / 本地 HTTP 服务、协议与超时、音色清单增删与逐条试听、连接探测，以及 **本地音色库：1248 款参考音频搜索/筛选/分页、原声试听、单条或整页批量加入清单**）。模型档即时生效；安装目录/extra_paths/注意力重启 ComfyUI（守护进程现读配置）；服务地址重启后端。保存时校验档位与 family，写错当场拒绝。**无任何云端出图 key 配置**——图片与语音链路全本地 | settings.py + voice_sources.py + voice_library.py + `/api/settings` + `/api/voice-sources` + `/api/voice-library` |
+
+### 七、剪辑与成片（分镜=粗剪 → 时间线成片）
+
+| 模块 | 功能 | 实现 |
+|---|---|---|
+| EDL 时间线（**粗剪**） | 分镜页负责"把镜头生出来"，剪辑页负责"把镜头剪成片"：每镜可调**入点 / 出点**（滑块 + 数字，源时长不换就只能裁）、**整段变速**（0.5× / 0.75× / 1× / 1.5× / 2×，成片时长随动）、**与上一镜叠化**时长（0→1s，第一镜无）、**前移 / 后移 / 删除这段**；时间轴按时长等比排布（宽∝时长），括号里的紫标即叠化/变速。所有编辑只改 EDL，不动源视频 | `edit_edl.py` · `GET/POST /api/episodes/{eid}/edl` |
+| 两遍渲染 | 第一遍按 EDL 算总时长、排 xfade 链（无叠化处硬切），第二遍才真编；`h264_nvenc` 硬编 + 字幕 SRT 烧录，产物落 `export/final_ep{eid}_edit.mp4` | `edit_render.py` · `POST /api/episodes/{eid}/edl/render` |
+| BGM 自动剪 | 选曲 → **跳节拍检测**（自相关估 BPM，ep9 实测 99.9 BPM）→ 按场景边界 / 台词入口找**锚点吸附**（偏差实测 110ms）→ 循环铺满全片 → 台词处**自动闪避**（duck 8dB，可回调）；不用手工对拍子 | `edit_bgm.py` · `GET/POST /api/episodes/{eid}/bgm` |
+| 台词落点与增益归一 | 8 句台词落在 8 个镜头的起播点（0.15s 起播 / 行间 0.35s / 越镜尾贴镜尾）：**20ms 帧只统计说话帧**的 RMS → 每条归一到 −19dBFS、峰值不越 −1.5dBFS、限幅 ±12dB；台词比镜尾长时 `atempo` 最多 **1.35×** 塞进镜头，塞不下才标 `truncated`（不再硬切） | `edit_render.line_plan()` · `_voice_gain()` |
+| 四条分轨导出 | 台词 / BGM / 音效 / 环境音各出 16bit WAV（同长同采样率）+ `track_report.json`（逐句领先量、是否截断、削顶）+ 界面直接亮**「台词有 n/8 句被环境音盖住」**告警（判据 <6dB） | `edit_tracks.export_tracks()` · `POST /api/episodes/{eid}/tracks/export` · `GET /track-file?name=voice` |
+| 混音档 | 环境音 `volume 0.55` / 闪避 `duck_db 8` / BGM `0.22`，写在 `audio_mix/ep{eid}.json` 里随项目走；可用界面上调，改完重渲即生效 | `audio_mix.py` |
+
+> **为什么不用 ffmpeg 的 `adelay` + `amix` 铺台词**：本机这版 ffmpeg（N-126386）在这两个滤镜组合上**偶发死锁**——同一条 8 输入命令有时 0.2 秒返回、有时永不返回（`-nostdin` 无效，中文文件名与文件占用都被排除）。现在 ffmpeg 只做单文件（`volume` + `atempo`）解码成 f32le 管道，**落点由 numpy 按样本数摆放**，再写一条 16bit WAV 给渲染器和分轨共用。顺带避掉了另两个坑：`adelay` 与 `atempo` 换顺序会让位置全错；末尾加 `asetpts=PTS-STARTPTS` 会丢掉延迟。环境音 m4a 带 PTS 断点，任何按时间戳的 `atrim`/`-t` 都会多出 0.1–0.2s，只能样本级截断。
+
+![剪辑页：时间轴（宽∝时长，紫标=变速/叠化）+ 单镜入出点与台词 + BGM 自动剪入口](docs/screenshots/243_ui_edit.png)
 
 ## 方法论（内建于代码，非文档）
 
@@ -412,6 +428,48 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 ![补完人体后：老陈只人物也有全部关节把手](docs/screenshots/122_previz_chen_joints_solo.png)
 
 ![切到老陈：他身上的关节可拖，林晚 0.22 虚化](docs/screenshots/123_previz_chen_joints_both.png)
+
+## 最新实测（#264–#269：分镜 → 时间线 → 四轨成片全链路）
+
+> 用户拍板「分镜=粗剪、无限画布=精修、配音按分镜、类剪映时间线成片」，MVP 先做第 0–3 轮（EDL + 两遍渲染 / 剪辑时间线 UI / BGM 自动剪 / 四条分轨导出），特效层延后。回归片用「冒烟测试-P11」第 9 集《末班地铁与未完成的票根》：23 镜 / 1 场景 / 8 句台词。
+
+| 环节 | 实测结果 | 证据 |
+|---|---|---|
+| 成片 | `final_ep9_edit.mp4` **90.686s**（EDL 计划 91.044s，差 0.36s 来自叠化补偿），NVENC 硬编 + SRT 烧录 | `backend/data/projects/11/export/final_ep9_edit.mp4` |
+| BGM 自动剪 | **99.9 BPM**，锚点 9 处，最大偏差 **110ms**，BGM 轨电平 −17.2 / −31.2 dBFS | `export/edit/ep9_bgm.wav` |
+| 台词增益 | 8 句全部领先环境音 **5.5–20.9dB**（7 句 ≥6.2dB），`truncated` 为空 | `tracks/track_report.json` |
+| 四条分轨 | 每条 **90.686s / 15,997,124 字节**；四条相加 vs 成片音轨 **相关 0.9998、差 RMS −54.7dB** | `export/edit_ep9/tracks/` |
+
+### 已知边界（照实写）
+
+- 64.31s 那句「谁动我的票？」只领先环境音 **5.5dB**（短句 + 该镜底噪 −27.5dB 是全片最响），界面会亮「1/8 句被环境音盖住」。两个候选修法都还没落地：给台词 bank 加 +2dB 软限幅，或把 `duck_db` 从 8 回调到 10。
+- 音效轨目前是**占位静音轨**：ep9 没有可用音效素材，导出结构与对账已跑通，素材一进库即有声。
+- 特效层（特效镜 + 视频音频再细调）按计划延后，未开工。
+
+### 本轮全程序自查（全绿 / 一处真 bug 已修）
+
+- 后端 `python -m compileall app` 退出码 0；`app` + `app.services` 共 **66 个模块**逐个 import 成功。
+- 前端 `npm run build` 通过（33 modules / 1.60s，dist 1.04MB js + 51.7KB css）。
+- 路由对账：后端 **156 条**路由 vs 前端 22 处 `/api` 字面量，未匹配 **0**。
+- 接口冒烟：`/api/projects`、`/edl`、`/audio-mix`、`/director/meta`、`/settings`、`/voice-sources`、`/voice-library`、`/tasks`、`/skills` 全 200；分轨下载带 Range 返回 `206 bytes 0-1023/15997124`。
+- **pyflakes 抓到一个真 bug**：`shot_service.py` 的 QC 分支引用了未定义的 `blender_previz`（那个 import 只写在 `generate_previz3d` 函数体内），`NameError` 被外层 `except` 吞成一行「[qc] 比例回退失败」——也就是说「道具比例失真 → 缩体块重渲 previz」这个定点修复**一直没生效过**。已在该分支就地 import 修好。
+
+## 全界面一览（当前版本实拍）
+
+> 九个工作台页 + 后台配置，1680×1050 逐页点左栏导航实拍，用于核对版式与入口位置。
+
+| 页 | 实际内容 | 截图 |
+|---|---|---|
+| 项目中心 | 新建项目表单 + 项目卡（进入工作台 / 删除） | ![项目中心](docs/screenshots/236_ui_projects.png) |
+| 剧本工坊 | 风格锁只读条 + 光影滤镜 + 大纲输入 + 分集列表 | ![剧本](docs/screenshots/237_ui_script.png) |
+| 资产库 | 角色 / 场景 / 道具三类设计板卡 | ![资产](docs/screenshots/238_ui_assets.png) |
+| 分镜页 | 23 镜头卡：首帧、提示词、参数溯源、质检角标 | ![分镜](docs/screenshots/239_ui_storyboard.png) |
+| 无限画布 | 左侧素材栏（5 角色 / 1 场景 / 2 道具）+ 节点与连线；「铺满素材」一键 54 节点 116 连线 | ![画布](docs/screenshots/240_ui_canvas.png) |
+| 配音页 | 角色音色分配、逐句试听、本地音色库（分类 + 搜索 + 分页） | ![配音](docs/screenshots/241_ui_voice.png) |
+| 成片页 | 时间线、混音、字幕烧录、导出入口 | ![成片](docs/screenshots/242_ui_export.png) |
+| 剪辑页 | EDL 时间轴 + 单镜入出点/变速/叠化 + BGM 自动剪 + 分轨导出 | ![剪辑](docs/screenshots/243_ui_edit.png) |
+| 技能页 | 内置导演/表演 Skill 清单 | ![技能](docs/screenshots/244_ui_skills.png) |
+| 后台配置 | 模型档位 / LoRA 与加速 / 服务与路径 / 工作流体检 / 音色源 | ![配置](docs/screenshots/245_ui_settings.png) |
 
 ## 最新一轮冒烟（#222，P10 设计板回归修复 + 同车一致性）
 

@@ -5719,6 +5719,11 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                 repair = list(res.get("repair") or [])
                 if "prop_rescale" in repair and not params.get("prop_scale_fixed"):
                     try:
+                        # 这里必须就地 import：`from . import blender_previz` 原本只写在
+                        # generate_previz3d 函数体里，QC 这个分支引用到的是一个未定义名，
+                        # NameError 又被下面的 except 吞成一行"[qc] 比例回退失败"，
+                        # 等于「道具比例失真 → 缩体块重渲」这条定点修复从来跑不到。
+                        from . import blender_previz
                         _old = blender_previz.prop_cover()
                         blender_previz.set_prop_cover(round(_old * 0.72, 3))
                         update_progress(db, task, 0.95,

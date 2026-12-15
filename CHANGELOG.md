@@ -2,6 +2,29 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **全程序自查 + 全界面截图 + 文档补齐（#270，2026-12-15）**：用户要求「检查全部程序，截图每个界面，上传 GitHub 并更新 Readme」。自查全绿，抓到一个**从来没生效过**的真 bug。
+  - **自查口径**：`python -m compileall app` 退出码 0；`app` 与 `app.services` 共 66 个模块逐个 import 成功；`npm run build` 通过（33 modules / 1.60s，dist 1.04MB js + 51.7KB css）；后端 156 条路由 vs 前端 22 处 `/api` 字面量对账，未匹配 0；9 个核心 GET + 分轨 Range 下载（`206 bytes 0-1023/15997124`）全通。
+  - **pyflakes 抓到的真 bug**：`shot_service.py` 的 QC 分支（约 L5722）引用 `blender_previz`，而那个 `from . import blender_previz` 只写在 `generate_previz3d` 函数体内，于是 `NameError` 被外层 `except` 吞成一行「[qc] 比例回退失败」——也就是说「道具比例失真 → 缩体块重渲 previz」这条定点修复**一直静默失效**。修法：在该分支就地 import。修后 `undefined name` 复查为空，已重启 8766 生效。
+  - **截图**：内置浏览器逐页点左栏导航，1680×1050 实拍 10 张 → `docs/screenshots/236_ui_projects.png` … `245_ui_settings.png`（画布页为「铺满素材」后 54 节点 / 116 连线状态，拍完已清空复原）。
+  - **文档**：README 新增「七、剪辑与成片（分镜=粗剪 → 时间线成片）」「最新实测（#264–#269）」「全界面一览」三节，并把 EDL 时间线补进用途流程图与 tags。
+
+- **环境音默认档回调（#269b，2026-12-15）**：用户回「把 duck_db 从 12 回调到 8、ambient.volume 从 0.45 回调到 0.55」。
+  - 三处默认值同步改（`edit_render._plan_and_mix`、`edit_tracks.export_tracks`、`voice_service.export_final`），并把 `ambient: {volume: 0.55, duck_db: 8, enabled: true}` 显式写进 ep9 的 `audio_mix.json`（此前这一档只靠代码默认值，配置里没有）。
+  - 重渲重导实测：8 句全部领先环境音 5.5–20.9dB，**7 句 ≥6.2dB，仅 64.31s「谁动我的票？」落在 5.5dB**（短句 + 该镜底噪 −27.5dB 是全片最响），界面如实亮「台词有 1/8 句被环境音盖住（最差 5.5dB）」。四条分轨相加 vs 成片音轨相关 0.9998、差 RMS −54.7dB。
+  - 两个候选修法（台词 bank 加 +2dB 软限幅 / `duck_db` 回调到 10）**待用户拍板**，未擅自改。
+
+- **修「台词被环境音压过」+「台词超镜被硬切」（#269，2026-12-15）**：用户看完第 3 轮验收说「现在修」——8 句台词 4 句被环境音盖住（最差 −5.3dB），两句因比镜头长被硬切。
+  - **增益归一**：`_voice_gain()` 按 20ms 帧只统计说话帧（能量 >15% 最大帧）的 RMS，每条归一到 −19dBFS、峰值不越 −1.5dBFS、限幅 ±12dB，按 mtime 缓存（不重复解码）。
+  - **落点与语速**：`line_plan()` 提成公开函数，渲染器与分轨导出共用同一份 plan——0.15s 起播、行间 0.35s、越镜尾贴镜尾；超镜台词先 `atempo` 最多 1.35× 塞进镜内，塞不下才标 `truncated`。
+  - **最关键的坑：`adelay` + `amix` 在这台机器的 ffmpeg 上偶发死锁**。同一条 8 输入命令有时 0.2 秒返回、有时永不返回；`-nostdin` 无效，中文文件名、文件占用、独占打开都排除了（同目录写 `zz_ascii.wav` / `测试.wav` 都是 0.5s 成功）。最终方案：**ffmpeg 只处理单文件（`volume` + `atempo`）**，落点改由 **numpy 按样本数**铺（`_decode_stereo` / `voice_bank` / `write_wav` / `srt_rows_for`），再写一条 16bit WAV 给渲染与分轨共用。顺带避掉：`adelay`→`atempo` 顺序会让位置全错；`atempo`→`adelay` 外加末尾 `asetpts=PTS-STARTPTS` 会丢掉延迟；`asetpts=PTS-STARTPTS+start/TB` 单链有效但被 `amix` 忽略。环境音 m4a 带 PTS 断点，任何按时间戳的 `atrim`/`-t` 都会多出 0.1–0.2s，只能样本级截断。
+  - **实测（0.45/−12dB 档）**：8 句全部领先 11.2–26.6dB、`truncated=[]`；分轨 3.3s 出齐 4 条 90.686s / 15,997,124 字节。
+
+- **第 3 轮：四条分轨导出（#268，2026-12-15）**：`edit_tracks.export_tracks(pid, eid, db)` 出 台词 / BGM / 音效 / 环境音四条 16bit WAV（同长同采样率）+ `track_report.json`（逐句领先量、`truncated_lines`、削顶）；`_fix_len` 做样本级对齐并用峰值/RMS 复核，`_balance` 台词按说话帧、环境音整窗统计，判据 <6dB 即报警并在界面亮出。接口 `POST /api/episodes/{eid}/tracks/export` / `GET /track-file?name=voice`（支持 Range）。
+
+- **第 2 轮：BGM 自动剪辑引擎（#267，2026-12-15）**：`edit_bgm.py` 自相关估 BPM（ep9 实测 99.9）→ 按场景边界与台词入口找锚点吸附（最大偏差 110ms）→ 循环铺满全片 → 台词处自动闪避（duck）。曲源只走本地音效库，零云端。接口 `GET/POST /api/episodes/{eid}/bgm`，剪辑页 BGM 卡展示 BPM / 锚点数 / 偏差。
+
+- **第 0/1 轮：EDL + 两遍渲染 + 剪辑时间线 UI（#264，2026-12-15）**：`edit_edl.py` 成为剪辑唯一事实来源（每镜入点/出点/整速/叠化/台词），渲染器按 EDL 先算总时长与 xfade 链、再真编（`h264_nvenc` 硬编 + SRT 烧录）；剪辑页给时间轴（宽∝时长、紫标=变速/叠化）、单镜入出点滑块、0.5×–2× 变速、叠化 0–1s、前移/后移/删除，改动只写 EDL 不动源视频。ep9 实测：EDL 计划 91.044s，成片 90.686s（差 0.36s 来自叠化补偿）。
+
 - **新项目冒烟 P11：修「场景/道具自动派生资产图全失败」+ 进程守夜（#238，2026-12-13）**：用户要求「从头新建一个项目跑一遍冒烟测试，最终拿到成片；显存爆了就重启后自动登录继续」。新建 `冒烟测试-P11`（ep9「末班地铁与未完成的票根」，23 镜）跑到确认候选这步，**8 个资产任务里 5 个角色成、3 个场景/道具全红**。
   - **现象**：`#1269 scene #9 / #1270 prop #16 / #1271 prop #17` 全部 `failed`，报「scene #9 连名字都没有，无法补槽位出设计板」；但库里 `scenes.id=9 name=末班地铁车厢`、`props.id=16 name=车票` 明明有名字。
   - **真因**：`confirm-candidates` 派发资产任务时（`api.py` 约 L1601）只塞了 `base_prompt`，**没带 `slots` / `entity_name` / `description`**。而场景/道具设计图早已改成「分格出图 + 程序拼版」，`generate_asset` 要靠 `slots.space` / `slots.subject` 拼每一格；空槽位时它会用 `entity_name` + `description` 补一份最小槽位——这两个字段也没传，于是补出来仍是空，兜底报「连名字都没有」。角色之所以没事，是角色通道自己从 `_character_task_params` 里带了名字。
