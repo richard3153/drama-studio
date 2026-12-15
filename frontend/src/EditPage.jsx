@@ -58,6 +58,24 @@ export default function EditPage({ project }) {
   const timer = useRef(null)
   const pollRef = useRef(null)
 
+  /* ---- 第 2 轮：BGM 自动剪辑 ---- */
+  const [bgmList, setBgmList] = useState([])
+  const [bgmRef, setBgmRef] = useState('')
+  const [bgmAn, setBgmAn] = useState(null)
+  const [bgmMode, setBgmMode] = useState('global')
+  const [bgmBars, setBgmBars] = useState(4)
+  const [bgmVol, setBgmVol] = useState(0.22)
+  const [bgmDuck, setBgmDuck] = useState(true)
+  const [bgmDuckDb, setBgmDuckDb] = useState(12)
+  const [bgmPlan, setBgmPlan] = useState(null)
+  const [bgmBusy, setBgmBusy] = useState('')
+  const [bgmTick, setBgmTick] = useState(0)
+
+  useEffect(() => {
+    get('/sfx?track=bgm&size=60&dur=long').then(r => setBgmList(r?.items || []))
+      .catch(() => { })
+  }, [])
+
   useEffect(() => {
     get(`/projects/${pid}/episodes`).then(list => {
       setEps(list || [])
@@ -162,14 +180,37 @@ export default function EditPage({ project }) {
   const cur = items.find(i => i.id === sel)
   const curIdx = items.findIndex(i => i.id === sel)
 
+  const bgmAnalyze = async () => {
+    if (!bgmRef) { setMsg('先选一首 BGM'); return }
+    setBgmBusy('analyze'); setBgmAn(null); setMsg('')
+    try {
+      const a = await post(`/episodes/${eid}/bgm/analyze`, { ref: bgmRef })
+      setBgmAn(a)
+      setMsg(a.beat_ok ? `节拍已识别：${a.bpm} BPM` : '这首听不出稳定节拍，将按 4 秒等长循环铺')
+    } catch (e) { setMsg('分析失败：' + e.message) } finally { setBgmBusy('') }
+  }
+
+  const bgmAuto = async () => {
+    if (!bgmRef) { setMsg('先选一首 BGM'); return }
+    setBgmBusy('auto'); setMsg('')
+    try {
+      const r = await post(`/episodes/${eid}/bgm/auto`, {
+        ref: bgmRef, mode: bgmMode, bars: Number(bgmBars), volume: Number(bgmVol),
+        fade_in: 0.8, fade_out: 2.0, duck: bgmDuck, amount_db: Number(bgmDuckDb),
+      })
+      setBgmAn(r.analysis); setBgmPlan(r.plan); setBgmTick(x => x + 1)
+      setMsg(`BGM 已剪好：${r.track.dur}s / 锚点 ${r.plan.scenes.length} 个 / 平均偏差 ${r.plan.mean_err_ms}ms / 循环接缝 ${r.plan.seams.length} 处`)
+    } catch (e) { setMsg('自动剪失败：' + e.message) } finally { setBgmBusy('') }
+  }
+
   if (!eps.length) return <div className="page-sub">本项目还没有剧集。</div>
 
   return (
     <div className="edit-page">
       <div className="page-title">剪辑 · {project.name}</div>
       <div className="page-sub">
-        分镜出素材 → 这里粗剪（入出点 / 整镜变速 / 镜间叠化）→ 渲染成片。
-        台词、BGM、音效在「成片」页配，这里只读展示。
+        分镜出素材 → 这里粗剪（入出点 / 整镜变速 / 镜间叠化 / BGM 节拍对齐）→ 渲染成片。
+        台词、贴片音效在「成片」页配，这里只读展示。
       </div>
 
       <div className="row" style={{ alignItems: 'center', gap: 12 }}>
@@ -290,6 +331,95 @@ export default function EditPage({ project }) {
               )}
             </div>
           )}
+
+          <div className="section-head" style={{ marginTop: 18 }}>
+            <h3>BGM 自动剪辑<em>（按节拍对齐场景与台词入口）</em></h3>
+            <span className="section-hint">选曲 → 分析 → 自动剪 → 渲染时自动闪避台词</span>
+          </div>
+
+          <div className="edit-bgm">
+            <div className="edit-field">
+              <span className="edit-label">曲目</span>
+              <select value={bgmRef} onChange={e => { setBgmRef(e.target.value); setBgmAn(null) }}
+                style={{ maxWidth: 460, flex: 1 }}>
+                <option value="">— 选一首 BGM（本地音效库 · 长曲）—</option>
+                {bgmList.map(it => <option key={it.id} value={it.id}>{it.name}</option>)}
+              </select>
+              <button className="small ghost" disabled={!bgmRef || !!bgmBusy} onClick={bgmAnalyze}>
+                {bgmBusy === 'analyze' ? '分析中…' : '🔍 分析节拍'}
+              </button>
+            </div>
+
+            {bgmAn && (
+              <div className="edit-field">
+                <span className="edit-label">分析</span>
+                <span className="edit-val">{bgmAn.beat_ok ? `${bgmAn.bpm} BPM` : '无稳定节拍'}</span>
+                <span className="edit-hint">
+                  首拍 {Number(bgmAn.offset).toFixed(2)}s · 置信度 {bgmAn.confidence} · 时长 {Number(bgmAn.dur).toFixed(1)}s
+                  {!bgmAn.beat_ok && ' · 将退回 4s 等长循环'}
+                </span>
+              </div>
+            )}
+
+            <div className="edit-field">
+              <span className="edit-label">对齐</span>
+              <select value={bgmMode} onChange={e => setBgmMode(e.target.value)} style={{ maxWidth: 220 }}>
+                <option value="global">整集连续（一首铺到底）</option>
+                <option value="per_scene">每场从新小节起</option>
+              </select>
+              <span className="edit-label">循环</span>
+              <select value={bgmBars} onChange={e => setBgmBars(e.target.value)} style={{ maxWidth: 120 }}>
+                {[2, 4, 8, 16].map(b => <option key={b} value={b}>{b} 小节</option>)}
+              </select>
+              <span className="edit-label">音量</span>
+              <input type="range" min={0.05} max={0.6} step={0.01} value={bgmVol}
+                onChange={e => setBgmVol(Number(e.target.value))} />
+              <span className="edit-val">{Math.round(bgmVol * 100)}%</span>
+            </div>
+
+            <div className="edit-field">
+              <span className="edit-label">台词闪避</span>
+              <label className="edit-check">
+                <input type="checkbox" checked={bgmDuck} onChange={e => setBgmDuck(e.target.checked)} />
+                说话时自动压低 BGM
+              </label>
+              <input type="range" min={4} max={20} step={1} value={bgmDuckDb} disabled={!bgmDuck}
+                onChange={e => setBgmDuckDb(Number(e.target.value))} />
+              <span className="edit-val">-{bgmDuckDb}dB</span>
+              <span className="edit-hint">按台词时间算，渲染时生效</span>
+            </div>
+
+            <div className="edit-field">
+              <button className="small accent" disabled={!bgmRef || !!bgmBusy} onClick={bgmAuto}>
+                {bgmBusy === 'auto' ? '剪曲中…' : '✂️ 自动剪 BGM 并写入混音'}
+              </button>
+              {!!bgmPlan && (
+                <span className="edit-hint">
+                  锚点 {bgmPlan.scenes.length} 个（场景 {bgmPlan.scenes.filter(s => s.kind === 'scene').length} +
+                  台词 {bgmPlan.scenes.filter(s => s.kind === 'line').length}）· 平均偏差 {bgmPlan.mean_err_ms}ms ·
+                  最大 {bgmPlan.max_err_ms}ms · 接缝 {bgmPlan.seams.length} 处 · 小节 {Number(bgmPlan.bar).toFixed(2)}s
+                </span>
+              )}
+            </div>
+
+            {!!bgmPlan && (
+              <div className="edit-field">
+                <span className="edit-label">试听</span>
+                <audio key={bgmTick} controls src={`/api/episodes/${eid}/bgm-file?t=${bgmTick}`}
+                  style={{ height: 32, maxWidth: 520, flex: 1 }} />
+                <span className="edit-hint">长度与成片一致，等于渲染时会铺上去的那条 BGM 轨</span>
+              </div>
+            )}
+
+            {!!bgmPlan?.scenes?.length && (
+              <div className="edit-bgm-anchors">
+                {bgmPlan.scenes.map((s, i) => (
+                  <span key={i} className={`edit-anchor ${s.kind}`}>{s.label} @ {Number(s.t).toFixed(2)}s
+                    {s.grid === 'bar' ? ' · 小节线' : ' · 拍点'} {s.err_ms != null ? `（偏 ${s.err_ms}ms）` : ''}</span>
+                ))}
+              </div>
+            )}
+          </div>
         </>
       )}
     </div>

@@ -1209,3 +1209,21 @@ button.small.accent {
   background: rgba(155, 107, 255, .14); color: #d9c9ff;
   border: 1px solid rgba(155, 107, 255, .35);
 }
+
+/* ---- 第 2 轮：BGM 自动剪辑 ---- */
+.edit-bgm {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 14px 16px; margin-top: 10px; border-radius: 12px;
+  background: var(--panel-2, rgba(255,255,255,.02));
+  border: 1px solid var(--line, rgba(255,255,255,.08));
+}
+.edit-check { display: flex; align-items: center; gap: 6px; color: var(--text-soft); cursor: pointer; }
+.edit-check input { width: auto; }
+.edit-bgm-anchors { display: flex; gap: 6px; flex-wrap: wrap; }
+.edit-anchor {
+  font-size: 11px; padding: 2px 7px; border-radius: 6px;
+  background: rgba(255,255,255,.05); color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+.edit-anchor.scene { background: rgba(255,170,80,.14); color: #ffcf9b; }
+.edit-anchor.line { background: rgba(90,200,255,.12); color: #a9e2ff; }

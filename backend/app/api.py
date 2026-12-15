@@ -23,7 +23,7 @@ from .scheduler.vram import comfy_free_vram_gb, registry
 from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service
-from .services import edit_edl, edit_render
+from .services import edit_edl, edit_render, edit_bgm
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
                             assemble_character_prompt,
@@ -4857,6 +4857,63 @@ def episode_final_file(eid: int):
     if f.exists():
         return FileResponse(f, media_type="video/mp4")
     raise HTTPException(404, "成片尚未生成")
+
+
+class BgmAnalyzeIn(BaseModel):
+    ref: str
+
+
+@router.post("/episodes/{eid}/bgm/analyze")
+async def episode_bgm_analyze(eid: int, body: BgmAnalyzeIn):
+    """只做分析：BPM / 第一拍偏移 / 拍点表 / 置信度（beat_ok=False 表示无明显节拍）。"""
+    from . import sfx_library as sfx
+    src = sfx.resolve(body.ref) if body.ref else None
+    if not src:
+        raise HTTPException(404, f"找不到 BGM 素材：{body.ref}")
+    try:
+        return await asyncio.to_thread(edit_bgm.analyze, Path(src))
+    except Exception as e:
+        raise HTTPException(400, f"分析失败：{e}")
+
+
+class BgmAutoIn(BaseModel):
+    ref: str
+    mode: str = "global"        # global = 整集一条连续铺 | per_scene = 每场从新小节起
+    bars: int = 4               # 循环长度按几个小节
+    volume: float = 0.22
+    fade_in: float = 0.8
+    fade_out: float = 2.0
+    duck: bool = True
+    amount_db: float = 12.0
+
+
+@router.post("/episodes/{eid}/bgm/auto")
+async def episode_bgm_auto(eid: int, body: BgmAutoIn):
+    """自动剪 BGM：按 EDL 的场景切换/台词入口做节拍吸附，铺满整集并写回混音配置。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        pid = ep.project_id
+    try:
+        return await asyncio.to_thread(
+            edit_bgm.auto, pid, eid, body.ref, body.mode, max(1, min(body.bars, 16)),
+            body.volume, body.fade_in, body.fade_out, body.duck, body.amount_db)
+    except Exception as e:
+        raise HTTPException(400, f"自动剪 BGM 失败：{e}")
+
+
+@router.get("/episodes/{eid}/bgm-file")
+def episode_bgm_file(eid: int):
+    """自动剪出来的 BGM 轨（波形已归一，长度=成片长度），供界面试听。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        f = Path(edit_edl.edit_dir(ep.project_id)) / "bgm" / f"ep{eid}_bgm.wav"
+    if f.exists():
+        return FileResponse(f, media_type="audio/wav")
+    raise HTTPException(404, "还没有自动剪过 BGM")
 
 
 @router.get("/episodes/{eid}/edit-file")
