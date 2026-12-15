@@ -2,6 +2,11 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **P12 冒烟全链路跑通 + #277 特效产物完整性校验（2026-12-15～16）**：从空项目到成片，剧本→拆解→资产板→首帧 24/24→视频 24/24→配音 6 句→成片 98.6s→EDL 渲染→BGM 自动剪辑→四轨导出，全链路跑完。中途抓到一个会**废掉整集成片**的真 bug。
+  - **#277（真 bug）**：`fx_engine.composite_video()` 写 `_lc.mp4` 后不校验产物。P12 s3 的 ffmpeg 收尾阶段写残（2.5MB 但**没有 moov atom**，ffprobe 报 `Invalid data found`），而 `subprocess.run` 的 rc 是 0，残片被写回镜头卡 `video_path`；成片拼接走到这一镜直接 `rc=3199971767 / moov atom not found`，整条 `export-final` 失败（一镜坏片废一集）。修法：编码后用 `_probe_fps()` 复验 dst，尺寸 <4KB 或读不出 fps 就删掉残片并 `raise`，让这一镜退回原片。s3 已从原片重编 `_lc`（106 帧）修复。
+  - **实测数据**：`h3_long_side=704` 后单条 H3 Turbo 双帧 **2–3.5 分钟**（21 镜连跑 75 分钟；s22 因显存换页拖到 8 分钟），比 960 时的 15–40 分钟快一个量级；成片 544×960 / 24fps / 98.738s / 22.7MB；BGM 用「压抑低鸣阴暗电影级音效」（58s）按 4 小节循环铺满，接缝落在 56.0s（xfade 0.08），场景边界最大吸附误差 1390ms（置信度 0.24，`beat_ok=false`，界面如实标了）；四轨导出 98.738s，台词领先环境音 **最差 10.9dB、buried=0**；音效轨为空（本集没配贴片音效），报告里标 `silent=true` 而不是伪造。
+  - **已知边界**：#275 的屏幕类道具词表没解决「手机画成照片」（s6–s16 仍举着一张货架照片），也解决不了 s21 那种「三人并排站、姿势僵硬」的多人镜——这两类属于模型能力层，不是提示词能兜住的。
+
 - **P12 冒烟：#275 屏幕类道具形态守卫 + #276 settings 数值档位可写（2026-12-15）**
   - **#275（未奏效，如实记录）**：s7/s9/s10 首帧把「手机」画成一张举着的货架**照片**（同形制贯穿 s6–s16），s14 相机也没入画。`shot_service.apply_boost` 的 `prop_boost` 分支对屏幕类道具（手机/电话/平板/屏幕/监视器/显示器）加正向「thin flat handheld smartphone with a glowing vertical screen, no printed picture on it」+ 负向「framed photograph / paper print / printed photo / poster / picture frame / clipboard / tablet computer / book cover / mirror / photo inside screen / collage」。重出 s7/s9/s10（task 1405–1407，90–100s/张）**仍判 fail**，说明根因不在词表：怀疑点在 0.93 denoise 的「场景弱锚」init（弱锚把货架结构留在画面上，模型就把手里那张纸画成货架图）与道具 IPA 参考图被当成屏幕内容绘制。未继续投入调参，记为已知边界。
   - **#276（真 bug，已修）**：`PUT /api/settings` 想把 `models.h3_long_side` 从 960 降到 704 时被 400 挡回「必须是档位名字符串 / models.yaml 里没有这个档」——校验循环把所有 `models.*` 的值都当档位名去 registry 查。新增 `_NUM_MODEL_KEYS`（`h3_long_side / ltx_long_side / ltx_short_shot_max / video_stall_minutes / video_shift`）白名单，这些键只校验「正数」，不再查档位名。**实测收益**：704 写入生效后，H3 Turbo 双帧单条视频从 **15–40 分钟降到约 2 分钟**（s2 实测 110 秒，含尾帧）；此前 24 镜全量跑不完导致 task 1408 被取消。

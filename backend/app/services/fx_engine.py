@@ -520,6 +520,18 @@ def composite_video(src: str | Path, dst: str | Path, layers, w=480, h=832, fps=
                            ["-c:a", "copy", "-shortest", str(dst)], check=True)
         else:
             subprocess.run(_enc + ["-c:v", "libopenh264"] + _vtail + [str(dst)], check=True)
+        # 【#277】产物完整性校验：ffmpeg 偶发在收尾那一刻被杀/写残，留下一个
+        # **没有 moov atom 的半截 mp4**（P12 s3 实测 2.5MB、ffprobe 直接
+        # "Invalid data found"，而 freeimage 那一步 rc=0 照样返回）——残片被
+        # 写回镜头卡 video_path，成片拼接到这一镜整条失败
+        # （rc=3199971767 / moov atom not found，一镜坏片废掉整集成片）。
+        # 现在宁可这一镜退回原片，也不让残片进下游。
+        if not dst.exists() or dst.stat().st_size < 4096 or not _probe_fps(ff, dst):
+            try:
+                dst.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise RuntimeError(f"特效合成产物不可播（{dst.name}），已删除，保留原片")
     finally:
         # 一镜两套 PNG 序列约 20MB，不清理的话批量跑 15 镜就积下几百兆
         if own_tmp:
