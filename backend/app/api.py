@@ -273,8 +273,23 @@ def settings_put(body: dict):
     #    参考生图必须落 SDXL 族（首帧走 scene_ipadapter、九宫格走 grid_storyboard，
     #    换成 Qwen/Flux 权重工作流里 CheckpointLoader 直接 400）。
     reg = registry().get("models", {})
+    # 【#276】`models` 组里混着两类键：**档位名**（default_image / default_video …）与
+    # **数值参数**（h3_long_side / ltx_long_side / video_stall_minutes / video_shift）。
+    # 旧校验对全组都按档位名去 registry 里查，于是"把 h3_long_side 调到 704 提速"
+    # 这种操作永远 400（"models.yaml 里没有这个档"），8G 卡只能去手改 yaml。
+    # 数值键在这里只校验"是正整数（或正数）"，不查 registry。
+    _NUM_MODEL_KEYS = {"h3_long_side", "ltx_long_side", "ltx_short_shot_max",
+                       "video_stall_minutes", "video_shift"}
     for k, v in models.items():
         if k not in S._ALLOWED["models"]:
+            continue
+        if k in _NUM_MODEL_KEYS:
+            try:
+                _n = float(str(v).strip())
+                if _n <= 0:
+                    raise ValueError
+            except Exception:
+                errs.append(f"models.{k} = {v!r}：必须是正数")
             continue
         if not isinstance(v, str) or not v.strip():
             errs.append(f"models.{k} 必须是档位名字符串，收到 {type(v).__name__}")

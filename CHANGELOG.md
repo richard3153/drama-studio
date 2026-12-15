@@ -2,6 +2,10 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **P12 冒烟：#275 屏幕类道具形态守卫 + #276 settings 数值档位可写（2026-12-15）**
+  - **#275（未奏效，如实记录）**：s7/s9/s10 首帧把「手机」画成一张举着的货架**照片**（同形制贯穿 s6–s16），s14 相机也没入画。`shot_service.apply_boost` 的 `prop_boost` 分支对屏幕类道具（手机/电话/平板/屏幕/监视器/显示器）加正向「thin flat handheld smartphone with a glowing vertical screen, no printed picture on it」+ 负向「framed photograph / paper print / printed photo / poster / picture frame / clipboard / tablet computer / book cover / mirror / photo inside screen / collage」。重出 s7/s9/s10（task 1405–1407，90–100s/张）**仍判 fail**，说明根因不在词表：怀疑点在 0.93 denoise 的「场景弱锚」init（弱锚把货架结构留在画面上，模型就把手里那张纸画成货架图）与道具 IPA 参考图被当成屏幕内容绘制。未继续投入调参，记为已知边界。
+  - **#276（真 bug，已修）**：`PUT /api/settings` 想把 `models.h3_long_side` 从 960 降到 704 时被 400 挡回「必须是档位名字符串 / models.yaml 里没有这个档」——校验循环把所有 `models.*` 的值都当档位名去 registry 查。新增 `_NUM_MODEL_KEYS`（`h3_long_side / ltx_long_side / ltx_short_shot_max / video_stall_minutes / video_shift`）白名单，这些键只校验「正数」，不再查档位名。**实测收益**：704 写入生效后，H3 Turbo 双帧单条视频从 **15–40 分钟降到约 2 分钟**（s2 实测 110 秒，含尾帧）；此前 24 镜全量跑不完导致 task 1408 被取消。
+
 - **P12 冒烟：#272 角色同指归并（LLM 判称谓）+ #273 角色国家形象统一 + #274 QC 误杀收口（2026-12-15）**
   - **#272**：`_merge_character_aliases` 只认"短名是长名后缀"（能并「隐形乘客→乘客」），P12 撞到反例——同一个人先写成「男人」、后写成「西装男」，两名字互不包含，于是被建成两个角色资产、各出一张脸。新增 `_merge_character_aliases_llm()`，在拆解 `update_progress 0.935` 处调用：把每个候选名的**最多 3 条镜头用法**（含"同镜人物"名单）交给本地 LLM 判同指，只接受"别名与规范名都在候选/已知角色里"的映射，解链防环后改写 `characters` 并合并候选描述。**4B 实测**：只给一条用法时它答 `{"same":[]}`，给三条 + 明确两条判据（同场景相邻镜/同镜同框则不许并）后正确输出「男人→西装男」；规范名挑信息量大的那个（generic 角色词不当名字）。任何异常（超时/JSON 不合法/映射成环）都原样返回，不阻断拆解。
   - **#273**：`prefill_candidates_batch` 逐实体填槽，LLM 会各填各的国家形象（P12 同剧 林默=chinese、西装男=japanese，同一场戏一半像中国人一半像日本人）。新增 `_harmonize_ethnicity()`：同批角色按多数票统一，剧本明写外国身份（财阀/印度程序员）保留原值。

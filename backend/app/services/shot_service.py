@@ -4869,6 +4869,18 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             _en = " and ".join(x[1] for x in _pe[:2])
             _pb = (f"the {_en} is clearly visible and held in the character's hand at chest height, "
                    f"fully inside the frame, in front of the body, not cropped, not hidden, ")
+            # 【#275】屏幕类道具（手机/平板/监视器）走 prop_boost 时，模型会把参考图里的
+            # 场景内容画进屏幕，整块屏幕于是长成"一张照片/一张纸"（P12 s7/s9/s10/s13/s16
+            # 五镜实测：镜头卡写"按压手机绿色拨号键"，画面变成举手拿一张货架照片）。
+            # 正向点名"薄、窄、竖屏自发光"，负向压掉纸片/相框/平板，屏幕内容交给剧情词。
+            _pn = " ".join(x[0] for x in _pe[:2])
+            if any(k in _pn for k in ("手机", "电话", "平板", "屏幕", "监视器", "显示器")):
+                _pb = ("a thin flat handheld smartphone with a glowing vertical screen, "
+                       "narrow enough to hold in one hand, the screen emits its own light, "
+                       "the screen surface is glass, no printed picture on it, " + _pb)
+                _ext_neg.append("framed photograph, paper print, printed photo, poster, "
+                                "picture frame, clipboard, tablet computer, book cover, "
+                                "mirror, photo inside screen, collage")
             prompt = _pb + prompt
             _ext_neg.append("missing prop, empty hands, no prop in frame, prop out of frame, "
                             "prop behind the body")
