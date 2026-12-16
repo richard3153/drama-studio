@@ -20,6 +20,7 @@ import numpy as np
 
 from .. import audio_mix
 from . import edit_edl
+from . import edit_fx
 from . import edit_render
 from . import voice_service as vs
 
@@ -117,7 +118,18 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
     outdir.mkdir(parents=True, exist_ok=True)
     vo_dir = vs._proj_dir(pid) / "audio"
 
-    plan = edit_render.line_plan(items, vo_dir)
+    # #296：成片加了片头卡后，画面整体后移，分轨必须用同一个 offset，
+    # 否则导出的台词会比画面对不上（差 2.6s 就完全听不出是哪句了）。
+    card_off = 0.0
+    try:
+        cfg = edit_fx.load(pid, eid)
+        if (cfg.get("cards") or {}).get("on"):
+            card = work / "card_title.mp4"
+            card_off = (_dur(card) if card.is_file()
+                        else float((cfg.get("cards") or {}).get("title_sec") or 0.0))
+    except Exception as e:
+        print(f"[#296] 分轨读取片头卡偏移失败，按 0 计：{e}", flush=True)
+    plan = edit_render.line_plan(items, vo_dir, offset=card_off)
     mixcfg = audio_mix.load(pid, eid)
     duck = mixcfg.get("duck") or {}
     try:
@@ -200,12 +212,15 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
     print("[#269] 开始 环境音轨", flush=True)
     # ④ 环境音（复用渲染器那一份 ambient.m4a；没有就从逐段 m4a 现抽）
     ap = outdir / "04_环境音.wav"
-    amb_src = work / "ambient.m4a"
+    # 渲染器会把环境音按片头卡后移（ambient_delay.m4a）；分轨要用同一份，否则环境音比画面早一整个片头卡
+    amb_src = work / "ambient_delay.m4a"
+    if not amb_src.is_file():
+        amb_src = work / "ambient.m4a"
     if not amb_src.is_file():
         auds = sorted(work.glob("seg*.m4a"))
         if auds:
             try:
-                amb_src = edit_render._ambient_track(auds, amb_src, work, True)
+                amb_src = edit_render._ambient_track(auds, amb_src, work, True, expect=plan_total)
             except Exception as e:
                 print(f"[#268] 环境音抽取失败（{e}），本条留空", flush=True)
     amb_cfg = mixcfg.get("ambient") or {}

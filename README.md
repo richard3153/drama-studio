@@ -104,10 +104,17 @@
 | 台词落点与增益归一 | 8 句台词落在 8 个镜头的起播点（0.15s 起播 / 行间 0.35s / 越镜尾贴镜尾）：**20ms 帧只统计说话帧**的 RMS → 每条归一到 −19dBFS、峰值不越 −1.5dBFS、限幅 ±12dB；整轨再 **+2dB 软限幅**（拐点 −3dBFS 以上 tanh、天花板 −1dBFS，只吃峰值不动 RMS）；台词比镜尾长时 `atempo` 最多 **1.35×** 塞进镜头，塞不下才标 `truncated`（不再硬切） | `edit_render.line_plan()` · `_voice_gain()` · `_soft_limit()` |
 | 四条分轨导出 | 台词 / BGM / 音效 / 环境音各出 16bit WAV（同长同采样率）+ `track_report.json`（逐句领先量、是否截断、削顶）+ 界面直接亮**「台词有 n/8 句被环境音盖住」**告警（判据 <6dB） | `edit_tracks.export_tracks()` · `POST /api/episodes/{eid}/tracks/export` · `GET /track-file?name=voice` |
 | 混音档 | 环境音 `volume 0.55` / 闪避 `duck_db 8` / BGM `0.22`，写在 `audio_mix/ep{eid}.json` 里随项目走；可用界面上调，改完重渲即生效 | `audio_mix.py` |
+| 成片特效层（#296） | 七项一次渲染里落完，逐镜生效、可单独关：**① 按场景 LUT**（夜雨青蓝 / 霓虹 / 室内暖调 / 日间中性，四档按"这一镜是什么空间、什么时段"判定，带 0–100% 强度）× **② 胶片颗粒 + 暗角** × **③ 高光 Bloom**（只吃高光，不是整片发雾）× **⑤ 分镜加速**（打斗 1.15–1.35×、长镜 1.08×、短特写 0.95×，有台词镜一律不动；速度**写回 EDL**，所以字幕/混音不会错位）× **⑧ 转场升级**（打斗→白闪入、离别/换场→黑场入、同场→叠化；只换形态不改时长）× **⑨ 环境音床**（雨 / 街道地铁 / 室内底噪按场景合成，有原生声时叠加；片头卡期间静音）× **⑬ 片头片尾卡**（剧名 + 第 N 集 + 下集预告，PIL 出帧 → NVENC 成 mp4 → 无损 concat，台词与字幕整体后移 offset） | `edit_fx.py` · `edit_render.py` · `GET/PUT /api/episodes/{eid}/fx` · `POST /fx/auto-speed` |
+
+> **特效层的三条硬约束（#296）**：① **不改剪辑语义**——调色/颗粒/泛光是 conform 阶段每段自己的滤镜链，转场只换 `xfade` 的 transition 名与段首 `fade` 颜色，时长永远由剪辑工程说了算；唯一会动时间轴的是片头尾卡，所以把 offset 显式传给台词落点、字幕与两条环境音轨。② **参数夹在安全区间**（强度/颗粒/泛光/音量都夹取），界面拉满也不会把片子调成废图。③ **滤镜只能用这台机器真有的**：本机 ffmpeg 没有 `eq`，对比与饱和改用 `curves`（RGB 分通道）+ `colorchannelmixer` 饱和度矩阵；第一版写了 `eq=contrast…` 直接 `No such filter` 整段失败。
+
+> **顺带修掉的两个静音/淹麦 bug**：① 34 段 AAC 用 `-c copy` concat 出来只有 ~7s（文件正常、时长悄悄截断），再被 `amix=duration=first` 连带截断，成片后半段没有环境音——现在拼完校验时长，不对就重编码，且两条环境音先 `apad` 再 `amix=duration=longest`；② 片头卡 2.6s 一出来就在下雨（原生环境音与合成床都从 0 起播）——两条轨都按 offset 做 `adelay`，卡上现在是真静音。
 
 > **为什么不用 ffmpeg 的 `adelay` + `amix` 铺台词**：本机这版 ffmpeg（N-126386）在这两个滤镜组合上**偶发死锁**——同一条 8 输入命令有时 0.2 秒返回、有时永不返回（`-nostdin` 无效，中文文件名与文件占用都被排除）。现在 ffmpeg 只做单文件（`volume` + `atempo`）解码成 f32le 管道，**落点由 numpy 按样本数摆放**，再写一条 16bit WAV 给渲染器和分轨共用。顺带避掉了另两个坑：`adelay` 与 `atempo` 换顺序会让位置全错；末尾加 `asetpts=PTS-STARTPTS` 会丢掉延迟。环境音 m4a 带 PTS 断点，任何按时间戳的 `atrim`/`-t` 都会多出 0.1–0.2s，只能样本级截断。
 
 ![剪辑页：时间轴（宽∝时长，紫标=变速/叠化）+ 单镜入出点与台词 + BGM 自动剪入口](docs/screenshots/243_ui_edit.png)
+
+![成片特效层面板（#296）：调色 / 颗粒暗角 / 泛光 / 转场 / 环境音床 / 片头尾卡 / 自动变速，逐项可关、参数有安全区间](docs/screenshots/299_p14_fx_panel.png)
 
 ## 方法论（内建于代码，非文档）
 

@@ -1,4 +1,4 @@
-"""成片渲染器：EDL → 两遍 ffmpeg（#264 第 0 轮）。
+"""成片渲染器：EDL → 两遍 ffmpeg（#264 第 0 轮）；#296 起带特效层。
 
 为什么从「一次性 concat filter」改成两遍：
 1. 现在 export_final 里所有补丁（混合分辨率就整条重编码、转场插入段要防死循环、坏段
@@ -8,6 +8,13 @@
 3. 进度可报：第一遍按段报，第二遍按拼接/混音/烧字幕报。
 
 编码器现实：本机 ffmpeg 没有 libx264，只能 h264_nvenc（与 export_final 一致）。
+
+【#296 特效层】七项都在第一遍（conform）里落：
+- 调色 / 颗粒 / 暗角 / 泛光 → 每段自己的滤镜链（所以"夜雨青蓝"和"室内暖调"能在
+  同一部片里共存，而不是一刀切全片）。
+- 硬切镜的"白闪入 / 黑场入"→ 段首 fade，不改时长。
+- 叠化类转场 → 只换 xfade 的 transition 名，时长仍由剪辑工程决定。
+- 环境音床 / 片头片尾卡 → 独立产物，卡片会整体后移时间轴，偏移量显式传给混音与字幕。
 """
 from __future__ import annotations
 
@@ -17,9 +24,9 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from ..db import Project, Shot, TaskRecord
+from ..db import Episode, Project, Shot, TaskRecord
 from ..scheduler.queue import update_progress
-from . import edit_edl
+from . import edit_edl, edit_fx
 from . import voice_service as vs
 
 FFMPEG, FFPROBE = vs.FFMPEG, vs.FFPROBE
@@ -51,7 +58,7 @@ def _base_params(doc: dict, pid: int, db=None) -> tuple[int, int, float]:
             proj = db.get(Project, pid) if db is not None else None
         except Exception:
             proj = None
-        asp = (getattr(proj, "aspect", "") or "9:16") if proj else "9:16"
+        asp = (getattr(proj, "aspect_ratio", "") or getattr(proj, "aspect", "") or "9:16") if proj else "9:16"
         long_side = int(getattr(proj, "h3_long_side", 0) or 0) or 960 if proj else 960
         try:
             aw, ah = [int(x) for x in asp.replace("：", ":").split(":")]
@@ -65,24 +72,72 @@ def _base_params(doc: dict, pid: int, db=None) -> tuple[int, int, float]:
     return base["w"], base["h"], fps
 
 
+# ---------------------------------------------------------------- 特效滤镜链
+
+def _segment_filters(w: int, h: int, fps: float, speed: float, key: str,
+                     cfg: dict, look: str, enter: str) -> tuple[list[str], str]:
+    """构造一段（video/still 通用）的 filter_complex，输出标签 [key_out]。"""
+    lut = cfg.get("lut") or {}
+    bloom = cfg.get("bloom") or {}
+    gr = cfg.get("grain") or {}
+    head = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+            f"setsar=1,fps={fps}")
+    if enter:
+        head += f",{enter}"
+    head += f",setpts=(PTS-STARTPTS)/{speed:.4f},fps={fps}"
+    parts = [f"{head},format=yuv420p[{key}_b]"]
+
+    cur = f"[{key}_b]"
+    stage = 0
+    if bool(lut.get("on")) and float(lut.get("strength") or 0) > 0.01:
+        s = float(lut["strength"])
+        parts.append(f"{cur}format=gbrp,split=2[{key}_l0][{key}_l1]")
+        parts.append(f"[{key}_l1]{edit_fx.grade_chain(look, s)}[{key}_lg]")
+        parts.append(f"[{key}_l0][{key}_lg]blend=all_mode=normal:all_opacity={s:.3f}"
+                     f"[{key}_lout]")
+        cur = f"[{key}_lout]"
+        stage += 1
+    if bool(bloom.get("on")) and float(bloom.get("strength") or 0) > 0.01:
+        b = float(bloom["strength"])
+        sigma, knee = edit_fx.bloom_params(w)
+        parts.append(f"{cur}format=gbrp,split=2[{key}_b0][{key}_b1]")
+        parts.append(f"[{key}_b1]gblur=sigma={sigma},"
+                     f"curves=all='0/0 {knee}/1'[{key}_bg]")
+        parts.append(f"[{key}_b0][{key}_bg]blend=all_mode=screen:all_opacity={b:.3f}"
+                     f"[{key}_bout]")
+        cur = f"[{key}_bout]"
+        stage += 1
+    tail = edit_fx.grain_chain(float(gr.get("amount") or 0), float(gr.get("vignette") or 0))
+    if tail:
+        parts.append(f"{cur}{tail},format=yuv420p[{key}_out]")
+    elif stage:
+        parts.append(f"{cur}format=yuv420p[{key}_out]")
+    else:
+        parts.append(f"[{key}_b]null[{key}_out]")
+    return parts, f"[{key}_out]"
+
+
 # ---------------------------------------------------------------- 第一遍：逐段 conform
 
-def _conform_video(clip: dict, w: int, h: int, fps: float, out: Path) -> float:
+def _conform_video(clip: dict, w: int, h: int, fps: float, out: Path, *,
+                   cfg: dict | None = None, look: str = "day",
+                   enter: str = "") -> float:
     """把一段裁到 [in,out) 并变速，输出统一参数中间件。返回成片时长。"""
     speed = float(clip.get("speed") or 1.0)
     cin, cout = float(clip["in"]), float(clip["out"])
+    cfg = cfg or {"lut": {"on": False}, "bloom": {"on": False},
+                  "grain": {"on": False, "amount": 0, "vignette": 0}}
+    key = f"c{clip.get('shot_idx')}"
+    parts, vlabel = _segment_filters(w, h, fps, speed, key, cfg, look, enter)
+    dur = max(0.4, (cout - cin) / speed)
     if clip.get("kind") == "still":
-        dur = max(0.4, (cout - cin) / speed)
-        _run(["-loop", "1", "-i", str(clip["src"]), "-t", f"{dur:.3f}",
-              "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,"
-                     f"crop={w}:{h},setsar=1,fps={fps},format=yuv420p",
-              *NVENC, "-an", str(out)], f"静图段 s{clip.get('shot_idx')}")
-        return _dur(out) or dur
-    vf = (f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,"
-          f"fps={fps},setpts=(PTS-STARTPTS)/{speed:.4f},fps={fps},format=yuv420p")
-    _run(["-ss", f"{cin:.3f}", "-i", str(clip["src"]), "-t", f"{max(0.2, cout - cin):.3f}",
-          "-vf", vf, *NVENC, "-an", str(out)], f"变速 conform s{clip.get('shot_idx')}")
-    return _dur(out) or (cout - cin) / speed
+        args = ["-loop", "1", "-i", str(clip["src"]), "-t", f"{dur:.3f}"]
+    else:
+        args = ["-ss", f"{cin:.3f}", "-i", str(clip["src"]),
+                "-t", f"{max(0.2, cout - cin):.3f}"]
+    args += ["-filter_complex", ";".join(parts), "-map", vlabel, *NVENC, "-an", str(out)]
+    _run(args, f"conform s{clip.get('shot_idx')}")
+    return _dur(out) or dur
 
 
 def _conform_audio(clip: dict, out: Path) -> Path | None:
@@ -124,6 +179,8 @@ def _xfade_chain(items: list[dict], segs: list[Path], fps: float, out: Path):
     【踩过的坑】xfade 的 duration=0 不是「硬切」，它会**在 offset 处直接结束输出**——
     只给一段设了重叠、其余 0 的时候，整条片会被截成几秒。所以重叠为 0 的衔接必须走
     concat 滤镜，不能用一个 duration=0 的 xfade 凑合。
+
+    【#296】transition 名由特效层给（fade / fadewhite / slideleft），时长不变。
     """
     parts = []
     for i, _ in enumerate(segs):
@@ -133,7 +190,8 @@ def _xfade_chain(items: list[dict], segs: list[Path], fps: float, out: Path):
         d = float(items[i].get("xfade") or 0)
         if d > 0.001:
             off = max(0.0, acc - d)
-            parts.append(f"{prev}[p{i}]xfade=transition=fade:duration={d:.3f}:"
+            trans = str(items[i].get("xfade_type") or "fade")
+            parts.append(f"{prev}[p{i}]xfade=transition={trans}:duration={d:.3f}:"
                          f"offset={off:.3f}[x{i}]")
             prev = f"[x{i}]"
             acc = off + float(items[i]["dur"])
@@ -148,8 +206,46 @@ def _xfade_chain(items: list[dict], segs: list[Path], fps: float, out: Path):
     _run(args, "拼接（交叉淡化）")
 
 
-def _ambient_track(auds: list[Path], out: Path, work: Path, any_sound: bool) -> Path | None:
-    """各段音轨按顺序拼成一条与成片等长的底噪（原生雨声/引擎声）。全静音就不做。"""
+def _delay_audio(src: Path, out: Path, offset: float) -> Path:
+    """整条音轨后移 offset 秒（片头卡长度），前面补静音。"""
+    d = int(round(max(0.0, float(offset)) * 1000))
+    try:
+        _run(["-i", str(src), "-af", f"adelay={d}|{d}", "-c:a", "aac", "-b:a", "160k",
+              "-ar", "44100", "-ac", "2", str(out)], "音轨对位片头卡")
+        if out.is_file() and out.stat().st_size > 1024:
+            return out
+    except Exception as e:
+        print(f"[#296] 音轨对位片头卡失败，保留原样：{e}", flush=True)
+    return src
+
+
+def _normalize_audio(src: Path, out: Path, target_db: float = -30.0, cap_db: float = 12.0) -> Path:
+    """把一条音轨整体拉到目标平均电平（±cap_db 内），避免"某几镜的雨声自带 -15dB"
+    把台词埋掉。只做整条线性增益，不压缩动态。"""
+    cur = _audio_mean_db(src)
+    if cur is None:
+        return src
+    gain = max(-cap_db, min(cap_db, target_db - cur))
+    if abs(gain) < 0.3:
+        return src
+    try:
+        _run(["-i", str(src), "-af", f"volume={gain:.2f}dB", "-c:a", "aac", "-b:a", "160k",
+              "-ar", "44100", "-ac", "2", str(out)], "环境音归一")
+        print(f"[#296] 环境音归一 {cur:.1f}dB → {target_db:.1f}dB（{gain:+.1f}dB）", flush=True)
+        return out if (out.is_file() and out.stat().st_size > 1024) else src
+    except Exception as e:
+        print(f"[#296] 环境音归一失败，保留原样：{e}", flush=True)
+        return src
+
+
+def _ambient_track(auds: list[Path], out: Path, work: Path, any_sound: bool,
+                   expect: float = 0.0) -> Path | None:
+    """各段音轨按顺序拼成一条与成片等长的底噪（原生雨声/引擎声）。全静音就不做。
+
+    【踩过的坑】先试 `-c copy` 无损拼接：34 段 AAC（m4a）copy concat 出来只有 ~7s，
+    文件看着正常、时长却悄悄截断，后面 amix 又用 `duration=first` 把整条环境音
+    连带截断，成片后半段就只剩合成床。所以现在**拼完必须校验时长**，不对就重编码。
+    """
     if not any_sound or not auds:
         return None
     lst = work / "ambient_list.txt"
@@ -158,7 +254,11 @@ def _ambient_track(auds: list[Path], out: Path, work: Path, any_sound: bool) -> 
         _run(["-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(out)],
              "环境音拼接")
         if out.is_file() and out.stat().st_size > 1024:
-            return out
+            got = _dur(out)
+            if not expect or abs(got - expect) <= max(1.0, expect * 0.05):
+                return out
+            print(f"[#296] 环境音 copy 拼接时长异常 {got:.1f}s（期望 ~{expect:.1f}s），改重编码",
+                  flush=True)
     except Exception as e:
         print(f"[#264] 环境音 copy 拼接失败，转重编码：{e}", flush=True)
     args = []
@@ -169,10 +269,39 @@ def _ambient_track(auds: list[Path], out: Path, work: Path, any_sound: bool) -> 
     try:
         _run(args + ["-filter_complex", fc, "-map", "[aout]",
                      "-c:a", "aac", "-b:a", "160k", "-ar", "44100", str(out)], "环境音拼接（重编码）")
-        return out if out.is_file() else None
+        if out.is_file() and out.stat().st_size > 1024:
+            return out
     except Exception as e:
         print(f"[#264] 环境音重建失败，跳过：{e}", flush=True)
-        return None
+    return None
+
+
+def _bed_mixed(native: Path | None, bed: Path | None, out: Path,
+               total_dur: float) -> Path | None:
+    """原生环境音 + 合成底噪 → 一条。合成床只在场景没有原生声时补位，
+    但两者同时存在时也不是二选一：原生给"实景感"，床给"连续的空间"，
+    用 amix 叠起来（床已经被生成时压过音量，不会再盖台词）。"""
+    if not bed:
+        return native
+    if not native:
+        return bed
+    try:
+        # 两条都先 apad 到成片长度再 atrim：`duration=first` 会用第一条（原生环境音，
+        # 往往只有前十几秒有声）把整条截掉，成片后半段就没有环境音了。
+        _run(["-i", str(native), "-i", str(bed),
+              "-filter_complex",
+              f"[0:a]aresample=44100,aformat=channel_layouts=stereo,apad,"
+              f"atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS[a0];"
+              f"[1:a]aresample=44100,aformat=channel_layouts=stereo,apad,"
+              f"atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS[a1];"
+              f"[a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]",
+              "-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", str(out)],
+             "环境音 + 合成床")
+        if out.is_file() and out.stat().st_size > 1024:
+            return out
+    except Exception as e:
+        print(f"[#296] 环境音与合成床叠加失败，只用原生：{e}", flush=True)
+    return native
 
 
 # ---------------------------------------------------------------- 音频与字幕
@@ -211,7 +340,8 @@ def _voice_gain(mp3: Path, target_rms_db: float = -19.0, ceil_peak_db: float = -
     return _GAIN_CACHE[key]
 
 
-def line_plan(items: list[dict], vo_dir: Path, tempo_max: float = 1.35) -> list[dict]:
+def line_plan(items: list[dict], vo_dir: Path, tempo_max: float = 1.35,
+              offset: float = 0.0) -> list[dict]:
     """每句台词在成片里的落点、语速修正与增益（#269）。
 
     和渲染器、分轨导出共用这一份，避免「成片听到的」和「导出的分轨」两套口径。
@@ -219,10 +349,12 @@ def line_plan(items: list[dict], vo_dir: Path, tempo_max: float = 1.35) -> list[
     - 语速：句子比镜内可用时间还长时，先 atempo 加速塞进去（最多 1.35×，
       再快就听得出变调了）；还不够才截断，并在 truncated 里标出来
     - 增益：按说话帧 RMS 归一到 -19dBFS（峰值不超过 -1.5dBFS）
+    - offset：片头卡带来的整体后移（#296）
     """
     out = []
     for s in items:
-        cursor, shot_end = float(s["start"]), float(s["end"])
+        cursor = float(s["start"]) + offset
+        shot_end = float(s["end"]) + offset
         cur_line = cursor + 0.15
         for ln in (s.get("lines") or []):
             mp3 = vo_dir / (ln.get("vo") or "")
@@ -354,12 +486,13 @@ def srt_rows_for(plan: list[dict], sub_w: int, sub_h: int) -> list[tuple]:
 
 def _plan_and_mix(items: list[dict], vo_dir: Path, pid: int, eid: int,
                   novoice: Path, ambient: Path | None, total_dur: float,
-                  sub_w: int, sub_h: int, out: Path) -> tuple[Path, list[tuple], int]:
+                  sub_w: int, sub_h: int, out: Path, offset: float = 0.0) -> tuple[Path, list[tuple], int]:
     """台词铺成一条整轨 → BGM 铺底 + 闪避 → 环境音 → 贴片音 → amix。
-    与 export_final 同一套口径（0.15s 起播、行间 0.35s 呼吸、越镜尾贴镜尾）。"""
+    与 export_final 同一套口径（0.15s 起播、行间 0.35s 呼吸、越镜尾贴镜尾）。
+    offset = 片头卡长度（#296），所有落点整体后移。"""
     filters, inputs = [], []
     fx_labels: list[str] = []
-    plan = line_plan(items, vo_dir)
+    plan = line_plan(items, vo_dir, offset=offset)
     srt_rows = srt_rows_for(plan, sub_w, sub_h)
     duck_iv: list[tuple] = [(float(l["start"]), float(l["start"]) + float(l["play"])) for l in plan]
     n = len(plan)
@@ -443,7 +576,7 @@ def _plan_and_mix(items: list[dict], vo_dir: Path, pid: int, eid: int,
             inputs.append({"path": p})
             vol = float(item.get("volume") or 0.6)
             off = max(float(item.get("offset") or 0), 0.0)
-            st = float(s["start"]) + off
+            st = float(s["start"]) + off + offset
             filters.append(
                 f"[{idx}:a]aresample=44100,aformat=channel_layouts=stereo,volume={vol},"
                 f"adelay={int(st * 1000)}|{int(st * 1000)},"
@@ -485,30 +618,65 @@ def render(db, t: TaskRecord, params: dict) -> dict:
     if not clips:
         raise RuntimeError("剪辑工程是空的（本集没有任何镜头视频或首帧）")
 
+    cfg = edit_fx.load(pid, eid)
+    project = db.get(Project, pid)
+    episode = db.get(Episode, eid)
+
     export_dir = vs._proj_dir(pid) / "export"
     work = export_dir / f"edit_ep{eid}"
     work.mkdir(parents=True, exist_ok=True)
     vo_dir = vs._proj_dir(pid) / "audio"
     w, h, fps = _base_params(doc, pid, db)
 
-    # 第一遍：逐段 conform（变速与裁切都在这里定死，第二遍不再碰时间）
+    # 调色档位要"这一镜是哪个空间/时段"：clip 里只存了场景名，
+    # 提示词里的 light/天气在 shots 表里，一次性读出来按 shot_idx 配。
+    shots = {s.idx: s for s in db.scalars(select(Shot).where(Shot.episode_id == eid)).all()}
+
+    # 片头卡先行：它决定整条时间轴的后移量
+    head_card, tail_card = edit_fx.build_cards(cfg, project, episode, work, w, h, fps)
+    offset = _dur(head_card) if head_card else 0.0
+    if offset:
+        print(f"[#296] 片头卡 {offset:.2f}s，台词/字幕整体后移", flush=True)
+
+    # 第一遍：逐段 conform（调色/泛光/颗粒/入点效果与变速都在这里定死）
     update_progress(db, t, 0.03, f"逐段 conform {len(clips)} 段（{w}×{h}@{fps:g}）")
     segs, auds, any_sound = [], [], False
+    styles: list[str] = []
     for i, c in enumerate(clips):
         seg = work / f"seg{i + 1:03d}.mp4"
         aud = work / f"seg{i + 1:03d}.m4a"
-        _conform_video(c, w, h, fps, seg)
+        sh = shots.get(c.get("shot_idx"))
+        text = " ".join([str(getattr(sh, "image_prompt", "") or ""),
+                         str(getattr(sh, "subject_action", "") or "")]) if sh else ""
+        look = edit_fx.look_of(c.get("scene") or "", text)
+        prev = clips[i - 1] if i else None
+        style = "over"
+        if (cfg.get("transition") or {}).get("on"):
+            same = bool(prev) and prev.get("scene") == c.get("scene")
+            ptxt = str(getattr(shots.get(prev.get("shot_idx")), "subject_action", "") or "") if prev else ""
+            style = edit_fx.transition_style(ptxt, text, same)
+        styles.append(style)
+        # 只有"硬切"才需要入点效果；有重叠的走 xfade，叠加两个 fade 会把画面压黑
+        enter = ""
+        if (cfg.get("transition") or {}).get("on") and not float(c.get("xfade") or 0):
+            enter = edit_fx.enter_clause(style, float((cfg.get("transition") or {}).get("flash") or 0.12),
+                                         float((cfg.get("transition") or {}).get("blackout") or 0.22))
+        _conform_video(c, w, h, fps, seg, cfg=cfg, look=look, enter=enter)
         segs.append(seg)
         if _conform_audio(c, aud):
             auds.append(aud)
             if c.get("kind") == "video" and Path(c.get("src") or "").is_file() \
                     and vs._has_audio(Path(c["src"])):
                 any_sound = True
-        update_progress(db, t, 0.03 + 0.45 * (i + 1) / len(clips),
-                        f"conform {i + 1}/{len(clips)}（镜 {c.get('shot_idx')}）")
+        update_progress(db, t, 0.03 + 0.42 * (i + 1) / len(clips),
+                        f"conform {i + 1}/{len(clips)}（镜 {c.get('shot_idx')}·{look}）")
 
     # 时间轴（与界面预览同一份算法）
     items = edit_edl.timeline(doc)
+    for i, it in enumerate(items):
+        it["xfade_type"] = edit_fx.XFADE_FOR.get(styles[i] if i < len(styles) else "over", "fade")
+        sh = shots.get(it.get("shot_idx"))
+        it["text_hint"] = str(getattr(sh, "image_prompt", "") or "") if sh else ""
     total_plan = items[-1]["end"] if items else 0.0
 
     update_progress(db, t, 0.5, "拼接")
@@ -527,14 +695,34 @@ def render(db, t: TaskRecord, params: dict) -> dict:
                  f"concat=n={len(segs)}:v=1:a=0[vout]"
             _run(args + ["-filter_complex", fc, "-map", "[vout]", *NVENC, "-an", str(novoice)],
                  "拼接（重编码）")
+
+    # 片头/片尾：与正片同参数，直接无损 concat
+    if head_card or tail_card:
+        seq = ([head_card] if head_card else []) + [novoice] + ([tail_card] if tail_card else [])
+        if len(seq) > 1:
+            body = work / f"ep{eid}_withcards.mp4"
+            _concat_copy(seq, body, work)
+            novoice = body
+
     total_dur = _dur(novoice) or total_plan
     sub_w, sub_h = vs._video_size(novoice)
 
     update_progress(db, t, 0.6, "混音")
-    ambient = _ambient_track(auds, work / "ambient.m4a", work, any_sound)
+    ambient = _ambient_track(auds, work / "ambient.m4a", work, any_sound,
+                             expect=total_plan)
+    if ambient and offset:
+        # 原生环境音也必须跟着片头卡后移，否则片头卡一出来就在下雨/有车厢底噪。
+        ambient = _delay_audio(ambient, work / "ambient_delay.m4a", offset)
+    if (cfg.get("ambient") or {}).get("on"):
+        update_progress(db, t, 0.64, "环境音床（按场景生成）")
+        bed = edit_fx.ambient_bed(items, work / "bed.wav",
+                                  float((cfg.get("ambient") or {}).get("volume") or 0.5),
+                                  float((cfg.get("ambient") or {}).get("xfade") or 0.15),
+                                  offset=offset)
+        ambient = _bed_mixed(ambient, bed, work / "ambient_bed.m4a", total_dur)
     mixed, srt_rows, n_lines = _plan_and_mix(
         items, vo_dir, pid, eid, novoice, ambient, total_dur, sub_w, sub_h,
-        export_dir / f"final_ep{eid}_edit_mix.mp4")
+        export_dir / f"final_ep{eid}_edit_mix.mp4", offset=offset)
 
     srt = export_dir / f"final_ep{eid}_edit.srt"
     srt.write_text("".join(
@@ -554,9 +742,13 @@ def render(db, t: TaskRecord, params: dict) -> dict:
 
     done = _dur(final)
     update_progress(db, t, 1.0, f"成片完成 {done:.1f}s（剪辑工程版）")
+    fx_on = [k for k, v in cfg.items() if isinstance(v, dict) and v.get("on")]
     return {"file": str(final), "srt": str(srt), "mix": str(mixed),
             "segments": len(clips), "subtitles": len(srt_rows),
             "duration": round(done, 2), "planned": round(total_plan, 2),
             "canvas": f"{w}x{h}", "fps": fps, "speed_clips": sum(
                 1 for c in clips if abs(float(c.get("speed") or 1) - 1) > 0.01),
-            "xfade_clips": sum(1 for c in clips[1:] if float(c.get("xfade") or 0) > 0)}
+            "xfade_clips": sum(1 for c in clips[1:] if float(c.get("xfade") or 0) > 0),
+            "fx": fx_on, "cards": {"head": round(offset, 2),
+                                  "tail": round(_dur(tail_card), 2) if tail_card else 0.0},
+            "transitions": {s: styles.count(s) for s in set(styles)}}

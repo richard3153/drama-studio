@@ -72,6 +72,9 @@ export default function EditPage({ project }) {
   const [bgmTick, setBgmTick] = useState(0)
 
   /* ---- 第 3 轮：分轨导出 ---- */
+  /* #296 成片特效层 */
+  const [fx, setFx] = useState(null)
+  const [fxBusy, setFxBusy] = useState('')
   const [tkRep, setTkRep] = useState(null)
   const [tkBusy, setTkBusy] = useState(false)
   const [tkTick, setTkTick] = useState(0)
@@ -97,6 +100,33 @@ export default function EditPage({ project }) {
     }).catch(e => setMsg('剪辑工程读取失败：' + e.message))
   }, [])
   useEffect(() => { load(eid) }, [eid, load])
+
+  useEffect(() => {
+    if (!eid) return
+    get(`/episodes/${eid}/fx`).then(r => setFx(r?.fx || null)).catch(() => setFx(null))
+  }, [eid])
+
+  const patchFx = (group, patch) => setFx(f => (f ? { ...f, [group]: { ...f[group], ...patch } } : f))
+
+  const saveFx = async () => {
+    if (!eid || !fx) return
+    setFxBusy('save')
+    try {
+      const r = await put(`/episodes/${eid}/fx`, { fx })
+      setFx(r.fx)
+      setMsg('特效配置已保存（下次渲染生效）')
+    } catch (e) { setMsg('特效保存失败：' + e.message) } finally { setFxBusy('') }
+  }
+
+  const autoSpeed = async () => {
+    if (!eid) return
+    setFxBusy('speed')
+    try {
+      const r = await post(`/episodes/${eid}/fx/auto-speed`, {})
+      setDoc({ ...r.doc })
+      setMsg(`已按动作强度给 ${r.changed} 镜写入变速（时间轴/字幕/混音同步重算）`)
+    } catch (e) { setMsg('自动变速失败：' + e.message) } finally { setFxBusy('') }
+  }
 
   const items = useMemo(() => (doc ? timelineOf(doc.clips) : []), [doc])
   const total = items.length ? items[items.length - 1].start + items[items.length - 1].dur : 0
@@ -346,6 +376,129 @@ export default function EditPage({ project }) {
               )}
             </div>
           )}
+
+          <div className="section-head" style={{ marginTop: 18 }}>
+            <h3>成片特效层<em>（调色 / 颗粒暗角 / 泛光 / 转场 / 环境音床 / 片头尾卡）</em></h3>
+            <span className="section-hint">逐镜生效、可单独关；参数有安全区间，拉满也不会把画面调坏</span>
+          </div>
+
+          <div className="edit-bgm">
+            {!fx ? (
+              <div className="edit-field"><span className="edit-hint">读取特效配置…</span></div>
+            ) : (
+              <>
+                <div className="edit-field">
+                  <span className="edit-label">调色</span>
+                  <label className="edit-check">
+                    <input type="checkbox" checked={!!fx.lut.on}
+                      onChange={e => patchFx('lut', { on: e.target.checked })} /> 按场景自动 LUT
+                  </label>
+                  <input type="range" min={0} max={1} step={0.05} value={fx.lut.strength}
+                    disabled={!fx.lut.on}
+                    onChange={e => patchFx('lut', { strength: Number(e.target.value) })} />
+                  <span className="edit-val">{Math.round(fx.lut.strength * 100)}%</span>
+                  <span className="edit-hint">夜雨青蓝 / 霓虹 / 室内暖调 / 日间中性，逐镜判定（看场景与光位）</span>
+                </div>
+
+                <div className="edit-field">
+                  <span className="edit-label">颗粒</span>
+                  <label className="edit-check">
+                    <input type="checkbox" checked={!!fx.grain.on}
+                      onChange={e => patchFx('grain', { on: e.target.checked })} /> 胶片颗粒
+                  </label>
+                  <input type="range" min={0} max={24} step={1} value={fx.grain.amount}
+                    disabled={!fx.grain.on}
+                    onChange={e => patchFx('grain', { amount: Number(e.target.value) })} />
+                  <span className="edit-val">{fx.grain.amount}</span>
+                  <span className="edit-label">暗角</span>
+                  <input type="range" min={0} max={1} step={0.05} value={fx.grain.vignette}
+                    disabled={!fx.grain.on}
+                    onChange={e => patchFx('grain', { vignette: Number(e.target.value) })} />
+                  <span className="edit-val">{Math.round(fx.grain.vignette * 100)}%</span>
+                </div>
+
+                <div className="edit-field">
+                  <span className="edit-label">泛光</span>
+                  <label className="edit-check">
+                    <input type="checkbox" checked={!!fx.bloom.on}
+                      onChange={e => patchFx('bloom', { on: e.target.checked })} /> 高光 Bloom
+                  </label>
+                  <input type="range" min={0} max={0.8} step={0.02} value={fx.bloom.strength}
+                    disabled={!fx.bloom.on}
+                    onChange={e => patchFx('bloom', { strength: Number(e.target.value) })} />
+                  <span className="edit-val">{Math.round(fx.bloom.strength * 100)}%</span>
+                  <span className="edit-hint">只吃高光（路灯/霓虹/湿地面），不是整片发雾</span>
+                </div>
+
+                <div className="edit-field">
+                  <span className="edit-label">转场</span>
+                  <label className="edit-check">
+                    <input type="checkbox" checked={!!fx.transition.on}
+                      onChange={e => patchFx('transition', { on: e.target.checked })} /> 按情绪自动选型
+                  </label>
+                  <span className="edit-hint">打斗/冲击 → 白闪入 · 离别/场景切换 → 黑场入 · 同场 → 叠化（时长仍由剪辑工程定，不会被偷偷改）</span>
+                </div>
+
+                <div className="edit-field">
+                  <span className="edit-label">环境音床</span>
+                  <label className="edit-check">
+                    <input type="checkbox" checked={!!fx.ambient.on}
+                      onChange={e => patchFx('ambient', { on: e.target.checked })} /> 按场景自动生成
+                  </label>
+                  <input type="range" min={0} max={1} step={0.05} value={fx.ambient.volume}
+                    disabled={!fx.ambient.on}
+                    onChange={e => patchFx('ambient', { volume: Number(e.target.value) })} />
+                  <span className="edit-val">{Math.round(fx.ambient.volume * 100)}%</span>
+                  <span className="edit-hint">雨 / 街道 &amp; 地铁 / 室内底噪；有原生环境音时叠加而不是替换</span>
+                </div>
+
+                <div className="edit-field">
+                  <span className="edit-label">片头片尾卡</span>
+                  <label className="edit-check">
+                    <input type="checkbox" checked={!!fx.cards.on}
+                      onChange={e => patchFx('cards', { on: e.target.checked })} /> 剧名卡 + 下集预告卡
+                  </label>
+                  <input type="range" min={0} max={6} step={0.2} value={fx.cards.title_sec}
+                    disabled={!fx.cards.on}
+                    onChange={e => patchFx('cards', { title_sec: Number(e.target.value) })} />
+                  <span className="edit-val">{Number(fx.cards.title_sec).toFixed(1)}s</span>
+                  <input type="range" min={0} max={8} step={0.2} value={fx.cards.end_sec}
+                    disabled={!fx.cards.on}
+                    onChange={e => patchFx('cards', { end_sec: Number(e.target.value) })} />
+                  <span className="edit-val">尾 {Number(fx.cards.end_sec).toFixed(1)}s</span>
+                </div>
+
+                {!!fx.cards.on && (
+                  <div className="edit-field">
+                    <span className="edit-label">卡上文字</span>
+                    <input value={fx.cards.title} placeholder="剧名（留空取项目名）"
+                      onChange={e => patchFx('cards', { title: e.target.value })} style={{ maxWidth: 260 }} />
+                    <input value={fx.cards.subtitle} placeholder="副标题（留空取 第 N 集·标题）"
+                      onChange={e => patchFx('cards', { subtitle: e.target.value })} style={{ maxWidth: 300 }} />
+                    <input value={fx.cards.next_hint} placeholder="下集预告文案（留空显示「本集完」）"
+                      onChange={e => patchFx('cards', { next_hint: e.target.value })} style={{ maxWidth: 320 }} />
+                  </div>
+                )}
+
+                <div className="edit-field">
+                  <span className="edit-label">分镜加速</span>
+                  <button className="small ghost" disabled={!!fxBusy} onClick={autoSpeed}>
+                    {fxBusy === 'speed' ? '计算中…' : '⚡ 按动作强度自动变速（0.8–1.6）'}
+                  </button>
+                  <span className="edit-hint">
+                    打斗提速、情绪镜微慢；速度写回剪辑工程，所以字幕与混音不会错位
+                  </span>
+                </div>
+
+                <div className="edit-field">
+                  <button className="small accent" disabled={!!fxBusy} onClick={saveFx}>
+                    {fxBusy === 'save' ? '保存中…' : '💾 保存特效配置'}
+                  </button>
+                  <span className="edit-hint">配置随剧集落盘，渲染时生效；关掉哪一项就等于回到「没有那一层」</span>
+                </div>
+              </>
+            )}
+          </div>
 
           <div className="section-head" style={{ marginTop: 18 }}>
             <h3>BGM 自动剪辑<em>（按节拍对齐场景与台词入口）</em></h3>

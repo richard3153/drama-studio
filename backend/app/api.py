@@ -23,7 +23,7 @@ from .scheduler.vram import comfy_free_vram_gb, registry
 from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service
-from .services import edit_edl, edit_render, edit_bgm, edit_tracks
+from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
                             assemble_character_prompt,
@@ -4564,6 +4564,57 @@ async def episode_edl_render(eid: int):
                                                        "project_id": ep.project_id})
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id, "task_type": "edit_render"}
+
+
+# ---------- 成片特效层（#296）：调色/颗粒/泛光/转场/环境音床/片头片尾卡 ----------
+
+@router.get("/episodes/{eid}/fx")
+async def episode_fx(eid: int):
+    """读本集的特效配置（缺省就返回默认值，不落盘）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        return {"fx": edit_fx.load(ep.project_id, eid)}
+
+
+@router.put("/episodes/{eid}/fx")
+async def episode_fx_save(eid: int, body: dict = Body(...)):
+    """保存特效配置。所有数值都会被夹到安全区间——界面传 999 也不会把片子调坏。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        cfg = edit_fx.save(ep.project_id, eid, body.get("fx") or body)
+        return {"fx": cfg}
+
+
+@router.post("/episodes/{eid}/fx/auto-speed")
+async def episode_fx_auto_speed(eid: int):
+    """按动作强度给每镜算倍速并**写回剪辑工程**（所以时间轴/字幕/混音自动跟着变），
+    而不是渲染时偷偷改速——那样字幕和画面一定错位。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        cfg = edit_fx.load(ep.project_id, eid)
+        sp = cfg.get("speed") or {}
+        doc = edit_edl.load(db, ep.project_id, eid)
+        has_lines = {c.get("shot_idx") for c in (doc.get("clips") or []) if c.get("lines")}
+        speeds = edit_fx.auto_speeds(db, eid, float(sp.get("min") or 0.85),
+                                     float(sp.get("max") or 1.45), with_lines=has_lines)
+        changed = 0
+        for c in doc.get("clips") or []:
+            v = speeds.get(c.get("shot_idx"))
+            if v is None:
+                continue
+            if abs(float(c.get("speed") or 1.0) - v) > 0.001:
+                changed += 1
+            c["speed"] = v
+        doc = edit_edl.save(ep.project_id, eid, doc)
+        doc["_timeline"] = edit_edl.timeline(doc)
+        doc["_upgrades"] = edit_edl.upgrade_report(db, ep.project_id, eid)
+        return {"changed": changed, "doc": doc}
 
 
 class BatchIn(BaseModel):
