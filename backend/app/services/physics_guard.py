@@ -65,6 +65,32 @@ _BY_CLASS_VIDEO = {
 _BASE_FRAME = ("anatomically consistent figure, relaxed shoulders, both feet on the ground, "
                "arms in a natural line with the torso")
 
+# 【#287b】特写/近景不能补"脚踩地、迈步"这类下肢词。
+# P14 实测：s21 是"苏芮嘴角抽动"的特写，提示词尾巴上却挂着
+# "both feet on the ground … mid-stride with one foot forward and the other pushing off"
+# —— 模型照字面把画幅拉到脚上，出一张只有小腿和靴子的图；s21–s25 连着五镜同一个病。
+# 全身约束对中景/全景是"防扭曲"，对特写是"改构图"，所以按景别换一套：
+#   · 特写：只约束头颈肩（脸是主体，下半身根本不在画内）
+#   · 近景：约束上半身（手臂到手，腿不在画内）
+#   · 中景/全景：保留原来的全身版本
+_BASE_FRAME_CLOSE = ("anatomically consistent head and neck, symmetric shoulders, "
+                     "the head sits naturally on the shoulders")
+_BASE_FRAME_NEAR = ("anatomically consistent upper body, level shoulders, "
+                    "arms in a natural line with the torso")
+
+# 特写里这些"动作尾巴"会把画幅往下拉，一律不补；grip 例外（手在画内才需要判可读性）
+_CLOSE_TAIL_SKIP = ("walk", "sit", "rise", "strike", "turn")
+
+
+def _size_class(shot) -> str:
+    sz = str(getattr(shot, "shot_size", "") or "")
+    low = sz.lower()
+    if "特写" in sz or "close" in low:
+        return "close"
+    if "近景" in sz or "near" in low:
+        return "near"
+    return "body"
+
 _BY_CLASS_FRAME = {
     "walk": "mid-stride with one foot forward and the other pushing off",
     "grip": "the hand wraps the object from a plausible angle, fingers readable",
@@ -118,12 +144,25 @@ def video_tokens(shot) -> str:
 
 
 def frame_tokens(shot) -> str:
-    """首帧提示词要补的那 1 句（英文，短）。无人物镜返回空。"""
+    """首帧提示词要补的那 1 句（英文，短）。无人物镜返回空。
+
+    【#287b】按景别换约束集：特写/近景不补下肢词，否则"脸的特写"会被画成
+    "小腿和靴子"（P14 s21–s25 五连击的机制）。
+    """
     if _no_person(shot):
         return ""
     cls = action_class(shot)
-    tail = _BY_CLASS_FRAME.get(cls, "")
-    return ", ".join(x for x in (_BASE_FRAME, tail) if x)
+    sz = _size_class(shot)
+    if sz == "close":
+        base = _BASE_FRAME_CLOSE
+        tail = _BY_CLASS_FRAME.get(cls, "") if cls in ("grip",) else ""
+    elif sz == "near":
+        base = _BASE_FRAME_NEAR
+        tail = _BY_CLASS_FRAME.get(cls, "") if cls in ("grip", "idle") else ""
+    else:
+        base = _BASE_FRAME
+        tail = _BY_CLASS_FRAME.get(cls, "")
+    return ", ".join(x for x in (base, tail) if x)
 
 
 def _no_person(shot) -> bool:

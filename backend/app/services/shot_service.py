@@ -1321,6 +1321,169 @@ def _near_anchor_image(db, shot: Shot) -> str:
     return ""
 
 
+# 【#287】这些词说明本镜的主体是手/腕，定妆正脸当 init 会把手部镜改成大头照。
+# 只收**手部**：`boots/legs/feet/knee/sleeve/cuff` 不能进这个表——服装槽里永远写着
+# "black leather ankle boots"，旧版物理守卫还会补 "both feet on the ground"，
+# 拿整条提示词去匹配的话每张近景/特写都会被判成"脚部特写"，正脸锚永远接不上。
+_PORTRAIT_PART_RE = re.compile(
+    r"hands?|fingers?|fingertip|palm|wrist|thumb|knuckles?|fist|手|指|掌|腕",
+    re.I)
+
+# 【#287d】只有"脸/表情确实是主体"的镜才配吃定妆正脸锚。
+# P14 s24 是"金属芯片悬浮特写"，锚上正脸后画面变成周城的大头照、芯片成了项链坠——
+# 主体被换掉了。判据：本镜有道具、且提示词里没有任何脸部线索 → 不接正脸锚。
+# 注意必须带词边界：裸 `face` 会命中 "surface"（P14 s24 的 "waterdrops sliding off surface"
+# 就这样把"芯片特写"判成了脸部镜）。
+_FACE_CUE_RE = re.compile(
+    r"\b(faces?|eyes?|eyelid|mouth|lips?|smile|grin|smirk|expression|gaze|stare|"
+    r"glance|brow|jaw|cheek|temple|tear|breath|pant)\b", re.I)
+
+
+def _action_blob(shot) -> str:
+    """动作本体（不含服装/道具/光影那套模板词）。
+
+    判"主体是手还是脸"必须只看动作：整条 image_prompt 里永远有
+    "metal ID badge clipped to pocket"、"watch on his wrist"、"black leather ankle boots"，
+    拿全文匹配等于把每张近景都判成手/脚特写（P14 s12 就是这么被 'wrist' 挡掉的）。
+    """
+    parts = []
+    for k in ("subject_action", "action", "beat", "description"):
+        v = getattr(shot, k, "")
+        if isinstance(v, str) and v.strip():
+            parts.append(v.strip())
+    return " ".join(parts).strip()
+
+
+def _portrait_anchor_image(db, shot: Shot, save_root: Path, qw: int, qh: int,
+                           text: str = "", bg: str | None = None) -> Path | None:
+    """近景/特写改锚**角色定妆正脸**（用户口径 2026-12-16）。
+
+    【为什么要换】原来这一档用的是「同角色同景别、上一张 QC 过的首帧」当 init
+    （`_near_anchor_image`）。机制上等于"拿上一镜的构图，只改内容"：denoise 0.6
+    下构图几乎不动，于是**第一张出歪的镜会被后面一路继承**。P14 实测就是这条链：
+    s21 出一张低机位小腿 → s22/s23/s24/s25 同角色同景别接着往上接，五镜全是腿和靴子，
+    苏芮还连着五镜"弯腰撑膝"。锚图是"成品帧"，错误会复利；定妆照是**干净的、只含这个人**
+    的标准图，不会把别人的错误姿势带进来。
+
+    【和 #204j 那条"脸图不能当 init"的区别】当时以 `face_lock_path` 当 init、denoise
+    0.70/0.76 各跑一次，结论是"构图被死锁成正面大头 + 白底"。现在条件变了：
+      · 那时是**纯文生图 + 一张脸图**，身份全靠 init，所以不敢抬 denoise；
+      · 现在 `_face_ref_paths` 已把 [脸锁, 立绘] 作为**参考图**喂进 Qwen 文本编码器，
+        身份由参考图承担 → init 的职责只剩"给一个正脸构图"，可以放心把 denoise
+        抬到 0.80，背景按提示词重画；
+      · 另外在调用处补一句"脸后面是场景"的正向重申（Qwen 负向空转，只能正向压白底）。
+    三者缺一，"白底大头"就会复发，所以别单独调低 `portrait_anchor_denoise`。
+
+    【取景】定妆照是"头肩"尺度，所以按目标画幅 cover 裁切时**顶部留 4% 边**、
+    往下取到头肩：裁掉的是脚和地面，不是头顶。手/脚/衣料类特写直接不接这个锚。
+    """
+    try:
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]") if str(x).strip()]
+    except Exception:
+        return None
+    if len(names) != 1:
+        return None      # 多人镜各自的脸由单人合成通道保证，这里不掺和
+    _sz = str(getattr(shot, "shot_size", "") or "")
+    _low = _sz.lower()
+    if not ("特写" in _sz or "近景" in _sz or "close" in _low or "near" in _low):
+        return None
+    _subj = _action_blob(shot) or text
+    # 中文动作里"面部/表情/嘴角"是**强脸部信号**：s12「被攥住手腕…面部表情从震惊转为冷峻」
+    # 主体明明是脸，但动作里带"腕"，只看手部词会把它误挡掉。「眼神」不算——s10 是
+    # 「双手攥文件…眼神从怀疑转为惊骇」，主体是文件，算进去就会把文件特写改成大头照。
+    _face_strong = bool(re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊", _subj or ""))
+    if _subj and _PORTRAIT_PART_RE.search(_subj) and not _face_strong:
+        return None      # 手部/腕部特写：正脸锚会把主体换成头
+    try:
+        _has_pr = bool(json.loads(getattr(shot, "props_json", "") or "[]"))
+    except Exception:
+        _has_pr = False
+    # 有道具但动作通篇没提脸 → 这是物件镜，正脸锚会把"芯片特写"画成"大头照 + 项链"
+    if _has_pr and _subj and not (_FACE_CUE_RE.search(_subj) or _face_strong):
+        return None
+    try:
+        c = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id,
+            Character.name == names[0])).first()
+    except Exception:
+        return None
+    if c is None:
+        return None
+    src = str(getattr(c, "face_lock_path", "") or "")
+    if not src or not Path(src).exists():
+        # 没钉脸锁的角色：退到最新一张 face_ref（与 `_face_ref_paths` 同一取法）
+        try:
+            from ..db import AssetImage as _AI
+            _r = db.scalars(select(_AI).where(
+                _AI.character_id == c.id,
+                _AI.kind == "face_ref").order_by(_AI.id.desc())).first()
+            src = str(getattr(_r, "file_path", "") or "") if _r else ""
+        except Exception:
+            src = ""
+    if not src or not Path(src).exists():
+        return None
+    try:
+        import hashlib
+        from PIL import Image, ImageFilter
+        _tag = hashlib.md5((src + "|" + str(bg or "") + "|v4").encode("utf-8")).hexdigest()[:8]
+        out = Path(save_root) / f"p{shot.project_id}_s{shot.idx}_portraitinit_{_tag}.png"
+        if out.exists():
+            return out
+        im = Image.open(src).convert("RGB")
+        sw, sh = im.size
+        tr = qw / qh
+        if sw / sh > tr:
+            nw = int(round(sh * tr))
+            x0 = (sw - nw) // 2
+            im = im.crop((x0, 0, x0 + nw, sh))
+        else:
+            nh = int(round(sw / tr))
+            y0 = min(int(round(sh * 0.04)), max(0, sh - nh))
+            im = im.crop((0, y0, sw, y0 + nh))
+        im = im.resize((qw, qh), Image.LANCZOS)
+        # 【#287c】定妆照几乎都是"白底棚拍"。纯用它当 init，哪怕 denoise 0.80，
+        # 模型也把整块白背景当成已定稿保留下来（P14 s21/s28 实测：脸对了、背景全白），
+        # 正负向都压不住——负向在 Qwen 通道空转，正向"脸后面是车站"也顶不动 init 的大色块。
+        # 所以先做一次"廉价抠像"：以四边中位色当背景色，容差内的像素直接换成场景板。
+        # 不是精细 matte（头发丝会有 1-2px 残边），但 denoise 0.80 会把它全洗掉，
+        # 而白底这个"大面积定稿"被物理删除，模型只能照提示词重画环境。
+        try:
+            if bg is not None and Path(bg).exists():
+                import numpy as _np
+                _b = Image.open(str(bg)).convert("RGB")
+                if _b.size != (qw, qh):
+                    _b = _b.resize((qw, qh), Image.LANCZOS)
+                _b = _b.filter(ImageFilter.GaussianBlur(max(6, qw // 40)))
+                _a = _np.asarray(im).astype(_np.int16)
+                _e = _np.asarray(_b).astype(_np.int16)
+                _border = _np.concatenate([
+                    _a[:4].reshape(-1, 3), _a[-4:].reshape(-1, 3),
+                    _a[:, :4].reshape(-1, 3), _a[:, -4:].reshape(-1, 3)])
+                _bgc = _np.median(_border, axis=0)
+                # 只有"背景真是均匀亮色"才敢替换，否则（暗背景/复杂背景）原样保留
+                if _bgc.min() > 120:
+                    _dist = _np.abs(_a - _bgc).sum(axis=2)
+                    _keep = (_dist >= 54).astype(_np.float32)      # 1=人，0=背景
+                    _soft = Image.fromarray((_keep * 255).astype(_np.uint8), mode="L")
+                    # 抗锯齿边缘像素是"人色 + 白底"的混合值，容差判不掉，会留下一圈白描边
+                    # （实测 s21 每根发丝都镶一条白线）。先腐蚀 2px 把人往外缩，
+                    # 让这圈混色归属背景，再羽化，边缘才是场景色而不是白色。
+                    _soft = _soft.filter(ImageFilter.MinFilter(5))
+                    _soft = _soft.filter(ImageFilter.GaussianBlur(4))
+                    _k = (_np.asarray(_soft).astype(_np.float32) / 255.0)[..., None]
+                    _mix = _a * _k + _e * (1.0 - _k)
+                    im = Image.fromarray(_mix.clip(0, 255).astype(_np.uint8), mode="RGB")
+        except Exception as _e2:
+            print(f"[#287c] 定妆照换底失败（保留原图）s{getattr(shot, 'idx', '?')}: {_e2}",
+                  flush=True)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        im.save(out)
+        return out
+    except Exception as _e:
+        print(f"[#287] 定妆正脸 init 生成失败 s{getattr(shot, 'idx', '?')}: {_e}", flush=True)
+        return None
+
+
 def _prop_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path | None:
     """把**道具资产主图** cover 裁成目标画幅，当物件镜的 img2img init。
 
@@ -2881,7 +3044,43 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 init, denoise, init_from = str(_sinit), _dn, "场景资产图"
         except Exception as _e:
             print(f"[scene-init] s{shot.idx} 失败: {_e}", flush=True)
-    # 【#204j】近景/特写：没有同构的资产锚，就退回"同角色上一张 QC-pass 首帧"当 init。
+    # 【#287】近景/特写改锚「角色定妆正脸」（用户 2026-12-16 拍板）。
+    # 原先是「同角色同景别、上一张 QC 过的首帧」——错误会复利：P14 里 s21 出了一张
+    # 低机位小腿，后面 s22–s25 同角色同景别一路接着锚，五镜全是腿靴。定妆照只含这个人，
+    # 不带别人的错误姿势；身份由参考图（脸锁 + 立绘）负责，init 只负责给一个正脸构图，
+    # 所以 denoise 可以抬到 0.80，让背景按提示词重画（否则会把白底一起继承）。
+    if not init and frame_type == "first" and _p.get("near_anchor") is not False \
+            and _nchar_all == 1 and not _is_wide and not _is_mid \
+            and not _obj_only_shot(shot, prompt):
+        try:
+            # 背景板：拿场景 init（已按画幅裁好）当"脸后面的空间"，
+            # 顺手做掉定妆照的白底（见 _portrait_anchor_image 里的 #287c）
+            _bgp = None
+            try:
+                _bgp = _scene_init_image(db, shot, save_root, qw, qh)
+            except Exception:
+                _bgp = None
+            _pimg = _portrait_anchor_image(db, shot, save_root, qw, qh, prompt,
+                                           bg=str(_bgp) if _bgp else None)
+            if _pimg:
+                init, denoise, init_from = str(_pimg), float(
+                    _p.get("portrait_anchor_denoise") or 0.80), "角色定妆正脸"
+                # 定妆照的先天缺陷是干净背景：Qwen 的负向节点是 ConditioningZeroOut（cfg 2.5），
+                # 写 "white background" 进负向等于没写，只能正向把"脸后面是什么"说出来。
+                try:
+                    _env_txt, _ = _scene_env_split(db, shot)
+                except Exception:
+                    _env_txt = ""
+                if _env_txt:
+                    prompt = (prompt.rstrip(" ,.") +
+                              f", the space around the subject is {_env_txt}, "
+                              "environment visible behind the head, natural depth of field, "
+                              "not a plain studio backdrop")
+                print(f"[#287] s{shot.idx} 改锚定妆正脸：{Path(_pimg).name} "
+                      f"denoise {denoise}", flush=True)
+        except Exception as _e:
+            print(f"[#287] s{shot.idx} 定妆正脸锚失败: {_e}", flush=True)
+    # 【#204j】没有定妆图可锚时，退回"同角色上一张 QC-pass 首帧"当 init。
     # 这是把用户口径落在最后一档景别上——整片 22 镜里 17 镜是近景/特写，只要它们还走
     # 纯文生图，"脸不像"就会一直复发。
     if not init and frame_type == "first" and _p.get("near_anchor") is not False \
@@ -2998,6 +3197,30 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             neg = (neg + ", oversized hand, giant fingers, floating object, cut-out sticker, "
                           "object pasted on top of the frame, hand detached from the arm") \
                 if neg else neg
+    # 【#280b】角色板"随身道具"面板泄漏：角色设计板右下角有一格 accessory（耳机/手表/
+    # 钱包/钥匙/便签/笔），首帧一旦把整张板当参考图喂进去，模型就把耳机当成本人的
+    # 招牌配件——P13 全片 20 多镜里林默耳朵上一直挂着耳机，剧本里根本没有这件东西。
+    # 只在"本镜道具清单没点名这件东西"时压，避免把真需要耳机的镜压掉。
+    if _nchar_all >= 1:
+        try:
+            _prop_names_low = " ".join(
+                str(x) for x in json.loads(getattr(shot, "props_json", "") or "[]")).lower()
+        except Exception:
+            _prop_names_low = ""
+        _acc_neg, _acc_pos = [], []
+        for _zh, _en in (("耳机", "headphones"), ("耳麦", "headset"),
+                         ("手表", "wrist watch"), ("钱包", "wallet")):
+            if _zh in _prop_names_low or _en in _prop_names_low:
+                continue
+            _acc_neg.append(_en)
+        if _acc_neg:
+            neg = (neg + ", " if neg else "") + (
+                ", ".join(_acc_neg) +
+                ", headphones on head, headphones around neck, earphones, earbuds, "
+                "wristwatch, smartwatch, wallet held in hand")
+            prompt = (prompt.rstrip(" ,.") +
+                      ", wears only the clothing described here and no accessory taken from "
+                      "the character sheet's accessory panel, bare ears, empty wrists")
     # 同理，"突然的冷暖对比"这类叙事句不是光位（项目 7 s2）。这里再兜一次：
     # 存储的 image_prompt 是早前组装的，模板侧改了也追不到存量镜头。
     try:
@@ -4667,6 +4890,14 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     _merge_tail = (", two distinctly different people with different faces, different "
                    "hairstyles and different clothing" + _who +
                    ", both characters standing in the same single scene, one seamless frame, "
+                   # 【#280a】P13 s23 实测：合成指令只写了"两人"，模型把第二个人画成一个
+                   # 小人站在第一个人胸口上（比例完全错）；s21/s22 又都落成"两人并排立正
+                   # 面向镜头"的立绘感。这两条先验必须显式否定：同地平线/同眼高/成年同比例，
+                   # 且两人在纵深上错开、身体朝向彼此，而不是排队照相。
+                   ", both figures stand on the same floor line at the same eye level and "
+                   "the same adult body scale, one figure slightly nearer the camera and the "
+                   "other a step behind, bodies angled toward each other with weight on one "
+                   "leg, caught in the middle of the action rather than posing, "
                    "no collage, no split screen, no panel layout, no duplicated body, "
                    "do not copy one face onto both figures")
     _papers_all = _paper_texts(db, shot)
@@ -4693,10 +4924,16 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     if state_prefix:
         _mp = state_prefix + _mp
         print(f"[#256] s{shot.idx} 合成路径补连续性前缀", flush=True)
+    # 【#280a】合成专用负向：小人/玩偶/并排立正/贴纸式人像。多人合成最容易出的三类废图。
+    _cneg = (neg + ", " if neg else "") + (
+        "miniature person, tiny figure standing on the other person's body, small doll figure, "
+        "action figure, chibi, child-sized adult, two adults in a lineup, both facing the camera "
+        "squarely like a photo pose, character sheet pose, mannequin pose, stiff symmetric pose, "
+        "pasted-on second figure")
     shot._sent_prompt = _mp
     try:
         out = [await _qwen_t2i(comfy, model, _mp,
-                               neg, _refs_all, qw, qh, seed + 99, save_root,
+                               _cneg, _refs_all, qw, qh, seed + 99, save_root,
                                f"{prefix}_merge")]
     except Exception as e:
         print(f"[#194] 多参考合成失败：{type(e).__name__}: {e}", flush=True)
