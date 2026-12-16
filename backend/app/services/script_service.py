@@ -553,6 +553,26 @@ def _char_short(slots: dict, budget: int = 22) -> str:
     hair = _clip_words(_clean(slots.get("hair")).split(",")[0], 6)
     if hair:
         parts.append(hair)
+    # 【#295】单人镜补五官锚 + 固定面部标记。短版模板（TPL 49–54）的 char_short
+    # 原来只有「性别年龄 + 发型 + 服装 + 配件」，**一个五官词都没有**：
+    # P14 s14/s16/s17 全是这套模板，脸只能靠底模先验，出的就是"同一位通用动漫帅哥"。
+    # 这里补 face_visual（脸锁图反读出来的五官）+ 痣/疤/肤色（跨镜不能丢的识别锚）。
+    if budget >= 22:
+        _fv = _clip_words(_clean(slots.get("face_visual")), 9)
+        if _fv:
+            parts.append(_fv)
+        _face = str(slots.get("face") or "")
+        _marks = []
+        _m = re.search(r"(small mole[^,，]*)", _face, re.I)
+        if _m:
+            _marks.append(_m.group(1).strip())
+        _s = re.search(r"(small scar[^,，]*)", _face, re.I)
+        if _s:
+            _marks.append(_s.group(1).strip())
+        _skin = ("porcelain skin" if "porcelain" in (_face + str(slots.get("makeup") or "")).lower()
+                 else "light warm skin tone")
+        _marks.append(_skin)
+        parts.append(", ".join(_marks))
     clothing = _clean(slots.get("clothing"))
     if clothing:
         parts.append(_clip_words(clothing, 14))
@@ -1066,20 +1086,27 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
         }
     if _hasprop:
         # 手+道具（攥着工牌/拿着文件/捏着芯片）：物件必须留在画内，才是这一幕的信息。
-        # 【#293】取景收紧到「拇指 + 两三根指头 + 物件」：整只手全进画时 Qwen 在 768
-        # 竖幅上爱多画一根手指（s1/s5 两版都是 6 指），切掉指根以后数不出来。
+        # 【#295】原句写死「only the thumb, two or three fingers and the object」，
+        # 模型把"两三根手指"当**事实**执行——s1/s3/s5 三镜全部只有三根指头，
+        # 用户看到的就是"手畸形"。数手指的写法一律删掉，改成"手指被物件挡住一部分"，
+        # 并把解剖学正向锚写进 prefix（五指分明、指节比例正常、手的尺寸与物件匹配）。
         _suf = ("hand and object only, face and head out of frame, cropped at the wrist, "
-                "the grip is tight so only the thumb, two or three fingers and the object "
-                "are inside the frame")
+                "the fingers are partly hidden behind the object, the visible knuckles "
+                "read as a normal human hand")
         if _back_side:
             _suf += (", the object is turned so its back side faces the camera, "
                      "no logo or title printed on this side")
         return {
             "char_short": "",
-            "framing_short": "close-up on the hand and the object it holds",
-            "prefix": ("close-up detail shot of a hand gripping the object, fingers wrapped "
-                       "around it, the object clearly visible inside the grip, "
-                       "hand and object fill most of the frame"),
+            "framing_short": "medium close-up on the hand and the object it holds",
+            # 【#295】原 prefix 写「hand and object fill most of the frame」——9:16 竖幅上
+            # 这句直接把一只手放大到占满整幅，用户看到的是"巨手 + 工牌悬在掌心"（s3/s5/s26）。
+            # 真实手持工牌的比例：手占画面 1/4～1/3，袖口从下缘入画，背景仍可读。
+            "prefix": ("medium close-up shot of a hand holding the object at arm's length, "
+                       "five fingers with normal proportions, the hand occupies about a "
+                       "third of the frame, the sleeve and wrist enter from the bottom edge, "
+                       "the object sits at natural pocket size, background of the location "
+                       "readable behind the hand"),
             "suffix": _suf,
         }
     return {
@@ -3080,6 +3107,12 @@ def _contact_seg(shot: dict, en_of) -> str:
     """
     kind = (shot.get("contact_kind") or "").strip().lower()
     desc = (shot.get("contact") or "").strip()
+    # 【#295】空镜不许有接触物理。P14 s9 是「空镜·站台特写」（characters=[]），
+    # 但 contact 字段还挂着「苏芮右手拇指与食指捏住纸条一角、从衣领内抽出递给周城」，
+    # 首帧于是画出一只手 + 一层衣领，用户看到的是「空镜里凭空多了半个人、衣服像两层」。
+    # 无人物的镜头没有任何接触可言，整段跳过。
+    if not (shot.get("characters") or []):
+        return ""
     if kind not in _CONTACT_CONSEQ:
         return ""
     en = (en_of(shot, "contact", desc) or desc) if desc else ""
@@ -5140,6 +5173,19 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             vars_ff["task"] = ""
             vars_ff["action"] = ", ".join(x for x in (
                 _pv["prefix"], vars_ff.get("action") or "", _pv["suffix"]) if x)
+            # 【#295】部位特写里只留**动作真正拿着**的那件道具。
+            # s22（苏芮从袖口抽出半截芯片）的 props 挂着「金属芯片 + 工牌」两件，
+            # 提示词把两件都写进去，模型把芯片和工牌糊成一张"写着工牌的金属卡"——
+            # 用户看到的就是"道具奇怪"。
+            try:
+                _act_zh2 = str(shot.get("action") or shot.get("subject_action") or "")
+                _keep2 = [n for n in (shot.get("props") or []) if n and n in _act_zh2]
+                if _keep2 and len(_keep2) < len(shot.get("props") or []):
+                    vars_ff["props_short"] = single_moment(
+                        _prop_tokens_for(_keep2, props_db))
+                    print(f"[#295] 部位特写道具收窄：{_keep2}", flush=True)
+            except Exception as _e:
+                print(f"[#295] 部位特写道具收窄失败: {_e}", flush=True)
         else:
             _ov = _prop_closeup_vars(str(shot.get("action") or shot.get("subject_action") or ""),
                                      slots_en.get("shot_size", ""),

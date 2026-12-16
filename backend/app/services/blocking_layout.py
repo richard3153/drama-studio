@@ -308,6 +308,17 @@ def blocking_tokens(layout: list[dict], shot_size: str = "",
         if not re.search(r"[a-zA-Z]", str(label)):
             label = f"person {i + 1}"
         look = str(looks.get(it["name"]) or "").strip().strip(",")
+        # 【#295】别名解析偶尔把**道具**当成人的标签：P14 s30 的段落里出现过
+        # "2 people in the scene: female long ... , id badge in dark grey oversized hoodie"，
+        # 模型读成"有一个人叫 id badge"。标签一旦命中道具名词，改用性别指代。
+        if re.search(r"\b(badge|card|phone|document|papers?|envelope|chip|key|screen)\b",
+                     str(label), re.I):
+            if "woman" in look.lower():
+                label = "the woman"
+            elif "man" in look.lower():
+                label = "the man"
+            else:
+                label = f"person {i + 1}"
         who = f"{label} in {look}" if look else label
         cx = it["cx"]
         side = "frame right" if cx > 0.6 else ("frame left" if cx < 0.4 else "center frame")

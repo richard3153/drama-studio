@@ -2,6 +2,20 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#295 P14 逐镜十一类缺陷收口（2026-12-16，用户逐镜点名）**：用户按 s3–s32 点出 11 类问题。查清 16 处根因，逐条落改，重出 12 镜（task 1642–1661），验收表 `docs/screenshots/298_p14_all34_fix295.png`。
+  - **空镜出人（s9）**：`_contact_seg` 在 `characters` 为空时仍写"苏芮右手捏纸角"→ 站台长出巨脸。空人物直接返回空串。
+  - **场景串光（s7/s30 白天灰）**：`_light_visible_hint` 把"车厢顶灯 + 车窗冷光"硬编码成所有夜景的可见光斑。改为按场景文本分三档（户外街道/车厢/室内）；另在多人合并指令里补夜景先验（`no daylight, no overcast grey, no flat white ambient`）——合成器会把两张夜景"中和"成灰白天光，只写 `consistent lighting` 管不住。
+  - **衣领被截半（s9/s24 衣物词泄漏）**：`_char_looks` 把 clothing+identity 拼接后取前 6 词，断在 "worn"。改为按 `+ / ,` 切单品取前两件 + 性别词前置。
+  - **痣/肤色漂移（s18/20/21/28/29）**：短版模板的 `char_short` 里 face 槽被 `split()[:12]` 硬切，断在 `small mole under left`；s20/s21 该段干脆被预算挤掉。新增 `_face_marks()` 把痣/疤/肤色单列成句，`_look_tokens` 改为按整条逗号短语累加到预算，绝不切半句。
+  - **多人脸被当道具画（s13/s16/s17/s30 出现 "id badge in dark grey hoodie + worn"）**：`blocking_tokens` 拿道具 label 当人物指代。命中 badge/card/phone/document… 时改用 `the man` / `the woman` / `person i`。
+  - **部位特写自造畸形手（s3/s5/s22/s26/s32）**：① "only the thumb, two or three fingers" 这类"数字指"写法会被模型当事实执行，必出三指手——删除；② "fill most of the frame" 在 9:16 等于"画巨手"——改为 arm's length + 占画幅约 1/3；③ 手指不再全数露在镜头前，允许被物件遮挡，只要求指节读得出正常人手。
+  - **脸特写退化成全身照（s18/20/21/28/29，本轮回滚后修复）**：`_closeup_no_face` 补中文脸词回查（脸/面部/表情/嘴角/目光/眼神…）后，"有脸"被正确识别，立绘参考跟着回来了 → Qwen 照着全身立绘画站姿。修法：单人脸特写（机位变体已撤锚）**只喂脸裁图**，并把提示词里的 `as image_1 and image_2` 改成 `as image_1`（少一张图却写着 image_2，模型会补第二个人——s29 出过"前景大脸+背景同一人全身像"的复制人）。
+  - **部位特写误吃脸特写**：`_hand_part_shot` 的标记里含过于宽泛的 `extreme close-up on`，把"脸特写"也判成手部特写，于是脸与机位句被当"表演段"剜掉 → 出全身。改为只认带 hand/fist/hands-only 的完整标记，并对 `close-up on the face/head/eyes` 直接否决。
+  - **手上道具凭空长出来（s11「礼物」/s22 芯片+工牌糊成一张卡）**：道具库里 `文件` 的 subject 原文含 `red ribbon`，s11 因此像礼物——subject 改为 manila folder 版并重出资产图；s22 属另一类：动作只"抽出半截芯片"，工牌是贯穿道具却仍进外观短句、还被 previz 投影贴字糊到手上。修法两道：`_prop_brief` 与部位特写道具收窄只保留动作里点到的道具（多道具镜生效），`paper_target` 对"动作没提到"的道具不做纸面合成。
+  - **短版模板脸必漂**：`_char_short` 在 budget>=22 时补 `face_visual`（≤9 词）+ 痣疤 + 肤色。
+  - **已接受的结构性限制（勿再靠提示词硬碰）**：多人合成镜（s15/s16/s17/s30/s33）由 Qwen edit 继承单人构图，景别仍偏全身；s14 单人近景脸仍偏通用动漫脸（短版模板 + t2i，脸锁只有一张脸裁图可喂）。
+  - **方法论**：①"数字指"必出畸形手；②"占满画面"在 9:16 = 巨手；③空镜出人几乎都是 contact/light/承接句还在提人；④短版模板 char_short 不含五官与痣/肤色，脸一定漂；⑤场景色温硬编码到某空间会跨场景串光；⑥参考图数量与提示词里的 `image_1/image_2` 指代必须一致。
+
 - **#294b 收尾：多人合成链路两处硬伤（2026-12-16）**：
   - `_side_by_side` 用 ComfyUI 风格的 `prefix`（含 `drama_studio/` 子目录）直接拼本地路径，生成 `...\shots\drama_studio\p13_s7_first_sbs.png` → 整镜 `FileNotFoundError`。改为取 `prefix` 最后一段做叶子名 + `mkdir(parents=True)`。
   - 双人特写走合成链路时，合并指令默认"同地平线全身站立"，s7（镜头卡=特写）合成出来是双人全身照。`_merge_tail` 现按 `shot_size` 追加 `close-up framing, upper bodies only, cropped at the chest, both faces large in the frame, no full body, no feet, no legs`。

@@ -627,13 +627,20 @@ def _char_looks(db, project_id: int, names: list[str]) -> dict[str, str]:
             pj = {}
         cloth = str(pj.get("clothing") or "").strip()
         ident = str(pj.get("identity") or "").strip()
-        bits = [x for x in (cloth, ident) if x]
+        # 【#295 真 bug】原来把 clothing 与 identity 用 ", " 拼起来再取**前 6 个词**：
+        # 周城的 clothing 是 "dark grey oversized hoodie + worn black jeans + rubber rain boots"，
+        # 取前 6 词正好断在 "worn" —— 提示词里于是出现
+        # "id badge in dark grey oversized hoodie + worn stands frame left"，
+        # 模型读到的是一件"被穿着的破布"，服装锚词整段失效（s14~s17 换脸换衣的直接原因之一）。
+        # 现在：服装按 "+" 切成整件，取前两件完整单品；性别单独放最前面。
+        _pieces = [x.strip() for x in re.split(r"[+,，、]", cloth) if x.strip()]
+        _fit = ", ".join(_pieces[:2])
+        _sex = "man" if re.search(r"\bmale\b", ident) else (
+            "woman" if re.search(r"\bfemale\b", ident) else "")
+        bits = [x for x in (_sex, _fit) if x]
         if not bits:
             continue
-        txt = ", ".join(bits)
-        # 限长：多人镜每个人只留前 6 个词，两个人加起来才不至于把 CLIP 挤爆
-        words = [w for w in txt.replace(",", " ").split() if w]
-        out[r.name] = " ".join(words[:6])
+        out[r.name] = ", ".join(bits)
     return out
 
 
@@ -1693,7 +1700,7 @@ def _scene_env_split(db, shot: Shot) -> tuple[str, str]:
         txt = ""
     if not txt and not slight:
         return "", ""
-    _hint = _light_visible_hint(slight)
+    _hint = _light_visible_hint(slight, " ".join(x for x in (txt, str(getattr(sc, "name", "") or "")) if x))
     return txt, ", ".join(x for x in (slight, _hint) if x)
 
 
@@ -1709,21 +1716,50 @@ def _scene_env_tokens(db, shot: Shot) -> str:
     return ", ".join(x for x in (txt, tail) if x)
 
 
-def _light_visible_hint(light: str) -> str:
-    """把光源色温翻译成"可见的光斑/受光面"，让灯真的出现在画面里。"""
+def _light_visible_hint(light: str, scene_text: str = "") -> str:
+    """把光源色温翻译成"可见的光斑/受光面"，让灯真的出现在画面里。
+
+    【#295 场景串光真 bug】原实现把每个色温都硬编码成**某一种空间**的灯：
+    暖光 → "warm ceiling light strips glowing along the car roof / pools of light on
+    the floor and seats"，冷光 → "cool blue light spilling in from the windows"。
+    这两句是车厢内的写法。P14 全片都在**露天公交站台**，首帧提示词里于是同时出现
+    "warm ceiling light strips along the car roof" 和 "light spilling in from the
+    windows"——s7/s30 的夜色一半紫一半灰、站台顶上凭空长出一条车顶灯带，
+    用户说的"夜间光照场景不一致"就是它。现在按场景文本分档：
+    户外街道 / 车厢 / 室内房间，各写自己的光斑。
+    """
     low = (light or "").lower()
     if not low:
         return ""
+    sc = (scene_text or "").lower()
+    _outdoor = any(k in sc for k in ("street", "platform", "bus stop", "outdoor", "road",
+                                     "alley", "bridge", "roof", "pavement", "bus bay"))
+    _vehicle = any(k in sc for k in ("train", "car", "bus interior", "cabin", "carriage",
+                                     "ceiling light strip"))
+    _indoor = (not _outdoor and not _vehicle) and bool(sc)
     out: list[str] = []
-    if any(k in low for k in ("yellow", "warm", "amber", "tungsten", "incandescent")):
-        out.append("warm ceiling light strips glowing along the car roof, "
-                   "warm pools of light on the floor and seats")
+    if any(k in low for k in ("yellow", "warm", "amber", "tungsten", "incandescent",
+                              "orange")):
+        if _vehicle:
+            out.append("warm ceiling light strips glowing along the car roof, "
+                       "warm pools of light on the floor and seats")
+        elif _outdoor or not sc:
+            out.append("warm street lamp glow pooling on the wet pavement, "
+                       "a soft amber rim on nearby surfaces")
+        else:
+            out.append("warm room light falling on the near wall and floor")
     if any(k in low for k in ("green",)):
         out.append("green glow washing over the nearby surfaces")
     if any(k in low for k in ("red", "emergency")):
         out.append("red indicator glow on the walls")
     if any(k in low for k in ("blue", "cool", "rain", "moon")):
-        out.append("cool blue light spilling in from the windows")
+        if _vehicle:
+            out.append("cool blue light spilling in through the car windows")
+        elif _outdoor or not sc:
+            out.append("cool blue light from the street lamps rimming the shelter and "
+                       "the wet ground")
+        else:
+            out.append("cool blue window light spilling across the floor")
     return ", ".join(out[:2])
 
 
@@ -1794,6 +1830,14 @@ def _prop_brief(db, shot: Shot, limit: int = 2) -> list[str]:
         names = [str(x).strip() for x in names if str(x).strip()]
         if not names:
             return []
+        # 【#295】"挂了但没用上"的道具不该进外观短句：s22 的动作只是"抽出半截芯片"，
+        # 工牌是贯穿道具（挂在 props_json 上），短句照旧进提示词 → 手上多出一张
+        # 写着"工牌"的卡片，看起来像凭空长出来的道具。只在多道具镜里做这个过滤。
+        if len(names) >= 2:
+            _blob = _action_blob(shot) or ""
+            _hero = [n for n in names if n in _blob]
+            if _hero:
+                names = _hero
         rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
         by_name = {p.name: p for p in rows}
         out: list[str] = []
@@ -2060,6 +2104,17 @@ def _closeup_no_face(shot: Shot, text: str) -> bool:
     # 人物特写一律保留五官锚词。
     _obj = re.search(r"\b(hands?|fingers?|palm|wrist|pen|key object|ticket|receipt|"
                      r"newspaper|paper|document|phone|screen|cup|glass|badge|button)\b", low)
+    # 【#295】中文动作里明确写到"脸/目光/表情"时，这镜**不是**无脸镜。
+    # 现场：s14（周城松手、目光死死盯着裂开的信封）被 `props 信封 + 特写` 判成物件镜，
+    # 于是脸锁参考图被撤、NAG 按物件抬高，出来的脸完全不是资产里那个人。
+    # 英文提示词里的 gaze 往往在翻译时被压掉，所以这里回查中文原文。
+    try:
+        _zh = str(getattr(shot, "subject_action", "") or "") + str(getattr(shot, "action", "") or "")
+    except Exception:
+        _zh = ""
+    if _zh and any(k in _zh for k in ("脸", "面部", "表情", "嘴角", "目光", "眼神", "眼眶",
+                                      "瞪", "脸色", "眼里")):
+        return False
     try:
         _props = json.loads(getattr(shot, "props_json", "") or "[]") \
             if isinstance(getattr(shot, "props_json", ""), str) else (getattr(shot, "props_json", "") or [])
@@ -2508,6 +2563,39 @@ def _vl_face_visual(path: str, timeout: float = 60.0) -> str:
         return ""
 
 
+def _face_marks(slots: dict) -> str:
+    """角色固定面部标记：痣 / 疤 / 肤色。跨镜必须每次都写。
+
+    【#295 用户现场】s18 的苏芮左眼下一颗泪痣，s20/s21/s28/s29 全没有；肤色也一镜冷白一镜偏暖。
+    痣和疤在 `prompt_json.face` 里，但那一槽会被词数预算挤掉，而且**肤色从来没写进任何槽**
+    （只写了 makeup），于是每次渲染色温一变，脸就换一个色。这里把三项抽出来单独成句。
+    """
+    try:
+        face = str((slots or {}).get("face") or "")
+        low = face.lower()
+        out = []
+        m = re.search(r"(small mole under (?:the )?(?:left|right) eye|mole (?:under|below) "
+                      r"(?:the )?(?:left|right) eye|small mole[^,]*)", face, re.I)
+        if m:
+            out.append(m.group(1).strip())
+        s = re.search(r"(small scar[^,]*)", face, re.I)
+        if s and not any("scar" in x.lower() for x in out):
+            out.append(s.group(1).strip())
+        # 肤色：从 makeup / appearance 推，缺省给一个中性值，保证全片同一色温词
+        skin = ""
+        make = str((slots or {}).get("makeup") or "").lower()
+        for keys, en in (("porcelain", "porcelain skin"), ("fair", "fair skin"),
+                         ("warm", "warm skin"), ("tan", "tanned skin"),
+                         ("pale", "pale skin")):
+            if keys in low or keys in make or keys in str((slots or {}).get("appearance") or "").lower():
+                skin = en
+                break
+        out.append(skin or "light warm skin tone")
+        return ", ".join(x for x in out if x)
+    except Exception:
+        return ""
+
+
 def _look_tokens(db, shot: Shot, max_chars: int = 700, subject_text: str = "") -> str:
     """从角色资产的九段式槽位里取「外形锚词」注入镜头提示词。
 
@@ -2572,13 +2660,30 @@ def _look_tokens(db, shot: Shot, max_chars: int = 700, subject_text: str = "") -
                 # 资产里的林默不是一个脸"在提示词层的直接原因（参考图只是辅助）。
                 # 现在取前 3 段、最多 12 词：够描述眼型/眉型/脸型，又不至于把
                 # 景别/风格词挤掉。
-                segs = [s.strip() for s in raw.split(",") if s.strip()][:3]
+                segs = [s.strip() for s in raw.split(",") if s.strip()][:4]
                 if not segs:
                     continue
-                words = " ".join(segs).split()[:12]
-                seg = " ".join(w for w in words if w.lower() not in ("a", "an", "the"))
+                # 【#295 真 bug】原来是 `" ".join(segs).split()[:12]` —— 按**词数**硬切，
+                # 苏芮的 face 是 "oval face with high cheekbones, deep set eyes,
+                # small mole under left eye"，切到 12 词正好断在 "small mole under left"，
+                # "eye" 被砍掉。条件词一断，模型就当成噪音丢掉，于是 s18 有痣、s20/s21 没痣，
+                # 用户看到的就是"同一张脸的痣和肤色不一致"。现在按**整段**取舍：
+                # 依次累加完整短语，超预算就停，绝不切半句。
+                seg, _used = [], 0
+                for _s in segs:
+                    _w = len(_s.split())
+                    if _used + _w > 12:
+                        break
+                    seg.append(_s)
+                    _used += _w
+                seg = ", ".join(seg)
                 if seg and seg.lower() not in ", ".join(bits).lower():
                     bits.append(seg)
+                # 固定面部标记（痣 / 疤 / 肤色）单独补一次：这三项是跨镜身份识别的锚，
+                # 一旦被预算挤掉就会"同一角色不同镜不同脸"。
+                _marks = _face_marks(slots)
+                if _marks and _marks.lower() not in ", ".join(bits).lower():
+                    bits.append(_marks)
             # 【#234】真正的"同脸"锚：看脸锁图得出的五官描述 + 明确指向参考图。
             # 只靠槽位永远对不上：`face` 槽里没有眼睛（P10 只有 "oval face, pale skin,
             # small mole"），模型就按底模先验画一张通用动漫脸。实测同一 seed 加下面
@@ -2845,6 +2950,77 @@ _OBJ_PERSON_RE = re.compile(
     r"\b(hairs?|faces?|shoulders?|skin|eyes?|head|heads|body|bodies|figure|figures|"
     r"person|people|character|characters|hands?|fingers?|palms?|arms?|legs?|chins?|"
     r"lips|mouth|brows?|eyebrows?)\b", re.I)
+
+# 【#295】手部/部位特写的正向清洗：只剜"脸与表演"，手和物件必须留着。
+# 现场：s3（手指触碰工牌背面）、s4（手指悬在口袋边）的提示词里混进了
+# "eyelids lower and the gaze drifts off target, mouth corners pull down, eyes gloss over,
+# a single shallow swallow" —— 这是拆解层的表演节拍，被无条件塞进了**手部特写**。
+# 正向里只要还有一处写眼睛/嘴角/喉头，Qwen 就一定在画面边缘补一张脸，
+# 于是出现用户说的"脸和手比例不对、脸畸形"。`_OBJ_PERSON_RE` 不能复用：
+# 它连 hand/finger 都删，手部特写会被剜成空镜。
+_PART_FACE_RE = re.compile(
+    r"\b(hairs?|faces?|eyes?|eyelids?|gaze|pupils?|lashes|lips|mouth|brows?|eyebrows?|"
+    r"cheeks?|jaw|jawline|chins?|head|heads|shoulders?|breath|breathes?|swallow|smiles?|"
+    r"smirk|expression|nostrils?|nostril|throat|adam's apple)\b", re.I)
+
+
+def _prop_signatures(db, shot_or_pid, names) -> list:
+    """【#295】把道具中文名换成提示词里那一段英文的"签名"（用于整段删除）。
+
+    道具描述在提示词里是长句（`a rectangular plastic card with rounded corners, standard
+    size 85.6mm x 54mm, glossy ...`），拿名词全串匹配会被改写过的措辞绕过；取开头 5 个词
+    和去掉冠词的核心短语两个签名，命中任一即视为这件道具的段落。
+    """
+    out = []
+    _pid = getattr(shot_or_pid, "project_id", shot_or_pid)
+    try:
+        from ..db import Prop
+        _sel = select(Prop).where(Prop.project_id == _pid)
+        rows = db.scalars(_sel).all()
+    except Exception:
+        return out
+    for r in rows:
+        if str(getattr(r, "name", "") or "") not in list(names or []):
+            continue
+        try:
+            pj = json.loads(getattr(r, "prompt_json", "") or "{}")
+        except Exception:
+            pj = {}
+        sub = str(pj.get("subject") or "").strip().lower()
+        if not sub:
+            continue
+        w = sub.split()
+        out.append(" ".join(w[:5]))
+        out.append(" ".join(w[1:4]) if w[0] in ("a", "an", "the") else " ".join(w[:3]))
+    return [s for s in out if len(s) > 6]
+
+
+def _hand_part_shot(shot: Shot, text: str) -> bool:
+    """手/脚/腕这类**部位特写**：画内只有手和物件，脸必须在画外。
+
+    判据看提示词里的部位特写标记（由 `_part_shot_vars` 生成），并要求单人镜。
+    多人互动镜（掐喉、被攥住手腕）不走这一档——那里两张脸都该在画内。
+    """
+    low = (text or "").lower()
+    if not any(k in str(getattr(shot, "shot_size", "") or "")
+               for k in ("特写", "近景", "close", "detail")):
+        return False
+    if re.search(r"close-?up on (the )?(face|head|eyes)", low) \
+            or "the face fills the frame" in low:
+        return False
+    if not any(m in low for m in (
+            "close-up on the hand", "close-up on two hands",
+            "extreme close-up on the hand", "extreme close-up on two hands",
+            "hand and object only", "face and head out of frame", "clenched fist",
+            "close-up detail shot of a hand", "one hand only", "hand only",
+            "two hands only")):
+        return False
+    try:
+        _n = len([x for x in json.loads(getattr(shot, "characters_json", "") or "[]")
+                  if str(x).strip()])
+    except Exception:
+        _n = 1
+    return _n <= 1
 
 _FACE_CAM_BY_IDX = (
     "three-quarter view, the head turned about 25 degrees off camera, one cheek in shadow",
@@ -3559,11 +3735,16 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         neg = (neg + ", person, people, human figure, silhouette of a person, face, "
                       "shopper, background person, crowd") if neg else neg
         # 【#279d 二修】P13 s18 加了负向人像词后，出图变成"半张脸怼镜头"——动漫底模
-        # 把 "close-up" 直接理解成"人物脸部特写"。空镜的 close-up 其实是"贴着货架拍"，
-        # 所以把景别词改写成不含人物的说法（s1 全景不受影响，s18 特写必中）。
+        # 把 "close-up" 直接理解成"人物脸部特写"。空镜的 close-up 其实是"贴着环境拍"，
+        # 所以把景别词改写成不含人物的说法。
+        # 【#295 修】这里原来写死 "tight framing on the empty shelving"——那是超市货架镜
+        # 的措辞，用在 P14 s9（露天站台空镜）上等于让模型画一排货架，出图成了
+        # "铁架后面一张巨脸"。改成通用空镜句，并显式写"画面里没有人"。
         if "close-up" in prompt:
-            prompt = re.sub(r"\bclose[- ]up\b", "tight framing on the empty shelving, "
-                                               "shallow depth of field", prompt)
+            prompt = re.sub(r"\bclose[- ]up\b",
+                            "tight framing on the empty space, shallow depth of field, "
+                            "no people in frame, the location itself is the subject",
+                            prompt)
     # 【2026-12-07】首帧默认**纯文生图**，不拿任何已有帧当 init。
     # 原来无条件"上一镜帧 → 本镜上一版"两级回退，导致一次坏图（分格/畸形）被
     # 逐版继承、越修越像，永远回不来：s5 的 00007/00008/00009 三版构图几乎逐像素一致，
@@ -3607,30 +3788,77 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # （P14 s24「芯片悬浮」两版都是一张大脸 + 芯片挂在下巴前）。物件镜没有人物身份
     # 要保，负向给足 7.0 不会伤到脸锁。
     _neg_kw: dict = {}
-    if _obj_only_shot(shot, prompt or ""):
-        _neg_kw["NAGuidance.nag_scale"] = 7.0
-        # 【#294b】物件镜还要把"人"从正向里逐段剜掉。去掉外形锚词、人体结构句、脸参考图
-        # 之后，s24 还画出一个头发湿透的男生——残留在句尾的是**天气/特效词**来的
-        # "wet hair and soaked shoulders"、以及承接句 "consistent lighting and character
-        # appearance"。正向里只要还有一处提到 hair / shoulders / character，模型就有理由
-        # 画人，负向 7.0 也拉不回来。这里按逗号段过滤，含人物器官/人物指代的段直接删，
-        # 唯一例外是 "no person in frame" 这类否定句本身。
+    _objk = _obj_only_shot(shot, prompt or "")
+    # 【#295】手/腕/拳这类部位特写：只剜脸与表演，保留手与物件。
+    _partk = (not _objk) and _hand_part_shot(shot, prompt or "")
+    if _objk or _partk:
+        _neg_kw["NAGuidance.nag_scale"] = 7.0 if _objk else 4.8
+        _kre = _OBJ_PERSON_RE if _objk else _PART_FACE_RE
         try:
             _keep, _dropped = [], []
             for _sg in (prompt or "").split(","):
                 _s = _sg.strip()
                 if not _s:
                     continue
-                if _OBJ_PERSON_RE.search(_s) and "no person in frame" not in _s.lower():
+                # 否定句本身必须留（"no person in frame" / "face and head out of frame"）
+                if _kre.search(_s) and not re.search(
+                        r"\b(no|not|out of frame|away from)\b", _s, re.I):
                     _dropped.append(_s)
                     continue
                 _keep.append(_s)
             if _dropped:
                 prompt = ", ".join(_keep)
-                print(f"[#294b] s{shot.idx} 物件镜剜掉人物段 {len(_dropped)} 处: "
-                      + " | ".join(_dropped)[:160], flush=True)
+                _tag = "物件镜" if _objk else "部位特写"
+                print(f"[#294b/#295] s{shot.idx} {_tag}剜掉人物/表演段 "
+                      f"{len(_dropped)} 处: " + " | ".join(_dropped)[:160], flush=True)
+            if _partk and "face and head out of frame" not in (prompt or "").lower():
+                prompt = (prompt or "").rstrip(" ,.") + ", face and head out of frame"
+            # 【#295 三修】部位特写里同时挂着两件道具（s22「指尖捏出半张芯片」还带着工牌）：
+            # 两件东西挤在同一只手里，模型会把它们糊成一张印着字的卡（芯片被画成工牌上的
+            # 贴片）。先做**道具收窄**：只留动作里真的点到的那件，其余整段删掉；
+            # 若动作里确实点到两件，再补一句"空间分离"，不让它们重叠。
+            if _objk or _partk:
+                _props = []
+                try:
+                    _props = [str(x) for x in json.loads(
+                        getattr(shot, "props_json", "") or "[]") if str(x).strip()]
+                except Exception:
+                    _props = []
+                if len(_props) >= 2:
+                    _blob = _action_blob(shot) or ""
+                    _hero = [n for n in _props if n in _blob]
+                    _rest = [n for n in _props if n not in _hero]
+                    if _hero and _rest:
+                        try:
+                            _sigs = _prop_signatures(db, shot, _rest)
+                        except Exception:
+                            _sigs = []
+                        # 中文道具名本身也可能是提示词里的"贴字内容"（`_text_clause` 会把
+                        # 中文原文交给模型写），所以把名字也当签名一起删。
+                        _sigs = list(_sigs) + [n for n in _rest if n]
+                        _kept = []
+                        _cut = 0
+                        for _sg in prompt.split(","):
+                            _s = _sg.strip()
+                            _low = _s.lower()
+                            if _s and any(sig and sig in _low for sig in _sigs):
+                                _cut += 1
+                                continue
+                            _kept.append(_s)
+                        if _cut:
+                            prompt = ", ".join(x for x in _kept if x)
+                            print(f"[#295] s{shot.idx} 部位特写道具收窄：删掉 {_rest} "
+                                  f"({_cut} 段)，只留动作里的 {_hero}", flush=True)
+                        _props = _hero
+                if len(_props) >= 2 and "clearly separated" not in (prompt or "").lower():
+                    prompt = (prompt or "").rstrip(" ,.") + (
+                        ", only one object is pinched between thumb and index finger, "
+                        "the second object lies flat under the palm lower in the frame, "
+                        "the two objects sit in clearly separated positions, "
+                        "different sizes and different materials, no overlap, "
+                        "no merged silhouettes")
         except Exception as _e:
-            print(f"[#294b] s{shot.idx} 物件镜清洗失败: {_e}", flush=True)
+            print(f"[#295] s{shot.idx} 部位特写清洗失败: {_e}", flush=True)
 
     # 【2026-12-08】多人镜走"先出单人再合成"（用户拍板的高成本路线）。
     # 触发条件：≥2 个角色、首帧、不处于接力/保构图重刷（那两种已有 init，构图由 init 决定）。
@@ -3639,7 +3867,14 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 主体是局部（手/喉/眼），两张"单人全身图"没有身份意义，合成器也摆不出这个机位；
     # 交给原来的一图多人链路更合理。
     _sz_raw = str(getattr(shot, "shot_size", "") or "")
-    _local_shot = any(k in _sz_raw for k in ("特写", "close", "detail")) and _nchar_all < 2
+    # 【#295】部位特写（哪怕镜头卡挂着两个人）也不做「单人图再合成」：
+    # s13 是「苏芮攥住周城手腕」的双人**手部**特写，提示词写死了 "two hands only"，
+    # 合成器拿两张全身单人图摆不出「两只手」，只会交回两张人像。
+    _partframe = any(m in (prompt or "").lower() for m in (
+        "two hands only", "hand and object only", "hands only", "face and head out of frame",
+        "one hand only", "hand only"))
+    _local_shot = (any(k in _sz_raw for k in ("特写", "close", "detail")) and _nchar_all < 2) \
+        or _partframe
     if _nchar_all >= 2 and frame_type == "first" and not init and not _local_shot \
             and _p.get("multi_compose") is not False and _p.get("multi_compose") != False:
         return await _qwen_multi_compose(db, task, shot, project, prompt=prompt, neg=neg,
@@ -3670,7 +3905,8 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                        if str(x).strip()]
         except Exception:
             _inames = []
-        if _inames and not _obj_only_shot(shot, prompt or ""):
+        if _inames and not _obj_only_shot(shot, prompt or "") \
+                and not _hand_part_shot(shot, prompt or ""):
             try:
                 if len(_inames) > 1:
                     # 多人：每人一张脸（喂两张立绘会让 Qwen 出宫格拼贴）
@@ -3754,8 +3990,26 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # 喂进编辑通道等于直接下单"画这个人"。P14 s3（手指触碰工牌背面）因此出成
         # "周城的脸 + 一只手举着工牌"，s24（芯片悬浮）出成周城正面大脸。
         try:
-            if refs and ((_part_anchor_skip and _pure_part) or _obj_only_shot(shot, prompt)):
-                _drop = ("_face", "_portrait", "_board") if _obj_only_shot(shot, prompt) \
+            _objj = _obj_only_shot(shot, prompt)
+            # 【#295】手部/部位特写同样撤脸（`_face`/`_portrait`），只留立绘与道具：
+            # 脸参考在编辑通道里等于"按这张脸画一个人"。
+            _partj = (not _objj) and _hand_part_shot(shot, prompt)
+            # 【#295 二修】单人**脸**特写（构图交给机位变体、锚已撤）只喂脸裁图：
+            # 一旦把立绘/整板（全身站姿）也喂进去，Qwen 会照着整板画一张全身站姿
+            # ——s20/s21/s28/s29 四镜在 #295 第一轮全部从"脸特写"退化成"站着的全身照"，
+            # 原因就是 `_closeup_no_face` 改成正确识别"有脸"之后，立绘参考跟着回来了。
+            if refs and _face_anchor_loose(shot, prompt):
+                _faceonly = [r for r in refs if "_face" in Path(str(r)).name]
+                if _faceonly:
+                    refs = _faceonly[:1]
+                    # 提示词里"the same woman as image_1 and image_2"是 `_look_tokens` 按双参考
+                    # 写的；只喂一张脸却仍写着 image_2，Qwen 会自己补第二个人物——s29 就出了
+                    # 「前景大脸 + 背景同一个人的全身小像」的复制人。指代必须跟着参考数改。
+                    prompt = re.sub(r"as image_1 and image_2", "as image_1", prompt)
+                    prompt = re.sub(r"as images 1 and 2", "as image_1", prompt)
+                    print(f"[#295] s{shot.idx} 脸特写只喂脸裁图（撤立绘/整板）", flush=True)
+            if refs and ((_part_anchor_skip and _pure_part) or _objj or _partj):
+                _drop = ("_face", "_portrait", "_board") if (_objj or _partj) \
                     else ("_face",)
                 _keep = [r for r in refs if r and not any(k in Path(r).name for k in _drop)]
                 if _keep:
@@ -5315,6 +5569,14 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     if any(k in _szc for k in ("特写", "近景", "close", "detail")):
         _merge_tail += (", close-up framing, upper bodies only, cropped at the chest, "
                         "both faces large in the frame, no full body, no feet, no legs")
+    # 【#295 四修】合成通道会把两张单人图的夜景"中和"成灰白天光：s7 的合成结果地面灰白、
+    # 天空发灰，跟同场其他镜的冷蓝夜雨完全不是一场戏（用户第 11 条）。合成指令里
+    # 「consistent lighting」管不住这件事，必须把夜景的先验正面写进合并句。
+    _lit = f"{getattr(shot, 'image_prompt', '') or ''} {getattr(shot, 'light', '') or ''}".lower()
+    if "night" in _lit or "night" in (getattr(shot, "scene_name", "") or ""):
+        _merge_tail += (", the whole scene is at night, cool blue street-lamp key light and "
+                        "warm sodium accents, dark night sky, wet pavement mirroring the lamps, "
+                        "deep shadows, no daylight, no overcast grey, no flat white ambient")
     out = []
     _mp = _compose_prompt(names, shot, looks, _post, _props_all,
                           _genders, _papers_all, db=db) + _merge_tail
@@ -6136,6 +6398,17 @@ def paper_target(db, shot: Shot) -> dict | None:
         name = str(q.get("name") or "")
         quad = q.get("quad") or []
         if len(quad) != 4:
+            continue
+        # 【#295】previz 里给每件道具都算了投影四边形，但只要这一件**没进动作**就别贴：
+        # s22 的动作是"从袖口抽出半截芯片"，工牌只是贯穿道具（还挂在 props_json 上），
+        # 程序贴字照样把一张写着"工牌"的卡片糊到手上——看起来像凭空多出来的道具。
+        # 只在"这一镜挂了多件道具"时做强过滤，单道具镜保持原行为。
+        try:
+            _pn = len([x for x in json.loads(getattr(shot, "props_json", "") or "[]")
+                       if str(x).strip()])
+        except Exception:
+            _pn = 0
+        if _pn >= 2 and name and name not in (_action_blob(shot) or ""):
             continue
         paper_path = _prop_plate_image(db, shot, name)
         if not paper_path:
