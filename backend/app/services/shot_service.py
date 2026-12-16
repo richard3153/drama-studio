@@ -1220,6 +1220,12 @@ def _obj_only_shot(shot: Shot, text: str) -> bool:
     low = (text or "").lower()
     if not any(k in str(getattr(shot, "shot_size", "") or "") for k in ("特写", "近景")):
         return False
+    # 【#293】拆解层 #292b 给纯物件特写落库的英文标记（`_prop_closeup_vars`），
+    # 见了就一律当物件镜：P14 s24「半截金属芯片悬浮」提示词里就写着
+    # "object only, no person in frame, macro product shot"，但这里只认中文/物件词，
+    # 于是仍然拿「周城定妆正脸」当 init，出图是一张大脸、芯片不在画内。
+    if "object only, no person in frame" in low:
+        return True
     return any(w in low for w in _OBJ_ONLY_HINT) and not any(w in low for w in _FACE_HINT_EN)
 
 
@@ -1251,7 +1257,39 @@ def _prop_subject_shot(shot: Shot) -> bool:
     # 于是拿一张车票资产图当底图 → 人物根本画不进来（QC 连续两轮"角色没入画"）。
     if len(names) > 1:
         return False
+    # 【#293】动作句里有脸/眼/表情时，人就是主体，不能拿道具主图当 init。
+    # P14 s10「双手攥着文件，指节发白，眼神从怀疑转为惊骇」blocking 前缀写的是
+    # 「画面中央：文件」，按老判据是物件镜 → 拿道具纸图当 init，denoise 0.62 之下
+    # 出图直接是"一张白纸表格占满画面"，人整个没了。
+    try:
+        _act = str(getattr(shot, "subject_action", "") or "")
+        if _act and re.search(_FACE_ZH_RE.pattern, _act):
+            return False
+    except Exception:
+        pass
     return not any(n in head for n in names)
+
+
+def _prop_part_mix(shot: Shot) -> bool:
+    """「人 + 手的局部动作 + 道具 + 表情」的特写（P14 s10 双手攥着文件、眼神惊骇）。
+
+    【#293】这一档既不能拿道具纸图当 init（人整个没了），也不能拿定妆正脸当 init
+    （画面只剩一颗头，文件与手全丢）。判据：特写/近景 + 解剖词 + 道具词 + 脸词。
+    """
+    sz = str(getattr(shot, "shot_size", "") or "")
+    if not any(k in sz for k in ("特写", "近景", "close")):
+        return False
+    try:
+        names = [str(x).strip() for x in json.loads(shot.props_json or "[]") if str(x).strip()]
+    except Exception:
+        names = []
+    if not names:
+        return False
+    act = str(getattr(shot, "subject_action", "") or "")
+    if not act:
+        return False
+    _anat = re.compile(r"指节|指尖|手指|掌心|手掌|手腕|拳头|双手|只手")
+    return bool(_anat.search(act) and re.search(_FACE_ZH_RE.pattern, act))
 
 
 def _near_anchor_image(db, shot: Shot) -> str:
@@ -1528,8 +1566,12 @@ def _prop_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path 
         names = [str(x).strip() for x in names if str(x).strip()]
         if not names:
             return None
+        # 【#293】判"道具在本镜用没用上"只许看中文动作字段。
+        # 原来把 `image_prompt` 也拼进 low：这段英文里挂着角色的随身物
+        # （"metal ID badge clipped to pocket"）和别的道具外观，于是 s22「掏芯片」
+        # 被 `badge` 命中 → 拿工牌主图当 init，出的图是手里一枚工牌、芯片没影。
         low = " ".join(str(getattr(shot, k, "") or "") for k in
-                       ("blocking", "subject_action", "beat", "image_prompt")).lower()
+                       ("blocking", "subject_action", "beat")).lower()
         from ..db import Prop
         for n in names:
             p = db.scalars(select(Prop).where(Prop.project_id == shot.project_id,
@@ -1539,7 +1581,7 @@ def _prop_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path 
             slots = json.loads(p.prompt_json or "{}")
             if not isinstance(slots.get("paper_spec"), dict):
                 continue          # 只对纸面类道具做 init（别的道具主图是分隔板，不适合）
-            if not _prop_in_action(str(slots.get("subject") or ""), low):
+            if not _prop_in_action(str(slots.get("subject") or ""), low) and n not in low:
                 continue
             imgs = db.scalars(select(AssetImage).where(
                 AssetImage.project_id == shot.project_id,
@@ -1881,7 +1923,14 @@ def _prop_anchor(db, shot: Shot, save_root: Path) -> str | None:
             _pos = _plow.find(PROP_SHORT_EN.get(_n, "").lower()) if PROP_SHORT_EN.get(_n) else -1
             if _pos < 0 and _subj:
                 _pos = _plow.find(_subj.split(",")[0].strip())
-            _scored.append((0 if _pos >= 0 else 1, _pos if _pos >= 0 else 10 ** 6, _n))
+            # 【#293】中文道具名出现在中文动作句里 = 最强信号，排到最前。
+            # 否则英文外观串会串门（s22「掏芯片」的提示词里挂着角色的
+            # "metal ID badge clipped to pocket"，工牌因此抢了芯片的参考图位置，
+            # 出图是手里一枚工牌、芯片没影）。props_json 的顺序本身没有语义。
+            _zh = str(getattr(shot, "subject_action", "") or "")
+            _zh_hit = bool(_n and _n in _zh)
+            _scored.append((0 if _zh_hit else (1 if _pos >= 0 else 2),
+                            _pos if _pos >= 0 else 10 ** 6, _n))
         names = [x[2] for x in sorted(_scored)]
         rows = db.scalars(select(AssetImage).where(
             AssetImage.project_id == shot.project_id,
@@ -3088,6 +3137,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # （掐掌心）连续 8 版全是苏芮大头照就是这么来的。这一档只走纯文生图 +
     # 立绘参考图（服装配色），景别由提示词里写死的「只手占满画面」决定。
     _part_anchor_skip = False
+    _pure_part = False
     try:
         _blob_p = _action_blob(shot) or ""
         _part_anchor_skip = bool(
@@ -3096,7 +3146,14 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             and not re.search(_FACE_ZH_RE.pattern, _blob_p)
             and not _FACE_CUE_RE.search(_blob_p))
         if _part_anchor_skip:
+            _pure_part = True
             print(f"[#292] s{shot.idx} 部位特写：跳过定妆正脸/近景锚，改纯文生图", flush=True)
+        # 【#293】"人物 + 局部动作 + 道具"的特写（s10「双手攥着文件、指节发白、眼神惊骇」）：
+        # 定妆正脸当 init 一定出成胸像大头（文件、手全没了），可不该因此去掉人。
+        # 这一档同样跳过锚图，改纯文生图 + 脸锁/立绘参考图，让"双手+物件"由提示词驱动。
+        if not _part_anchor_skip and _prop_part_mix(shot):
+            _part_anchor_skip = True
+            print(f"[#293] s{shot.idx} 手+物件+表情的特写：跳过人像锚，纯文生图", flush=True)
     except Exception:
         pass
     if not init and frame_type == "first" and _p.get("near_anchor") is not False \
@@ -3429,7 +3486,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 except Exception:
                     _prop_ref = None
             refs = [_prop_ref] if (_prop_ref and Path(_prop_ref).exists()) else []
-        elif _nchar > 1:
+        elif _nchar > 1 and not _part_anchor_skip:
             # 【2026-12-10 #184】多人镜原先是 `refs = []`（注释说"两张脸会互相污染"），
             # 然后被下面的兜底用 `_face_ref_paths(limit=2)` 填成"第一个人两张"——
             # 结果第二个人一张参考图都没有，出图必然换脸、换衣服、换画风。
@@ -3442,6 +3499,20 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         if not refs and _nchar == 1:
             # 单人：脸 + 立绘两件套（顺序固定，`_qwen_frame` 按顺序解释）
             refs = _face_ref_paths(db, shot, limit=2)
+        # 【#293】部位特写 / 物件特写不喂"脸锁大头照"：那张参考图本身就是一张正脸，
+        # 喂进编辑通道等于直接下单"画这个人"。P14 s3（手指触碰工牌背面）因此出成
+        # "周城的脸 + 一只手举着工牌"，s24（芯片悬浮）出成周城正面大脸。
+        try:
+            if refs and ((_part_anchor_skip and _pure_part) or _obj_only_shot(shot, prompt)):
+                _drop = ("_face", "_portrait", "_board") if _obj_only_shot(shot, prompt) \
+                    else ("_face",)
+                _keep = [r for r in refs if r and not any(k in Path(r).name for k in _drop)]
+                if _keep:
+                    refs = _keep
+                print(f"[#293] s{shot.idx} 部位/物件特写：撤脸锁参考图，"
+                      f"剩 {len(refs)} 张（立绘/道具）", flush=True)
+        except Exception:
+            pass
         # 【2026-12-08】全景/远景只喂立绘，不喂面部特写。
         # 脸锁图是 390×370 的正面大头，进了文本编码器就是把"景别"一起带进来 ——
         # 这正是 s2 出成"占满画面的大头"的另一半原因。全景里人脸只有几十像素，

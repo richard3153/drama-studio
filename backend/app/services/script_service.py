@@ -1029,6 +1029,23 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
     _foot = bool(re.search(r"脚|踝|靴|鞋", z))
     _grip = bool(re.search(r"掐|攥|握|捏|抓|扣|拳|掐进|抠", z))
     _hasprop = bool(_PART_PROP_ZH.search(z))
+    # 【#293】「攥住某人的手腕」不是单只手：拆成单拳会丢掉被抓的那只腕，
+    # 观众看到的是一只凭空攥紧的拳头（P14 s13 实测）。单独一档：两只手都在画内，
+    # 一只手扣在另一只手腕上，手指绕腕一圈——也顺带绕开了"数手指"。
+    _wrist_grab = bool(re.search(r"(攥|抓|握|掐)住.{0,6}手腕|手腕被(攥|抓|握|掐)", z))
+    # 【#293】纸类/牌类道具拍背面时，得让模型真的翻过去：正面那行「工牌」字样
+    # 属于正面信息，背面是编号/磁条（用户口径：正反面不能混）。
+    _back_side = bool(re.search(r"背面|反面|翻过来|翻转", z))
+    if _wrist_grab:
+        return {
+            "char_short": "",
+            "framing_short": "extreme close-up on two hands, one gripping the other's wrist",
+            "prefix": ("extreme close-up detail shot of two hands only: one hand clamps down "
+                       "on the other person's wrist, fingers wrapped all the way around the "
+                       "wrist, the held wrist tense, tendons visible, the two hands fill the frame"),
+            "suffix": ("both hands only, faces and heads out of frame, cropped at both forearms, "
+                       "no extra fingers"),
+        }
     if _foot:
         return {
             "char_short": "",
@@ -1049,13 +1066,21 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
         }
     if _hasprop:
         # 手+道具（攥着工牌/拿着文件/捏着芯片）：物件必须留在画内，才是这一幕的信息。
+        # 【#293】取景收紧到「拇指 + 两三根指头 + 物件」：整只手全进画时 Qwen 在 768
+        # 竖幅上爱多画一根手指（s1/s5 两版都是 6 指），切掉指根以后数不出来。
+        _suf = ("hand and object only, face and head out of frame, cropped at the wrist, "
+                "the grip is tight so only the thumb, two or three fingers and the object "
+                "are inside the frame")
+        if _back_side:
+            _suf += (", the object is turned so its back side faces the camera, "
+                     "no logo or title printed on this side")
         return {
             "char_short": "",
             "framing_short": "close-up on the hand and the object it holds",
             "prefix": ("close-up detail shot of a hand gripping the object, fingers wrapped "
                        "around it, the object clearly visible inside the grip, "
                        "hand and object fill most of the frame"),
-            "suffix": "hand and object only, face and head out of frame, cropped at the wrist",
+            "suffix": _suf,
         }
     return {
         "char_short": "",
