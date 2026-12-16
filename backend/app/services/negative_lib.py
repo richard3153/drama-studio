@@ -36,8 +36,10 @@ KIND = {
     # 手/指/掌/腕/拳特写
     "hand": ("extra limb, sixth finger, two thumbs, distorted knuckles, "
              "floating hand, hand growing out of the wrist at a wrong angle"),
-    # 脸部特写
-    "face": "asymmetric eyes, cross-eyed, deformed iris, waxy face, melting features",
+    # 脸部特写：压"证件照化"（P14 s20/s21/s28/s29 四张脸几乎同图，都是
+    # 定妆照式正面平光 + 纯色底）
+    "face": ("passport photo, id photo, symmetrical frontal headshot, flat frontal face, "
+             "plain flat background, studio backdrop, waxy face, melting features"),
     # 物件/道具特写（无人）
     "object": "person, people, face, hands, cluttered background, warped object, bent product",
     # 场景/空镜
@@ -45,6 +47,9 @@ KIND = {
              "melted structures, flat lighting",
     # 全景/远景
     "wide": "duplicate figures, clone crowd, warped horizon, tilted verticals",
+    # 夜戏：压"白天灰调"与"霓虹紫跑偏"（P14 s2 灰调、s7 整片霓虹紫）
+    "night": ("daylight, bright sun, blue sky, overcast grey haze, neon purple glow, "
+              "magenta neon light, pink neon haze, cyberpunk neon signage"),
     # 视频
     "video": ("identity change, costume color change, location change, limb distortion, "
               "camera jump cut, flickering, morphing, warping faces, sliding feet, "

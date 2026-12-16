@@ -2,6 +2,18 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#294b 残留四问题（s24 物件镜出人 / 脸特写同图 / 场景色温跑偏 / 多人特写丢人）（2026-12-16，P14 逐镜验收）**：
+  - **s24「芯片悬浮」为什么一直出人**——四条独立绳子，砍一条都复现：
+    1. `_look_tokens` 给单人镜写 `the same chinese man as image_1 and image_2, same face and same hair, … hoodie + jeans + boots`，并且**插在第 3 位**（画风、场景之后）。正向里一旦出现一个完整的人，后面再写多少遍 `object only, no person in frame` 都拉不回来。物件镜现在整段跳过外形锚词。
+    2. `physics_guard.apply_frame` 补的是 `anatomically consistent head and neck, symmetric shoulders, the head sits naturally on the shoulders` —— 对物件镜等于明说"画一个人"。物件镜跳过物理守卫。
+    3. img2img 分支的 `#204i` 会补脸锁/立绘参考图（`p13_portrait22_face_*` / `p13_board_front_*`）。物件镜不再注入这两类参考图。
+    4. 句尾残留 `wet hair and soaked shoulders`（天气/特效词带来的）与 `consistent lighting and character appearance`（承接句）。新增 `_OBJ_PERSON_RE`：物件镜按逗号段过滤，命中 hair / face / shoulder / skin / eyes / head / body / person / character / hand / finger / arm / chin / lips 等人物器官或人物指代的段整段删掉，唯一保留 `no person in frame` 这类否定句本身。
+    另外 `_facey`（脸特写构图档）原来会把 `extreme close-up on the face, the face fills most of the frame` 写进**物件镜**的正向——给物件镜单开构图档：`extreme close-up on the object, the object fills most of the frame, macro product shot, … background heavily out of focus`，并同时在负向压 person/face/portrait/bust shot。
+    **结果**：s24 从「周城大脸 + 芯片挂在下巴前」→「夜雨站台，芯片悬浮在雨里、水珠滑落」纯物件微距，画面里没有人也没有手。
+  - **脸特写四张同图**（s20/s21/s28/s29 都是苏芮「嘴角/眼神」特写）：根因是**定妆正脸 init 把构图锁成正面对称平光**——把 denoise 从 0.80 抬到 0.88 实测无效（s21/s28 照旧正面胸像）。改成：单人近景/特写且命中机位变体时**连锚一起跳过**（`_face_anchor_loose` → 复用 `_part_anchor_skip` 通路），构图交给提示词、身份交给脸锁参考图。`_FACE_CAM_BY_IDX` 六个变体全部改成带**明确转头**的描述（原来的 `eye-level but off-center framing` 只挪构图不转头，s29 因此一直是正面）。变体句**不能追加在句尾**（靠后权重极低），现在插在 `close-up` 景别词的**下一位**。中文表情换成干净英文视觉词（`_EXPR_ZH_EN`），不再走机翻长句。
+    **结果**：s20 过肩 3/4、s21 侧profile、s28 荷兰角侧身、s29 转头 3/4 带笑，四镜肉眼可区分，五官仍是同一个人。
+  - **s2 白天灰调 / s7 整片霓虹紫**：`negative_lib.KIND["night"]` 增加 `daylight, bright sun, blue sky, overcast grey haze, neon purple glow, magenta neon light, pink neon haze, cyberpunk neon signage`，提示词含 `night` 时无条件追加。s2 已回到夜雨站台色温（可辩识的路灯、湿地面反光）。
+  - **多人特写丢人（s7）**：`_local_shot`（特写/近景不做「先出单人再合成」）的条件把两人特写也排除了，而 Qwen 单人 t2i 在两人特写里经常只画一个人。改为 `特写 且 角色数 < 2` 才排除——两人特写回到合成链路。
 - **#294 负面提示词真正生效（2026-12-16，P14 全量重出验证）**：
   - **先查清楚"写了却没有用"**：Qwen 图像通道（`char_portrait_qwen.json` / `char_qwen_img2img.json`）的负向接线是**对的**——`TextEncodeQwenImage21` 有 `negative_prompt` 输入，输出 `[4,1]` 接到 `KSampler.negative`，`comfyui_adapter.apply_overrides` 的 `negative_text` 也一路能写进去。问题在 `KSampler.cfg = 1.0`：**cfg=1 时负向分支不参与计算**，所以半年来堆的那几千字负向词（`prompt_templates.NEG_BASE` 六 stage、`style_presets.ANTI_OVER_RENDER_NEG`、`shot_service._shot_neg`、`asset_service._negative_for`）全部在空转。
   - **不能简单抬 cfg**：`qwen_image_2.1_int8` 是 CFG 蒸馏档（README #40 与本文 #292 都记着"cfg=1 蒸馏"），抬到 2.5 会二次引导、炸对比度并让画风漂移。

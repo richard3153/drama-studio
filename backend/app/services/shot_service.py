@@ -1229,6 +1229,17 @@ def _obj_only_shot(shot: Shot, text: str) -> bool:
     low = (text or "").lower()
     if not any(k in str(getattr(shot, "shot_size", "") or "") for k in ("特写", "近景")):
         return False
+    # 【#294b】两人以上的镜**永远不是物件镜**。原来只认"物件词命中 + 面部词未命中"，
+    # s7（苏芮侧身躲开周城的手，2 人特写）因为句子里有个 "hand" 就被判成物件镜：
+    # 脸参考图被撤、NAG 还按物件镜抬到 7.0 → 真出成一张**空站台**（人不入画）。
+    # 手/掌/指这些词在"两人互动"的句子里几乎必然出现，所以先按人数排掉。
+    try:
+        _n = len([x for x in json.loads(getattr(shot, "characters_json", "") or "[]")
+                  if str(x).strip()])
+    except Exception:
+        _n = 1
+    if _n >= 2:
+        return False
     # 【#293】拆解层 #292b 给纯物件特写落库的英文标记（`_prop_closeup_vars`），
     # 见了就一律当物件镜：P14 s24「半截金属芯片悬浮」提示词里就写着
     # "object only, no person in frame, macro product shot"，但这里只认中文/物件词，
@@ -2800,22 +2811,126 @@ def _neg_add_kind(neg: str, shot, prompt: str = "") -> str:
         from .negative_lib import KIND
         sz = str(getattr(shot, "shot_size", "") or "")
         low = (prompt or "").lower()
+        try:
+            _n = len([x for x in json.loads(getattr(shot, "characters_json", "") or "[]")
+                      if str(x).strip()])
+        except Exception:
+            _n = 1
         kind = ""
-        if "no person in frame" in low or "object only" in low:
+        if _n <= 1 and ("no person in frame" in low or "object only" in low):
             kind = "object"
-        elif _PART_ANATOMY_RE.search(prompt or "") or any(
-                k in low for k in ("close-up of a hand", "hands in frame", "fingers")):
+        elif _n == 1 and (_PART_ANATOMY_RE.search(prompt or "") or any(
+                k in low for k in ("close-up of a hand", "hands in frame", "fingers"))):
+            # 【#294b】只有单人镜才按手部特写压——两人互动句里必然有 hand/fingers
             kind = "hand"
         elif any(k in sz for k in ("全景", "远景", "wide", "full")):
             kind = "wide"
         elif any(k in sz for k in ("特写", "近景", "close", "detail")):
             kind = "face"
-        if not kind:
-            return neg
         add = KIND.get(kind, "")
+        # 【#294b】夜戏统一压"白天灰调 / 霓虹紫"。P14 全片是夜雨站台，
+        # 但 s2 出成灰白天光、s7 整片霓虹紫（空站台），两镜跟场景锚完全不是一个观感。
+        if "night" in low:
+            add = (add + ", " + KIND["night"]) if add else KIND["night"]
+        if not add:
+            return neg
         return (neg + ", " + add) if neg else add
     except Exception:
         return neg
+
+
+# 【#294b】物件镜正向清洗：命中这些词的分句会被删掉（人物器官 / 人物指代）。
+# 反过来，这些词出现在提示词里就说明"画里该有个人"，与 object only 直接冲突。
+_OBJ_PERSON_RE = re.compile(
+    r"\b(hairs?|faces?|shoulders?|skin|eyes?|head|heads|body|bodies|figure|figures|"
+    r"person|people|character|characters|hands?|fingers?|palms?|arms?|legs?|chins?|"
+    r"lips|mouth|brows?|eyebrows?)\b", re.I)
+
+_FACE_CAM_BY_IDX = (
+    "three-quarter view, the head turned about 25 degrees off camera, one cheek in shadow",
+    "slight low angle, chin lifted and head turned away from the camera, eyes looking "
+    "down the lens line, the far eye partly hidden by the nose bridge",
+    "over-the-shoulder framing, the face turned past the camera, the far side of the "
+    "face catching the key light, only one ear visible",
+    "profile three-quarter, temple and jawline rimmed by the street light, "
+    "the head turned almost side-on, the far eye just past the nose",
+    "slight dutch tilt, the face turned toward the platform, hair moving, "
+    "the chin dropped and the eyes lifted, one cheek turned from the lens",
+    "eye-level but off-center framing, the head tilted toward the far shoulder, "
+    "the shoulder cutting the lower third, one cheek angled away from the camera",
+)
+
+# 中文表情 → 干净英文视觉词（原样机翻会变成 "corner of mouth muscles twitch curling
+# a cold smile eyes shifting from soft to cold sharp" 这种断句全错的串，模型基本读不懂）
+_EXPR_ZH_EN = (
+    (("冷笑", "狞笑", "阴笑", "邪笑"), "a thin cold smirk, one corner of the mouth pulled up, "
+                                      "eyes narrowed and cold"),
+    (("震惊", "惊骇", "惊恐", "猛地睁"), "eyes wide, brows lifted, lips parted in shock"),
+    (("愤怒", "怒", "咬牙", "暴怒"), "brows knitted hard, jaw clenched, nostrils flared"),
+    (("泪", "哭", "悲"), "eyes glossy with tears, brows drawn up at the inner corners"),
+    (("疲惫", "倦", "累"), "heavy eyelids, slack mouth, dark circles under the eyes"),
+    (("微笑", "笑"), "a faint closed-mouth smile, eyes softening"),
+    (("怀疑", "狐疑", "审视"), "one eyebrow raised, eyes flicking sideways, mouth tight"),
+)
+
+
+def _face_variety_clause(shot, prompt: str) -> str:
+    """【#294b】单人正脸特写：补一句"机位变体 + 表情"，破"四张脸几乎同图"。
+
+    P14 s20/s21/s28/s29 四镜都是「苏芮嘴角/眼神」特写，落库提示词只有
+    `close-up` + 一串机翻长句，构图又被定妆正脸 init 锁成正面对称平光 →
+    四张图肉眼几乎分不出来。这里按 shot.idx 取一个固定机位变体（同镜重跑不变），
+    再把中文表情换成模型认识的英文视觉词。
+    """
+    try:
+        sz = str(getattr(shot, "shot_size", "") or "")
+        if not any(k in sz for k in ("特写", "近景", "close", "near")):
+            return ""
+        names = [x for x in json.loads(getattr(shot, "characters_json", "") or "[]")
+                 if str(x).strip()]
+        if len(names) != 1:
+            return ""
+        low = (prompt or "").lower()
+        if "no person in frame" in low or "face out of frame" in low:
+            return ""
+        blob = _action_blob(shot) or ""
+        expr = ""
+        for keys, en in _EXPR_ZH_EN:
+            if any(k in blob for k in keys):
+                expr = en
+                break
+        cam = _FACE_CAM_BY_IDX[int(getattr(shot, "idx", 0) or 0) % len(_FACE_CAM_BY_IDX)]
+        tail = "background of the location stays readable behind the head, shallow depth of field"
+        return ", ".join(x for x in (cam, expr, tail) if x)
+    except Exception:
+        return ""
+
+
+def _face_anchor_loose(shot, prompt: str) -> bool:
+    """【#294b】脸特写且机位变体非正面时，定妆正脸锚必须放松。
+
+    denoise 0.80 仍会把定妆照的**正面对称构图**带过来：s20（变体=过肩）只偏了一点，
+    s28（变体=轻荷兰角）直接画回正面胸像，两张脸还是同一个模子。锚只该提供
+    身份和光位，构图得由提示词决定——这一档把 denoise 抬到 0.88。
+    """
+    try:
+        sz = str(getattr(shot, "shot_size", "") or "")
+        if not any(k in sz for k in ("特写", "近景", "close", "near")):
+            return False
+        names = [x for x in json.loads(getattr(shot, "characters_json", "") or "[]")
+                 if str(x).strip()]
+        if len(names) != 1:
+            return False
+        low = (prompt or "").lower()
+        if "no person in frame" in low or "face out of frame" in low:
+            return False
+        i = int(getattr(shot, "idx", 0) or 0) % len(_FACE_CAM_BY_IDX)
+        # 六个变体里没有一个该画成"正面对称证件照"，所以这一档全部放松。
+        # 实测 s29（idx%6=5，轻微偏心构图）留在白名单外就照旧画回正面胸像。
+        _ = i
+        return True
+    except Exception:
+        return False
 
 
 async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, neg: str,
@@ -2918,10 +3033,14 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 于是模型按画册里最抢眼的姿势画——反折腰、浮空、手穿过道具都是这么来的。
     try:
         from .physics_guard import apply_frame as _pg_frame
-        _pf = _pg_frame(prompt, shot)
-        if _pf != prompt:
-            prompt = _pf
-            print(f"[#263] s{shot.idx} 补人体结构约束", flush=True)
+        # 【#294b】纯物件特写跳过：`physics_guard` 补的是 "anatomically consistent head and
+        # neck, symmetric shoulders, the head sits naturally on the shoulders" —— 对物件镜
+        # 等于明说"画一个人"。s24 芯片悬浮镜的头顶就是在这一句之后长出来的。
+        if not _obj_only_shot(shot, prompt or ""):
+            _pf = _pg_frame(prompt, shot)
+            if _pf != prompt:
+                prompt = _pf
+                print(f"[#263] s{shot.idx} 补人体结构约束", flush=True)
     except Exception as _e:
         print(f"[#263] 人体结构兜底失败 s{shot.idx}: {_e}", flush=True)
     # 【#198】落库的 prompt 必须等于**实际发给模型的这一串**。
@@ -2990,7 +3109,23 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                           "windshield wiper, wiper blade, squeegee, mechanical arm, robot arm, "
                           "pole, stick, tool, device, gadget, held object")
             neg = (neg + _empty_neg) if neg else _PANEL_NEG + _empty_neg
-    if _wide:
+    # 【#294b】纯物件特写的构图句单开一档。原来它落在下面的 `elif not _facey` 分支
+    # （"the object and the hand fill the whole frame"）或 `_facey` 分支
+    # （"extreme close-up on the face"）—— 后者直接把"一张脸"写进正向，s24 反复出人
+    # 就是这么来的。物件镜的构图句里不能出现 hand / face 任何一个词。
+    _objonly_comp = False
+    try:
+        _objonly_comp = _obj_only_shot(shot, prompt or "")
+    except Exception:
+        _objonly_comp = False
+    if _objonly_comp:
+        prompt = _insert_comp(
+            prompt, "extreme close-up on the object, the object fills most of the frame, "
+                    "macro product shot, surface detail in sharp focus, water droplets "
+                    "on the surface, background heavily out of focus, shallow depth of field")
+        neg = (neg + ", " + _PANEL_NEG + ", person, people, human, figure, silhouette, "
+                      "face, portrait, bust shot, full body, wide shot") if neg else _PANEL_NEG
+    elif _wide:
         # 【2026-12-09 五修】空镜（无人物）走同一支时必须换词：上面那句"character stands
         # small within a large space"会硬塞一个远小人进来 —— Qwen 对"环境 + 有人"的
         # 先验极强，不给否定就必出人。空镜给正向的空场描述，再在负面压掉人影。
@@ -3133,8 +3268,18 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         _has_prop = bool(json.loads(getattr(shot, "props_json", "") or "[]"))
     except Exception:
         _has_prop = False
+    _objinit_ok = False
+    try:
+        # 【#294b】纯物件特写（拆解层已落 "object only, no person in frame"）走道具图当 init：
+        # 这类镜提示词里没人、blocking 也没有"主体："前缀，`_prop_subject_shot` 一律判否，
+        # 所以之前根本用不上道具图。s24「芯片悬浮」因此只能纯文生图，NAG 抬到 7.0 也只是
+        # 从"大脸+芯片"变成"全身+悬浮芯片"，人始终去不掉。让资产图负责构图，人才进不来。
+        _objinit_ok = "object only, no person in frame" in (prompt or "").lower()
+    except Exception:
+        _objinit_ok = False
+    _prop_ok = bool(_has_prop and (_prop_subject_shot(shot) or _objinit_ok))
     if not init and frame_type == "first" and _p.get("prop_init") is not False \
-            and (_nchar_all == 0 or (_has_prop and _prop_subject_shot(shot))):
+            and (_nchar_all == 0 or _prop_ok):
         # 物件镜：纸类道具的资产主图当 init，纸的大小/位置/朝向固定
         try:
             _pinit = _prop_init_image(db, shot, save_root, qw, qh)
@@ -3192,6 +3337,14 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         if not _part_anchor_skip and _prop_part_mix(shot):
             _part_anchor_skip = True
             print(f"[#293] s{shot.idx} 手+物件+表情的特写：跳过人像锚，纯文生图", flush=True)
+        # 【#294b】脸特写 + 非正面机位变体：连定妆正脸 init 一起跳过。
+        # 实测把 denoise 从 0.80 抬到 0.88 也没用——s21/s28 依旧画回正面胸像，
+        # 因为 init 本身就是一张正面对称平光的证件照，画面结构 100% 由它决定。
+        # 构图必须交给提示词，身份交给脸锁参考图（t2i 分支会把脸图当 image_1/image_2 编码）。
+        if not _part_anchor_skip and _face_anchor_loose(shot, prompt):
+            _part_anchor_skip = True
+            print(f"[#294b] s{shot.idx} 机位非正面：跳过定妆正脸锚，改纯文生图+脸锁参考",
+                  flush=True)
     except Exception:
         pass
     if not init and frame_type == "first" and _p.get("near_anchor") is not False \
@@ -3209,8 +3362,13 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             _pimg = _portrait_anchor_image(db, shot, save_root, qw, qh, prompt,
                                            bg=str(_bgp) if _bgp else None)
             if _pimg:
-                init, denoise, init_from = str(_pimg), float(
-                    _p.get("portrait_anchor_denoise") or 0.80), "角色定妆正脸"
+                _dn = float(_p.get("portrait_anchor_denoise") or 0.80)
+                # 【#294b】机位变体非正面 → 放松锚（见 _face_anchor_loose）
+                if _face_anchor_loose(shot, prompt):
+                    _dn = max(_dn, 0.88)
+                    print(f"[#294b] s{shot.idx} 机位变体非正面：锚 denoise 抬到 {_dn}",
+                          flush=True)
+                init, denoise, init_from = str(_pimg), _dn, "角色定妆正脸"
                 # 定妆照的先天缺陷是干净背景：Qwen 的负向节点是 ConditioningZeroOut（cfg 2.5），
                 # 写 "white background" 进负向等于没写，只能正向把"脸后面是什么"说出来。
                 try:
@@ -3427,6 +3585,23 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 各补一小段，总量仍压在 40 词内，避免"压太宽 → 画面发灰变木"。
     neg = _neg_add_kind(neg, shot, prompt)
 
+    # 【#294b】单人正脸特写：补机位变体与干净表情词（破"同图脸"）
+    _fv = _face_variety_clause(shot, prompt or "")
+    if _fv and _fv.split(",")[0] not in (prompt or ""):
+        # 不能追加在句尾：Qwen 的文本编码对靠后的短语权重极低，实测追加到末尾时
+        # s21/s28 仍是同一张正面照。机位词要**紧跟景别**（close-up 之后立刻说角度）。
+        _pl = [x.strip() for x in (prompt or "").split(",") if x.strip()]
+        _at = None
+        for _i, _seg in enumerate(_pl):
+            if any(k in _seg.lower() for k in ("close-up", "close up", "near shot",
+                                              "medium close", "extremely close")):
+                _at = _i + 1
+                break
+        if _at is None:
+            prompt = (prompt or "").rstrip(" ,.") + ", " + _fv
+        else:
+            prompt = ", ".join(_pl[:_at] + [_fv] + _pl[_at:])
+
     # 【#294】纯物件特写把 NAG 电压抬高：Qwen 在 768×1344 竖幅上的默认先验就是
     # "竖构图画一张脸"，`object only, no person in frame` 这句正向压不住它
     # （P14 s24「芯片悬浮」两版都是一张大脸 + 芯片挂在下巴前）。物件镜没有人物身份
@@ -3434,6 +3609,28 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     _neg_kw: dict = {}
     if _obj_only_shot(shot, prompt or ""):
         _neg_kw["NAGuidance.nag_scale"] = 7.0
+        # 【#294b】物件镜还要把"人"从正向里逐段剜掉。去掉外形锚词、人体结构句、脸参考图
+        # 之后，s24 还画出一个头发湿透的男生——残留在句尾的是**天气/特效词**来的
+        # "wet hair and soaked shoulders"、以及承接句 "consistent lighting and character
+        # appearance"。正向里只要还有一处提到 hair / shoulders / character，模型就有理由
+        # 画人，负向 7.0 也拉不回来。这里按逗号段过滤，含人物器官/人物指代的段直接删，
+        # 唯一例外是 "no person in frame" 这类否定句本身。
+        try:
+            _keep, _dropped = [], []
+            for _sg in (prompt or "").split(","):
+                _s = _sg.strip()
+                if not _s:
+                    continue
+                if _OBJ_PERSON_RE.search(_s) and "no person in frame" not in _s.lower():
+                    _dropped.append(_s)
+                    continue
+                _keep.append(_s)
+            if _dropped:
+                prompt = ", ".join(_keep)
+                print(f"[#294b] s{shot.idx} 物件镜剜掉人物段 {len(_dropped)} 处: "
+                      + " | ".join(_dropped)[:160], flush=True)
+        except Exception as _e:
+            print(f"[#294b] s{shot.idx} 物件镜清洗失败: {_e}", flush=True)
 
     # 【2026-12-08】多人镜走"先出单人再合成"（用户拍板的高成本路线）。
     # 触发条件：≥2 个角色、首帧、不处于接力/保构图重刷（那两种已有 init，构图由 init 决定）。
@@ -3442,7 +3639,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 主体是局部（手/喉/眼），两张"单人全身图"没有身份意义，合成器也摆不出这个机位；
     # 交给原来的一图多人链路更合理。
     _sz_raw = str(getattr(shot, "shot_size", "") or "")
-    _local_shot = any(k in _sz_raw for k in ("特写", "close", "detail"))
+    _local_shot = any(k in _sz_raw for k in ("特写", "close", "detail")) and _nchar_all < 2
     if _nchar_all >= 2 and frame_type == "first" and not init and not _local_shot \
             and _p.get("multi_compose") is not False and _p.get("multi_compose") != False:
         return await _qwen_multi_compose(db, task, shot, project, prompt=prompt, neg=neg,
@@ -3473,7 +3670,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                        if str(x).strip()]
         except Exception:
             _inames = []
-        if _inames:
+        if _inames and not _obj_only_shot(shot, prompt or ""):
             try:
                 if len(_inames) > 1:
                     # 多人：每人一张脸（喂两张立绘会让 Qwen 出宫格拼贴）
@@ -5299,6 +5496,19 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     except Exception:
         _part_now = False
     ltok = "" if _part_now else _look_tokens(db, shot, subject_text=prompt)
+    # 【#294b】纯物件特写（"object only, no person in frame"）一律不注入外形锚词。
+    # `_look_tokens` 给单人镜会写 "the same chinese man as image_1 and image_2, same face
+    # and same hair, ... oversized hoodie + jeans + boots"，而且插在**第 3 位**（画风、
+    # 场景之后）—— 这句话一进提示词，模型就有了一个完整的人可画，后面写多少遍
+    # "object only, no person in frame" 都拉不回来：s24 的芯片悬浮镜连着三版都是
+    # 周城的大脸，芯片只有指甲盖大挂在画面角落。物件镜只需要道具和光。
+    _objnow = False
+    try:
+        _objnow = _obj_only_shot(shot, prompt or "")
+    except Exception:
+        _objnow = False
+    if _objnow:
+        ltok = ""
     if ltok and ltok.split(",")[0].strip().lower() not in prompt.lower():
         parts = [p.strip() for p in prompt.split(",") if p.strip()]
         if len(parts) >= 2:
