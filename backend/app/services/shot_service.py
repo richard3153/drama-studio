@@ -1352,6 +1352,11 @@ _FACE_CUE_RE = re.compile(
     r"\b(faces?|eyes?|eyelid|mouth|lips?|smile|grin|smirk|expression|gaze|stare|"
     r"glance|brow|jaw|cheek|temple|tear|breath|pant)\b", re.I)
 
+# 【#292】部位特写的解剖证据：只有"指节/指尖/掌心"这类词才说明画面主体是手本身。
+# 单靠 `_PORTRAIT_PART_RE` 会把「手指在手机屏幕上」这种屏幕镜也算成手部特写。
+_PART_ANATOMY_RE = re.compile(
+    r"指节|指尖|手指|掌心|手掌|手腕|拳头|指甲|脚踝|脚趾", re.I)
+
 
 def _action_blob(shot) -> str:
     """动作本体（不含服装/道具/光影那套模板词）。
@@ -2784,10 +2789,20 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 【#250】风格硬锁：项目 style_lock 必须是第一个词，见 _force_style_head 的现场记录。
     _lk = _style_lock_text(getattr(project, "style_preset", None))
     if _lk:
+        # 【#292】部位特写：风格锁里的 "expressive detailed eyes" 是画脸指令，
+        # 钉在最前面等于先要求"画一张脸"，后面的"手占满画面"根本压不住（s32 实测）。
+        _lk_use = _lk
+        try:
+            _blob_h = _action_blob(shot) or ""
+            if (re.search(r"指节|指尖|手指|掌心|手掌|手腕|拳头|指甲", _blob_h)
+                    and not re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊|喉|脖|颈", _blob_h)):
+                _lk_use = re.sub(r",?\s*expressive detailed eyes?,?", ",", _lk).strip(" ,")
+        except Exception:
+            _lk_use = _lk
         _before = prompt
-        prompt = _force_style_head(prompt, _lk)
+        prompt = _force_style_head(prompt, _lk_use)
         if prompt != _before:
-            print(f"[#250] s{shot.idx} 风格锁补到最前：{_lk[:60]}", flush=True)
+            print(f"[#250] s{shot.idx} 风格锁补到最前：{_lk_use[:60]}", flush=True)
     # 【#253】实体记忆的 retriever：把**前面镜头已经确认过的状态**带到这一镜。
     # 镜头卡是拆解时定死的静态文本，但片中人物会倒下、会淋湿、道具会换手——
     # 没有这一层，每一镜都在独立想象状态（上镜右手持棍、下镜左手、再下镜没了）。
@@ -3063,8 +3078,25 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 低机位小腿，后面 s22–s25 同角色同景别一路接着锚，五镜全是腿靴。定妆照只含这个人，
     # 不带别人的错误姿势；身份由参考图（脸锁 + 立绘）负责，init 只负责给一个正脸构图，
     # 所以 denoise 可以抬到 0.80，让背景按提示词重画（否则会把白底一起继承）。
+    # 【#292】部位特写（手/指/掌/腕/拳/脚）**不能**拿"角色定妆正脸"或"同角色近景锚"
+    # 当 init：那两张图里主体就是一张脸，denoise 0.60–0.80 也压不掉构图，P14 s32
+    # （掐掌心）连续 8 版全是苏芮大头照就是这么来的。这一档只走纯文生图 +
+    # 立绘参考图（服装配色），景别由提示词里写死的「只手占满画面」决定。
+    _part_anchor_skip = False
+    try:
+        _blob_p = _action_blob(shot) or ""
+        _part_anchor_skip = bool(
+            _PORTRAIT_PART_RE.search(_blob_p)
+            and _PART_ANATOMY_RE.search(_blob_p)
+            and not re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊|喉|脖|颈", _blob_p)
+            and not _FACE_CUE_RE.search(_blob_p))
+        if _part_anchor_skip:
+            print(f"[#292] s{shot.idx} 部位特写：跳过定妆正脸/近景锚，改纯文生图", flush=True)
+    except Exception:
+        pass
     if not init and frame_type == "first" and _p.get("near_anchor") is not False \
             and _nchar_all == 1 and not _is_wide and not _is_mid \
+            and not _part_anchor_skip \
             and not _obj_only_shot(shot, prompt):
         try:
             # 背景板：拿场景 init（已按画幅裁好）当"脸后面的空间"，
@@ -3099,6 +3131,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 纯文生图，"脸不像"就会一直复发。
     if not init and frame_type == "first" and _p.get("near_anchor") is not False \
             and _nchar_all == 1 and not _is_wide and not _is_mid \
+            and not _part_anchor_skip \
             and not _obj_only_shot(shot, prompt):
         try:
             _nid = _near_anchor_image(db, shot)
@@ -5380,6 +5413,19 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             if "face out of frame" not in prompt.lower():
                 prompt = prompt.rstrip(" ,.") + ", " + _clause
                 print(f"[#291] s{shot.idx} 手部特写取景守卫已注入", flush=True)
+            # 【#292】把"往头上拽"的词清掉：风格锁 "expressive detailed eyes"、天气槽
+            # "wet hair and soaked shoulders"、人体守卫 "head and neck / symmetric shoulders"
+            # 任何一条留着，Qwen 都会把画幅收到脸上（s32 实测：只改动作句+换锚仍是大头照）。
+            for _pat in (r"expressive detailed eyes?,?\s*",
+                         r"(heavy rain[^,]*,?\s*)?wet hair and soaked shoulders,?\s*",
+                         r"anatomically consistent head and neck,?\s*",
+                         r"symmetric shoulders,?\s*",
+                         r"the head sits naturally on the shoulders,?\s*",
+                         r"environment visible behind the head,?\s*",
+                         r"not a plain studio backdrop,?\s*"):
+                prompt = re.sub(_pat, "", prompt, flags=re.I)
+            prompt = re.sub(r",\s*,", ", ", prompt).strip(" ,")
+            print(f"[#292] s{shot.idx} 部位特写：已清掉眼部/头发/头颈类词", flush=True)
     except Exception:
         pass
     if _req == "sdxl":

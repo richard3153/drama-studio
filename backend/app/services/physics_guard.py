@@ -75,6 +75,24 @@ _BASE_FRAME = ("anatomically consistent figure, relaxed shoulders, both feet on 
 #   · 中景/全景：保留原来的全身版本
 _BASE_FRAME_CLOSE = ("anatomically consistent head and neck, symmetric shoulders, "
                      "the head sits naturally on the shoulders")
+
+# 【#292】部位特写专用：只约束手本身，不提头颈肩（提了 Qwen 就把画幅拉回上半身）
+_BASE_PART = ("anatomically correct hand, exactly five digits, fingers curled and overlapping "
+              "with fingertips hidden inside the palm, no extra or fused fingers, "
+              "no head or face in the frame")
+
+
+def _part_only(shot) -> bool:
+    """画面主体是手/脚本身（而不是"人在说话"）。"""
+    try:
+        t = _blob(shot)
+    except Exception:
+        return False
+    if not re.search(r"指节|指尖|手指|掌心|手掌|手腕|拳头|指甲|脚踝|脚趾", t or ""):
+        return False
+    if re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊|喉|脖|颈", t or ""):
+        return False
+    return bool(re.search(r"手|掌|指|腕|拳|脚|踝", t or ""))
 _BASE_FRAME_NEAR = ("anatomically consistent upper body, level shoulders, "
                     "arms in a natural line with the torso")
 
@@ -153,6 +171,10 @@ def frame_tokens(shot) -> str:
         return ""
     cls = action_class(shot)
     sz = _size_class(shot)
+    # 【#292】部位特写：别补"头颈肩自然"——那句话会把画幅拉回上半身，P14 s32
+    # 手部特写末尾挂着 "the head sits naturally on the shoulders"，出图必然是大头照。
+    if _part_only(shot):
+        return _BASE_PART
     if sz == "close":
         base = _BASE_FRAME_CLOSE
         tail = _BY_CLASS_FRAME.get(cls, "") if cls in ("grip",) else ""

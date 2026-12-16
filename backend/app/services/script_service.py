@@ -995,6 +995,84 @@ def _solo_action(blocking: str | None, action: str | None = "",
     return _clip_words(cleaned[0], 10) if cleaned else ""
 
 
+# 【#292】部位特写（手/指/掌/腕/拳/脚/踝）在**组装层**就要改口径。
+# P14 s32「左手手指掐进掌心、指节泛白」连续三版都是苏芮大头照：运行时的守卫
+# （撤脸参考图、不插外形锚词、正向写「脸出画」）都改不动，因为 `image_prompt`
+# 是在拆解/重组装阶段落库的，里面已经把 `female, long dark brown hair tied in a
+# messy low bun` 写死在动作后面 —— Qwen 读到"这个人"，就画这个人。
+# 所以口径放到这里：部位特写不写外观锚词（`char_short` 置空、服装交给立绘参考图），
+# 景别槽直接写死"只手"，动作句前面补主语短语。
+_PART_NOUN_ZH = re.compile(r"手|指|掌|腕|拳|脚|踝")
+_PART_ANATOMY_ZH = re.compile(r"指节|指尖|手指|掌心|手掌|手腕|拳头|指甲|踝|脚|双手|只手")
+_PART_FACE_ZH = re.compile(r"脸|面部|眼|目光|表情|嘴|嘴角|眉|五官|泪|脸颊|下巴|头发")
+# 物件/别处为主的近景：喉结、手机屏、屏幕这些虽然带"手"字，画面主体不是手
+_PART_OFF_ZH = re.compile(r"喉|脖|颈|手机|屏幕|键盘")
+
+
+def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | None:
+    """返回部位特写的槽位覆盖（不是部位特写返回 None）。
+
+    判据只看**中文动作原文**：英文/模板词里永远有 "hands"/"wrist"，拿拼好的提示词
+    去判会把每张近景都当手部特写（#287d 踩过）。另需命中解剖词（指节/掌心/指尖…），
+    否则「手中的工牌泛着冷光」这种物件镜会被误判成手部特写。
+    """
+    z = (zh_action or "").strip()
+    if not z:
+        return None
+    if not any(k in (shot_size or "") for k in ("特写", "近景", "close")):
+        return None
+    if (_PART_OFF_ZH.search(z) or _PART_FACE_ZH.search(z)
+            or not _PART_NOUN_ZH.search(z) or not _PART_ANATOMY_ZH.search(z)):
+        return None
+    _foot = bool(re.search(r"脚|踝|靴|鞋", z))
+    _grip = bool(re.search(r"掐|攥|握|捏|抓|扣|拳|掐进|抠", z))
+    if _foot:
+        return {
+            "char_short": "",
+            "framing_short": "extreme close-up on the feet only",
+            "prefix": "extreme close-up detail shot of a foot in a shoe, the foot fills the frame",
+            "suffix": "feet only, face and head out of frame, cropped at the ankle",
+        }
+    if _grip:
+        # 抓握类动作：拍「攥紧的拳头」，指头收进掌心——开口手掌必然被数手指，
+        # Qwen 在 768 竖幅上几乎每次都多数一根（s32 两版 6 指）。
+        return {
+            "char_short": "",
+            "framing_short": "extreme close-up on a clenched hand",
+            "prefix": ("extreme close-up detail shot of a single clenched fist, the fingers "
+                       "curl tightly into the palm, fingertips hidden inside the palm, "
+                       "knuckles and the back of the hand fill most of the frame"),
+            "suffix": "one hand only, face and head out of frame, cropped at the wrist",
+        }
+    return {
+        "char_short": "",
+        "framing_short": "extreme close-up on the hand only",
+        "prefix": ("extreme close-up detail shot of a single hand, exactly four fingers and one thumb, "
+                   "five digits total, the hand and fingers fill most of the frame, "
+                   "palm and knuckles in sharp focus"),
+        "suffix": "hand only, face and head out of frame, cropped at the wrist",
+    }
+
+
+def _prop_closeup_vars(zh_action: str, shot_size: str, props, char_names) -> dict | None:
+    """物件特写：动作句里根本没提人，但拆解仍挂着角色 → 画面里就不该有人。
+
+    P14 s24（半截金属芯片在雨中静止悬浮）chars 挂着周城，渲染出来是周城的脸、
+    芯片不在画内。判据要求「动作零角色名 + 有道具 + 特写/近景」，人一旦被点名就不动。
+    """
+    z = (zh_action or "").strip()
+    if not z or not props:
+        return None
+    if not any(k in (shot_size or "") for k in ("特写", "近景", "close")):
+        return None
+    if any(n and n in z for n in (char_names or [])):
+        return None
+    if _PART_FACE_ZH.search(z) or _PART_ANATOMY_ZH.search(z):
+        return None
+    return {"char_short": "",
+            "suffix": "object only, no person in frame, macro product shot"}
+
+
 def _best_action(beat: str, full: str) -> str:
     """挑动作句：beat 是 full 的开头时，用 full（beat 常常只有半个动作）。
 
@@ -5008,6 +5086,24 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                                         (shot.get("light_grade") or "") or _proj_grade)),
             "composition": _strip_dup_size(_comp, _fr),
         })
+        # 【#292】部位特写改口径：外观锚词让位给"只手"，动作句前补画面主语。
+        _pv = _part_shot_vars(
+            str(shot.get("action") or shot.get("subject_action") or ""),
+            slots_en.get("shot_size", ""))
+        if _pv:
+            vars_ff["char_short"] = _pv["char_short"]
+            vars_ff["framing_short"] = _pv["framing_short"]
+            vars_ff["task"] = ""
+            vars_ff["action"] = ", ".join(x for x in (
+                _pv["prefix"], vars_ff.get("action") or "", _pv["suffix"]) if x)
+        else:
+            _ov = _prop_closeup_vars(str(shot.get("action") or shot.get("subject_action") or ""),
+                                     slots_en.get("shot_size", ""),
+                                     shot.get("props") or [], shot.get("characters") or [])
+            if _ov:
+                vars_ff["char_short"] = _ov["char_short"]
+                vars_ff["action"] = ", ".join(x for x in (
+                    vars_ff.get("action") or "", _ov["suffix"]) if x)
         rendered = render(tpl_ff, vars_ff)
         shot["image_prompt"] = rendered if len(rendered) > 20 else assemble_shot_prompt(
             {**slots_en, "light": apply_grade(_en_of(shot, "light", slots_en.get("light", "")),
@@ -5474,6 +5570,21 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 _en_of(d, "composition", r.composition or ""),
                 d.get("composition_anchor", "")] if x)), _fr2),
         })
+        # 【#292】与拆解组装同一处口径：部位特写不写外观锚词，只写"一只手"。
+        _pv2 = _part_shot_vars(str(d.get("action") or ""), r.shot_size or "")
+        if _pv2:
+            v["char_short"] = _pv2["char_short"]
+            v["framing_short"] = _pv2["framing_short"]
+            v["task"] = ""
+            v["action"] = ", ".join(x for x in (
+                _pv2["prefix"], v.get("action") or "", _pv2["suffix"]) if x)
+        else:
+            _ov2 = _prop_closeup_vars(str(d.get("action") or ""), r.shot_size or "",
+                                      d.get("props") or [], d.get("characters") or [])
+            if _ov2:
+                v["char_short"] = _ov2["char_short"]
+                v["action"] = ", ".join(x for x in (
+                    v.get("action") or "", _ov2["suffix"]) if x)
         r.image_prompt = render(tpl_ff_shot, v)
         # 180 度轴线（#174）：与拆解组装同一处追加，保证「重组装」也能把站位打进去
         _stg_r = _staging_seg(d, _en_of)

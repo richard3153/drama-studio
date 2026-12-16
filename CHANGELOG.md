@@ -2,6 +2,19 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#292 部位特写（手/脚）在拆解层改口径 + 运行时撤锚（2026-12-16）**：#291 的三道运行时守卫（撤脸参考图、不插外形锚词、正向写死取景）全部触发，s32「手指掐进掌心」**仍然连续三版是苏芮大头照**。逐层排查后是四根绳子一起把画幅拽回脸上：
+  1. **拆解层落库的串里就写着这个人**：`image_prompt` 由 `_assemble_shot_prompts` 在拆解/`rebuild-prompts` 时生成，模板槽位顺序是 `style_short, framing_short, state_short, action, char_short, …`，`char_short`（= `_look_tokens` 同源）把 `female, long dark brown hair tied in a messy low bun` 直接写在动作后面。**运行时守卫改不动已落库的串**。
+  2. **init 还是脸**：`#287`（定妆正脸）与 `#204j`（同角色同景别锚）两条分支都在近景/特写触发，denoise 0.60–0.80 压不掉构图——两张锚图里主体就是一张脸。
+  3. **风格锁第一个词在要求画脸**：`_force_style_head` 把 `2D anime style, … expressive detailed eyes` 钉在句首，#250 的本意是锁画风，但「expressive detailed eyes」是画脸指令。
+  4. **物理守卫把画幅往下拉**：`frame_tokens` 给特写补 `anatomically consistent head and neck, symmetric shoulders, the head sits naturally on the shoulders`。
+
+  修法（四处一起改，缺一条都复现）：
+  - **拆解层**：`script_service` 新增 `_part_shot_vars()`——只看**中文动作原文**（英文/模板词里永远有 hands/wrist，拿拼好的提示词去判会把每张近景都判成手部特写，`#287d` 踩过），命中「特写/近景 + 手部解剖词（指节/指尖/手指/掌心/手掌/手腕/拳头/指甲/踝）+ 无脸/喉/手机/屏幕词」时：`char_short` 置空（服装交给立绘参考图）、`framing_short` 改写成 `extreme close-up on the hand only`、动作句前补「单只手/攥紧的拳头占满画面」、动作句后补「脸和头出画、腕部切掉」，并清空 `task`（避免景别词重复）。抓握类（掐/攥/握/捏/抓/扣/拳）改用**握拳**取景：「手指收进掌心、指头藏在掌内」——张开的巴掌必然被数手指，Qwen 在 768 竖幅上几乎每次都多数一根（s32 两版 6 指）。组装处（`_assemble_shot_prompts`）与重组装处（`_rebuild_shot_prompts`）都接同一套。
+  - **顺带修物件特写**：新增 `_prop_closeup_vars()`——特写/近景、有道具、动作句里**没有任何角色名**、无面部/解剖词时（P14 s24「半截金属芯片在雨中静止悬浮」却挂着周城），`char_short` 置空并补 `object only, no person in frame, macro product shot`。实测 s24 从「周城的脸 + 芯片不在画内」变成芯片微距。
+  - **运行时撤锚**：`_qwen_frame` 里 `_part_anchor_skip`（动作命中解剖词且无脸/喉词）**同时跳过 `#287` 定妆正脸与 `#204j` 近景锚**，改纯文生图 + 立绘参考图；`_force_style_head` 对部位特写用剔掉 `expressive detailed eyes` 的风格锁；`_gen_frame` 里清掉 `wet hair and soaked shoulders` / `head and neck` / `symmetric shoulders` / `environment visible behind the head` 这类往头上拽的词。
+  - **物理守卫**：`physics_guard` 新增 `_part_only()` 与 `_BASE_PART`——部位特写改补「五指、手指收拢重叠、无多余手指、画面里没有头脸」，不再补头颈肩。
+
+  **实测（P14 s32，七版）**：00008（只改动作句）→ 大头照；00009（撤脸锚但 `#204j` 还在）→ 大头照；00010（清词）→ 大头照；00011（风格锁去眼）→ **手占满画面**但 6 指；00012（换握拳）→ 6 指；00014/00015 → 握拳、五指令位正确、脸部完全出画、背景是夜雨站台。结论：**拆解层口径是主因**，运行时守卫单独用无效。
 - **#288–#291 分辨率链路：资产图与分镜对不上、风格锁/人物锁持续漂移（2026-12-16）**：用户反馈「资产图和实际分镜的角色/场景/道具还是不一致，质检判别风格也不一致，为什么锁一直漂移」。逐层取证后确认**不是提示词问题，是分辨率在三个环节被白白丢掉**（首帧 0.4MP、脸锁 160px 真实像素、场景锚横图裁竖条）。
   - **#288 首帧落盘不再降采样**：Qwen 首帧本来是在长边 1344（9:16 → 768×1344，约 1MP）出图，保存时却被 `resize((w,h))` 压回 `SHOT_BUCKETS` 的 **480×832（0.4MP）**，两个保存点（`shot_service` L3695/L4963）。旧注释的理由是「IPA 通道压长边 ≤832」，而 SDXL/IPAdapter 分支早已删除，这条限制对首帧已无依据。与此同时这张低清帧还会被当作下一镜的锚（接力/换锚/场景 init），**二次放大 → 漂移**。修法：`aspect.py` 新增 `FRAME_BUCKETS`（= `ASSET_BUCKETS`，约 1MP）与 `frame_dims()`，`shot_service` 新增 `_frame_res()`，首尾帧生成/落盘/纸面合成改用它；`_res()` 只留给视频与宫格（H3/Wan 的像素成本按它算，8G 卡上不动）。**出图成本为零**——生成尺寸本来就是 768×1344，只是不再压小。实测重出 s9/s18/s21/s32 全部 768×1344。
   - **#289 场景锚图按项目画幅出竖版**：场景板主视觉固定 1216×688 横图，9:16 项目里 `_scene_init_image` 只能 cover 裁中间一条竖条，左右各 2/3 的空间信息全丢——「同一个站台每镜都不一样」的一半来源。修法：`generate_scene_board` 在竖屏项目里额外出一格 `main_v`（`asset_dims(项目画幅)`，9:16 → 768×1344），`compose_scene_board(plain_src=...)` 用它当入库的纯净主视图（版面里的横版主视觉保留）。实测重出场景 12 得 768×1344 竖版站台，锚图与首帧画幅一致。
