@@ -603,9 +603,24 @@ def _make_still_seg(frame: Path, dur: float, out: Path) -> Path | None:
     try:
         if out.exists() and out.stat().st_mtime >= frame.stat().st_mtime:
             return out
-        _run_ff([str(FFMPEG), "-y", "-loop", "1", "-i", str(frame),
+        # 【#297】静图段不再死定格：加缓推/缓拉/左右移（按镜号轮换），
+        # 让"没视频的镜"也是动的。失败就退回原来的纯定格，别让整条成片因为
+        # 一个滤镜名不存在而挂掉。
+        vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=24,setsar=1"
+        try:
+            from PIL import Image
+            from . import edit_motion
+            with Image.open(frame) as im:
+                w, h = im.size
+            w, h = int(w // 2 * 2), int(h // 2 * 2)
+            vf = (edit_motion.still_filter(w, h, 24.0, max(float(dur), 1.0),
+                                           zoom=0.10, pan=0.4, mode="in")
+                  + ",setsar=1")
+        except Exception as e:
+            print(f"[#297] 静图运镜不可用，退回定格：{e}", flush=True)
+        _run_ff([str(FFMPEG), "-y", "-loop", "1", "-framerate", "24", "-i", str(frame),
                  "-t", f"{max(float(dur), 1.0):.2f}",
-                 "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=24,setsar=1",
+                 "-vf", vf,
                  "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "6M",
                  "-pix_fmt", "yuv420p", str(out)], "生成静图段")
         return out if out.exists() else None
@@ -947,10 +962,13 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
     else:
         final.write_bytes(mixed.read_bytes())
 
-    update_progress(db, t, 1.0, f"成片完成 {_ffprobe_duration(final):.1f}s")
+    # 【#297】不许静默：定格兜底多的时候必须让人一眼看到，而不是"成片完成"了事。
+    _note = f"（{stills} 镜为静图运镜兜底，没视频）" if stills else ""
+    update_progress(db, t, 1.0, f"成片完成 {_ffprobe_duration(final):.1f}s{_note}")
     return {"file": str(final), "srt": str(srt_path), "segments": len(segs),
             "stills": stills, "subtitles": len(srt_rows), "skipped_shots": skipped,
-            "duration": round(_ffprobe_duration(final), 2)}
+            "duration": round(_ffprobe_duration(final), 2),
+            "motion": {"video": len(segs) - stills, "still_kenburns": stills}}
 
 
 def _collect_vo_audio(segs, pid, eid, audio_dir):

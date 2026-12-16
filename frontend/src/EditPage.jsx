@@ -75,6 +75,10 @@ export default function EditPage({ project }) {
   /* #296 成片特效层 */
   const [fx, setFx] = useState(null)
   const [fxBusy, setFxBusy] = useState('')
+  /* #297 参数说明 + 能力探测 + 自动匹配结果 */
+  const [fxHelp, setFxHelp] = useState({})
+  const [fxReady, setFxReady] = useState({})
+  const [fxRep, setFxRep] = useState(null)
   const [tkRep, setTkRep] = useState(null)
   const [tkBusy, setTkBusy] = useState(false)
   const [tkTick, setTkTick] = useState(0)
@@ -103,10 +107,32 @@ export default function EditPage({ project }) {
 
   useEffect(() => {
     if (!eid) return
-    get(`/episodes/${eid}/fx`).then(r => setFx(r?.fx || null)).catch(() => setFx(null))
+    get(`/episodes/${eid}/fx`).then(r => {
+      setFx(r?.fx || null)
+      setFxHelp(r?.help || {})
+      setFxReady(r?.ready || {})
+    }).catch(() => setFx(null))
   }, [eid])
 
   const patchFx = (group, patch) => setFx(f => (f ? { ...f, [group]: { ...f[group], ...patch } } : f))
+
+  /* 悬停说明：文案由后端 HELP 给，前端只负责显示（改口径不用改界面） */
+  const Tip = ({ k, children }) => (
+    <span className="fx-tip" data-tip={fxHelp[k] || ''}>{children}
+      {fxHelp[k] ? <i>?</i> : null}
+    </span>
+  )
+
+  const autoFx = async () => {
+    if (!eid) return
+    setFxBusy('auto')
+    try {
+      const r = await post(`/episodes/${eid}/fx/auto`, {})
+      setFx(r.fx)
+      setFxRep(r.report || null)
+      setMsg('已按本集剧情匹配全部参数（可再手调）')
+    } catch (e) { setMsg('自动匹配失败：' + e.message) } finally { setFxBusy('') }
+  }
 
   const saveFx = async () => {
     if (!eid || !fx) return
@@ -378,8 +404,8 @@ export default function EditPage({ project }) {
           )}
 
           <div className="section-head" style={{ marginTop: 18 }}>
-            <h3>成片特效层<em>（调色 / 颗粒暗角 / 泛光 / 转场 / 环境音床 / 片头尾卡）</em></h3>
-            <span className="section-hint">逐镜生效、可单独关；参数有安全区间，拉满也不会把画面调坏</span>
+            <h3>成片特效层<em>（调色 / 颗粒暗角 / 泛光 / 转场 / 环境音床 / 片头尾卡 / 插帧 / 音效点 / 超分）</em></h3>
+            <span className="section-hint">参数默认按本集剧情自动匹配；鼠标移到任意一项上会说明「改的是什么、影响什么」</span>
           </div>
 
           <div className="edit-bgm">
@@ -388,7 +414,23 @@ export default function EditPage({ project }) {
             ) : (
               <>
                 <div className="edit-field">
-                  <span className="edit-label">调色</span>
+                  <button className="small accent" disabled={!!fxBusy} onClick={autoFx}>
+                    {fxBusy === 'auto' ? '匹配中…' : '🎬 按本集剧情自动匹配全部参数'}
+                  </button>
+                  <span className="edit-hint">
+                    读场景/时段/动作密度/台词，给出每一层的起点值；之后照样能手调
+                  </span>
+                  {!!fxRep && (
+                    <div className="fx-rep">
+                      {fxRep.notes?.map((n, i) => <div key={i}>· {n}</div>)}
+                      <div>· {fxRep.shots} 镜 / 均长 {fxRep.avg_dur}s
+                        {fxReady.eq ? ' · eq 滤镜就绪' : ' · 无 eq（走曲线近似）'}</div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="edit-field">
+                  <span className="edit-label"><Tip k="lut">调色</Tip></span>
                   <label className="edit-check">
                     <input type="checkbox" checked={!!fx.lut.on}
                       onChange={e => patchFx('lut', { on: e.target.checked })} /> 按场景自动 LUT
@@ -401,7 +443,7 @@ export default function EditPage({ project }) {
                 </div>
 
                 <div className="edit-field">
-                  <span className="edit-label">颗粒</span>
+                  <span className="edit-label"><Tip k="grain">颗粒</Tip></span>
                   <label className="edit-check">
                     <input type="checkbox" checked={!!fx.grain.on}
                       onChange={e => patchFx('grain', { on: e.target.checked })} /> 胶片颗粒
@@ -418,7 +460,7 @@ export default function EditPage({ project }) {
                 </div>
 
                 <div className="edit-field">
-                  <span className="edit-label">泛光</span>
+                  <span className="edit-label"><Tip k="bloom">泛光</Tip></span>
                   <label className="edit-check">
                     <input type="checkbox" checked={!!fx.bloom.on}
                       onChange={e => patchFx('bloom', { on: e.target.checked })} /> 高光 Bloom
@@ -431,7 +473,7 @@ export default function EditPage({ project }) {
                 </div>
 
                 <div className="edit-field">
-                  <span className="edit-label">转场</span>
+                  <span className="edit-label"><Tip k="transition">转场</Tip></span>
                   <label className="edit-check">
                     <input type="checkbox" checked={!!fx.transition.on}
                       onChange={e => patchFx('transition', { on: e.target.checked })} /> 按情绪自动选型
@@ -440,7 +482,7 @@ export default function EditPage({ project }) {
                 </div>
 
                 <div className="edit-field">
-                  <span className="edit-label">环境音床</span>
+                  <span className="edit-label"><Tip k="ambient">环境音床</Tip></span>
                   <label className="edit-check">
                     <input type="checkbox" checked={!!fx.ambient.on}
                       onChange={e => patchFx('ambient', { on: e.target.checked })} /> 按场景自动生成
@@ -453,7 +495,7 @@ export default function EditPage({ project }) {
                 </div>
 
                 <div className="edit-field">
-                  <span className="edit-label">片头片尾卡</span>
+                  <span className="edit-label"><Tip k="cards">片头片尾卡</Tip></span>
                   <label className="edit-check">
                     <input type="checkbox" checked={!!fx.cards.on}
                       onChange={e => patchFx('cards', { on: e.target.checked })} /> 剧名卡 + 下集预告卡
@@ -481,7 +523,62 @@ export default function EditPage({ project }) {
                 )}
 
                 <div className="edit-field">
-                  <span className="edit-label">分镜加速</span>
+                  <span className="edit-label"><Tip k="motion">定格运镜</Tip></span>
+                  <label className="edit-check">
+                    <input type="checkbox" checked={!!fx.motion?.on}
+                      onChange={e => patchFx('motion', { on: e.target.checked })} /> 没视频的镜也给缓推/缓拉
+                  </label>
+                  <input type="range" min={0} max={0.3} step={0.01} value={fx.motion?.zoom ?? 0.1}
+                    disabled={!fx.motion?.on}
+                    onChange={e => patchFx('motion', { zoom: Number(e.target.value) })} />
+                  <span className="edit-val">{Math.round((fx.motion?.zoom ?? 0.1) * 100)}%</span>
+                  <span className="edit-hint">四种缓动按镜号轮换，避免整集同方向推；有真视频的镜不受影响</span>
+                </div>
+
+                <div className="edit-field">
+                  <span className="edit-label"><Tip k="interp">光学插帧</Tip></span>
+                  <label className="edit-check">
+                    <input type="checkbox" checked={!!fx.interp?.on}
+                      disabled={!fxReady.minterpolate}
+                      onChange={e => patchFx('interp', { on: e.target.checked })} />
+                    {' '}慢放镜插帧（{fx.interp?.scale || 2}×）
+                  </label>
+                  <span className="edit-hint">
+                    短素材铺满镜位时靠它补中间帧，否则一顿一顿
+                    {fxReady.minterpolate ? '' : '（当前 ffmpeg 无 minterpolate，不可用）'}
+                  </span>
+                </div>
+
+                <div className="edit-field">
+                  <span className="edit-label"><Tip k="sfx">音效点</Tip></span>
+                  <label className="edit-check">
+                    <input type="checkbox" checked={!!fx.sfx?.on}
+                      onChange={e => patchFx('sfx', { on: e.target.checked })} /> 脚步 / 开关门 / 手机震动 / 翻纸 / 撞击
+                  </label>
+                  <input type="range" min={0} max={1} step={0.05} value={fx.sfx?.volume ?? 0.55}
+                    disabled={!fx.sfx?.on}
+                    onChange={e => patchFx('sfx', { volume: Number(e.target.value) })} />
+                  <span className="edit-val">{Math.round((fx.sfx?.volume ?? 0.55) * 100)}%</span>
+                  <span className="edit-hint">优先用本地音效库的真实录音，缺的程序合成补，不依赖外网</span>
+                </div>
+
+                <div className="edit-field">
+                  <span className="edit-label"><Tip k="upscale">成片超分</Tip></span>
+                  <label className="edit-check">
+                    <input type="checkbox" checked={!!fx.upscale?.on}
+                      disabled={!fxReady.upscale}
+                      onChange={e => patchFx('upscale', { on: e.target.checked })} />
+                    {' '}Real-ESRGAN ×{fx.upscale?.scale || 2}
+                  </label>
+                  <span className="edit-hint">
+                    {fxReady.upscale
+                      ? `只对最终 mp4 跑一次（${fxReady.upscale_why || '模型就绪'}），最慢的一项`
+                      : `未就绪：${fxReady.upscale_why || '缺少权重或 torch 环境'}`}
+                  </span>
+                </div>
+
+                <div className="edit-field">
+                  <span className="edit-label"><Tip k="speed">分镜加速</Tip></span>
                   <button className="small ghost" disabled={!!fxBusy} onClick={autoSpeed}>
                     {fxBusy === 'speed' ? '计算中…' : '⚡ 按动作强度自动变速（0.8–1.6）'}
                   </button>

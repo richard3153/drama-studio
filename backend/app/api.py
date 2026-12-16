@@ -4570,12 +4570,39 @@ async def episode_edl_render(eid: int):
 
 @router.get("/episodes/{eid}/fx")
 async def episode_fx(eid: int):
-    """读本集的特效配置（缺省就返回默认值，不落盘）。"""
+    """读本集的特效配置（缺省就返回默认值，不落盘）。
+
+    `help` 是每个参数的"改什么/影响什么"文案，界面悬停直接读它；`ready` 报能力探测
+    结果（eq 滤镜、音效库、超分环境），没就绪的项界面显示成灰的，不让用户白等。
+    """
     with SessionLocal() as db:
         ep = db.get(Episode, eid)
         if not ep:
             raise HTTPException(404, "剧集不存在")
-        return {"fx": edit_fx.load(ep.project_id, eid)}
+        ready = {"eq": edit_fx.has("eq"), "zoompan": edit_fx.has("zoompan"),
+                 "minterpolate": edit_fx.has("minterpolate"),
+                 "upscale": False, "upscale_why": ""}
+        try:
+            from .services import edit_upscale
+            ok, why = edit_upscale.available()
+            ready["upscale"], ready["upscale_why"] = ok, why
+        except Exception as e:
+            ready["upscale_why"] = str(e)[:160]
+        return {"fx": edit_fx.load(ep.project_id, eid), "help": edit_fx.HELP,
+                "ready": ready}
+
+
+@router.post("/episodes/{eid}/fx/auto")
+async def episode_fx_auto(eid: int):
+    """按这一集的剧情自动匹配全部特效参数（不覆盖用户已手改的？——覆盖，但返回说明）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        proj = db.get(Project, ep.project_id)
+        cfg, report = edit_fx.auto_fx(db, eid, project=proj, episode=ep)
+        cfg = edit_fx.save(ep.project_id, eid, cfg)
+        return {"fx": cfg, "report": report}
 
 
 @router.put("/episodes/{eid}/fx")

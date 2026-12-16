@@ -75,13 +75,28 @@ def _base_params(doc: dict, pid: int, db=None) -> tuple[int, int, float]:
 # ---------------------------------------------------------------- 特效滤镜链
 
 def _segment_filters(w: int, h: int, fps: float, speed: float, key: str,
-                     cfg: dict, look: str, enter: str) -> tuple[list[str], str]:
-    """构造一段（video/still 通用）的 filter_complex，输出标签 [key_out]。"""
+                     cfg: dict, look: str, enter: str, *,
+                     still_motion: str = "", interp: str = "") -> tuple[list[str], str]:
+    """构造一段（video/still 通用）的 filter_complex，输出标签 [key_out]。
+
+    `still_motion`：静图段的前置运镜（zoompan），非空时不再走"缩放+裁切"那条。
+    `interp`：慢放镜的插帧（minterpolate），必须排在 setpts **之前**，否则是在
+    重复帧之间插帧（插出来的仍是重复帧）。
+    """
     lut = cfg.get("lut") or {}
     bloom = cfg.get("bloom") or {}
     gr = cfg.get("grain") or {}
-    head = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
-            f"setsar=1,fps={fps}")
+    if still_motion:
+        head = f"[0:v]{still_motion},setsar=1"
+    else:
+        head = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+                f"setsar=1")
+    if interp:
+        head += f",{interp}"
+    # 插帧时**不能在插帧后立刻降回 24fps**（等于把刚补的中间帧丢掉一半）；
+    # 顺序是 插帧到 fps/speed → setpts 拉长 → 末尾 fps 归一，见下方 setpts 一行。
+    if not interp:
+        head += f",fps={fps}"
     if enter:
         head += f",{enter}"
     head += f",setpts=(PTS-STARTPTS)/{speed:.4f},fps={fps}"
@@ -128,10 +143,26 @@ def _conform_video(clip: dict, w: int, h: int, fps: float, out: Path, *,
     cfg = cfg or {"lut": {"on": False}, "bloom": {"on": False},
                   "grain": {"on": False, "amount": 0, "vignette": 0}}
     key = f"c{clip.get('shot_idx')}"
-    parts, vlabel = _segment_filters(w, h, fps, speed, key, cfg, look, enter)
     dur = max(0.4, (cout - cin) / speed)
+    # 【#297】定格兜底镜：不再死定格，给缓推/缓拉/左右移（模式按镜号轮换）。
+    from . import edit_motion
+    mot = cfg.get("motion") or {}
+    still_motion = ""
+    if clip.get("kind") == "still" and mot.get("on", True):
+        still_motion = edit_motion.still_filter(
+            w, h, fps, dur, zoom=float(mot.get("zoom") or 0.10),
+            pan=float(mot.get("pan") or 0.4),
+            mode=edit_motion.pick_mode(int(clip.get("shot_idx") or 0)))
+    # 【#297】慢放镜插帧：i2v 出的短素材按 0.5x 铺满时长的，先插帧再拉长，
+    # 否则画面会一顿一顿（一帧重复三遍）。开关在「成片特效层 → 光学插帧」。
+    itp = ""
+    if clip.get("kind") == "video" and speed < 0.995 and (cfg.get("interp") or {}).get("on"):
+        itp = edit_motion.interp_clause(fps, speed)
+    parts, vlabel = _segment_filters(w, h, fps, speed, key, cfg, look, enter,
+                                     still_motion=still_motion, interp=itp)
     if clip.get("kind") == "still":
-        args = ["-loop", "1", "-i", str(clip["src"]), "-t", f"{dur:.3f}"]
+        args = ["-loop", "1", "-framerate", f"{fps:.3f}", "-i", str(clip["src"]),
+                "-t", f"{dur:.3f}"]
     else:
         args = ["-ss", f"{cin:.3f}", "-i", str(clip["src"]),
                 "-t", f"{max(0.2, cout - cin):.3f}"]
@@ -302,6 +333,31 @@ def _bed_mixed(native: Path | None, bed: Path | None, out: Path,
     except Exception as e:
         print(f"[#296] 环境音与合成床叠加失败，只用原生：{e}", flush=True)
     return native
+
+
+def _mix_extra(base: Path | None, extra: Path | None, out: Path,
+               total_dur: float) -> Path | None:
+    """在现有音轨上再叠一条（音效点用）。逻辑与 _bed_mixed 同口径：都先 apad 再混，
+    不然短的那条会把整条截断。"""
+    if not extra:
+        return base
+    if not base:
+        return extra
+    try:
+        _run(["-i", str(base), "-i", str(extra),
+              "-filter_complex",
+              f"[0:a]aresample=44100,aformat=channel_layouts=stereo,apad,"
+              f"atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS[a0];"
+              f"[1:a]aresample=44100,aformat=channel_layouts=stereo,apad,"
+              f"atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS[a1];"
+              f"[a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]",
+              "-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", str(out)],
+             "音效点叠加")
+        if out.is_file() and out.stat().st_size > 1024:
+            return out
+    except Exception as e:
+        print(f"[#297] 音效点叠加失败，保留原音轨：{e}", flush=True)
+    return base
 
 
 # ---------------------------------------------------------------- 音频与字幕
@@ -720,6 +776,19 @@ def render(db, t: TaskRecord, params: dict) -> dict:
                                   float((cfg.get("ambient") or {}).get("xfade") or 0.15),
                                   offset=offset)
         ambient = _bed_mixed(ambient, bed, work / "ambient_bed.m4a", total_dur)
+    # 【#297】⑪ 音效点：脚步/开关门/手机震动/翻纸/撞击，本地合成，按镜头动作贴点
+    sfx_n = 0
+    if (cfg.get("sfx") or {}).get("on"):
+        update_progress(db, t, 0.66, "音效点（脚步/门/手机/纸/撞击）")
+        from . import edit_sfx
+        sfx = edit_sfx.build_track(
+            items, shots, work / "sfx.wav",
+            volume=float((cfg.get("sfx") or {}).get("volume") or 0.55),
+            max_per_shot=int((cfg.get("sfx") or {}).get("max_per_shot") or 3),
+            offset=offset, total=total_dur)
+        if sfx:
+            sfx_n = 1
+            ambient = _mix_extra(ambient, sfx, work / "ambient_sfx.m4a", total_dur)
     mixed, srt_rows, n_lines = _plan_and_mix(
         items, vo_dir, pid, eid, novoice, ambient, total_dur, sub_w, sub_h,
         export_dir / f"final_ep{eid}_edit_mix.mp4", offset=offset)
@@ -741,6 +810,25 @@ def render(db, t: TaskRecord, params: dict) -> dict:
         final.write_bytes(Path(mixed).read_bytes())
 
     done = _dur(final)
+    # 【#297】⑭ 成片超分：最贵的一项，默认关；开了只对最终 mp4 跑一次
+    up_line = ""
+    if (cfg.get("upscale") or {}).get("on"):
+        update_progress(db, t, 0.92, f"成片超分 ×{int((cfg.get('upscale') or {}).get('scale') or 2)}（Real-ESRGAN）")
+        try:
+            from . import edit_upscale
+            up = edit_upscale.upscale_video(final, int((cfg.get("upscale") or {}).get("scale") or 2),
+                                            work=work / "up", log=print)
+            final = up
+            done = _dur(final)
+            up_line = up.name
+        except Exception as e:
+            print(f"[#297] 成片超分失败（保留原分辨率）：{e}", flush=True)
+            up_line = f"失败：{e}"[:200]
+
+    n_still = sum(1 for c in clips if c.get("kind") == "still")
+    n_video = len(clips) - n_still
+    n_slow = sum(1 for c in clips if c.get("kind") == "video"
+                 and float(c.get("speed") or 1) < 0.995)
     update_progress(db, t, 1.0, f"成片完成 {done:.1f}s（剪辑工程版）")
     fx_on = [k for k, v in cfg.items() if isinstance(v, dict) and v.get("on")]
     return {"file": str(final), "srt": str(srt), "mix": str(mixed),
@@ -751,4 +839,10 @@ def render(db, t: TaskRecord, params: dict) -> dict:
             "xfade_clips": sum(1 for c in clips[1:] if float(c.get("xfade") or 0) > 0),
             "fx": fx_on, "cards": {"head": round(offset, 2),
                                   "tail": round(_dur(tail_card), 2) if tail_card else 0.0},
-            "transitions": {s: styles.count(s) for s in set(styles)}}
+            "transitions": {s: styles.count(s) for s in set(styles)},
+            # 【#297】"动/静"口径必须显式报出来：上一轮 33 镜静图也能报"成片完成"，
+            # 用户是看了片子才发现全是幻灯片。
+            "motion": {"video": n_video, "still": n_still,
+                       "still_motion": bool((cfg.get("motion") or {}).get("on", True)),
+                       "slow_interp": n_slow},
+            "sfx": bool(sfx_n), "upscale": up_line}

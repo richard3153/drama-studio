@@ -38,13 +38,16 @@ COMFYUI_INPUT_DIR = os.environ.get(
     r"D:\Comfy-Desktop\ComfyUI-Shared\input")
 OLLAMA_URL = os.environ.get("DRAMA_OLLAMA_URL", "http://127.0.0.1:11434")
 
-# ffmpeg：优先环境变量 → PATH → ComfyUI Desktop 自带那份（视频续写提末帧/拼接用）
+# ffmpeg：优先环境变量 → 本机工具目录（完整版）→ PATH → ComfyUI Desktop 自带那份
+# 【#297】ComfyUI 自带那份是 FFmpeg-Builds 的裁剪版（--disable-libx264，且没有 eq 滤镜），
+# 调色链只能绕道 curves；换成完整版后 eq / libx264 / zoompan / minterpolate 都有。
+_FFMPEG_FULL = Path(r"D:\WFMJ\tools\ffmpeg\bin\ffmpeg.exe")
 _FFMPEG_FALLBACK = Path(r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI"
                         r"\custom_nodes\video2dlssnr\bin\ffmpeg.exe")
 _ffmpeg = os.environ.get("DRAMA_FFMPEG")
 FFMPEG = Path(_ffmpeg) if _ffmpeg else (
-    Path(shutil.which("ffmpeg")) if shutil.which("ffmpeg")
-    else _FFMPEG_FALLBACK)
+    _FFMPEG_FULL if _FFMPEG_FULL.is_file()
+    else (Path(shutil.which("ffmpeg")) if shutil.which("ffmpeg") else _FFMPEG_FALLBACK))
 
 # 项目资产根目录
 ASSETS_ROOT = DATA_DIR / "projects"

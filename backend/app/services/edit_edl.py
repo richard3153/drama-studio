@@ -50,13 +50,22 @@ def _lines_of(pid: int, eid: int, shot) -> list[dict]:
 
 def _clip_from_shot(pid: int, eid: int, shot) -> dict | None:
     """一个镜头 → 一个 clip。素材优先级与 export_final 完全一致：
-    有可用的视频就用视频，否则用首帧做静图段（时长取 shot.duration 兜底 3s）。"""
+    有可用的视频就用视频，否则用首帧做静图段（时长取 shot.duration 兜底 3s）。
+
+    【#297】视频比镜头时长短时**不再截断成更短的镜**，而是按 speed 慢放铺满——
+    i2v 在 8G 卡上只跑 2s，镜位是 4s，截断会让整集节奏乱掉；慢放配合渲染端的
+    光学插帧（minterpolate）出来是"顺滑慢镜"，比长度不够直接切更接近导演意图。
+    """
     src = clip_kind = None
     dur_hint = 0.0
+    speed = 1.0
     vp = (shot.video_path or "").strip()
     if vp and Path(vp).is_file() and Path(vp).stat().st_size > 1024:
         src, clip_kind = vp, "video"
         dur_hint = vs._ffprobe_duration(Path(vp))
+        slot = float(shot.duration or 0) or dur_hint or 3.0
+        if dur_hint > 0.3 and dur_hint < slot * 0.85:
+            speed = max(0.35, round(dur_hint / slot, 3))
     else:
         fp = (shot.first_frame_path or "").strip()
         if fp and Path(fp).is_file():
@@ -74,7 +83,7 @@ def _clip_from_shot(pid: int, eid: int, shot) -> dict | None:
         "in": 0.0,
         "out": round(dur_hint, 3),
         "src_dur": round(dur_hint, 3),   # 源文件总长：界面滑块的上界靠它，不靠 out（out 会被裁短）
-        "speed": 1.0,
+        "speed": speed,
         "xfade": 0.0,          # 与上一镜的交叉淡化重叠时长；0 = 硬切
         "scene": shot.scene_name or "",
         "lines": _lines_of(pid, eid, shot),

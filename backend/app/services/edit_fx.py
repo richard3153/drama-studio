@@ -41,6 +41,11 @@ DEFAULTS: dict = {
     "ambient": {"on": True, "volume": 0.5, "xfade": 0.15},        # 9
     "cards": {"on": True, "title_sec": 2.6, "end_sec": 3.2,
               "title": "", "subtitle": "", "next_hint": ""},       # 13
+    # 【#297】6/11/14 + 定格兜底运镜：前一轮按"需要装模型/素材库"押后，这轮补齐。
+    "interp": {"on": True, "scale": 2},              # 6 光学插帧（倍率 2=24→48fps）
+    "sfx": {"on": True, "volume": 0.55, "max_per_shot": 3},       # 11 音效点
+    "upscale": {"on": False, "scale": 2},            # 14 成片超分（最贵，默认关）
+    "motion": {"on": True, "zoom": 0.10, "pan": 0.4},  # 定格兜底镜的推拉幅度
 }
 
 
@@ -114,8 +119,23 @@ def _clamp(cfg: dict) -> dict:
     cd["on"] = bool(cd.get("on"))
     cd["title_sec"] = _f(cd.get("title_sec"), 0.0, 8.0, 2.6)
     cd["end_sec"] = _f(cd.get("end_sec"), 0.0, 10.0, 3.2)
+    it = cfg.get("interp") or {}
+    it["on"] = bool(it.get("on"))
+    it["scale"] = int(_f(it.get("scale"), 1, 3, 2))
+    sx = cfg.get("sfx") or {}
+    sx["on"] = bool(sx.get("on"))
+    sx["volume"] = _f(sx.get("volume"), 0.0, 1.0, 0.55)
+    sx["max_per_shot"] = int(_f(sx.get("max_per_shot"), 0, 6, 3))
+    up = cfg.get("upscale") or {}
+    up["on"] = bool(up.get("on"))
+    up["scale"] = int(_f(up.get("scale"), 2, 4, 2))
+    mo = cfg.get("motion") or {}
+    mo["on"] = bool(mo.get("on"))
+    mo["zoom"] = _f(mo.get("zoom"), 0.0, 0.30, 0.10)
+    mo["pan"] = _f(mo.get("pan"), 0.0, 1.0, 0.4)
     cfg.update({"lut": lut, "grain": gr, "bloom": bl, "speed": sp,
-                "transition": tr, "ambient": am, "cards": cd})
+                "transition": tr, "ambient": am, "cards": cd,
+                "interp": it, "sfx": sx, "upscale": up, "motion": mo})
     return cfg
 
 
@@ -133,25 +153,52 @@ _LOOKS = {
         "curves": "curves=red='0/0 0.25/0.235 0.5/0.49 0.75/0.755 1/1':"
                   "green='0/0.008 0.25/0.245 0.5/0.512 0.75/0.765 1/1':"
                   "blue='0/0.03 0.25/0.265 0.5/0.548 0.75/0.785 1/1'",
-        "sat": 0.95,
+        "sat": 0.95, "contrast": 1.06, "gamma": 1.02,
     },
     "neon": {
         "curves": "curves=red='0/0.02 0.25/0.27 0.5/0.51 0.75/0.77 1/1':"
                   "green='0/0 0.25/0.23 0.5/0.48 0.75/0.75 1/1':"
                   "blue='0/0.04 0.25/0.30 0.5/0.57 0.75/0.80 1/1'",
-        "sat": 1.18,
+        "sat": 1.18, "contrast": 1.04, "gamma": 1.0,
     },
     "warm_indoor": {
         "curves": "curves=red='0/0.015 0.25/0.265 0.5/0.525 0.75/0.765 1/1':"
                   "green='0/0.008 0.25/0.255 0.5/0.515 0.75/0.762 1/1':"
                   "blue='0/0 0.25/0.235 0.5/0.472 0.75/0.735 1/0.985'",
-        "sat": 1.05,
+        "sat": 1.05, "contrast": 1.02, "gamma": 1.01,
     },
     "day": {
         "curves": "curves=all='0/0 0.25/0.238 0.5/0.508 0.75/0.765 1/1'",
-        "sat": 1.0,
+        "sat": 1.0, "contrast": 1.03, "gamma": 1.0,
     },
 }
+
+# 【#297】ffmpeg 能力探测：换完整版后 eq 有了，调色的对比/伽马/饱和交给 eq
+# （它比手写曲线好读、参数也直观），冷暖仍用 curves 做分通道。缺 eq 的老构建
+# 自动退回 colorchannelmixer 饱和度矩阵——两条路径共用同一份 _LOOKS 数值。
+_CAPS: set[str] | None = None
+
+
+def caps() -> set:
+    global _CAPS
+    if _CAPS is None:
+        import re as _re
+        names = set()
+        try:
+            r = subprocess.run([str(FFMPEG), "-hide_banner", "-filters"],
+                               capture_output=True, text=True, timeout=25)
+            for ln in (r.stdout or "").splitlines():
+                m = _re.match(r"\s*\S+\s+(\w+)\s+\S+->\S+", ln)
+                if m:
+                    names.add(m.group(1))
+        except Exception as e:
+            print(f"[#297] ffmpeg 能力探测失败（按最小能力跑）：{e}", flush=True)
+        _CAPS = names
+    return _CAPS
+
+
+def has(flt: str) -> bool:
+    return flt in caps()
 
 _INDOOR = ("室内", "车厢", "电梯", "办公室", "便利店", "房间", "办公室", "走廊",
            "indoor", "interior", "room", "car", "cabin", "elevator", "office")
@@ -190,11 +237,23 @@ def sat_matrix(s: float) -> str:
 
 
 def grade_chain(look: str, strength: float) -> str:
-    """调色链（在 gbrp 上跑）：先分通道曲线定冷暖，再按档位调饱和。"""
+    """调色链（在 gbrp 上跑）：先分通道曲线定冷暖，再按档位调对比/伽马/饱和。
+
+    有 eq 就用 eq（直观、一个滤镜搞定三项），没有就退回 colorchannelmixer 矩阵。
+    eq 的 eval=init：像素按帧算，但参数只求一次值——默认 frame 会每帧重算表达式，
+    对常量参数纯属浪费（34 段 × 上百帧，能省则省）。
+    """
     cfg = _LOOKS.get(look) or _LOOKS["day"]
     parts = [cfg["curves"]]
-    if abs(float(cfg.get("sat") or 1.0) - 1.0) > 0.01:
-        parts.append(sat_matrix(float(cfg["sat"])))
+    sat = float(cfg.get("sat") or 1.0)
+    con = float(cfg.get("contrast") or 1.0)
+    gam = float(cfg.get("gamma") or 1.0)
+    if has("eq"):
+        if abs(sat - 1.0) > 0.01 or abs(con - 1.0) > 0.01 or abs(gam - 1.0) > 0.005:
+            parts.append(f"eq=contrast={con:.3f}:gamma={gam:.3f}:"
+                         f"saturation={sat:.3f}:eval=init")
+    elif abs(sat - 1.0) > 0.01:
+        parts.append(sat_matrix(sat))
     return ",".join(parts)
 
 
@@ -439,3 +498,153 @@ def auto_speeds(db, eid: int, smin: float, smax: float,
             sp = 1.0
         out[idx] = round(max(smin, min(smax, sp)), 2)
     return out
+
+
+# ---------------------------------------------------------------- 按剧情自动匹配（#297）
+
+# 每个参数的"改什么 / 影响什么"文案。前端鼠标悬停直接读这份，不在 JSX 里硬编码，
+# 免得代码改了说明没改（用户明确要"提示里说清改的是啥、影响什么"）。
+HELP: dict[str, str] = {
+    "lut": "调色：按每镜的空间与时段自动分四档（夜雨青蓝/霓虹/室内暖调/日间中性）。"
+           "强度越低越接近原片，0 等于不调色。改的是色温与对比，不改内容。",
+    "lut.strength": "调色强度：0–100%。夜戏建议 50–65%，室内 40–50%，白天 30% 以内。"
+                    "拉太高会把人物肤色带偏、暗部糊成一片。",
+    "grain": "胶片颗粒：给数字画面加一层细噪点，压住 AI 生成的塑料感。强度按夜景比例自动给。",
+    "grain.amount": "颗粒量 0–24：8–12 像胶片，16 以上会有明显噪点、暗部脏。",
+    "grain.vignette": "暗角：四角压暗，把视线收到画面中间。40–50% 最自然，80% 以上像隧道。",
+    "bloom": "泛光：只在雨夜高光（路灯/霓虹/湿地面）附近晕开，模拟镜头的光晕。"
+             "夜景越多越强，白天会自动收小。",
+    "bloom.strength": "泛光强度 0–80%：30–40% 是电影感，50% 以上高光会糊成一片白。",
+    "speed": "分镜加速：给打斗/冲击镜提速、给长镜轻收，有台词的镜一律不动（否则配音字幕会错位）。"
+             "它改的是 EDL 里每镜的 speed，不是渲染时偷改。",
+    "transition": "转场：按上一镜与这一镜的情绪自动选白闪入/黑场入/叠化/推移。只改「怎么进」，不改时长。",
+    "transition.flash": "白闪时长 0.06–0.30s：打斗、撞击用 0.10–0.14s；再长就晃眼。",
+    "transition.blackout": "黑场时长 0.10–0.60s：情绪落点、换场用 0.2–0.3s；再长会像卡带。",
+    "ambient": "环境音床：按场景合成雨声/车流/室内底噪，与镜头的原生环境音叠加（不是替换）。",
+    "ambient.volume": "环境音床音量：50% 左右垫得住场又不盖台词；雨戏可到 60%，室内别超 40%。",
+    "ambient.xfade": "跨场景交叉淡化：场景切换时两条底噪重叠的秒数，0.1–0.2s 最自然。",
+    "cards": "片头片尾卡：剧名 + 第几集标题 + 下集预告/本集完。会整体后移时间轴，"
+             "台词、字幕、音轨都按这个偏移对位。",
+    "cards.title_sec": "片头卡时长：2–3s 够看完剧名，超过 4s 观众会跳过。",
+    "cards.end_sec": "片尾卡时长：3s 左右；做下集预告可以到 5s。",
+    "interp": "光学插帧：把 24fps 补到 48fps，快摇与打斗不再一顿一顿。"
+              "只提升流畅度，不改变镜头内容与时长。",
+    "interp.scale": "插帧倍率：2 倍（24→48fps）够用；3 倍体积翻三成，收益不明显。",
+    "sfx": "音效点：从台词与动作里认出脚步、开关门、手机震动、翻纸、撞击，"
+           "在对应时间点贴短音效。本地合成，不依赖外部音效库。",
+    "sfx.volume": "音效点音量：50–60% 能听见但不抢戏；打斗冲击可以到 70%。",
+    "sfx.max_per_shot": "每镜最多几个音效点：3 个以内最干净，多了会变成噪音墙。",
+    "upscale": "成片超分（Real-ESRGAN）：只对最终 mp4 跑一次，画布翻倍。"
+               "最贵的一项，默认关；定了分辨率再开。",
+    "upscale.scale": "超分倍数：2 倍（416×704 → 832×1408）性价比最高；4 倍慢 4 倍、体积大很多。",
+    "motion": "定格兜底运镜：没生成视频的镜头不再死定格，改用缓推/缓拉 + 轻微位移，"
+              "让画面真的是动的（生成视频后自动不用这条）。",
+    "motion.zoom": "推拉幅度：5–10% 是「呼吸感」，15% 以上观众能看出来在推镜。",
+}
+
+
+def _ratio(n: int, d: int) -> float:
+    return (n / d) if d else 0.0
+
+
+def auto_fx(db, eid: int, project=None, episode=None) -> tuple[dict, dict]:
+    """按这一集的剧情自动给每个特效参数配值，返回 (配置, 推导说明)。
+
+    口径：**能从剧本读出来的就不问人**，读不出来的（片尾文案、要不要超分）留默认。
+    所有数值都还是走 _clamp 的同一套区间，自动值只是"起点"，界面照样能改。
+    """
+    from sqlalchemy import select as _select
+    shots = db.scalars(_select(Shot).where(Shot.episode_id == eid)
+                       .order_by(Shot.idx)).all()
+    n = max(1, len(shots))
+    looks: dict[str, int] = {}
+    night = impact = rain = inp = total_dur = 0.0
+    for s in shots:
+        # 判档只信"空间 + 时段 + 光"这三个结构化字段，不信 video_prompt（提示词里有大量
+        # "室内/车厢"这类通用词，会把整集误判成室内）；prompt 只在结构化字段全空时兜底。
+        scene = s.scene_name or ""
+        space = f"{scene} {s.atmosphere or ''} {s.light or ''}"
+        text = f"{s.subject_action or ''} {s.atmosphere or ''}"
+        if any(k in space for k in _NEON):
+            k = "neon"
+        elif ("内" in (s.int_ext or "")) or any(k in scene for k in _INDOOR):
+            k = "warm_indoor"
+        elif ("夜" in (s.tod or "")) or any(k in space for k in _NIGHT):
+            k = "night_rain"
+        else:
+            k = "day"
+        if k == "day" and not (scene or s.tod or s.int_ext):
+            k = look_of(scene, f"{space} {text}")
+        looks[k] = looks.get(k, 0) + 1
+        if k in ("night_rain", "neon") or "夜" in (s.tod or ""):
+            night += 1
+        if any(x in text for x in _IMPACT):
+            impact += 1
+        if "雨" in space or "rain" in space.lower():
+            rain += 1
+        if any(x in (s.shot_size or "") for x in ("特写", "近景")):
+            inp += 1
+        total_dur += float(s.duration or 0) or 3.0
+    night_r, impact_r, rain_r, inp_r = (_ratio(night, n), _ratio(impact, n),
+                                        _ratio(rain, n), _ratio(inp, n))
+    main_look = max(looks, key=looks.get) if looks else "day"
+
+    cfg = json.loads(json.dumps(DEFAULTS))
+    # ① 调色：夜戏多就压一点强度（夜里再叠冷调容易糊），室内多则收着用
+    cfg["lut"]["strength"] = round(0.62 if night_r >= 0.5 else
+                                  (0.50 if main_look == "warm_indoor" else 0.52), 2)
+    # ② 颗粒/暗角：夜景与低照度越多，颗粒越明显（数字感越假）
+    cfg["grain"]["amount"] = 12 if night_r >= 0.55 else (10 if night_r >= 0.3 else 8)
+    cfg["grain"]["vignette"] = 0.48 if night_r >= 0.5 else 0.40
+    # ③ 泛光：雨夜是它的主场；白天只留一点点
+    cfg["bloom"]["strength"] = round(0.40 if rain_r >= 0.4 and night_r >= 0.4 else
+                                    (0.32 if night_r >= 0.3 else 0.24), 2)
+    # ⑤ 变速：有打斗才开（没打斗的集子提速只会显得赶）
+    cfg["speed"]["on"] = impact_r >= 0.12
+    # ⑧ 转场：打斗越密白闪越短（否则一直闪），情绪镜给黑场
+    cfg["transition"]["flash"] = round(max(0.08, min(0.16, 0.16 - impact_r * 0.2)), 2)
+    cfg["transition"]["blackout"] = 0.24 if inp_r >= 0.4 else 0.20
+    # ⑨ 环境音：雨镜多就抬一点，室内镜多就压一点
+    cfg["ambient"]["volume"] = round(0.58 if rain_r >= 0.35 else
+                                    (0.42 if main_look == "warm_indoor" else 0.50), 2)
+    # ⑬ 头尾卡文案：剧名/集号自动填，下集标题存在就用它做预告
+    name = (getattr(project, "name", "") or "").strip()
+    idx = int(getattr(episode, "idx", 0) or 0)
+    etitle = (getattr(episode, "title", "") or "").strip()
+    if name:
+        cfg["cards"]["title"] = name
+    if idx:
+        cfg["cards"]["subtitle"] = f"第 {idx} 集 · {etitle}" if etitle else f"第 {idx} 集"
+    nxt = ""
+    try:
+        from ..db import Episode as _Ep
+        nx = db.scalars(_select(_Ep).where(_Ep.project_id == getattr(episode, "project_id", 0),
+                                           _Ep.idx == idx + 1)).first()
+        nxt = (getattr(nx, "title", "") or "").strip()
+    except Exception:
+        nxt = ""
+    cfg["cards"]["next_hint"] = f"下集：{nxt}" if nxt else ""
+    # ⑥ 插帧：镜头运动越碎（打斗多）越值；纯对话集可以关
+    cfg["interp"]["on"] = True
+    # ⑪ 音效点：有动作/道具交互才开
+    cfg["sfx"]["on"] = True
+    cfg["sfx"]["volume"] = round(0.62 if impact_r >= 0.2 else 0.55, 2)
+    # ⑭ 超分：默认不动（最贵），只在画布明显偏低时给"建议"
+    report = {
+        "shots": n,
+        "looks": looks,
+        "main_look": main_look,
+        "night_ratio": round(night_r, 2),
+        "rain_ratio": round(rain_r, 2),
+        "impact_ratio": round(impact_r, 2),
+        "closeup_ratio": round(inp_r, 2),
+        "avg_dur": round(total_dur / n, 2),
+        "notes": [
+            f"主导调色档：{main_look}（夜/霓虹镜占 {night_r:.0%}）",
+            f"颗粒 {cfg['grain']['amount']} / 暗角 {cfg['grain']['vignette']:.2f}：按夜景比例给",
+            f"泛光 {cfg['bloom']['strength']:.2f}：雨镜占 {rain_r:.0%}",
+            f"变速 {'开' if cfg['speed']['on'] else '关'}：打斗镜占 {impact_r:.0%}",
+            f"环境音 {cfg['ambient']['volume']:.2f}",
+        ],
+    }
+    return _clamp(cfg), report

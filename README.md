@@ -437,6 +437,46 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 
 ![切到老陈：他身上的关节可拖，林晚 0.22 虚化](docs/screenshots/123_previz_chen_joints_both.png)
 
+## 最新实测（#297：分镜真动起来 + 完整 ffmpeg + 参数自动匹配 + 插帧/音效点/超分）
+
+> 用户这轮四件事：① 很多分镜是静态图、图片没真的动起来；② 装 ffmpeg 的 `eq` 滤镜；③ 特效参数自动按剧情匹配、人工项鼠标悬停要说明"改什么 / 影响什么"；④ 把上一轮押后的 6 插帧 / 11 音效点 / 14 成片超分一起做掉。回归片仍是 P14 第 1 集（34 镜 / 1 场景 / 19 句台词 / 9:16）。
+
+**静态图的根因不在渲染器，在素材层**：ep12 的 34 镜里只有 s1 有 `video_path`，其余 33 镜是 `first_ready`；`batch_videos` 跑过 4 次全部 `cancelled`，都卡在"视频 s2（1/33）"——8G 卡单条 i2v 15–60 分钟，34 镜等于一整天。而旧渲染器对没视频的镜**静默换成首帧定格**，所以成片是"33 张幻灯片 + 1 段动态"。
+
+| 这轮改了什么 | 做法 | 实测 |
+|---|---|---|
+| 定格兜底也要动 | `edit_motion.still_filter()`：先放大 2 倍再 `zoompan`，1.0→1.1 缓推，按镜号轮换 in/out/left/right | 三个静图窗口的 0.6s 帧差 **2.9–4.0**（旧版定格 = 0.0） |
+| 短素材铺满镜位 | EDL 不再截短镜，改 `speed = max(0.35, src_dur/slot)` 慢放 | `speed_clips` 由 EDL 计算，字幕/混音跟着重算 |
+| 慢放插帧 | ffmpeg `minterpolate(mci/aobmc/bidir)`，**先插帧后 setpts** | 2s 素材 → 48 帧 @24fps，一帧不重复；无 RIFE 本体（见边界） |
+| 音效点 | 本地音效库优先（4127 条），命中不到就 numpy 合成 9 种；纯 numpy 铺轨 | `sfx.wav` 150.3s，非零窗口 6.2%，峰值 0.445；`ambient_sfx` 与 sfx 轨差 0.0094 |
+| 成片超分 | ComfyUI 的 torch 跑自实现 RRDBNet + 分块推理，只对最终 mp4 跑一次 | 416×704 → **832×1408**，1.2s/29 帧耗时 78.7s（≈2.7s/帧） |
+| ffmpeg eq | 磁盘上找到完整版 N-128273（含 eq/libx264/minterpolate/zoompan）接进 `config.py`，`grade_chain` 有 eq 就走 `eq=contrast:gamma:saturation` | 面板里 `ready.eq=true`，整套调色链改走 eq，缺 eq 自动回落曲线 |
+| 参数自动匹配 | `POST /episodes/{eid}/fx/auto`：读场景/时段/动作密度/特写比/均长，推 11 层参数并回一份推导报告 | 本集：夜 100%/雨 74%/打斗 15%/特写 85%/均长 4.15s → LUT 0.62·颗粒 12·暗角 0.48·泛光 0.40·白闪 0.13·环境音 0.58 |
+| 悬停说明 | `edit_fx.HELP`（约 20 条，"改的是啥 / 影响什么 / 建议区间"）+ 前端 `Tip` 组件气泡 | 11 处标签全部可悬停；气泡见下图 |
+
+![按本集剧情自动匹配 + 悬停说明](docs/screenshots/303_p14_fx_auto_help.png)
+
+静图运镜的三帧连拍（同一镜 0 / 0.6 / 1.2s，构图在缓慢收紧）：
+
+![静图缓推三帧](docs/screenshots/304_p14_still_motion.png)
+
+成片超分 A/B（左：416×704 直接放大；右：Real-ESRGAN 出 832×1408 再对齐裁切）：
+
+![超分 A/B](docs/screenshots/305_p14_upscale_ab.png)
+
+### 这一轮的踩坑（照实写）
+
+- **判档不能读 `video_prompt`**：`_INDOOR` 里的"车厢/室内"是提示词通用词，第一版把 31/34 镜判成 `warm_indoor`（夜雨站台被判成室内暖调）。现在只信 `int_ext` / `tod` / `scene_name` / `light`，prompt 仅在结构化字段全空时兜底。
+- **插帧后不能立刻 `fps=24`**：那等于把刚补的中间帧丢掉一半；正确顺序是 `插帧到 fps/speed → setpts 拉长 → 末尾 fps 归一`。
+- **新版 ffmpeg 删了 `-vsync`**：`-vsync 0` 在 N-128273 上直接 `Unrecognized option`，改 `-fps_mode passthrough`。
+- **超分权重命名不是 BasicSR 那套**：`4x-ESRGAN.pth` 是 Sequential 索引（`model.0` / `model.1.sub.N.RDBk.convj.0`），直接 `load_state_dict` 会全错位；`RealESRGAN_x2plus.pth` 的 `conv_first` 是 12 通道（不是 RGB 超分）、`RealESRGAN_x4plus.pth` 只有 5MB 且是另一套 `body.*`。现在只认 `4x-ESRGAN.pth`，键名 remap 后严格校验。
+
+### 已知边界（照实写）
+
+- **33 镜没有 i2v 视频这件事本身没解决**：本轮只把"没视频"的表现从死定格改成运镜 + 插帧，并让 `motion:{video:1, still:33}` 显形。真要 33 段视频得先启动 ComfyUI 并接受 ≈一整天 的串行生成。
+- **插帧用的是 ffmpeg `minterpolate`，不是 RIFE**：rife-ncnn-vulkan 的 release 直连失败、gh-proxy 镜像 45MB 级也只有 ~1MB/3min。这是等价替代，慢镜足够顺，但不如 RIFE 干净。
+- **超分默认关**：整片 148s 按 2.7s/帧折算 ≈2.7 小时，先定分辨率再开。
+
 ## 最新实测（#264–#269：分镜 → 时间线 → 四轨成片全链路）
 
 > 用户拍板「分镜=粗剪、无限画布=精修、配音按分镜、类剪映时间线成片」，MVP 先做第 0–3 轮（EDL + 两遍渲染 / 剪辑时间线 UI / BGM 自动剪 / 四条分轨导出），特效层延后。回归片用「冒烟测试-P11」第 9 集《末班地铁与未完成的票根》：23 镜 / 1 场景 / 8 句台词。

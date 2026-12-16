@@ -33,3 +33,7 @@ backend/_backend_starting.lock
 /_*
 /backend/_*
 
+tools/ffmpeg/
+tools/*.zip
+_server.out.log
+_server.err.log
