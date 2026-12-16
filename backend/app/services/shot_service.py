@@ -5086,7 +5086,12 @@ def _side_by_side(solos: list, save_root, prefix: str, w: int, h: int):
             mask.putpixel((x, y), for_y)
     canvas.paste(b, (w // 2 - 40, 0), mask)
     from pathlib import Path as _P
-    p = _P(str(save_root)) / f"{prefix}_sbs.png"
+    # prefix 是 ComfyUI 的命名（带 "drama_studio/" 子目录），本地落盘时把子目录去掉：
+    # 直接用 f"{prefix}_sbs.png" 会拼成 data/projects/13/shots/drama_studio/... 而该目录不存在，
+    # 于是整镜 FileNotFoundError 失败（P14 s7 #294b 实测）。
+    _leaf = str(prefix).replace("\\", "/").split("/")[-1]
+    p = _P(str(save_root)) / f"{_leaf}_sbs.png"
+    p.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(p)
     return p
 
@@ -5303,6 +5308,13 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
                    "no collage, no split screen, no panel layout, no duplicated body, "
                    "do not copy one face onto both figures")
     _papers_all = _paper_texts(db, shot)
+    # 【#294b】双人特写/近景走合成时，合并指令默认把两人摆成"同地平线全身站立"——
+    # s7（镜头卡写的是特写）合成出来是一张双人全身照，景别与镜头卡不符。
+    # 特写/近景的合并指令必须显式收画幅：上半身进画、胸线以下切掉。
+    _szc = str(getattr(shot, "shot_size", "") or "")
+    if any(k in _szc for k in ("特写", "近景", "close", "detail")):
+        _merge_tail += (", close-up framing, upper bodies only, cropped at the chest, "
+                        "both faces large in the frame, no full body, no feet, no legs")
     out = []
     _mp = _compose_prompt(names, shot, looks, _post, _props_all,
                           _genders, _papers_all, db=db) + _merge_tail

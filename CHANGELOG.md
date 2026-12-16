@@ -2,6 +2,12 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#294b 收尾：多人合成链路两处硬伤（2026-12-16）**：
+  - `_side_by_side` 用 ComfyUI 风格的 `prefix`（含 `drama_studio/` 子目录）直接拼本地路径，生成 `...\shots\drama_studio\p13_s7_first_sbs.png` → 整镜 `FileNotFoundError`。改为取 `prefix` 最后一段做叶子名 + `mkdir(parents=True)`。
+  - 双人特写走合成链路时，合并指令默认"同地平线全身站立"，s7（镜头卡=特写）合成出来是双人全身照。`_merge_tail` 现按 `shot_size` 追加 `close-up framing, upper bodies only, cropped at the chest, both faces large in the frame, no full body, no feet, no legs`。
+  - **实测限制（勿再靠提示词修）**：Qwen edit 合成器会继承两张单人 init 的构图，`upper bodies only` 只能弱约束，s7 收画幅后仍偏全身。要真正拿到"双人特写"画幅，只能让单人图本身以特写画幅出（牺牲身份稳定性），或改用局部重绘/裁切。当前取舍：**优先两人齐、身份对、站位与反应对**，景别偏差记为已知限制。
+  - 多人合成在 8G 卡上跑 19GB edit 模型会把 ComfyUI 拖到无响应（回退 img2img 亦 ConnectError，需等其自恢复）。合成属重链路，批量重出时须串行、且不与首帧批量并行。
+
 - **#294b 残留四问题（s24 物件镜出人 / 脸特写同图 / 场景色温跑偏 / 多人特写丢人）（2026-12-16，P14 逐镜验收）**：
   - **s24「芯片悬浮」为什么一直出人**——四条独立绳子，砍一条都复现：
     1. `_look_tokens` 给单人镜写 `the same chinese man as image_1 and image_2, same face and same hair, … hoodie + jeans + boots`，并且**插在第 3 位**（画风、场景之后）。正向里一旦出现一个完整的人，后面再写多少遍 `object only, no person in frame` 都拉不回来。物件镜现在整段跳过外形锚词。
