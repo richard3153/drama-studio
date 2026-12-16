@@ -90,7 +90,7 @@ def _part_only(shot) -> bool:
         return False
     if not re.search(r"指节|指尖|手指|掌心|手掌|手腕|拳头|指甲|脚踝|脚趾", t or ""):
         return False
-    if re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊|喉|脖|颈", t or ""):
+    if re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊|眼|目光|眼神|眉|喉|脖|颈", t or ""):
         return False
     return bool(re.search(r"手|掌|指|腕|拳|脚|踝", t or ""))
 _BASE_FRAME_NEAR = ("anatomically consistent upper body, level shoulders, "

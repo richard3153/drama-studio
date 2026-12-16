@@ -1004,9 +1004,11 @@ def _solo_action(blocking: str | None, action: str | None = "",
 # 景别槽直接写死"只手"，动作句前面补主语短语。
 _PART_NOUN_ZH = re.compile(r"手|指|掌|腕|拳|脚|踝")
 _PART_ANATOMY_ZH = re.compile(r"指节|指尖|手指|掌心|手掌|手腕|拳头|指甲|踝|脚|双手|只手")
-_PART_FACE_ZH = re.compile(r"脸|面部|眼|目光|表情|嘴|嘴角|眉|五官|泪|脸颊|下巴|头发")
+_PART_FACE_ZH = re.compile(r"脸|面部|眼|目光|眼神|表情|嘴|嘴角|眉|五官|泪|脸颊|下巴|头发")
 # 物件/别处为主的近景：喉结、手机屏、屏幕这些虽然带"手"字，画面主体不是手
 _PART_OFF_ZH = re.compile(r"喉|脖|颈|手机|屏幕|键盘")
+# 动作里点名的道具：这类"手+物"特写要把物件留在画内，不能拍成空拳
+_PART_PROP_ZH = re.compile(r"工牌|文件|芯片|手机|信封|钥匙|书|册|票|卡|药|刀|绳")
 
 
 def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | None:
@@ -1026,6 +1028,7 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
         return None
     _foot = bool(re.search(r"脚|踝|靴|鞋", z))
     _grip = bool(re.search(r"掐|攥|握|捏|抓|扣|拳|掐进|抠", z))
+    _hasprop = bool(_PART_PROP_ZH.search(z))
     if _foot:
         return {
             "char_short": "",
@@ -1033,7 +1036,7 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
             "prefix": "extreme close-up detail shot of a foot in a shoe, the foot fills the frame",
             "suffix": "feet only, face and head out of frame, cropped at the ankle",
         }
-    if _grip:
+    if _grip and not _hasprop:
         # 抓握类动作：拍「攥紧的拳头」，指头收进掌心——开口手掌必然被数手指，
         # Qwen 在 768 竖幅上几乎每次都多数一根（s32 两版 6 指）。
         return {
@@ -1043,6 +1046,16 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
                        "curl tightly into the palm, fingertips hidden inside the palm, "
                        "knuckles and the back of the hand fill most of the frame"),
             "suffix": "one hand only, face and head out of frame, cropped at the wrist",
+        }
+    if _hasprop:
+        # 手+道具（攥着工牌/拿着文件/捏着芯片）：物件必须留在画内，才是这一幕的信息。
+        return {
+            "char_short": "",
+            "framing_short": "close-up on the hand and the object it holds",
+            "prefix": ("close-up detail shot of a hand gripping the object, fingers wrapped "
+                       "around it, the object clearly visible inside the grip, "
+                       "hand and object fill most of the frame"),
+            "suffix": "hand and object only, face and head out of frame, cropped at the wrist",
         }
     return {
         "char_short": "",

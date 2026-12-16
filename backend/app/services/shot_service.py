@@ -1357,6 +1357,11 @@ _FACE_CUE_RE = re.compile(
 _PART_ANATOMY_RE = re.compile(
     r"指节|指尖|手指|掌心|手掌|手腕|拳头|指甲|脚踝|脚趾", re.I)
 
+# 【#292】中文里"脸在戏里"的信号。必须和 script_service 的拆解层判据同源：
+# 少一个词就会两处判定打架——s10「双手攥文件…**眼神**从怀疑转为惊骇」只写了「眼神」，
+# 运行时那版漏掉「眼/目光」，于是把它当手部特写撤了正脸锚，出成一只手。
+_FACE_ZH_RE = re.compile(r"脸|面部|眼|目光|眼神|表情|嘴|嘴角|眉|五官|泪|脸颊|下巴|头发|喉|脖|颈")
+
 
 def _action_blob(shot) -> str:
     """动作本体（不含服装/道具/光影那套模板词）。
@@ -1410,7 +1415,7 @@ def _portrait_anchor_image(db, shot: Shot, save_root: Path, qw: int, qh: int,
     # 中文动作里"面部/表情/嘴角"是**强脸部信号**：s12「被攥住手腕…面部表情从震惊转为冷峻」
     # 主体明明是脸，但动作里带"腕"，只看手部词会把它误挡掉。「眼神」不算——s10 是
     # 「双手攥文件…眼神从怀疑转为惊骇」，主体是文件，算进去就会把文件特写改成大头照。
-    _face_strong = bool(re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊", _subj or ""))
+    _face_strong = bool(re.search(_FACE_ZH_RE.pattern, _subj or ""))
     if _subj and _PORTRAIT_PART_RE.search(_subj) and not _face_strong:
         return None      # 手部/腕部特写：正脸锚会把主体换成头
     try:
@@ -2795,7 +2800,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         try:
             _blob_h = _action_blob(shot) or ""
             if (re.search(r"指节|指尖|手指|掌心|手掌|手腕|拳头|指甲", _blob_h)
-                    and not re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊|喉|脖|颈", _blob_h)):
+                    and not re.search(_FACE_ZH_RE.pattern, _blob_h)):
                 _lk_use = re.sub(r",?\s*expressive detailed eyes?,?", ",", _lk).strip(" ,")
         except Exception:
             _lk_use = _lk
@@ -3088,7 +3093,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         _part_anchor_skip = bool(
             _PORTRAIT_PART_RE.search(_blob_p)
             and _PART_ANATOMY_RE.search(_blob_p)
-            and not re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊|喉|脖|颈", _blob_p)
+            and not re.search(_FACE_ZH_RE.pattern, _blob_p)
             and not _FACE_CUE_RE.search(_blob_p))
         if _part_anchor_skip:
             print(f"[#292] s{shot.idx} 部位特写：跳过定妆正脸/近景锚，改纯文生图", flush=True)
@@ -3482,7 +3487,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # 这一档只留立绘（定服装/配色/体型），拿走脸。
         try:
             _pb2 = _action_blob(shot)
-            _pface = bool(re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊", _pb2 or ""))
+            _pface = bool(re.search(_FACE_ZH_RE.pattern, _pb2 or ""))
             if (_pb2 and _PORTRAIT_PART_RE.search(_pb2) and not _pface
                     and not _FACE_CUE_RE.search(_pb2) and not _wide and len(refs) > 1
                     and len(json.loads(shot.characters_json or "[]")) == 1):
@@ -5143,7 +5148,7 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         _b = _action_blob(sh)
         if not _b or not _PORTRAIT_PART_RE.search(_b):
             return False
-        if re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊", _b):
+        if re.search(_FACE_ZH_RE.pattern, _b):
             return False
         if _FACE_CUE_RE.search(_b):
             return False
@@ -5404,7 +5409,7 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 只能用正向把取景说死：手占满画面、脸出画、在腕部切掉。
     try:
         _pb = _action_blob(shot)
-        _face_strong = bool(re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊", _pb or ""))
+        _face_strong = bool(re.search(_FACE_ZH_RE.pattern, _pb or ""))
         if _pb and _PORTRAIT_PART_RE.search(_pb) and not _face_strong \
                 and not _FACE_CUE_RE.search(_pb):
             _clause = ("extreme close-up on the hand only, the hand and fingers fill most of "
