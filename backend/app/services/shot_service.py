@@ -3715,6 +3715,19 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 wf[str(nid)] = {"class_type": "LoadImage", "inputs": {"image": up}}
                 imgs[f"image_{i}"] = [str(nid), 0]
                 nid += 1
+            if _edit and enc and not imgs:
+                # 【#292c】参考图一张都没上传成功（Comfy 正在重启时会走到这里）：
+                # 模板里 image1/2 默认挂着 placeholder_a/b.png，不摘掉 ComfyUI 校验
+                # 直接 400（Invalid image file: placeholder_a.png），P14 s7 实测。
+                # 此时宁可按纯文生图跑，也别整镜失败。
+                for k in ("image1", "image2", "image3"):
+                    wf[enc]["inputs"].pop(k, None)
+                _used0 = set()
+                for nid_s in [n for n in list(wf) if wf[n].get("class_type") == "LoadImage"]:
+                    if str(wf[nid_s]["inputs"].get("image", "")).startswith("placeholder"):
+                        wf.pop(nid_s, None)
+                print(f"[#292c] s{shot.idx} 参考图全部上传失败，摘掉占位图节点改纯文生图",
+                      flush=True)
             if enc and imgs:
                 if _edit:
                     for k, v in imgs.items():

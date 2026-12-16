@@ -2,6 +2,10 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#292b/#292c 部位特写补两道（2026-12-16）**：
+  - **#292b 有道具的部位特写走「手 + 物件」**：`#292` 的握拳口径对「攥工牌/掏芯片」这类镜是错的——空拳里没有物件，观众只看到一只攥紧的手。`script_service` 新增 `_PART_PROP_ZH`（工牌|文件|芯片|手机|信封|钥匙|书|册|票|卡|药|刀|绳），命中时 `_part_shot_vars` 改出「hand holding the object, the object clearly visible inside the grip」，物件仍是画面主体。
+  - **#292b 脸词表统一**：`shot_service` 里 6 处行内 `r"面部|脸部|脸上|…"` 各写各的，最全的也只有「面部/脸/表情/嘴」，**「眼神」「目光」「眉头」全漏**——s10「双手攥着文件，指节发白，眼神扫过」因此被判成纯手部特写，人被剔出画。统一为单一 `_FACE_ZH_RE = 脸|面部|眼|目光|眼神|表情|嘴|嘴角|眉|五官|泪|脸颊|下巴|头发|喉|脖|颈`，`physics_guard._part_only` 的脸词同步补齐。
+  - **#292c 参考图全挂时别让整镜失败**：ComfyUI 重启窗口里 `upload_image` 全部抛异常 → `imgs` 为空 → 模板里的 `placeholder_a/b.png` 没被摘 → ComfyUI 校验 400（P14 批量批次 s1–s6 报 "All connection attempts failed"、s7 报 "Invalid image file: placeholder_a.png"）。现在 `_edit` 通道在 `imgs` 为空时也摘掉三个槽与占位 LoadImage 节点，退化成纯文生图并打日志，不再整镜失败。
 - **#292 部位特写（手/脚）在拆解层改口径 + 运行时撤锚（2026-12-16）**：#291 的三道运行时守卫（撤脸参考图、不插外形锚词、正向写死取景）全部触发，s32「手指掐进掌心」**仍然连续三版是苏芮大头照**。逐层排查后是四根绳子一起把画幅拽回脸上：
   1. **拆解层落库的串里就写着这个人**：`image_prompt` 由 `_assemble_shot_prompts` 在拆解/`rebuild-prompts` 时生成，模板槽位顺序是 `style_short, framing_short, state_short, action, char_short, …`，`char_short`（= `_look_tokens` 同源）把 `female, long dark brown hair tied in a messy low bun` 直接写在动作后面。**运行时守卫改不动已落库的串**。
   2. **init 还是脸**：`#287`（定妆正脸）与 `#204j`（同角色同景别锚）两条分支都在近景/特写触发，denoise 0.60–0.80 压不掉构图——两张锚图里主体就是一张脸。
