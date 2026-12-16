@@ -824,11 +824,15 @@ BOX_SWATCH = (24, 1016, 900, 150)
 
 
 def compose_scene_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
-                        out_dir: Path):
+                        out_dir: Path, plain_src=None):
     """拼场景设计板。返回 `(board_path, main_plain_path)`。
 
     `main_plain_path` 是主视角的**纯净单图**（无框线无文字），单独入库给分镜当环境
     参考用 —— 整张板带 `design_sheet` 标记，分镜那边会主动跳过。
+
+    `plain_src`（#289）：入库那张纯净主图可以不是版面上的横版主视觉，而是**按项目画幅
+    单独出的竖版主视角**。9:16 剧里用横图当锚，`_scene_init_image` 只能 cover 裁中间
+    一条竖条，环境信息大半被切掉，是"场景每镜都不一样"的来源之一。
     """
     from PIL import Image, ImageDraw
     out_dir = Path(out_dir)
@@ -860,7 +864,7 @@ def compose_scene_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
 
     # 主视角纯净图：分镜环境参考（无框线、无标签、无拼版）
     main_path = None
-    src = got.get("main")
+    src = plain_src or got.get("main")
     if src:
         try:
             main_path = _uniq_path(out_dir / f"p{pid}_scene{eid}_main_{seed}.png")

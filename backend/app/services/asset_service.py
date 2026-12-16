@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..adapters.comfyui_adapter import ComfyUIAdapter
+from ..aspect import asset_dims
 from ..config import ASSETS_ROOT
 from ..db import AssetImage, Project
 from ..scheduler.vram import pick_model, registry
@@ -1207,6 +1208,18 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
                 f"{clip('identity', 5)}, {face}, {hair}, {clip('clothing', 8)}, {eth}, "
                 f"evenly spaced, plain light gray background, "
                 f"{style}, clean character expression study")
+    if part == "face":
+        # 【#290】把三视图里裁出来的 ~160px 小脸，重绘成一张 768 见方的高清正脸。
+        # 它是全片的脸锁源：旧流程直接把这个 160px 小图 contain 到 620x370 存成
+        # face_ref，等于拿一张马赛克去当身份参考，分镜里"这个人每镜长一点不一样"
+        # 首先是参考图本身没有细节可锁。提示词只描述"同一张脸 + 同发型 + 同领口"，
+        # 表情保持中性（表情由表情条单独负责）。
+        return (f"head and shoulders portrait of a single adult person facing the camera, "
+                f"neutral calm expression, eyes open looking at the lens, "
+                f"adult facial proportions, normal realistic eye size, sharp focus on the face, "
+                f"{clip('identity', 6)}, {face}, {hair}, {clip('clothing', 8)}, {eth}, "
+                f"head centered, plain light gray background, soft even studio light, "
+                f"{style}, clean character reference photo")
     if part == "detail":
         # 实测踩坑 1：写 "clothing material" 时 Qwen 会补一个"穿着这身衣服的人"进来，
         # 于是出成皮靴特写 → 镜头钉死在布料本身。
@@ -1427,7 +1440,14 @@ def _compose_board_image(got: dict, pid, eid, seed: int, name: str, eth_label: s
     if face is None:
         face = _face_from_front(got["front"])[1]
     draw.rectangle([vx, fy, vx + 660, fy + 380], outline=LINE, width=2)
-    board.paste(face, (vx + (660 - face.width) // 2, fy + (380 - face.height) // 2))
+    # 【#290】版面这一格只占 660x380，图必须是**等比缩进框内**再贴。高清正脸入库是
+    # 768x768，以前是按 620x370 预先 contain 过的成品直接 paste，现在源变大了，
+    # 不缩就会溢出到三视图和表情条上（实测首版就是这样糊了半张板）。
+    _bw, _bh = 660 - 6, 380 - 6
+    _sc = min(_bw / face.width, _bh / face.height)
+    _fp = face.resize((max(1, int(face.width * _sc)), max(1, int(face.height * _sc))),
+                      Image.LANCZOS) if face.width > _bw or face.height > _bh else face
+    board.paste(_fp, (vx + (660 - _fp.width) // 2, fy + (380 - _fp.height) // 2))
     _tw = draw.textlength("面部特写", font=f_t)
     draw.text((vx + (660 - _tw) / 2, fy + 392), "面部特写", font=f_t, fill=INK)
 
@@ -1600,6 +1620,44 @@ async def _heads_from_face(comfy, face_sq, slots: dict, preset: str, save_root: 
     return out[0]
 
 
+FACE_DENOISE = 0.42     # 高清正脸重绘去噪；见 _face_closeup
+
+
+async def _face_closeup(comfy, face_sq, slots: dict, preset: str, save_root: Path,
+                        seed: int, pid, neg_text: str, unet: str,
+                        px: int = 768) -> Path | None:
+    """把三视图裁出的 ~160px 面部特写，重绘成 px 见方的高清正脸（#290）。
+
+    【为什么必须重画】三视图是一张 1216×832 上排三个人，每格只有 ~405px 宽，
+    切出来的"头肩带"再裁正方形，脸部**真实像素约 160×160**。旧流程把这 160px
+    contain 到 620×370 存成 face_ref，等于拿一张马赛克当全片的身份参考 ——
+    分镜里"这个人每镜只像七分"首先是参考图里没有可锁的细节。
+    这里用 img2img 在这张脸上重绘一张 768 见方：构图/脸型/发型/领口都继承 init，
+    denoise 0.42 只够补纹理（眉眼间距、皮肤、发丝），不会换人。
+    """
+    from PIL import Image
+    init = Image.open(face_sq) if isinstance(face_sq, (str, Path)) else face_sq
+    init = init.convert("RGB").resize((px, px), Image.LANCZOS)
+    init_path = Path(save_root) / f"p{pid}_face_init_{seed}.png"
+    init_path.parent.mkdir(parents=True, exist_ok=True)
+    init.save(init_path)
+
+    uploaded = await comfy.upload_image(init_path)
+    wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
+        "positive_text": _board_part_prompt(slots, preset, "face"),
+        "negative_text": neg_text,
+        "LoadImage.image": uploaded,
+        "ImageScale.width": px,
+        "ImageScale.height": px,
+        "KSampler.denoise": FACE_DENOISE,
+        "KSampler.seed": seed,
+        "UNETLoader.unet_name": unet,
+    })
+    out = await comfy.run(wf, filename_prefix=f"drama_studio/p{pid}_face_hi",
+                          save_root=save_root, timeout=600)
+    return out[0] if out else None
+
+
 async def generate_portrait_board(db, task, params: dict) -> dict:
     """角色设计板（board 通道）：分格出图 + 程序拼成版。
 
@@ -1682,6 +1740,23 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
         face_sq, face_board = _face_from_front(got["front"])
     except Exception as e:
         print(f"[board] face crop failed: {e}")
+
+    # 【#290】把 160px 小脸重绘成 768 见方的高清正脸：它同时是表情格 init、
+    # 版面里的"面部特写"格、以及入库的 face_ref（全片脸锁）。失败则回落旧的放大版。
+    if face_sq is not None and family != "sdxl":
+        update_progress(db, task, 0.56, "设计板：高清正脸（160px 重绘到 768，脸锁源）")
+        try:
+            _hi = await _face_closeup(comfy, face_sq, slots, preset, save_root, seed, pid,
+                                      f"{BASE_NEG}, {HEAD_NEG}", model["weight"])
+            if _hi:
+                from PIL import Image as _PImg
+                with _PImg.open(_hi) as _im:
+                    face_board = _im.convert("RGB").copy()
+                face_sq = face_board     # 版面、入库、表情格 init 全用这张高清脸
+                got["face_hi"] = _hi
+                print(f"[board] 高清正脸 -> {Path(_hi).name}")
+        except Exception as e:            # 失败不阻断：退回旧的 160px 放大版
+            print(f"[board] face closeup failed: {e}")
 
     # 表情格：以面部特写为 init 做 img2img —— 脸和服装都是继承的，保证严格同脸
     if face_sq is not None and family != "sdxl":
@@ -1861,6 +1936,16 @@ def _canon_from_slots(slots: dict) -> str:
               "materials, same light fixtures and same colour temperature, no redesign")
 
 
+def _project_aspect(db, pid) -> str:
+    """项目画幅（#289）：场景/道具分格要按它出图，否则竖屏项目拿横图当锚。"""
+    from ..aspect import normalize_aspect
+    try:
+        pj = db.get(Project, int(pid))
+    except Exception:
+        pj = None
+    return normalize_aspect(getattr(pj, "aspect_ratio", None) if pj is not None else None)
+
+
 def _scene_group(db, pid: int, eid) -> dict | None:
     """取场景所属的「同一物理空间」组（组内共用外观锚 + 同一个 seed）。"""
     import hashlib
@@ -1939,6 +2024,17 @@ async def generate_scene_board(db, task, params: dict) -> dict:
         ("plan", scene_part_prompt(slots, preset, "plan", lifelike), 1216, 688, ""),
         ("detail", scene_part_prompt(slots, preset, "detail", lifelike), 1024, 768, ""),
     ]
+    # 【#289】竖屏项目额外出一张**按项目画幅的竖版主视角**，当场景锚图入库。
+    # 旧做法是拿 1216×688 横图当锚，分镜端 cover 裁到 9:16 只剩中间一条竖条，
+    # 左右各 2/3 的空间信息全丢 —— 于是"同一个站台每镜长得都不一样"。
+    _asp = _project_aspect(db, pid)
+    _aw, _ah = asset_dims(_asp)
+    if _ah > _aw:
+        jobs.append(("main_v",
+                     scene_part_prompt(slots, preset, "main", lifelike) +
+                     ", vertical portrait composition, tall framing, the set fills the "
+                     "full height of a 9:16 frame, no letterbox",
+                     _aw, _ah, ""))
     # 外观锚追加到三个"画面"格（平面草图是线稿工具图，不吃材质/涂装词）
     if canon:
         jobs = [(k, p if k == "plan" else f"{p}, {canon}", w, h, n) for k, p, w, h, n in jobs]
@@ -1957,7 +2053,8 @@ async def generate_scene_board(db, task, params: dict) -> dict:
     disp = await cn_gloss(slots)
     _nm = await cn_name(params.get("entity_name") or "", str(slots.get("space") or ""))
     board_path, main_path = compose_scene_board(
-        got, pid, eid, seed, _nm, disp, save_root)
+        got, pid, eid, seed, _nm, disp, save_root,
+        plain_src=got.get("main_v") or got.get("main"))
     await comfy.free_memory()
 
     saved = []

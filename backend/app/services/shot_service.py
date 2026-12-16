@@ -337,10 +337,24 @@ def _is_infra_error(e: Exception) -> bool:
 
 
 def _res(project: Project | None) -> tuple[int, int]:
-    """镜头帧分辨率：跟随项目全局画幅（IPA 通道压长边 ≤832，宽幅会把单人复制成多人）。"""
+    """视频/宫格分辨率：跟随项目全局画幅（低清快速档，像素成本直接决定 i2v 时长）。"""
     from ..aspect import shot_dims
     aspect = getattr(project, "aspect_ratio", None) if project else None
     return shot_dims(aspect)
+
+
+def _frame_res(project: Project | None) -> tuple[int, int]:
+    """首尾帧的生成与落盘分辨率（约 1MP，与场景/道具资产同级）。
+
+    【#288 2026-12-16】以前首帧用 `_res`（9:16 = 480x832，0.4MP）。Qwen 本来就是在
+    长边 1344（768x1344）出图，保存时又被 `resize((w,h))` 压回 480x832 —— 白丢 40%
+    细节。更糟的是这张低清帧会成为下一镜的锚图（接力/换锚/场景 init），一放大就糊，
+    于是"风格锁、人物锁每隔几镜漂一次"。改成 1MP 桶后出图成本不变（尺寸本来就是
+    它），只是不再降采样；视频仍走 `_res`，不受影响。
+    """
+    from ..aspect import frame_dims
+    aspect = getattr(project, "aspect_ratio", None) if project else None
+    return frame_dims(aspect)
 
 
 def _h3_length(duration: int) -> int:
@@ -3429,6 +3443,20 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             else:
                 _sc = None
         refs = _keep_project_refs(shot.project_id, refs, "首帧")
+        # 【#291】手部特写不吃脸参考图。Qwen 的图像编辑通道里，一张 768 正脸参考
+        # 基本等于"照这张脸画一个人"——P14 s32（掐掌心）提示词写死了"手占满画面、
+        # 脸出画"，只要脸锁还在参考序列里，出来的还是一张大头照。
+        # 这一档只留立绘（定服装/配色/体型），拿走脸。
+        try:
+            _pb2 = _action_blob(shot)
+            _pface = bool(re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊", _pb2 or ""))
+            if (_pb2 and _PORTRAIT_PART_RE.search(_pb2) and not _pface
+                    and not _FACE_CUE_RE.search(_pb2) and not _wide and len(refs) > 1
+                    and len(json.loads(shot.characters_json or "[]")) == 1):
+                refs = refs[-1:]
+                print(f"[#291] s{shot.idx} 手部特写：撤掉脸参考图，只留立绘", flush=True)
+        except Exception:
+            pass
         # 【#241】身份修复档：参考图只留人脸（多人=每人一张脸），把场景/立绘全部撤掉。
         # 依据是这一档的失败原因是"脸不像"，不是"场景不像"——参考图越杂，
         # 编码器越倾向于把几张图平均成一个"中间人"。
@@ -5072,7 +5100,28 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             prompt = prompt + ", " + stok
     # 运行时兜底：角色外形锚词。**必须插进前段**，不能追加到末尾——
     # 镜头提示词吃 77 token，CLIP 超长直接截尾，末尾追加等于没写。
-    ltok = _look_tokens(db, shot, subject_text=prompt)
+    # 【#291】手/指/腕特写：不插角色外形锚词。
+    # P14 s32（"左手手指掐进掌心、指节泛白"，特写）连续三版都是苏芮的大头照——
+    # 原因不只是参考图：`_look_tokens` 把 "female, long dark brown hair tied in a
+    # messy low bun, 黑西装白衬衫" 插在提示词第 2 位，模型读到的画面主体就是"这个人"，
+    # 后面那句 "pinches her palm" 权重不够。手部镜的外形锚只需要衣料/配色，
+    # 交给参考图（立绘）承担，文字层把位置让给"手"本身。
+    def _part_shot_now(sh) -> bool:
+        _b = _action_blob(sh)
+        if not _b or not _PORTRAIT_PART_RE.search(_b):
+            return False
+        if re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊", _b):
+            return False
+        if _FACE_CUE_RE.search(_b):
+            return False
+        return any(k in str(getattr(sh, "shot_size", "") or "") for k in ("特写", "近景", "close"))
+
+    _part_now = False
+    try:
+        _part_now = _part_shot_now(shot)
+    except Exception:
+        _part_now = False
+    ltok = "" if _part_now else _look_tokens(db, shot, subject_text=prompt)
     if ltok and ltok.split(",")[0].strip().lower() not in prompt.lower():
         parts = [p.strip() for p in prompt.split(",") if p.strip()]
         if len(parts) >= 2:
@@ -5253,7 +5302,7 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 具体模型由两条通道各自在 0.18 进度里报自己的名字。
     update_progress(db, task, 0.15, f"生成{ '尾帧' if frame_type=='end' else '首帧' }")
     comfy = ComfyUIAdapter()
-    w, h = _res(project)
+    w, h = _frame_res(project)   # 【#288】首帧落 1MP，不再压回 480x832
     save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
     neg = _shot_neg("shot_first_frame", preset, negative_for(preset), genre=genre)
     if _ext_neg:
@@ -5316,6 +5365,23 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 全景/多人的空间关系改由"场景资产图当 init + denoise 0.85 + 站位词 + 先出单人再合成"
     # 承担（见 `_qwen_frame` 的 scene-init 分支与 `_qwen_multi_compose`）。
     _req = str(params.get("frame_engine") or "auto").lower()
+    # 【#291】局部特写取景守卫：手/腕/指类镜，提示词只写"她掐掌心"时 Qwen 会画一张
+    # 大头照（P14 s32：动作是"左手手指掐进掌心、指节泛白"，出图是苏芮正脸特写，
+    # 手根本不在画内）。Qwen 的负向节点是 ConditioningZeroOut，写 "no face" 无效，
+    # 只能用正向把取景说死：手占满画面、脸出画、在腕部切掉。
+    try:
+        _pb = _action_blob(shot)
+        _face_strong = bool(re.search(r"面部|脸部|脸上|表情|嘴角|五官|眼泪|脸颊", _pb or ""))
+        if _pb and _PORTRAIT_PART_RE.search(_pb) and not _face_strong \
+                and not _FACE_CUE_RE.search(_pb):
+            _clause = ("extreme close-up on the hand only, the hand and fingers fill most of "
+                       "the frame in the foreground, palm and knuckles clearly visible, "
+                       "face out of frame, cropped at the wrist")
+            if "face out of frame" not in prompt.lower():
+                prompt = prompt.rstrip(" ,.") + ", " + _clause
+                print(f"[#291] s{shot.idx} 手部特写取景守卫已注入", flush=True)
+    except Exception:
+        pass
     if _req == "sdxl":
         # 不抛错：外部还可能有带 frame_engine=sdxl 的调用（A/B 脚本、旧前端、旧任务重放），
         # 抛错会让整镜 failed。降级并在进度里写明，比静默吞掉好排查。
@@ -5502,7 +5568,7 @@ def _compose_still_frame(db, shot: Shot, project: Project, src: str,
     没有场景图才用纸色延展，否则灰底 + 黄纸色块像没渲染完的合成图。
     """
     from PIL import Image, ImageDraw, ImageFilter
-    W, H = _res(project)
+    W, H = _frame_res(project)   # 【#288】与首帧同尺寸，避免 0.4MP 画布二次放大
     im = Image.open(src).convert("RGB")
     im = im.crop(_paper_bbox(im))
     fill = float(spec.get("fill") or 0.96)
