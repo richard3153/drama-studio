@@ -588,11 +588,26 @@ def _save(js: dict):
 
 
 def due() -> bool:
+    """距上次检索是否已满 SCAN_TTL_H 小时。
+
+    这里连着踩过两个坑：
+    1) 单位错误：把"月"换算成"天"就直接跟 24 比，等于要求 24 天；
+    2) 时区错误：`last_scan` 写的是本机本地时间（UTC+8），却按 UTC 解析，
+       刚扫完的记录会变成"8 小时后"，永远判不出到期 —— 启动从此不再自动检索。
+    现在以 epoch 秒 `last_scan_ts` 为准，显示用的字符串只负责给人看。"""
     st = state()
-    if not st.get("last_scan"):
+    ts = st.get("last_scan_ts")
+    if isinstance(ts, (int, float)) and ts > 0:
+        return (time.time() - ts) / 3600.0 >= SCAN_TTL_H
+    s = st.get("last_scan")
+    if not s:
         return True
-    m = _months_ago(st["last_scan"])
-    return m is None or m * 30.44 >= SCAN_TTL_H
+    try:
+        # 老格式没有 ts：按本地时间解析（不能当 UTC）
+        dt = datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S")
+        return (time.time() - dt.timestamp()) / 3600.0 >= SCAN_TTL_H
+    except Exception:
+        return True
 
 
 def scan(on_progress: Optional[Callable[[float, str], None]] = None) -> dict:
@@ -710,6 +725,7 @@ def _scan_impl(on_progress: Optional[Callable[[float, str], None]] = None) -> di
     st = {
         "version": 1,
         "last_scan": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "last_scan_ts": time.time(),
         "last_scan_secs": round(time.time() - t0, 1),
         "items": items,
         "meta": {
@@ -759,9 +775,11 @@ async def auto_loop():
     while True:
         try:
             if due() and not _running:
+                print("[radar] 距上次检索已满 24h，开始自动检索（约 2-3 分钟，后台跑）")
                 r = await asyncio.to_thread(scan)
                 print(f"[radar] 自动检索完成：保留 {r.get('kept')} 条，"
-                      f"剔除 {r.get('dropped')} 条，用时 {r.get('secs')}s")
+                      f"剔除 {r.get('dropped')} 条，用时 {r.get('secs')}s"
+                      + (f"，错误 {r.get('errors')}" if r.get("errors") else ""))
         except Exception as e:
             print(f"[radar] 自动检索失败：{type(e).__name__}: {e}")
         await asyncio.sleep(AUTO_CHECK_S)
