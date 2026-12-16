@@ -524,8 +524,24 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 | 33 镜 i2v | 批任务 `1669` 01:03→02:54，**成功 28 / 失败 0**，≈3.4 min/条；连已有 4 条共 **34/34 镜都有视频**（115MB） | `POST /api/episodes/12/batch-videos`，`shots/*_video_00001__lc.mp4` |
 | 成片重渲 | `final_ep12_edit.mp4` **147.21s / 32.8MB**，`motion:{video:34, still:0}`，`native_audio:34` | `GET /api/tasks/1671` |
 | RIFE 4.9 | `rife49_sim.onnx`（20.5MB，hf-mirror 12.6s 下完）+ `tools/rife_cli.py`；单镜 2s→4s 慢放实测 **95 帧全是新帧**（mpdecimate 一帧不丢），51.9s/镜 | `tools/rife/rife49_sim.onnx`、`tools/rife_cli.py` |
-| 整片超分 | 拆成独立任务 `edit_upscale_film`（`POST /api/episodes/12/edl/upscale`），不绑在渲染里；实测 **3.3s/帧**、3533 帧 ≈3.3 小时 | `GET /api/tasks/1672` |
-| 音效 | i2v 每镜自带 `VAEDecodeAudio` 音轨，34/34 镜有原生环境声/动作声，逐段 `loudnorm=I=-21` 拉齐电平 | `native_audio: 34` |
+| 整片超分 | 拆成独立任务 `edit_upscale_film`（`POST /api/episodes/12/edl/upscale`），不绑在渲染里；3533 帧实测 **3.4s/帧 ≈3.3 小时**，产物 `final_ep12_edit_x2.mp4` **1088×1920 / 147.21s / 141MB** | `GET /api/tasks/1673` |
+| 音效 | i2v 每镜自带 `VAEDecodeAudio` 音轨，34/34 镜有原生环境声/动作声，逐段 `loudnorm=I=-21` 拉齐电平（成片 mean −24.6dB / max −3.7dB） | `native_audio: 34` |
+
+成片抽帧（片头卡 / 雨夜站台 / 近景 / 双人 / 跌落道具 / 收尾）：
+
+![成片抽帧](docs/screenshots/308_p14_film_allvideo.png)
+
+剪辑页：34 段全部是 `视频`（没有一段静图），2:21；底部任务栏正在跑整片超分：
+
+![剪辑页 34 段全视频](docs/screenshots/309_p14_edit_allvideo.png)
+
+光学插帧引擎已切成 RIFE 4.9 本体，界面直报「RIFE 本体已就位（ONNX，CPU 推理）」：
+
+![RIFE 引擎就位](docs/screenshots/310_p14_fx_rife.png)
+
+整片超分 A/B（左 544×960 原片，右 1088×1920 超分后，同尺寸对照）：
+
+![整片超分 A/B](docs/screenshots/311_p14_film_upscale_ab.png)
 
 ### 这一轮抓到的真 bug（为什么"视频白生成了"）
 
@@ -547,9 +563,16 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 - **能，但要额外接线**：MiniMax Music 3 权重齐全（dit int8 2.4GB / fp16 4.7GB + text encoder 17.6GB），可本地出 BGM/氛围铺底。
 - **不能（本机没有）**：foley 专用模型（MMAudio / AudioX / AceStep / StableAudio 权重全无）；Mirelo SFX、PikaSFX、ElevenLabs SFX 都是云 API 节点，要 key。所以"点名要某个具体音效"目前仍走本地音效库（4127 条）+ numpy 合成兜底。
 
+**超分跑一半被打断，改成断点续跑。** 第一次整片超分跑到 **3500/3533 帧**时服务重启，任务被标成 `interrupted`、三小时的帧全在临时目录里但没有任何续跑入口——原实现一进来就 `unlink` 所有抽帧与已超分帧。现在：
+
+- `realesrgan_cli.py` 加 `--skip-existing`（输出已存在就跳）；
+- `upscale_video(..., resume=True)` 不再清工作目录，工作目录按倍数分开（`up_film_2x` / `up_film_4x`，避免 2x 的帧被 4x 复用）；
+- CLI 输出改成流式读取，`i/N` 直接喂任务进度（以前只在结束时吐一行，界面永远卡在 50%）；
+- 实测续跑：跳过 3500 帧、只补 33 帧 + 重编码，150 秒收尾。
+
 ### 已知边界（照实写）
 
-- **整片超分是"过夜级"任务**：3.3s/帧 × 3533 帧 ≈3.3 小时，8G 卡上跑的时候 ComfyUI 不能再出片。
+- **整片超分是"过夜级"任务**：3.4s/帧 × 3533 帧 ≈3.3 小时，8G 卡上跑的时候 ComfyUI 不能再出片。
 - **RIFE 只吃慢放镜**：speed=1.0 的镜不做插帧（没意义），所以本轮 34 镜 `slow_interp: 0`；慢放镜才会走 RIFE 预插，拿不到权重回落 `minterpolate`。
 - **原生音频不可控内容**：i2v 的环境声是模型自己想象的，不保证跟剧本音效表一致；要点名的音效仍由音效库那轨负责。
 

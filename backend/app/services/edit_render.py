@@ -912,13 +912,11 @@ def upscale_film(db, t: TaskRecord, params: dict) -> dict:
     if not ok:
         raise RuntimeError(f"超分环境没就绪：{why}")
     update_progress(db, t, 0.02, f"整片超分 ×{scale}（Real-ESRGAN，{src.stat().st_size // 1048576}MB 源）")
-    work = export_dir / f"edit_ep{eid}" / "up_film"
-    try:
-        out = edit_upscale.upscale_video(
-            src, scale, work=work,
-            log=lambda s: (print(s, flush=True), update_progress(db, t, 0.5, str(s)[:180])))
-    except Exception as e:
-        raise RuntimeError(f"超分失败：{e}") from e
+    # 工作目录按倍数分开：2x 与 4x 的抽帧同名，混用一个目录会把上轮的帧当这轮的复用
+    work = export_dir / f"edit_ep{eid}" / f"up_film_{scale}x"
+    out = edit_upscale.upscale_video(
+        src, scale, work=work, resume=True,
+        log=print, on_progress=lambda f, s: update_progress(db, t, f, str(s)[:180]))
     a, b = _probe(src), _probe(out)
     return {"file": str(out), "source": str(src), "scale": scale,
             "from": f"{a['w']}x{a['h']}", "to": f"{b['w']}x{b['h']}",

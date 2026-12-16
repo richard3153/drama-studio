@@ -155,6 +155,9 @@ def main():
     ap.add_argument("--model_scale", type=int, default=4)
     ap.add_argument("--tile", type=int, default=256)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="#299 断点续跑：输出目录里已存在的同名图直接跳过（超分整片要 3 小时，"
+                         "中途重启不该从头再来）")
     a = ap.parse_args()
     src, dst = Path(a.src), Path(a.dst)
     dst.mkdir(parents=True, exist_ok=True)
@@ -164,6 +167,13 @@ def main():
     if a.limit:
         files = files[: a.limit]
     total = len(files)
+    skipped = 0
+    if a.skip_existing:
+        todo = [p for p in files if not (dst / p.name).exists()]
+        skipped = total - len(todo)
+        if skipped:
+            print(f"跳过已完成 {skipped}/{total}", flush=True)
+        files = todo
     for i, p in enumerate(files, 1):
         im = Image.open(p).convert("RGB")
         out = upscale(net, im, device, a.tile)
@@ -172,9 +182,9 @@ def main():
             if out.size != (tw, th):
                 out = out.resize((tw, th), Image.LANCZOS)
         out.save(dst / p.name)
-        if i % 25 == 0 or i == total:
-            print(f"{i}/{total}", flush=True)
-    print("done", flush=True)
+        if i % 25 == 0 or i == len(files):
+            print(f"{i}/{len(files)}", flush=True)
+    print(f"done (跳过 {skipped})", flush=True)
 
 
 if __name__ == "__main__":

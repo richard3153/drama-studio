@@ -52,8 +52,14 @@ def _pick_weight(scale: int) -> tuple[Path, int]:
 
 
 def upscale_video(src: Path, scale: int = 2, work: Path | None = None,
-                  log=print, limit: int = 0) -> Path:
-    """返回超分后的 mp4（同目录，文件名带 _x{scale}）。失败抛异常，由上层记日志。"""
+                  log=print, limit: int = 0, resume: bool = False,
+                  on_progress=None) -> Path:
+    """返回超分后的 mp4（同目录，文件名带 _x{scale}）。失败抛异常，由上层记日志。
+
+    【#299】`resume=True`：不删上一次的抽帧与已超分帧，推理带 `--skip-existing`。
+    整片 3533 帧在 8G 卡上要 3 小时，中途服务重启一次（实测 3500/3533 被打断）
+    从头再跑就是白等三小时——这是必须有的断点续跑。
+    """
     ok, why = available()
     if not ok:
         raise RuntimeError(f"超分未就绪：{why}")
@@ -64,6 +70,8 @@ def upscale_video(src: Path, scale: int = 2, work: Path | None = None,
     frames.mkdir(parents=True, exist_ok=True)
     outs.mkdir(parents=True, exist_ok=True)
     for d in (frames, outs):
+        if resume:
+            continue
         for p in d.glob("*.png"):
             p.unlink()
 
@@ -78,12 +86,31 @@ def upscale_video(src: Path, scale: int = 2, work: Path | None = None,
 
     model, ms = _pick_weight(scale)
     log(f"Real-ESRGAN 推理（{model.name}，目标 ×{scale}，分块 256）…")
-    r = subprocess.run([str(COMFY_PY), str(CLI), "--in", str(frames), "--out", str(outs),
-                        "--model", str(model), "--scale", str(scale),
-                        "--model_scale", str(ms), "--tile", "256"],
-                       capture_output=True, text=True, encoding="utf-8", errors="ignore")
-    if r.returncode != 0:
-        raise RuntimeError(f"超分推理失败：{(r.stderr or r.stdout or '')[-400:]}")
+    # 【#299】改成流式读：整片 3 小时的任务如果只在结束时吐一行日志，界面进度条
+    # 会一直卡在 50%，用户只能靠"GPU 占用"猜它死没死。CLI 每 25 帧打一行 "i/N"。
+    proc = subprocess.Popen(
+        [str(COMFY_PY), str(CLI), "--in", str(frames), "--out", str(outs),
+         "--model", str(model), "--scale", str(scale),
+         "--model_scale", str(ms), "--tile", "256"]
+        + (["--skip-existing"] if resume else []),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="ignore", bufsize=1)
+    tail = []
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        tail.append(line)
+        tail = tail[-6:]
+        if "/" in line and line.split("/")[0].strip().isdigit():
+            done, total = line.split("/")[0].strip(), line.split("/")[1].split()[0]
+            frac = 0.10 + 0.80 * (int(done) / max(1, int(total)))
+            log(f"超分 {done}/{total}")
+            if on_progress:
+                on_progress(frac, f"Real-ESRGAN {done}/{total}")
+    proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError(f"超分推理失败：{' | '.join(tail)[-400:]}")
 
     out = src.with_name(f"{src.stem}_x{scale}.mp4")
     log("重编码…")
