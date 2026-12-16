@@ -5295,6 +5295,41 @@ def prompt_bank_harvest():
             "added": {"qwen_image": added_img, "minimax_h3": added_vid}}
 
 
+@router.get("/radar")
+def radar_state():
+    """#300 研究雷达：读最近一轮的检索结果与决策状态（不触发检索）。"""
+    from .services import radar as r
+    return r.state()
+
+
+@router.post("/radar/scan")
+def radar_scan():
+    """手动触发一轮检索。检索要 2 分多钟（GitHub 未登录限流 10 次/分，必须缓慢发），
+    所以直接丢线程跑，接口立刻返回，前端轮询 /radar 看 running。"""
+    import threading
+    from .services import radar as r
+    if r._running:
+        return {"ok": False, "why": "已有一轮在跑"}
+    threading.Thread(target=r.scan, daemon=True).start()
+    return {"ok": True, "started": True}
+
+
+@router.post("/radar/decide")
+def radar_decide(body: dict = Body(...)):
+    """用户拍板：accepted 采用 / deferred 搁置 / rejected 不采用。只记录，不改代码。"""
+    from .services import radar as r
+    iid = str(body.get("id") or "")
+    status = str(body.get("status") or "")
+    if not iid:
+        raise HTTPException(400, "缺少 id")
+    try:
+        return r.decide(iid, status, str(body.get("note") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+
+
 @router.get("/skills")
 def list_director_skills():
     """#199 十套导演/表演 Skill 的清单与口径（只读，供前端/文档展示）。

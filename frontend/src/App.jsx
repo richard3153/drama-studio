@@ -19,6 +19,9 @@ const STAGES = [
   // #199 十套导演/表演 Skill 的只读面板。不依赖项目，所以下面 StageNav 里单独放行。
   // 导航项宽度只够两个字，标签用「技能」，页内标题才是完整的「导演 / 表演能力库」。
   { key: 'skills', ico: '🧠', lbl: '技能', enabled: true },
+  // #300 研究雷达：每日自动检索能本地落地的方案，按缺口优先级排，用户拍板。
+  // 跟「技能」一样不依赖项目，StageNav 里一起放行。
+  { key: 'radar', ico: '📡', lbl: '雷达', enabled: true },
 ]
 const ROLE_BY_ENTITY = { character: 'portrait', scene: 'scene', prop: 'prop' }
 const ENTITY_LABEL = { character: '角色', scene: '场景设计图', prop: '道具设计图' }
@@ -89,7 +92,7 @@ function StageNav({ stage, setStage, hasProject = false, openSettings }) {
     <div className="stage-nav">
       {STAGES.map(s => {
         // 未选项目时除「项目」与「能力库」外的页面都不可进入，点进去只会看到空提示
-        const free = s.key === 'projects' || s.key === 'skills'
+        const free = s.key === 'projects' || s.key === 'skills' || s.key === 'radar'
         const locked = !s.enabled || (!hasProject && !free)
         return (
         <div key={s.key}
@@ -647,6 +650,201 @@ function SkillsPage() {
 
       <div style={secTitle}>连续视频口径（CINEDANCE / HIGGSFIELD）</div>
       <div style={{ ...box, fontSize: 13, lineHeight: 1.7 }}>{data.mcsla}</div>
+    </div>
+  )
+}
+
+/* ---------- #300 研究雷达：每日自动检索「能本地落地」的方案，按缺口优先级排序，用户拍板 ---------- */
+const RADAR_TIER = { A: '可立刻落', B: '值得排期', C: '备选', D: '仅存档' }
+const RADAR_STATUS = {
+  new: { label: '未决', bg: 'rgba(255,255,255,.08)', fg: '#b9b9c6' },
+  accepted: { label: '已采用', bg: 'rgba(90,200,140,.16)', fg: '#7fe0b0' },
+  deferred: { label: '搁置', bg: 'rgba(255,196,90,.16)', fg: '#ffd08a' },
+  rejected: { label: '不采用', bg: 'rgba(255,120,120,.14)', fg: '#ff9d9d' },
+}
+function RadarPage() {
+  const [data, setData] = useState(null)
+  const [err, setErr] = useState('')
+  const [tier, setTier] = useState('')
+  const [topic, setTopic] = useState('')
+  const [status, setStatus] = useState('')
+  const [open, setOpen] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const load = () => api('/radar').then(setData).catch(e => setErr(e.message || '读取失败'))
+  useEffect(() => { load() }, [])
+  // 检索要两分多钟（GitHub 未登录限流），跑的时候每 5 秒拉一次状态
+  useEffect(() => {
+    if (!data || !data.running) return
+    const h = setInterval(load, 5000)
+    return () => clearInterval(h)
+  }, [data && data.running])
+
+  const startScan = async () => {
+    setBusy(true)
+    try { await post('/radar/scan', {}); await load() }
+    catch (e) { setErr(e.message || '触发失败') }
+    finally { setBusy(false) }
+  }
+  const decide = async (it, st) => {
+    try {
+      const r = await post('/radar/decide', { id: it.id, status: st })
+      setData(d => ({ ...d, items: (d.items || []).map(x => x.id === r.id ? r : x) }))
+    } catch (e) { setErr(e.message || '记录失败') }
+  }
+
+  const box = {
+    background: 'var(--panel, #17181c)', border: '1px solid var(--line, #2a2c33)',
+    borderRadius: 10, padding: '14px 16px',
+  }
+  if (err) return <div style={{ padding: 20, color: '#ff8a8a' }}>读取研究雷达失败：{err}</div>
+  if (!data) return <div style={{ padding: 20, opacity: .6 }}>读取研究雷达…</div>
+
+  const meta = data.meta || {}
+  const items = data.items || []
+  const cnt = s => items.filter(i => i.status === s).length
+  const shown = items.filter(i =>
+    (!tier || i.tier === tier) && (!topic || i.topic === topic) &&
+    (!status || (status === 'new' ? i.status === 'new' : i.status === status)))
+  const tierCount = t => items.filter(i => i.tier === t).length
+  const topics = (data.topics || []).filter(t => items.some(i => i.topic === t.id))
+
+  return (
+    <div style={{ padding: '18px 22px', maxWidth: 1180 }}>
+      <div className="page-title" style={{ marginBottom: 4 }}>研究雷达</div>
+      <div className="page-sub" style={{ marginBottom: 12 }}>
+        每天从 GitHub / arXiv / hf-mirror 三处免费源头检索一遍，只留<b>能本地落地</b>的项，
+        按本程序当前缺口排优先级。程序不会自己改代码 —— 采不采用你拍板。
+        {data.last_scan && <span> ｜ 上次检索 {data.last_scan}（{meta.kept || 0} 条入选，剔除 {meta.dropped || 0} 条）</span>}
+      </div>
+
+      <div style={{ ...box, display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
+        <button className="small accent" disabled={busy || data.running} onClick={startScan}>
+          {data.running ? '正在检索…' : (busy ? '触发中…' : '立即检索一轮')}
+        </button>
+        <span style={{ fontSize: 12.5, opacity: .7 }}>
+          已采用 <b style={{ color: '#7fe0b0' }}>{cnt('accepted')}</b> ／
+          搁置 <b style={{ color: '#ffd08a' }}>{cnt('deferred')}</b> ／
+          不采用 <b style={{ color: '#ff9d9d' }}>{cnt('rejected')}</b>
+        </span>
+        <span style={{ fontSize: 12, opacity: .45, marginLeft: 'auto' }}>
+          {data.running ? '检索中，约 2 分钟（GitHub 未登录限流 10 次/分）' : '下次自动检索：距上次满 24 小时'}
+        </span>
+      </div>
+
+      <div className="skill-tools">
+        <button className={'skill-chip' + (tier === '' ? ' on' : '')} onClick={() => setTier('')}>全部 {items.length}</button>
+        {['A', 'B', 'C', 'D'].map(t => (
+          <button key={t} className={'skill-chip' + (tier === t ? ' on' : '')}
+            onClick={() => setTier(tier === t ? '' : t)}>
+            {t} · {RADAR_TIER[t]} {tierCount(t)}
+          </button>
+        ))}
+        <button className={'skill-chip' + (status === 'new' ? ' on' : '')}
+          onClick={() => setStatus(status === 'new' ? '' : 'new')}>待拍板</button>
+        <button className={'skill-chip' + (status === 'accepted' ? ' on' : '')}
+          onClick={() => setStatus(status === 'accepted' ? '' : 'accepted')}>已采用 {cnt('accepted')}</button>
+      </div>
+      <div className="skill-tools" style={{ marginTop: 4 }}>
+        <button className={'skill-chip' + (topic === '' ? ' on' : '')} onClick={() => setTopic('')}>全部缺口</button>
+        {topics.map(t => (
+          <button key={t.id} className={'skill-chip' + (topic === t.id ? ' on' : '')}
+            onClick={() => setTopic(topic === t.id ? '' : t.id)}>{t.name}</button>
+        ))}
+      </div>
+
+      {!items.length && (
+        <div style={{ ...box, marginTop: 12, fontSize: 13, lineHeight: 1.8 }}>
+          还没有检索记录。后端启动时会自动跑第一轮；也可以点上面的「立即检索一轮」。
+          <div style={{ opacity: .55, fontSize: 12, marginTop: 6 }}>
+            需要联网访问 api.github.com / export.arxiv.org / hf-mirror.com —— 都不需要账号。
+          </div>
+        </div>
+      )}
+
+      <div className="skill-grid" style={{ marginTop: 12, gridTemplateColumns: 'repeat(auto-fill,minmax(360px,1fr))' }}>
+        {shown.map(it => {
+          const isOpen = open === it.id
+          const st = RADAR_STATUS[it.status] || RADAR_STATUS.new
+          const tierColor = { A: '#7fe0b0', B: '#9db8ff', C: '#ffd08a', D: '#b9b9c6' }[it.tier]
+          return (
+            <div key={it.id} className={'skill-card' + (isOpen ? ' open' : '')}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                <span className="skill-badge" style={{ background: 'rgba(255,255,255,.06)', color: tierColor }}>
+                  {it.tier} · {it.tier_cn} {it.score}
+                </span>
+                <b style={{ fontSize: 13, flex: 1, lineHeight: 1.45 }}>
+                  <a href={it.url} target="_blank" rel="noreferrer" style={{ color: 'inherit' }}>{it.title}</a>
+                </b>
+                <span className="skill-badge" style={{ background: st.bg, color: st.fg }}>{st.label}</span>
+              </div>
+              <div style={{ fontSize: 12, opacity: .5, marginTop: 5 }}>
+                {it.topic_name} ｜ {{ github: 'GitHub', 'hf-mirror': 'hf-mirror', arxiv: 'arXiv' }[it.source]}
+                {it.source === 'github' && it.stars ? ` ★${it.stars}` : ''}
+                {it.updated ? ` ｜ ${it.updated.slice(0, 10)}` : ''}
+              </div>
+              <div style={{ fontSize: 12.2, opacity: .78, marginTop: 7, lineHeight: 1.65 }}>{it.what}</div>
+              <div style={{ marginTop: 7 }}>
+                <span className="skill-tag" style={{ color: it.license_bucket === 'permissive' ? '#7fe0b0' : '#ffd08a' }}>
+                  {it.license_cn}
+                </span>
+                <span className="skill-tag">解决：{it.topic_name}</span>
+                <span role="button" onClick={() => setOpen(isOpen ? '' : it.id)}
+                  style={{ cursor: 'pointer', fontSize: 11.5, opacity: .6, marginLeft: 4 }}>
+                  {isOpen ? '收起 ▲' : '展开分析 ▼'}
+                </span>
+              </div>
+              {isOpen && (
+                <div style={{ marginTop: 9, borderTop: '1px solid rgba(255,255,255,.07)', paddingTop: 9, fontSize: 12.3, lineHeight: 1.7 }}>
+                  <div><b style={{ color: '#9db8ff' }}>改进点</b>　{it.improve}</div>
+                  <div style={{ marginTop: 6 }}><b style={{ color: '#9db8ff' }}>解决什么问题</b>　{it.solves}</div>
+                  <div style={{ marginTop: 6 }}><b style={{ color: '#9db8ff' }}>落地步骤</b>
+                    <ol style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                      {(it.steps || []).map((s, i) => <li key={i} style={{ marginBottom: 3 }}>{s}</li>)}
+                    </ol>
+                  </div>
+                  {it.risk && <div style={{ marginTop: 6, color: '#ffd08a' }}><b>合规 / 风险</b>　{it.risk}</div>}
+                  <div style={{ marginTop: 6, opacity: .6 }}>
+                    <b>出处</b>　<a href={it.url} target="_blank" rel="noreferrer">{it.url}</a>
+                    <div>许可 {it.license || '未标注'} ｜ 评分拆解：底 {it.score_parts?.base ?? '-'} + 缺口 {it.score_parts?.topic ?? '-'} + 热度 {it.score_parts?.pop ?? '-'} + 新鲜 {it.score_parts?.fresh ?? '-'} + 本地 {(it.score_parts?.local ?? 0)} − 扣分 {it.score_parts?.penalty ?? 0}</div>
+                    {it.decided_at && <div>拍板于 {it.decided_at}</div>}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, marginTop: 9, flexWrap: 'wrap' }}>
+                    {['accepted', 'deferred', 'rejected'].map(s => (
+                      <button key={s} className="small ghost"
+                        style={{ opacity: it.status === s ? 1 : .65, fontSize: 12 }}
+                        onClick={() => decide(it, it.status === s ? 'new' : s)}>
+                        {it.status === s ? '✓ ' : ''}{RADAR_STATUS[s].label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      <div style={{ ...box, marginTop: 16, fontSize: 12.5, opacity: .82, lineHeight: 1.75 }}>
+        <b>这个名单是怎么来的</b>
+        <div>· 缺口表写死在 <code>backend/app/services/radar.py</code> 的 TOPICS 里（{meta.topics || 0} 项），每项带「现在缺什么 / 要改哪个文件 / 怎么改 / 三步验证」。</div>
+        <div>· 排序 = 缺口痛感 + 热度 + 新鲜度 + 本地证据 − 扣分。扣分项：云端疑点、许可证不清、整包 GUI、跨平台插件、两年不更新。</div>
+        <div>· 结果落在 <code>backend/data/research/radar.json</code>，你的拍板记录跟着条目走，下一轮检索不会丢。</div>
+        {(meta.dropped_sample || []).length > 0 && (
+          <div style={{ marginTop: 8, opacity: .7 }}>
+            <b>这轮剔除的样例</b>
+            {(meta.dropped_sample || []).slice(0, 6).map((d, i) => (
+              <div key={i}>· {d.title} <span style={{ opacity: .55 }}>— {d.why}</span></div>
+            ))}
+          </div>
+        )}
+        {(meta.policy || []).length > 0 && (
+          <div style={{ marginTop: 8, opacity: .7 }}>
+            <b>硬约束</b>
+            {(meta.policy || []).map((p, i) => <div key={i}>· {p}</div>)}
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -7590,7 +7788,7 @@ export default function App() {
   useEffect(() => { refreshTasks() }, [])
   // #189：跨项目请求被后端拦下（404「该资源不属于当前项目」）时弹一条可读提示。
   // 触发源是 api() 里的全局事件——那里最全，任何页面的任何请求都覆盖得到。
-  const needProject = stage !== 'projects' && stage !== 'skills' && !project
+  const needProject = stage !== 'projects' && stage !== 'skills' && stage !== 'radar' && !project
 
   return (
     <>
@@ -7619,6 +7817,7 @@ export default function App() {
           {stage === 'export' && project && <ExportPage project={project} setStage={setStage} key={`ex_${project.id}`} />}
       {stage === 'edit' && project && <EditPage project={project} key={`ed_${project.id}`} />}
           {stage === 'skills' && <SkillsPage />}
+          {stage === 'radar' && <RadarPage />}
         </div>
       </div>
       <TaskBar tasks={tasks} vram={vram} refreshTasks={refreshTasks} />

@@ -102,6 +102,10 @@ async def _capture_main_loop():
     # ComfyUI 进程守护：H3 长采样把进程打崩后自动拉起（原 vbs 计划任务在本机起不来）
     from .adapters.comfy_supervisor import supervisor_loop
     _q.spawn_bg(supervisor_loop())
+    # #300 研究雷达：启动后按需（距上次检索 ≥24h）自动检索一轮，之后每半小时看一次。
+    # 纯 HTTP 拉取、不碰 GPU，失败只写日志，绝不阻塞启动。
+    from .services import radar as _radar
+    _q.spawn_bg(_radar.auto_loop())
     if _had_stale:
         _q.spawn_bg(_purge_comfy_orphans())
 
