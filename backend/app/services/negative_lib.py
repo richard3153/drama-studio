@@ -1,0 +1,106 @@
+# -*- coding: utf-8 -*-
+"""负面提示词库（#294）。
+
+依据用户给的《Stable Diffusion 负面提示词完全指南》四条硬规矩落地：
+1. 通用底板固定，按题材追加，不每次从零拼；
+2. 宁准勿多——日常 15–35 个有效词，难题材（手部/多人）可到 40+，分组迭代；
+3. 正负不许打架：正向写「动漫/赛璐璐」就不许在负向里压 "cartoon"，反之亦然；
+   纸面/牌面要显示中文的镜头不许压 "text/letters"（由调用方 allow_text 决定）；
+4. 固定 seed/模型/步数/CFG，每次只动一小段——所以这里把词表拆成
+   底板 / 风格族 / 镜型三层，改哪层一目了然。
+
+**注意（本项目的硬约束）**：Qwen 图像通道的负向节点是同一节点上的
+`negative_prompt` 输入，但模板 KSampler 的 cfg 原来是 1.0 —— cfg=1 时负向不参与
+计算，等于写什么都没用。所以本模块只在 `cfg > 1` 时才有意义（见 shot_service
+里 `QWEN_CFG`，默认 2.5）。
+"""
+from __future__ import annotations
+
+# ── 第一层：通用底板（文章里那份可长期复用模板的精简版，~19 词）──────────────
+BASE = (
+    "lowres, blurry, jpeg artifacts, worst quality, deformed, bad anatomy, "
+    "bad hands, extra fingers, missing fingers, fused fingers, mutated hands, "
+    "poorly drawn face, watermark, signature, logo, oversaturated, duplicate"
+)
+
+# ── 第二层：风格族（每族只压"串味"那几项，禁正负冲突）──────────────────────
+FAMILY = {
+    "anime": "photorealistic, real photo, 3d render, sketchy lines, muddy colors",
+    "photo": "plastic skin, waxy skin, doll-like, airbrushed, cgi look",
+    "3d": "photographic realism, live-action photo, flat 2d shading, cel banding",
+    "paint": "photographic realism, muddy colors, airbrushed gloss",
+}
+
+# ── 第三层：镜型（哪类画面容易坏在哪，就只补那几项）────────────────────────
+KIND = {
+    # 手/指/掌/腕/拳特写
+    "hand": ("extra limb, sixth finger, two thumbs, distorted knuckles, "
+             "floating hand, hand growing out of the wrist at a wrong angle"),
+    # 脸部特写
+    "face": "asymmetric eyes, cross-eyed, deformed iris, waxy face, melting features",
+    # 物件/道具特写（无人）
+    "object": "person, people, face, hands, cluttered background, warped object, bent product",
+    # 场景/空镜
+    "scene": "people, person, silhouette, warped perspective, duplicate objects, "
+             "melted structures, flat lighting",
+    # 全景/远景
+    "wide": "duplicate figures, clone crowd, warped horizon, tilted verticals",
+    # 视频
+    "video": ("identity change, costume color change, location change, limb distortion, "
+              "camera jump cut, flickering, morphing, warping faces, sliding feet, "
+              "duplicated limbs, jittery motion"),
+}
+
+# stage → 默认镜型
+STAGE_KIND = {
+    "shot_first_frame": "shot",
+    "shot_end_frame": "shot",
+    "shot_video": "video",
+    "asset_character": "face",
+    "asset_scene": "scene",
+    "asset_prop": "object",
+}
+
+# 与"要不要显示文字"有关的词：纸面/牌面要写字时由调用方摘掉
+TEXT_WORDS = ("text", "letters", "words", "printed words", "gibberish letters",
+              "signature", "logo", "caption", "subtitle", "watermark")
+
+
+def _split(s: str) -> list[str]:
+    return [w.strip() for w in str(s or "").split(",") if w.strip()]
+
+
+def _dedup(words: list[str]) -> list[str]:
+    seen, out = set(), []
+    for w in words:
+        k = w.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(w)
+    return out
+
+
+def pack(kind: str = "", family: str = "anime", extra: str = "",
+         allow_text: bool = False, allow_people: bool = False,
+         budget: int = 40) -> str:
+    """拼一条负向：底板 + 族 + 镜型 + 额外词，去重后按预算截断。
+
+    allow_text=True  纸面/牌面要出中文时不压 text/letters/logo
+    allow_people=True 场景镜里本来就有人时不压 people/person
+    """
+    words = _split(BASE)
+    if family in FAMILY:
+        words += _split(FAMILY[family])
+    if kind in KIND:
+        words += _split(KIND[kind])
+    if extra:
+        words += _split(extra)
+    words = _dedup(words)
+    if allow_text:
+        low = {w.lower() for w in TEXT_WORDS}
+        words = [w for w in words if w.lower() not in low]
+    if allow_people:
+        drop = {"people", "person", "silhouette", "face", "hands"}
+        words = [w for w in words if w.lower() not in drop]
+    return ", ".join(words[:budget])

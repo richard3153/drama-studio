@@ -2903,7 +2903,13 @@ def _staging_seg(shot: dict, en_of) -> str:
     为什么必须写"who is on which side"这种笨话：Qwen/H3 都只吃一句英文，
     它不知道上一镜谁在左。把左右写成硬约束，是唯一能让跨镜方位对齐的办法。
     单人镜只写这个人自己占哪侧，不硬凑第二个人。
+
+    【#294】纯物件特写（拆解层已落 "object only, no person in frame"）**不写站位**：
+    站位句的主语是人名，而正向里同时写着"画内无人"——模型只会听更具体的那句，
+    于是 s24「芯片悬浮」每次都多出一个人（P14 实测两版都是一张大脸 + 悬浮芯片）。
     """
+    if shot.get("_obj_only"):
+        return ""
     l = (shot.get("axis_left") or "").strip()
     r = (shot.get("axis_right") or "").strip()
     names = shot.get("characters") or []
@@ -5142,6 +5148,7 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 vars_ff["char_short"] = _ov["char_short"]
                 vars_ff["action"] = ", ".join(x for x in (
                     vars_ff.get("action") or "", _ov["suffix"]) if x)
+                shot["_obj_only"] = True   # 【#294】纯物件特写：后面不写轴线站位
         rendered = render(tpl_ff, vars_ff)
         shot["image_prompt"] = rendered if len(rendered) > 20 else assemble_shot_prompt(
             {**slots_en, "light": apply_grade(_en_of(shot, "light", slots_en.get("light", "")),
@@ -5623,6 +5630,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 v["char_short"] = _ov2["char_short"]
                 v["action"] = ", ".join(x for x in (
                     v.get("action") or "", _ov2["suffix"]) if x)
+                d["_obj_only"] = True   # 【#294】纯物件特写：不写轴线站位
         r.image_prompt = render(tpl_ff_shot, v)
         # 180 度轴线（#174）：与拆解组装同一处追加，保证「重组装」也能把站位打进去
         _stg_r = _staging_seg(d, _en_of)

@@ -21,6 +21,15 @@
       "resolution": 1024
     }
   },
+  "9": {
+    "class_type": "NAGuidance",
+    "inputs": {
+      "model": ["1", 0],
+      "nag_scale": 4.0,
+      "nag_alpha": 0.5,
+      "nag_tau": 2.0
+    }
+  },
   "5": {
     "class_type": "KSampler",
     "inputs": {
@@ -30,7 +39,7 @@
       "sampler_name": "euler",
       "scheduler": "simple",
       "denoise": 1.0,
-      "model": ["1", 0],
+      "model": ["9", 0],
       "positive": ["4", 0],
       "negative": ["4", 1],
       "latent_image": ["8", 0]

@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import random
 import re
 import shutil
@@ -171,6 +172,14 @@ CN_DEPTH_END = 0.75
 # 尾帧续接首帧的重绘强度（2026-12-05）：0.42 时脸/服装/站位/光线基本不动，
 # 只有姿态与表情能小幅推进；再高就会换脸换景（等于又变成两次独立生成）。
 END_FRAME_DENOISE = 0.42
+
+# 【#294】Qwen 图像通道的 CFG。**默认 1.0 不动**：qwen_image_2.1_int8 是
+# CFG 蒸馏档，抬 cfg 会二次引导炸对比度（README #40 / CHANGELOG 已记过"cfg=1 蒸馏"）。
+# 负向要生效只能走注意力层：模板里插了 `NAGuidance`（Normalized Attention Guidance，
+# 官方描述就是 "enabling negative prompts on distilled/schnell models"），
+# 采样时把 KSampler.negative 那条条件真正用上，cfg 仍是 1。
+# 环境变量 DS_QWEN_CFG 留着做对照实验，默认不覆盖模板值。
+QWEN_CFG = float(os.getenv("DS_QWEN_CFG", "1.0") or 1.0)
 
 # 首帧引擎（2026-12-09 定稿）：**只有 Qwen-Image 一条**。资产板 100% 是 Qwen 出的，
 # 首帧必须同族，整集画风才可能一致。SDXL 已从首帧链路退出，只保留两条轻量用途：
@@ -2780,6 +2789,35 @@ def _qwen_hires(w: int, h: int, target: int = 1344) -> tuple[int, int]:
     return qw, qh
 
 
+def _neg_add_kind(neg: str, shot, prompt: str = "") -> str:
+    """【#294】按镜型补一小段负向（手/物件/脸/场景/全景）。
+
+    只补"这类画面特有的坏法"，不复述底板（底板已在 `_shot_neg` 里）。
+    判据全用画面已有信息：景别 + 提示词里的 "no person in frame" 标记 + 手部解剖词，
+    不做语义猜测，避免把人物镜误判成物件镜（#293 那类误伤刚修完）。
+    """
+    try:
+        from .negative_lib import KIND
+        sz = str(getattr(shot, "shot_size", "") or "")
+        low = (prompt or "").lower()
+        kind = ""
+        if "no person in frame" in low or "object only" in low:
+            kind = "object"
+        elif _PART_ANATOMY_RE.search(prompt or "") or any(
+                k in low for k in ("close-up of a hand", "hands in frame", "fingers")):
+            kind = "hand"
+        elif any(k in sz for k in ("全景", "远景", "wide", "full")):
+            kind = "wide"
+        elif any(k in sz for k in ("特写", "近景", "close", "detail")):
+            kind = "face"
+        if not kind:
+            return neg
+        add = KIND.get(kind, "")
+        return (neg + ", " + add) if neg else add
+    except Exception:
+        return neg
+
+
 async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, neg: str,
                       frame_type: str, save_root: Path, prefix: str,
                       w: int, h: int, seed: int, comfy, prop_blank: bool = False,
@@ -3385,6 +3423,18 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         if _clause and _clause.strip() not in (prompt or ""):
             prompt = (prompt or "") + _clause
 
+    # 【#294】镜型负向（文章第三层：哪类画面容易坏在哪）。手/物件/脸/场景/全景
+    # 各补一小段，总量仍压在 40 词内，避免"压太宽 → 画面发灰变木"。
+    neg = _neg_add_kind(neg, shot, prompt)
+
+    # 【#294】纯物件特写把 NAG 电压抬高：Qwen 在 768×1344 竖幅上的默认先验就是
+    # "竖构图画一张脸"，`object only, no person in frame` 这句正向压不住它
+    # （P14 s24「芯片悬浮」两版都是一张大脸 + 芯片挂在下巴前）。物件镜没有人物身份
+    # 要保，负向给足 7.0 不会伤到脸锁。
+    _neg_kw: dict = {}
+    if _obj_only_shot(shot, prompt or ""):
+        _neg_kw["NAGuidance.nag_scale"] = 7.0
+
     # 【2026-12-08】多人镜走"先出单人再合成"（用户拍板的高成本路线）。
     # 触发条件：≥2 个角色、首帧、不处于接力/保构图重刷（那两种已有 init，构图由 init 决定）。
     # params.multi_compose=false 可关掉做对照实验。
@@ -3409,6 +3459,10 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             "LoadImage.image": uploaded,
             "ImageScale.width": qw, "ImageScale.height": qh,
             "KSampler.denoise": denoise, "KSampler.seed": seed,
+            # 【#294】cfg 保持 1.0（蒸馏档，抬了会二次引导）；负向改由模板里的
+            # NAGuidance 生效，见 `QWEN_CFG` 注释。物件镜在这里再抬 NAG 电压。
+            "KSampler.cfg": QWEN_CFG,
+            **_neg_kw,
             "UNETLoader.unet_name": model["weight"],
         })
         # 【#204i】init 只负责构图，不提供身份。这里补角色参考图（脸/立绘），
@@ -3740,7 +3794,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 else "char_portrait_qwen.json")
         _ov: dict = {"EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
                      "KSampler.seed": seed,
-                     "UNETLoader.unet_name": model["weight"]}
+                     "UNETLoader.unet_name": model["weight"], **_neg_kw}
         if _tpl == "char_qwen_edit_multi.json":
             _ov["TextEncodeQwenImageEditPlus.prompt"] = prompt
             _ov.setdefault("KSampler.steps", int((model or {}).get("steps") or 20))
@@ -3953,6 +4007,7 @@ async def _qwen_t2i(comfy, model, prompt: str, neg: str, refs: list[str],
         "positive_text": prompt, "negative_text": neg,
         "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
         "KSampler.seed": seed,
+        "KSampler.cfg": QWEN_CFG,   # 【#294】cfg 维持 1.0，负向靠模板里的 NAGuidance
         "UNETLoader.unet_name": model["weight"],
     })
     if refs:

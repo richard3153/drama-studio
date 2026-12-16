@@ -122,6 +122,7 @@
 - **道具三分类**：核心叙事 / 角色连接 / 环境氛围——氛围道具不独立生成并入场景，出现 ≥2 次的引用道具才自动晋升。
 - **活人感五机制**：质感瑕疵（皮肤毛孔/发丝凌乱/布料褶皱）+ 物理光源（单一主光源+色温混合）+ 非模板姿态 + 10% 自动微调 + 防过度渲染负面词——专治"AI 塑料感"。三视图/定妆照自动切换身份安全版瑕疵，保跨集五官稳定。
 - **风格锁按资产类型适配**：人像摄影词禁入道具/场景（避免"勺子→人脸"事故）；写实风格禁开宫格；空镜禁皮肤词。非角色资产按词块剔除人像词（眼睛/皮肤/发丝/服饰），人形排除走负向词链（正向 "no people" 对 SDXL 无效反而引人物）。
+- **负向三层词库 + 蒸馏模型也能吃到（#294）**：`negative_lib.py` 分三层组词——通用底板（lowres / jpeg artifacts / bad anatomy / bad hands / extra·missing·fused fingers / mutated hands / poorly drawn face / watermark / signature / logo / oversaturated / duplicate）× 风格族（动漫禁 photorealistic·real photo·3d render；写实禁 plastic skin·waxy skin·doll-like·airbrushed；3D / 绘画各一套）× 镜型（hand / face / object / scene / wide / video 各补该类特有坏法），带 `allow_text`（纸面要出中文时摘掉 text/letters/logo）与 `allow_people` 开关防正负打架，总词量压 40 以内。**关键坑**：Qwen 通道 `KSampler.cfg=1.0`（CFG 蒸馏档）时负向分支根本不参与计算，写了也白写——现在模板里插 `NAGuidance`（Normalized Attention Guidance，官方定位就是"让蒸馏模型支持负向"），`UNETLoader → NAGuidance → KSampler`，cfg 仍 1.0，负向由注意力层生效。H3 视频侧走 `BasicGuider`，结构上没有负向通道，只靠首帧与正向物理词约束。
 
 > 方法论源自对 10+ 开源 AI 视频工具（Jellyfish / ArcReel / Toonflow / moyin-creator 等）的源码级拆解与实战迭代，每条规则都标注了触发它的真实事故。
 

@@ -2,6 +2,16 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#294 负面提示词真正生效（2026-12-16，P14 全量重出验证）**：
+  - **先查清楚"写了却没有用"**：Qwen 图像通道（`char_portrait_qwen.json` / `char_qwen_img2img.json`）的负向接线是**对的**——`TextEncodeQwenImage21` 有 `negative_prompt` 输入，输出 `[4,1]` 接到 `KSampler.negative`，`comfyui_adapter.apply_overrides` 的 `negative_text` 也一路能写进去。问题在 `KSampler.cfg = 1.0`：**cfg=1 时负向分支不参与计算**，所以半年来堆的那几千字负向词（`prompt_templates.NEG_BASE` 六 stage、`style_presets.ANTI_OVER_RENDER_NEG`、`shot_service._shot_neg`、`asset_service._negative_for`）全部在空转。
+  - **不能简单抬 cfg**：`qwen_image_2.1_int8` 是 CFG 蒸馏档（README #40 与本文 #292 都记着"cfg=1 蒸馏"），抬到 2.5 会二次引导、炸对比度并让画风漂移。
+  - **改用注意力层**：模板里插 `NAGuidance`（Normalized Attention Guidance，ComfyUI 官方描述就是 "enabling negative prompts on distilled/schnell models"）——`UNETLoader → NAGuidance(model) → KSampler.model`，`nag_scale 4.0 / nag_alpha 0.5 / nag_tau 2.0`，**cfg 仍是 1.0**。负向由 KSampler.negative 那条条件喂进去，在注意力层做归一化抑制，蒸馏模型也能吃到。
+  - **负向词分三层重建**（新模块 `backend/app/services/negative_lib.py`，按用户给的《负面提示词完全指南》四条规矩）：① 通用底板（lowres / blurry / jpeg artifacts / bad anatomy / bad hands / extra·missing·fused fingers / mutated hands / poorly drawn face / watermark / signature / logo / oversaturated / duplicate）；② 风格族（anime 禁 photorealistic·real photo·3d render；photo 禁 plastic skin·waxy skin·doll-like·airbrushed；3d 禁 photographic realism；paint 禁 airbrushed gloss）；③ 镜型（hand / face / object / scene / wide / video 各补那几项特有坏法）。带 `allow_text`（纸面要出中文时摘掉 text/letters/logo/watermark）与 `allow_people`（场景里本来就有人时摘掉 people/person）两个开关，避免正负打架；总词量压在 40 以内。
+  - **shot_service 接入**：`_shot_neg` 之后新增 `_neg_add_kind()`，按景别 + "no person in frame" 标记 + 手部解剖词判 hand/object/face/wide，再补对应小段；`QWEN_CFG`（env `DS_QWEN_CFG`，默认 1.0）留作对照实验入口。
+  - **装备板也一起吃**：资产板每格走 `char_portrait_qwen.json`，插了 NAG 后资产负向（`_negative_for` + 人形排除 `NEGATIVE_ENV_SUFFIX`）同步生效，无需改资产代码。
+  - **顺带修 s24 的"物件镜必出人"**：`script_service._staging_seg` 会给每镜补「X on frame left, camera holds the 180-degree line」，而纯物件特写的正向里写着 `object only, no person in frame` —— 两句直接打架，模型听更具体的站位句，于是 s24 每次都是「一张大脸 + 悬浮芯片」。现在 `_prop_closeup_vars` 命中时给 shot 打 `_obj_only`，`_staging_seg` 见到就不写站位（组装 `_assemble_shot_prompts` 与重组装 `_rebuild_shot_prompts` 两处都接）。
+  - **视频侧的限制写明**：`video_h3_i2v.json` / `video_h3_turbo.json` 走 `BasicGuider`（无 CFG、无 negative 输入），H3 在结构上**没有负向通道**，只能靠首帧正负向与 i2v 的物理词约束；这是模型节点决定的，不是配置问题。
+  - **实测（P14）**：同镜同提示词下 s10（双手攥文件 + 工牌）= cfg1 旧版 00008 双手糊成两个大拳头、纸面字糊；NAG 版 00009 **十指分明、双手正确合握、纸面「茶芮公司·内部清洗计划」清晰、无水印**，耗时 74s（旧版约 60s，+20%）。s1（工牌手特写）NAG 版五指令位正确、"工牌"二字清晰。s32（掐掌心）NAG 版仍是「拳」，指节结构比旧版更清楚但极端手部大特写偶发指序错乱——768 竖幅下手指占画幅太大，属模型上限。
 - **#293 局部镜四条漏（2026-12-16，P14 34 镜重出后逐张比对得出）**：
   - **s13 攥住手腕被拍成单拳**：`_part_shot_vars` 的抓握档只会出「一只手」，而「苏芮攥住周城手腕」要两只手。新增 `_wrist_grab` 分支（攥/抓/握/掐 + 手腕）：两只手都在画内，一只手扣在另一只腕上、手指绕腕一圈。
   - **s22 掏芯片出成工牌**：`_prop_anchor` 按英文外观串给道具打分，而提示词里永远挂着角色的 `metal ID badge clipped to pocket`，工牌因此抢了参考图位；`_prop_init_image` 也是拿 `image_prompt` 判「道具用没用上」。两处都改成**中文道具名命中中文动作句优先**，英文只作兜底。
