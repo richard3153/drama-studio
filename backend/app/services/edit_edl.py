@@ -233,6 +233,11 @@ def upgrade_report(db, pid: int, eid: int) -> list[dict]:
 
     【为什么不自动替换】用户 2026-12-15 明确要「列出来点确认」——自动替换会让成片
     在无人察觉的情况下变样，出问题时分不清是模型变了还是剪辑工程被人动过。
+
+    【#299】补一类以前完全查不出来的升级：**静图段 → 视频段**。上一版 `want` 按
+    clip 自己的 kind 去挑文件（still 只比首帧），所以 33 镜补出了 i2v 视频之后，
+    升级报告一条都不报，渲染照旧用静图铺满（`motion:{video:1,still:33}`）——
+    用户看到的就是"图片没动起来"。
     """
     doc = load(db, pid, eid)
     shots = {s.idx: s for s in db.scalars(
@@ -242,12 +247,20 @@ def upgrade_report(db, pid: int, eid: int) -> list[dict]:
         s = shots.get(c["shot_idx"])
         if not s:
             continue
-        want = (s.video_path or "") if c.get("kind") == "video" else (s.first_frame_path or "")
+        kind = "video" if c.get("kind") != "still" else "still"
+        vp = (s.video_path or "").strip()
+        fp = (s.first_frame_path or "").strip()
+        # 静图段：镜头已经有视频了，就提议升成视频段（这就是"真的动起来"）
+        if kind == "still" and vp and Path(vp).is_file() and Path(vp).stat().st_size > 1024:
+            want, to_kind = vp, "video"
+        else:
+            want = vp if kind == "video" else fp
+            to_kind = kind
         if not want or not Path(want).is_file():
             continue
         cur_ver = c.get("src_ver") or Path(c.get("src") or "").name
-        if Path(want).name != cur_ver:
+        if Path(want).name != cur_ver or to_kind != c.get("kind"):
             out.append({"clip_id": c["id"], "clip_index": i, "shot_idx": c["shot_idx"],
                         "old": cur_ver, "new": Path(want).name, "path": want,
-                        "kind": c.get("kind")})
+                        "kind": c.get("kind"), "to_kind": to_kind})
     return out

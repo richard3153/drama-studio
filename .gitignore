@@ -37,3 +37,6 @@ tools/ffmpeg/
 tools/*.zip
 _server.out.log
 _server.err.log
+
+# #299 RIFE 权重（20.5MB，从 hf-mirror 自取，见 README）
+tools/rife/*.onnx

@@ -42,7 +42,7 @@ DEFAULTS: dict = {
     "cards": {"on": True, "title_sec": 2.6, "end_sec": 3.2,
               "title": "", "subtitle": "", "next_hint": ""},       # 13
     # 【#297】6/11/14 + 定格兜底运镜：前一轮按"需要装模型/素材库"押后，这轮补齐。
-    "interp": {"on": True, "scale": 2},              # 6 光学插帧（倍率 2=24→48fps）
+    "interp": {"on": True, "scale": 2, "engine": "rife"},  # 6 光学插帧（rife 本体 / minterpolate 兜底）
     "sfx": {"on": True, "volume": 0.55, "max_per_shot": 3},       # 11 音效点
     "upscale": {"on": False, "scale": 2},            # 14 成片超分（最贵，默认关）
     "motion": {"on": True, "zoom": 0.10, "pan": 0.4},  # 定格兜底镜的推拉幅度
@@ -122,6 +122,8 @@ def _clamp(cfg: dict) -> dict:
     it = cfg.get("interp") or {}
     it["on"] = bool(it.get("on"))
     it["scale"] = int(_f(it.get("scale"), 1, 3, 2))
+    # #299 插帧引擎：rife（模型本体）/ minterpolate（ffmpeg 兜底）
+    it["engine"] = "minterpolate" if str(it.get("engine") or "").lower() == "minterpolate" else "rife"
     sx = cfg.get("sfx") or {}
     sx["on"] = bool(sx.get("on"))
     sx["volume"] = _f(sx.get("volume"), 0.0, 1.0, 0.55)
@@ -528,8 +530,11 @@ HELP: dict[str, str] = {
     "cards.title_sec": "片头卡时长：2–3s 够看完剧名，超过 4s 观众会跳过。",
     "cards.end_sec": "片尾卡时长：3s 左右；做下集预告可以到 5s。",
     "interp": "光学插帧：把 24fps 补到 48fps，快摇与打斗不再一顿一顿。"
-              "只提升流畅度，不改变镜头内容与时长。",
+              "只提升流畅度，不改变镜头内容与时长。优先走 RIFE 4.9 本体；"
+              "权重缺失时自动回落 ffmpeg minterpolate。",
     "interp.scale": "插帧倍率：2 倍（24→48fps）够用；3 倍体积翻三成，收益不明显。",
+    "interp.engine": "插帧引擎：rife = RIFE 4.9（ONNX，CPU 0.42s/帧对，中间帧是模型算出来的）；"
+                     "minterpolate = ffmpeg 自带光流，不用权重但边缘更容易糊。",
     "sfx": "音效点：从台词与动作里认出脚步、开关门、手机震动、翻纸、撞击，"
            "在对应时间点贴短音效。本地合成，不依赖外部音效库。",
     "sfx.volume": "音效点音量：50–60% 能听见但不抢戏；打斗冲击可以到 70%。",

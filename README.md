@@ -515,6 +515,44 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 - **插帧用的是 ffmpeg `minterpolate`，不是 RIFE**：rife-ncnn-vulkan 的 release 直连失败、gh-proxy 镜像 45MB 级也只有 ~1MB/3min。这是等价替代，慢镜足够顺，但不如 RIFE 干净。
 - **超分默认关**：整片 148s 按 2.7s/帧折算 ≈2.7 小时，先定分辨率再开。
 
+## 最新实测（#299：33 镜真出 i2v + RIFE 本体 + 整片超分独立跑）
+
+> 用户这轮四个决定：「33 镜要不要真出视频：**要**」「整片超分：**要**」「RIFE 本体：**要**」「看下 ComfyUI 能不能生成缺失音效」。
+
+| 环节 | 实测结果 | 证据 |
+|---|---|---|
+| 33 镜 i2v | 批任务 `1669` 01:03→02:54，**成功 28 / 失败 0**，≈3.4 min/条；连已有 4 条共 **34/34 镜都有视频**（115MB） | `POST /api/episodes/12/batch-videos`，`shots/*_video_00001__lc.mp4` |
+| 成片重渲 | `final_ep12_edit.mp4` **147.21s / 32.8MB**，`motion:{video:34, still:0}`，`native_audio:34` | `GET /api/tasks/1671` |
+| RIFE 4.9 | `rife49_sim.onnx`（20.5MB，hf-mirror 12.6s 下完）+ `tools/rife_cli.py`；单镜 2s→4s 慢放实测 **95 帧全是新帧**（mpdecimate 一帧不丢），51.9s/镜 | `tools/rife/rife49_sim.onnx`、`tools/rife_cli.py` |
+| 整片超分 | 拆成独立任务 `edit_upscale_film`（`POST /api/episodes/12/edl/upscale`），不绑在渲染里；实测 **3.3s/帧**、3533 帧 ≈3.3 小时 | `GET /api/tasks/1672` |
+| 音效 | i2v 每镜自带 `VAEDecodeAudio` 音轨，34/34 镜有原生环境声/动作声，逐段 `loudnorm=I=-21` 拉齐电平 | `native_audio: 34` |
+
+### 这一轮抓到的真 bug（为什么"视频白生成了"）
+
+**EDL 不认「静图段 → 视频段」的升级。** `upgrade_report()` 按 clip 自己的 `kind` 去比文件：still 段只跟首帧比，所以 33 镜补出 i2v 之后升级报告**一条都不报**，渲染照旧拿静图铺满——先渲出来的那版就是 `motion:{video:1, still:33}`，看着"图片没动"。现在：
+
+- `upgrade_report()` 只要镜头已有视频，就把静图段标成 `to_kind: "video"` 提议升级（仍是"点确认才动"，不自动替换）；
+- `apply-upgrade` 升级时守住原镜位时长：视频比镜位短就按 `speed` 慢放铺满（渲染端有 RIFE 预插，慢放是顺的），不再把整集节奏改短；
+- 实测 `33 处升级 → applied=33, left=0`，34 个 clip 全部 `kind=video`。
+
+成片抽帧（片头卡 / 雨夜站台 / 近景 / 双人 / 跌落道具 / 收尾）：
+
+![成片抽帧](docs/screenshots/308_p14_film_allvideo.png)
+
+### ComfyUI 能生成"缺失音效"吗（照实回答）
+
+分三类，别混：
+
+- **能，而且已经在用**：H3 turbo / LTX 2.3 的 i2v workflow 本身就带 `VAEDecodeAudio → CreateVideo`，出片即带同步环境音与动作声（实测 s2 音轨 mean −16.7dB / max −0.8dB）。这条覆盖了绝大多数"脚步声/雨声/翻纸/震动"。
+- **能，但要额外接线**：MiniMax Music 3 权重齐全（dit int8 2.4GB / fp16 4.7GB + text encoder 17.6GB），可本地出 BGM/氛围铺底。
+- **不能（本机没有）**：foley 专用模型（MMAudio / AudioX / AceStep / StableAudio 权重全无）；Mirelo SFX、PikaSFX、ElevenLabs SFX 都是云 API 节点，要 key。所以"点名要某个具体音效"目前仍走本地音效库（4127 条）+ numpy 合成兜底。
+
+### 已知边界（照实写）
+
+- **整片超分是"过夜级"任务**：3.3s/帧 × 3533 帧 ≈3.3 小时，8G 卡上跑的时候 ComfyUI 不能再出片。
+- **RIFE 只吃慢放镜**：speed=1.0 的镜不做插帧（没意义），所以本轮 34 镜 `slow_interp: 0`；慢放镜才会走 RIFE 预插，拿不到权重回落 `minterpolate`。
+- **原生音频不可控内容**：i2v 的环境声是模型自己想象的，不保证跟剧本音效表一致；要点名的音效仍由音效库那轨负责。
+
 ## 最新实测（#264–#269：分镜 → 时间线 → 四轨成片全链路）
 
 > 用户拍板「分镜=粗剪、无限画布=精修、配音按分镜、类剪映时间线成片」，MVP 先做第 0–3 轮（EDL + 两遍渲染 / 剪辑时间线 UI / BGM 自动剪 / 四条分轨导出），特效层延后。回归片用「冒烟测试-P11」第 9 集《末班地铁与未完成的票根》：23 镜 / 1 场景 / 8 句台词。

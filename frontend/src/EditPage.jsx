@@ -539,13 +539,22 @@ export default function EditPage({ project }) {
                   <span className="edit-label"><Tip k="interp">光学插帧</Tip></span>
                   <label className="edit-check">
                     <input type="checkbox" checked={!!fx.interp?.on}
-                      disabled={!fxReady.minterpolate}
+                      disabled={!fxReady.minterpolate && !fxReady.rife}
                       onChange={e => patchFx('interp', { on: e.target.checked })} />
                     {' '}慢放镜插帧（{fx.interp?.scale || 2}×）
                   </label>
+                  <select value={fx.interp?.engine || 'rife'}
+                    disabled={!fx.interp?.on}
+                    onChange={e => patchFx('interp', { engine: e.target.value })}
+                    title={fxReady.rife ? 'RIFE 4.9 已就位（ONNX，CPU 推理）' : (fxReady.rife_why || '')}>
+                    <option value="rife">RIFE 4.9{fxReady.rife ? '' : '（未就位）'}</option>
+                    <option value="minterpolate">minterpolate（ffmpeg）</option>
+                  </select>
                   <span className="edit-hint">
                     短素材铺满镜位时靠它补中间帧，否则一顿一顿
-                    {fxReady.minterpolate ? '' : '（当前 ffmpeg 无 minterpolate，不可用）'}
+                    {fxReady.rife ? ' · RIFE 本体已就位'
+                      : (fxReady.minterpolate ? ' · RIFE 权重缺失，回落 minterpolate'
+                        : '（当前 ffmpeg 无 minterpolate，不可用）')}
                   </span>
                 </div>
 

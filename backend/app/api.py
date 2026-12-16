@@ -37,7 +37,7 @@ router = APIRouter(prefix="/api")
 # 发起接口各有自己的去重，这里再给「继续/重试」补一道——旧任务被中断晾几天后点「继续」，
 # 会把正在跑的新链冲掉。
 _EXCLUSIVE_TASK_TYPES = ("rechain_from", "batch_frames", "batch_videos",
-                         "batch_transitions", "full_pipeline")
+                         "batch_transitions", "full_pipeline", "edit_upscale_film")
 
 
 # ---------- 系统状态 ----------
@@ -792,6 +792,7 @@ async def _run_task(task_id: int):
             "tts": lambda: voice_service.tts_episode(db, t, params),
             "stitch": lambda: asyncio.to_thread(voice_service.export_final, db, t, params),
             "edit_render": lambda: asyncio.to_thread(edit_render.render, db, t, params),
+            "edit_upscale_film": lambda: asyncio.to_thread(edit_render.upscale_film, db, t, params),
             "batch_frames": lambda: pipeline_service.batch_frames(db, t, params),
             "batch_transitions": lambda: pipeline_service.batch_transitions(db, t, params),
             "batch_videos": lambda: pipeline_service.batch_videos(db, t, params),
@@ -4535,13 +4536,27 @@ async def episode_edl_apply_upgrade(eid: int, body: EdlUpgradeIn = None):
             if not r or c.get("id") not in want:
                 continue
             s = shots.get(c.get("shot_idx"))
+            to_kind = r.get("to_kind") or r.get("kind") or "video"
             dur = 0.0
-            if r.get("kind") == "video":
+            speed = float(c.get("speed") or 1.0)
+            if to_kind == "video":
                 dur = voice_service._ffprobe_duration(Path(r["path"]))
+                # 【#299】still→video 升级要守住原镜位时长：i2v 通常只有 2-4s，而静图段
+                # 可能因为 EDL 手工拉长到 5s。视频比镜位短就按 speed 慢放铺满（渲染端
+                # 有 RIFE 预插，慢放是顺的），比直接把整集节奏改短要好。
+                planned = max(0.5, (float(c["out"]) - float(c["in"])) / max(0.05, speed))
+                if dur > 0.3 and dur < planned * 0.85:
+                    speed = max(0.35, round(dur / planned, 3))
+                else:
+                    speed = 1.0
+                    dur = min(dur, planned) if dur > planned else dur
             else:
                 dur = max(float(s.duration or 0) or voice_service.SEG_STILL_DEFAULT, 1.0)
-            c["src"], c["src_ver"], c["kind"] = r["path"], r["new"], r.get("kind") or "video"
+                speed = 1.0
+            c["src"], c["src_ver"], c["kind"] = r["path"], r["new"], to_kind
             c["in"], c["out"] = 0.0, round(dur, 3)
+            c["src_dur"] = round(dur, 3)
+            c["speed"] = speed
             applied.append(c.get("id"))
         if applied:
             doc = edit_edl.save(ep.project_id, eid, doc)
@@ -4566,6 +4581,31 @@ async def episode_edl_render(eid: int):
     return {"task_id": t.id, "task_type": "edit_render"}
 
 
+@router.post("/episodes/{eid}/edl/upscale")
+async def episode_edl_upscale(eid: int, body: dict | None = None):
+    """【#299】对**已渲好的成片**单独跑整片超分，不重新渲染。
+
+    整片 2x 在 8G 卡上是"2.7s/帧"的活（148s 约 2.7 小时），塞进渲染任务里会让
+    「渲染完成」这个信号晚两小时才出现，中间看着像卡死。所以拆成独立任务：
+    先出原分辨率成片能立刻验收，再挂超分慢慢跑，跑完给 `_2x.mp4`。
+    """
+    body = body or {}
+    scale = float(body.get("scale") or 2.0)
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        from .services import voice_service as _vs
+        src = Path(_vs._proj_dir(ep.project_id)) / "export" / f"final_ep{eid}_edit.mp4"
+        if not src.is_file():
+            raise HTTPException(400, "还没有成片：先渲一遍（成片 .mp4 不存在）")
+        t = task_queue.create_task(db, "edit_upscale_film",
+                                   {"episode_id": eid, "project_id": ep.project_id,
+                                    "scale": scale})
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "task_type": "edit_upscale_film", "source": str(src)}
+
+
 # ---------- 成片特效层（#296）：调色/颗粒/泛光/转场/环境音床/片头片尾卡 ----------
 
 @router.get("/episodes/{eid}/fx")
@@ -4582,6 +4622,15 @@ async def episode_fx(eid: int):
         ready = {"eq": edit_fx.has("eq"), "zoompan": edit_fx.has("zoompan"),
                  "minterpolate": edit_fx.has("minterpolate"),
                  "upscale": False, "upscale_why": ""}
+        # #299 RIFE 4.9 ONNX 是否就位（权重 + CLI + onnxruntime 三样齐全）
+        try:
+            from .services import edit_motion
+            ready["rife"] = edit_motion.rife_available()
+            ready["rife_why"] = "" if ready["rife"] else (
+                "没找到 RIFE 权重（tools/rife/rife49_sim.onnx）或缺 onnxruntime，"
+                "插帧会回落 minterpolate")
+        except Exception as e:
+            ready["rife"], ready["rife_why"] = False, str(e)[:160]
         try:
             from .services import edit_upscale
             ok, why = edit_upscale.available()

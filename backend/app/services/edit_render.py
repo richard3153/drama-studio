@@ -41,6 +41,10 @@ def _dur(p) -> float:
     return vs._ffprobe_duration(Path(p))
 
 
+def _probe(p) -> dict:
+    return vs._video_probe(Path(p))
+
+
 # ---------------------------------------------------------------- 画幅基准
 
 def _base_params(doc: dict, pid: int, db=None) -> tuple[int, int, float]:
@@ -76,12 +80,15 @@ def _base_params(doc: dict, pid: int, db=None) -> tuple[int, int, float]:
 
 def _segment_filters(w: int, h: int, fps: float, speed: float, key: str,
                      cfg: dict, look: str, enter: str, *,
-                     still_motion: str = "", interp: str = "") -> tuple[list[str], str]:
+                     still_motion: str = "", interp: str = "",
+                     pre_dense: bool = False) -> tuple[list[str], str]:
     """构造一段（video/still 通用）的 filter_complex，输出标签 [key_out]。
 
     `still_motion`：静图段的前置运镜（zoompan），非空时不再走"缩放+裁切"那条。
     `interp`：慢放镜的插帧（minterpolate），必须排在 setpts **之前**，否则是在
     重复帧之间插帧（插出来的仍是重复帧）。
+    `pre_dense`：【#299】素材本身已经是高帧率（RIFE 预插过的 2× 帧数文件），
+    这里只需跳过"先降到成片 fps"那一步，插帧已在外部做完。
     """
     lut = cfg.get("lut") or {}
     bloom = cfg.get("bloom") or {}
@@ -95,7 +102,7 @@ def _segment_filters(w: int, h: int, fps: float, speed: float, key: str,
         head += f",{interp}"
     # 插帧时**不能在插帧后立刻降回 24fps**（等于把刚补的中间帧丢掉一半）；
     # 顺序是 插帧到 fps/speed → setpts 拉长 → 末尾 fps 归一，见下方 setpts 一行。
-    if not interp:
+    if not (interp or pre_dense):
         head += f",fps={fps}"
     if enter:
         head += f",{enter}"
@@ -155,19 +162,37 @@ def _conform_video(clip: dict, w: int, h: int, fps: float, out: Path, *,
             mode=edit_motion.pick_mode(int(clip.get("shot_idx") or 0)))
     # 【#297】慢放镜插帧：i2v 出的短素材按 0.5x 铺满时长的，先插帧再拉长，
     # 否则画面会一顿一顿（一帧重复三遍）。开关在「成片特效层 → 光学插帧」。
+    # 【#299】优先 RIFE 本体（真插到 2×/4× 帧数），拿不到权重才回落 minterpolate。
     itp = ""
-    if clip.get("kind") == "video" and speed < 0.995 and (cfg.get("interp") or {}).get("on"):
-        itp = edit_motion.interp_clause(fps, speed)
+    src_override = None
+    pre_cin, pre_cout = cin, cout
+    _icfg = cfg.get("interp") or {}
+    if clip.get("kind") == "video" and speed < 0.995 and _icfg.get("on"):
+        if edit_motion.rife_available() and (_icfg.get("engine") or "rife") == "rife":
+            pre = out.with_name(out.stem + "_rife.mp4")
+            if edit_motion.model_interp(Path(clip["src"]), pre, cin, cout, factor=2):
+                src_override = pre        # 已经是 2× 帧数、同长
+                pre_cin, pre_cout = 0.0, dur
+        if src_override is None:
+            itp = edit_motion.interp_clause(fps, speed)
     parts, vlabel = _segment_filters(w, h, fps, speed, key, cfg, look, enter,
-                                     still_motion=still_motion, interp=itp)
+                                     still_motion=still_motion, interp=itp,
+                                     pre_dense=src_override is not None)
     if clip.get("kind") == "still":
         args = ["-loop", "1", "-framerate", f"{fps:.3f}", "-i", str(clip["src"]),
                 "-t", f"{dur:.3f}"]
+    elif src_override is not None:
+        args = ["-i", str(src_override), "-t", f"{max(0.2, pre_cout - pre_cin):.3f}"]
     else:
         args = ["-ss", f"{cin:.3f}", "-i", str(clip["src"]),
                 "-t", f"{max(0.2, cout - cin):.3f}"]
     args += ["-filter_complex", ";".join(parts), "-map", vlabel, *NVENC, "-an", str(out)]
     _run(args, f"conform s{clip.get('shot_idx')}")
+    if src_override is not None:
+        try:
+            Path(src_override).unlink(missing_ok=True)   # RIFE 中间件用完就删
+        except Exception:
+            pass
     return _dur(out) or dur
 
 
@@ -181,8 +206,14 @@ def _conform_audio(clip: dict, out: Path) -> Path | None:
     if clip.get("kind") == "video" and src.is_file() and vs._has_audio(src):
         args = ["-ss", f"{cin:.3f}", "-i", str(src), "-t", f"{max(0.2, cout - cin):.3f}",
                 "-vn"]
+        # 【#299】i2v 出来的每镜都自带原生音频（H3 fl2va / LTX AV 都解码音频），
+        # 但每镜电平差很远（-30dB 到 -8dB 都有），直接拼会一段响一段没声。
+        # 逐段做一次 loudnorm 拉到同一目标，再进环境音轨——拼接后不再忽大忽小。
+        af = []
         if abs(speed - 1.0) > 0.01:
-            args += ["-af", f"atempo={speed:.4f}"]
+            af.append(f"atempo={speed:.4f}")
+        af.append("loudnorm=I=-21:LRA=11:TP=-2")
+        args += ["-af", ",".join(af)]
         args += ["-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", str(out)]
         try:
             _run(args, f"音轨 conform s{clip.get('shot_idx')}")
@@ -829,6 +860,20 @@ def render(db, t: TaskRecord, params: dict) -> dict:
     n_video = len(clips) - n_still
     n_slow = sum(1 for c in clips if c.get("kind") == "video"
                  and float(c.get("speed") or 1) < 0.995)
+    # 【#299】i2v 每镜带的原生音频（H3 fl2va / LTX AV）本身就有环境声与动作声，
+    # 统计出来让"这段环境音是谁给的"可核对，而不是全算到程序合成头上。
+    n_native = 0
+    for c in clips:
+        sp = Path(c.get("src") or "")
+        if c.get("kind") == "video" and sp.is_file() and vs._has_audio(sp):
+            n_native += 1
+    try:
+        from . import edit_motion
+        interp_engine = ("rife" if (edit_motion.rife_available()
+                                    and (cfg.get("interp") or {}).get("engine", "rife") == "rife")
+                         else "minterpolate")
+    except Exception:
+        interp_engine = "minterpolate"
     update_progress(db, t, 1.0, f"成片完成 {done:.1f}s（剪辑工程版）")
     fx_on = [k for k, v in cfg.items() if isinstance(v, dict) and v.get("on")]
     return {"file": str(final), "srt": str(srt), "mix": str(mixed),
@@ -844,5 +889,37 @@ def render(db, t: TaskRecord, params: dict) -> dict:
             # 用户是看了片子才发现全是幻灯片。
             "motion": {"video": n_video, "still": n_still,
                        "still_motion": bool((cfg.get("motion") or {}).get("on", True)),
-                       "slow_interp": n_slow},
-            "sfx": bool(sfx_n), "upscale": up_line}
+                       "slow_interp": n_slow, "interp_engine": interp_engine},
+            "sfx": bool(sfx_n), "native_audio": n_native, "upscale": up_line}
+
+
+def upscale_film(db, t: TaskRecord, params: dict) -> dict:
+    """【#299】只对已渲好的成片跑整片超分（不重渲）。
+
+    为什么独立成一个任务：148s 成片 2x 在 8G 卡上是 ~2.7 小时（2.7s/帧），塞在
+    `render()` 里会让「成片完成」这个信号晚两小时，用户以为卡死；拆出来后先出原
+    分辨率能马上看，超分在后台慢慢跑，完成后多一个 `_2x.mp4`。
+    """
+    pid = int(params.get("project_id") or 0)
+    eid = int(params.get("episode_id") or 0)
+    scale = int(params.get("scale") or 2)
+    export_dir = vs._proj_dir(pid) / "export"
+    src = export_dir / f"final_ep{eid}_edit.mp4"
+    if not src.is_file():
+        raise RuntimeError(f"成片不存在：{src}（先渲一遍）")
+    from . import edit_upscale
+    ok, why = edit_upscale.available()
+    if not ok:
+        raise RuntimeError(f"超分环境没就绪：{why}")
+    update_progress(db, t, 0.02, f"整片超分 ×{scale}（Real-ESRGAN，{src.stat().st_size // 1048576}MB 源）")
+    work = export_dir / f"edit_ep{eid}" / "up_film"
+    try:
+        out = edit_upscale.upscale_video(
+            src, scale, work=work,
+            log=lambda s: (print(s, flush=True), update_progress(db, t, 0.5, str(s)[:180])))
+    except Exception as e:
+        raise RuntimeError(f"超分失败：{e}") from e
+    a, b = _probe(src), _probe(out)
+    return {"file": str(out), "source": str(src), "scale": scale,
+            "from": f"{a['w']}x{a['h']}", "to": f"{b['w']}x{b['h']}",
+            "duration": round(_dur(out), 2), "bytes": out.stat().st_size}
