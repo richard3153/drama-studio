@@ -2,7 +2,14 @@
 
 > 本文件记录 Drama Studio 的逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
-- **#297 分镜真动起来 + 完整 ffmpeg(eq) + 参数按剧情自动匹配 + 补齐 6/11/14（2026-12-17）**：用户四件事——① 很多分镜是静态图、图片没真的动起来；② 装 ffmpeg 的 `eq` 滤镜；③ 特效参数自动按剧情匹配、人工项鼠标悬停要说明"改什么/影响什么"；④ 上一轮押后的 6 插帧 / 11 音效点 / 14 成片超分一起做掉。
+- **#298 全程序技能收进「技能」页：46 项能力 + 状态四档 + 目录自校验（2026-12-17）**：用户一句「将整个程序相关的技能，总结后整理进技能栏里」。原来那页只有十套导演/表演 Skill（方法论），而程序里真正干活的能力散在 60 个服务模块里，页面上根本看不见。
+  - **新增 `backend/app/services/capability_catalog.py`**：手写 46 条能力（`id/stage/name/does/detail/where/status/tags`），按 7 个生产阶段分组——`script` 剧本与结构 4 / `prompt` 提示词与词库 8 / `asset` 资产与一致性 8 / `shot` 分镜与画面 10 / `video` 视频与配音 3 / `finish` 成片与剪辑 9 / `eng` 工程与治理 4。`where` 指向真实服务文件，`integrity()` 在导入时逐个 `Path.is_file()` 校验，缺失进 `missing` 列表。
+  - **状态四档照实写**：`on` 实装 35 / `soft` 实装有边界 3（十套 Skill 的九宫格只有词库、物理守卫靠规则不是模型、插帧用 ffmpeg `minterpolate` 不是 RIFE）/ `dep` 需依赖 7（Blender previz、白模绑骨、MPFB、ComfyUI i2v、口型、本地 TTS 克隆、VL-QC）/ `off` 默认关 1（成片超分 2.7s/帧）。不把「能跑但有前提」写成「已完成」。
+  - **`GET /api/skills` 新增 `catalog` 字段**（`total/stages[]/by_status/status_label/integrity/note`），原有 `count/budget/beats/emotions/acting_dims/layers/impact_fx_whitelist/mcsla` 全部保留——前端旧代码不受影响，新字段纯增量。
+  - **前端 `SkillsPage()` 改造**：顶部「技能总览」46 项按阶段成组；搜索框对名称/一句话/边界/标签全字段命中（搜「调色」命中 1 项：成片特效层）；阶段 chip 单选筛选；点卡片展开边界细节 + 真实模块路径（`backend/app/services/edit_fx.py` 这种可直接对照代码）；底部状态图例解释四档。原「导演 / 表演能力库（十套细则）」整段保留在下方作为展开。
+  - **样式**：`index.css` 新增 `.skill-tools / .skill-search / .skill-chip / .skill-grid / .skill-card / .skill-badge / .skill-detail / .skill-where / .skill-tag`（自适应列宽 300px 起，卡片按状态给徽标配色：实装绿 / 有边界橙 / 需依赖蓝 / 默认关灰）。
+  - **踩坑**：第一版把中文引号直接写进 `"…"` 字符串里，`import` 报 `SyntaxError: invalid character '、'`（7 处 `desc` + 多条 `detail`）；全部内层引号改用「」后通过。另试过按文件 docstring 自动生成目录，60 条里一半重复、一半只是工具函数，遂定「人工口径 + 机器校验文件存在」。
+  - **实测**：`catalog()['total']=46`、`by_status={on:35,soft:3,dep:7,off:1}`、`integrity={checked:46, missing:[]}`、阶段分布 `4/8/8/10/3/9/4`；`npm run build` 通过（`index-D3vXLCip.js`）；浏览器实测搜索/筛选/展开三态正常，截图 `306_p14_skills_catalog.png`、`307_p14_skills_stage.png`。：用户四件事——① 很多分镜是静态图、图片没真的动起来；② 装 ffmpeg 的 `eq` 滤镜；③ 特效参数自动按剧情匹配、人工项鼠标悬停要说明"改什么/影响什么"；④ 上一轮押后的 6 插帧 / 11 音效点 / 14 成片超分一起做掉。
   - **"静态图"根因不在渲染器，在素材层**：`shots` 表 ep12 34 镜只有 s1 `status=video_ready`，其余 33 镜 `video_path=NULL`；`tasks` 里 `batch_videos` 跑过 4 次（1470/1471/1474/1495）**全部 cancelled**，卡在"视频 s2（1/33）"——8G 卡单条 i2v 15–60 分钟（`vid_h3_turbo` 15–40min、`vid_wan21_480p` 30–60min），34 镜等于跑一整天，每次手动取消。而旧渲染器对没视频的镜**静默换成首帧定格**、进度文案还只写"成片完成 141.4s"，于是成片就是"33 张幻灯片 + 1 段动态"。
   - **定格兜底也必须有运动**（新增 `services/edit_motion.py`）：`pick_mode()` 按镜号轮换 in/out/left/right 四种缓动，`still_filter()` 先 `scale=2w:2h→crop` 再 `zoompan`（1.0→1.1 缓推、亚像素级不抖），默认幅度 `fx.motion.zoom=10%`。渲染器 `_segment_filters` 增 `still_motion` / `interp` 两个 kwargs，`_conform_video` 对静图段改用 `-loop 1 -framerate fps -i` + zoompan；分镜页成片那条路（`voice_service._make_still_seg`）接同一套，失败自动退回纯定格。**有真视频的镜完全不走这条**，不会两套运动打架。
   - **短素材慢放铺满镜位**（`edit_edl._clip_from_shot`）：视频比镜位短时不再把镜截短，而是 `speed = max(0.35, src_dur/slot)` 慢放铺满，配插帧就是顺滑慢镜。

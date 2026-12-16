@@ -5255,8 +5255,11 @@ def list_director_skills():
     九宫格）是流程约束，写进画面描述只会挤掉叙事。
     """
     from .services import director_skills as ds
+    from .services import capability_catalog as cc
     return {
         "count": len(ds.SKILLS),
+        # #298 全程序能力总览：按生产链路分组的 46 项已落地技能（人工口径 + 文件校验）
+        "catalog": cc.catalog(),
         "skills": [{"id": k, "name": v} for k, v in ds.SKILLS.items()],
         # 限额是**分档**的：普通镜 2 条/28 词，打斗镜 3 条/38 词（短表情 + 受力链 + 场景交互）。
         # 早期这里只回普通档，看起来像全局限额，容易让人误判打斗镜的预算。

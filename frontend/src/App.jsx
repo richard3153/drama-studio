@@ -423,6 +423,8 @@ function SkillsPage() {
   const [data, setData] = useState(null)
   const [err, setErr] = useState('')
   const [open, setOpen] = useState('')
+  const [q, setQ] = useState('')
+  const [stage, setStage] = useState('')      // '' = 全部阶段
   useEffect(() => {
     api('/skills').then(setData).catch(e => setErr(e.message || '读取失败'))
   }, [])
@@ -442,12 +444,98 @@ function SkillsPage() {
   if (!data) return <div style={{ padding: 20, opacity: .6 }}>读取能力库…</div>
 
   const b = data.budget || {}
+  // #298 能力总览：按阶段分组 + 关键词过滤（命中名称/一句话/边界/标签都算）
+  const cat = data.catalog || { stages: [], by_status: {}, integrity: {} }
+  const kw = q.trim().toLowerCase()
+  const hit = it => !kw || [it.name, it.does, it.detail, (it.tags || []).join(' ')]
+    .join(' ').toLowerCase().includes(kw)
+  const shown = (cat.stages || [])
+    .filter(s => !stage || s.id === stage)
+    .map(s => ({ ...s, items: (s.items || []).filter(hit) }))
+    .filter(s => s.items.length)
+  const hitCount = shown.reduce((n, s) => n + s.items.length, 0)
+  const badge = st => ({
+    on: { bg: 'rgba(90,200,140,.14)', fg: '#7fe0b0' },
+    soft: { bg: 'rgba(255,196,90,.14)', fg: '#ffd08a' },
+    dep: { bg: 'rgba(120,160,255,.14)', fg: '#9db8ff' },
+    off: { bg: 'rgba(255,255,255,.08)', fg: '#b9b9c6' },
+  }[st] || { bg: 'rgba(255,255,255,.08)', fg: '#b9b9c6' })
+
   return (
     <div style={{ padding: '18px 22px', maxWidth: 1180 }}>
-      <div className="page-title" style={{ marginBottom: 4 }}>导演 / 表演能力库</div>
-      <div className="page-sub" style={{ marginBottom: 16 }}>
-        共 {data.count} 套。进提示词的只有修饰语，其余是流程约束——写进画面描述会挤掉叙事，
-        所以这里只展示口径，不提供编辑。
+      <div className="page-title" style={{ marginBottom: 4 }}>技能总览</div>
+      <div className="page-sub" style={{ marginBottom: 14 }}>
+        程序里已落地的 <b>{cat.total || 0}</b> 项能力，按「剧本 → 词库 → 资产 → 分镜 → 视频 → 成片 → 工程」排。
+        状态照实写：实装 / 实装有边界 / 需依赖 / 默认关
+        {cat.integrity?.missing?.length
+          ? ` · ⚠ ${cat.integrity.missing.length} 项指向的模块缺失`
+          : ` · 目录自校验 ${cat.integrity?.checked || 0} 条全部命中`}
+      </div>
+
+      <div className="skill-tools">
+        <input className="skill-search" placeholder="搜能力：调色 / 锁脸 / 音效 / 超分 / 轴线…"
+          value={q} onChange={e => setQ(e.target.value)} />
+        <button className={'skill-chip' + (stage === '' ? ' on' : '')} onClick={() => setStage('')}>
+          全部 {cat.total || 0}
+        </button>
+        {(cat.stages || []).map(s => (
+          <button key={s.id} className={'skill-chip' + (stage === s.id ? ' on' : '')}
+            onClick={() => setStage(stage === s.id ? '' : s.id)}>
+            {s.ico} {s.name} {s.count}
+          </button>
+        ))}
+      </div>
+
+      {kw && <div style={{ fontSize: 12, opacity: .55, marginBottom: 6 }}>匹配到 {hitCount} 项</div>}
+
+      {shown.map(s => (
+        <div key={s.id} style={{ marginTop: 18 }}>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 4 }}>
+            <b style={{ fontSize: 14 }}>{s.ico} {s.name}</b>
+            <span style={{ fontSize: 12, opacity: .45 }}>{s.count} 项</span>
+          </div>
+          <div style={{ fontSize: 12, opacity: .5, marginBottom: 8 }}>{s.desc}</div>
+          <div className="skill-grid">
+            {s.items.map(it => {
+              const bd = badge(it.status)
+              const isOpen = open === it.id
+              return (
+                <div key={it.id} className={'skill-card' + (isOpen ? ' open' : '')}
+                  onClick={() => setOpen(isOpen ? '' : it.id)}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                    <b style={{ fontSize: 13, flex: 1, lineHeight: 1.4 }}>{it.name}</b>
+                    <span className="skill-badge" style={{ background: bd.bg, color: bd.fg }}>
+                      {it.status_label}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12.2, opacity: .74, marginTop: 6, lineHeight: 1.6 }}>{it.does}</div>
+                  {isOpen && (
+                    <div style={{ marginTop: 8 }}>
+                      <div className="skill-detail">{it.detail}</div>
+                      <div className="skill-where">{it.where_rel}</div>
+                    </div>
+                  )}
+                  <div style={{ marginTop: 7 }}>
+                    {(it.tags || []).map(t => <span key={t} className="skill-tag">{t}</span>)}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      ))}
+
+      <div style={{ ...box, marginTop: 16, fontSize: 12.5, opacity: .8, lineHeight: 1.7 }}>
+        <b>怎么读状态</b>
+        <div>· <span style={{ color: '#7fe0b0' }}>实装</span>：默认就能用，不靠额外安装。</div>
+        <div>· <span style={{ color: '#ffd08a' }}>实装 · 有边界</span>：能用，但有明确限制（例：插帧用 minterpolate 不是 RIFE；九宫格只有词库）。</div>
+        <div>· <span style={{ color: '#9db8ff' }}>需依赖</span>：要装 Blender / 本地权重 / ComfyUI / 本地 TTS。</div>
+        <div>· <span style={{ color: '#b9b9c6' }}>默认关</span>：成本高或会改既有语义，要人点头（例：成片超分 2.7s/帧）。</div>
+      </div>
+
+      <div className="page-title" style={{ margin: '26px 0 4px', fontSize: 16 }}>导演 / 表演能力库（十套细则）</div>
+      <div className="page-sub" style={{ marginBottom: 12 }}>
+        共 {data.count} 套，是上面「提示词与词库」里那一条的展开。进提示词的只有修饰语，其余是流程约束——写进画面描述会挤掉叙事。
       </div>
 
       <div style={{ ...box, display: 'flex', gap: 22, flexWrap: 'wrap', fontSize: 13 }}>

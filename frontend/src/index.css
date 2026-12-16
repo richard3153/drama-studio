@@ -1234,6 +1234,43 @@ button.small.accent {
   border: 1px solid rgba(155, 107, 255, .35);
 }
 
+/* #298 技能总览：按生产链路分组的能力目录 */
+.skill-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
+.skill-search {
+  flex: 1 1 260px; min-width: 220px; max-width: 380px;
+  padding: 6px 10px; border-radius: 8px; font-size: 12.5px;
+  background: rgba(255, 255, 255, .04); color: var(--text);
+  border: 1px solid rgba(255, 255, 255, .1); outline: none;
+}
+.skill-search:focus { border-color: rgba(155, 107, 255, .55); }
+.skill-chip {
+  padding: 5px 10px; border-radius: 999px; font-size: 12px; cursor: pointer;
+  background: rgba(255, 255, 255, .04); color: var(--text-soft);
+  border: 1px solid rgba(255, 255, 255, .1);
+}
+.skill-chip.on { background: rgba(155, 107, 255, .18); color: #d9c9ff; border-color: rgba(155, 107, 255, .45); }
+.skill-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.skill-card {
+  padding: 11px 13px; border-radius: 10px; cursor: pointer;
+  background: var(--panel, #17181c); border: 1px solid var(--line, #2a2c33);
+  transition: border-color .15s;
+}
+.skill-card:hover { border-color: rgba(155, 107, 255, .4); }
+.skill-card.open { border-color: rgba(155, 107, 255, .55); background: rgba(155, 107, 255, .06); }
+.skill-badge { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; }
+.skill-detail {
+  font-size: 12px; line-height: 1.65; color: var(--text-soft);
+  padding: 8px 10px; border-radius: 8px; background: rgba(0, 0, 0, .22);
+}
+.skill-where {
+  margin-top: 6px; font-size: 11px; opacity: .45;
+  font-family: ui-monospace, Consolas, monospace; word-break: break-all;
+}
+.skill-tag {
+  display: inline-block; margin: 0 5px 4px 0; padding: 1px 7px; border-radius: 999px;
+  font-size: 10.5px; background: rgba(120, 160, 255, .1); color: #9db8ff;
+}
+
 /* ---- 第 2 轮：BGM 自动剪辑 ---- */
 .edit-bgm {
   display: flex; flex-direction: column; gap: 10px;
