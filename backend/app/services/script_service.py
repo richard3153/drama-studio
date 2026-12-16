@@ -1735,7 +1735,46 @@ def parse_script(text: str) -> list[dict]:
             merged[-1]["blocks"].extend(sc["blocks"])
         else:
             merged.append(sc)
-    return merged
+    # 【#282】同一地点被剧本写成两个名字（P14 实测「1-1 末班公交站台」+「2-1 公交站台」）
+    # → 会建两份场景资产、出两张场景板，两张板画风/景深对不上，就直接反映成成片里
+    # 「同一地点两套空间」的穿帮（P13 的便利店风格断裂同源）。按"同内外景+同时段+
+    # 去掉时间修饰语后同名"归并成一场。
+    return _merge_same_place(merged)
+
+
+# 只剥"时间/天气"这一类修饰语：它们不改变地点本身。
+# "旧仓库/新仓库" 这类实质限定不能剥，否则两个不同地点会被并成一场。
+_PLACE_TIME_PREFIX = ("末班", "深夜", "凌晨", "雨夜", "雪夜", "黄昏", "破晓",
+                      "清晨", "白天", "夜晚", "午夜", "雨中的", "雨里")
+
+
+def _place_key(name: str) -> str:
+    s = _norm_scene_name(name)
+    changed = True
+    while changed:
+        changed = False
+        for p in _PLACE_TIME_PREFIX:
+            if s.startswith(p) and len(s) - len(p) >= 3:
+                s = s[len(p):]
+                changed = True
+                break
+    return s
+
+
+def _merge_same_place(scenes: list[dict]) -> list[dict]:
+    """同地点两名归并：后面的场并进第一条（场号/名字/内外景/时段沿用第一条）。"""
+    out: list[dict] = []
+    seen: dict[tuple, dict] = {}
+    for sc in scenes:
+        key = (_place_key(sc.get("name") or ""), sc.get("int_ext"), sc.get("tod"))
+        prev = seen.get(key)
+        if prev is not None:
+            prev["blocks"].extend(sc.get("blocks") or [])
+            prev.setdefault("_merged_from", []).append(sc.get("no"))
+            continue
+        seen[key] = sc
+        out.append(sc)
+    return out
 
 
 def _scene_script_text(scene: dict) -> str:
@@ -3718,6 +3757,99 @@ def _held_in_shot(core: str, text: str) -> bool:
     return False
 
 
+def _merge_prop_aliases(all_shots: list[dict], new_props: list[dict],
+                        prop_notes: dict) -> list[str]:
+    """同一件道具被拆成两个名字时归并（#282b，P14 冒烟实测）。
+
+    现场：剧本里同一件东西写成「半截金属芯片」（动作行）和「金属芯片」（台词/候选），
+    拆解把两个名字都当候选 → 建两份道具资产、各出一套设计图，同一件东西在相邻镜头
+    里比例和纹理对不上。规则只认「名字互为子串」这一条硬证据（短的 ≥2 字）：
+    规范名取引用次数多的那个，平票取更长（信息量大）；互不包含的名字（「加密密钥」
+    与「金属芯片」）一律不猜，宁可多一件也不张冠李戴。
+    """
+    names: list[str] = []
+    for p in (new_props or []):
+        nm = _s(p.get("name")).strip()
+        if nm and nm not in names:
+            names.append(nm)
+    if len(names) < 2:
+        return []
+    cnt = {nm: 0 for nm in names}
+    for sh in all_shots:
+        for nm in (sh.get("props") or []):
+            nm = _s(nm).strip()
+            if nm in cnt:
+                cnt[nm] += 1
+
+    parent = {n: n for n in names}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if (len(a) >= 2 and a in b) or (len(b) >= 2 and b in a):
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[rb] = ra
+
+    groups: dict[str, list[str]] = {}
+    for n in names:
+        groups.setdefault(find(n), []).append(n)
+    alias: dict[str, str] = {}
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        canon = max(members, key=lambda n: (cnt.get(n, 0), len(n)))
+        for n in members:
+            if n != canon:
+                alias[n] = canon
+    if not alias:
+        return []
+
+    def _canon(n: str) -> str:
+        return alias.get(n, n)
+
+    for sh in all_shots:
+        if not sh.get("props"):
+            continue
+        out, changed = [], False
+        for n in sh["props"]:
+            c = _canon(_s(n).strip())
+            if c != _s(n).strip():
+                changed = True
+            if c and c not in out:
+                out.append(c)
+        if changed:
+            sh["props"] = out
+
+    keep: dict[str, dict] = {}
+    order: list[str] = []
+    for p in (new_props or []):
+        nm = _s(p.get("name")).strip()
+        if not nm:
+            continue
+        c = _canon(nm)
+        if c in keep:
+            d1 = _s(keep[c].get("description"))
+            d2 = _s(p.get("description"))
+            if d2 and d2 not in d1:
+                keep[c]["description"] = (d1 + "；" + d2)[:200]
+            continue
+        item = dict(p)
+        item["name"] = c
+        keep[c] = item
+        order.append(c)
+    new_props[:] = [keep[n] for n in order]
+    merged = sorted(f"{a}→{b}" for a, b in alias.items())
+    prop_notes.setdefault("merged_props", []).extend(merged)
+    print(f"[#282b] 道具同物异名归并：{merged}", flush=True)
+    return merged
+
+
 def _separate_handheld_props(all_shots: list[dict], prop_notes: dict) -> list[str]:
     """一镜只留一件「手里拿着」的道具，其余挪到平面上，并显式交代「上一件已放下」。"""
     changed: list[str] = []
@@ -4361,6 +4493,13 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     # 同镜最多一个入场事件（黑车滑入 + 司机持刀入场挤一镜 → 模型各画一半）。
     _enforce_one_beat(all_shots, assets, new_props, prop_notes)
 
+    # 【#282b】同一件道具两个名字先归并，再谈"一镜只拿一件"——否则拆分对象本身就是
+    # 同一件东西的两份拷贝，拆了也不解决问题。
+    _palias = _merge_prop_aliases(all_shots, new_props, prop_notes)
+    if _palias:
+        update_progress(db, task, 0.9475,
+                        f"道具同物异名归并：{len(_palias)} 处（不再为一件东西出两套资产）")
+
     # 【#279】多人同框的重互动镜（3 秒里又要逼近又要围住）拆成两镜：
     # i2v 一镜只能演一件事，挤在一起就变成"三个人并排站着不动"。
     _split = _split_heavy_interaction_shots(all_shots, prop_notes)
@@ -4842,15 +4981,23 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             _en_of(shot, "composition", slots_en.get("composition", "")),
             shot.get("composition_anchor", "")] if x))
         vars_ff = dict(common)
+        _act_ff = ", ".join(x for x in (_posture_phrase(_posture, shot.get("characters") or [], slots_en.get("shot_size", "")),
+                                        _bind_subject(
+            _action_short(_best_action(pick_beat(beats, "trigger"),
+                                       _en_of(shot, "action", slots_en.get("subject_action", ""))),
+                          shot.get("characters"), _pn),
+            shot.get("characters"), slots_en.get("shot_size", ""), _pn)) if x)
+        # 【#286 真 bug】动作翻译/拍点两头都空时，_act_ff 会变成空串，整条首帧提示词里
+        # **一个主语都没有**（P14 s29/s32 实测："close-up, key object centered, sharp detail"
+        # 就是全部内容），模型只能把承接锚上一镜的"腿"放大成画面。宁可写一句粗定位，
+        # 也不能让"有人的镜头"出成没有主体的画面。
+        if not _act_ff.strip() and (shot.get("characters") or []):
+            _nm0 = shot["characters"][0]
+            _act_ff = f"{_nm0} is in frame, upper body in view, facing the other party"
         vars_ff.update({
             # 动作必须挂住人（见 _bind_subject 的现场记录：s2 动作只有"门弹开"，
             # 模型只好自己编姿势，出成迎战站姿）
-            "action": ", ".join(x for x in (_posture_phrase(_posture, shot.get("characters") or [], slots_en.get("shot_size", "")),
-                                             _bind_subject(
-                _action_short(_best_action(pick_beat(beats, "trigger"),
-                                           _en_of(shot, "action", slots_en.get("subject_action", ""))),
-                              shot.get("characters"), _pn),
-                shot.get("characters"), slots_en.get("shot_size", ""), _pn)) if x),
+            "action": _act_ff,
             "motion": motion_img,
             "lens": lens_tok,
             "atmosphere": _clean(_en_of(shot, "atmosphere", shot.get("atmosphere", ""))),
@@ -4907,6 +5054,22 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         _ct = _contact_seg(shot, _en_of)
         if _ct:
             shot["image_prompt"] = f"{shot['image_prompt']}, {_ct}"
+
+        # 【#286b 特写镜的取景守卫】特写/近景一旦提示词里没写"脸上/眼里"，模型会顺着
+        # 承接锚（上一镜同角色同景别图，denoise 0.6）把画幅里最显眼的东西放大——
+        # P14 s21–s25 连出 5 张"只剩靴子和小腿"就是这么来的。这里补一句硬约束。
+        _size_ff = (slots_en.get("framing_start") or slots_en.get("shot_size") or "").lower()
+        _p_ff = shot.get("image_prompt") or ""
+        # 只守"人像特写"：手/手指/掌心/腿脚的特写是本就有意为之（s22 袖口掏芯片、
+        # s32 手指掐掌心），补"取景在脸上"会把它们改坏。
+        _is_part_shot = bool(re.search(
+            r"\b(hands?|fingers?|palm|wrist|thumb|foot|feet|boots?|legs?|knee)\b", _p_ff, re.I))
+        if shot.get("characters") and not _is_part_shot and any(
+                k in _size_ff for k in ("close-up", "close up", "medium close")) and \
+                not re.search(r"\b(face|faces|eyes|eye|mouth|lips|cheek|jaw)\b", _p_ff, re.I):
+            _fm = ("framing sits on the face and shoulders, the whole head stays inside "
+                   "the frame, eyes and expression are the subject")
+            shot["image_prompt"] = f"{_p_ff}, {_fm}"
 
         # 2) 尾帧：动作收束（aftermath）
         if shot.get("needs_end_frame"):

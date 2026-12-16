@@ -94,8 +94,14 @@ function Start-Comfy {
         -WindowStyle Hidden
 }
 
+# 【#283】原来只续跑"整集/整链"级任务，单件资产生成（asset / asset_board / shot_frame /
+# shot_video）被打断后永远停在 interrupted：P14 冒烟实测 9 条资产任务在 37% 处全灭，
+# 守望把后端拉起来了却一条都没续，流程表面"没报错"实际停摆，只能人工逐条点继续。
+# 这几类都是幂等的（产物文件 + DB 字段各自覆盖写），续跑安全。
 $RESUMABLE = @("full_pipeline", "rechain_from", "batch_frames", "batch_videos",
-               "batch_transitions", "bake", "export_final", "tts", "breakdown", "script", "outline")
+               "batch_transitions", "bake", "export_final", "tts", "breakdown", "script",
+               "outline", "asset", "asset_board", "shot_frame", "shot_video",
+               "episode_qc", "stitch", "edit_render")
 
 Log "watchdog 启动（pid=$PID）"
 $script:beWait = 0

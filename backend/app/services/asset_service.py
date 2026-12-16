@@ -1830,8 +1830,19 @@ def _board_part_negative(role: str, preset: str, extra: str = "", part: str = ""
     `flat=True` 时纸纹格还会压掉岩石/山体（实测纸边被画成岩层断面）。
     """
     from .design_board import part_negative
+    extra_neg = extra
+    # 【#284】场景格（除"平面草图"格——那张本来就是中性制图）追加媒材负向：
+    # anime_2d 项目的场景主图被写实先验带走，正向风格锁压不住（P13/P14 各一遍）。
+    if role == "scene" and part != "plan":
+        try:
+            from ..style_presets import medium_neg
+            _mn = medium_neg(preset)
+            if _mn:
+                extra_neg = ", ".join(x for x in (extra, _mn) if x)
+        except Exception:
+            pass
     return ", ".join(x for x in (_negative_for(role, preset),
-                                 part_negative(role, part, flat=flat), extra) if x)
+                                 part_negative(role, part, flat=flat), extra_neg) if x)
 
 
 def _canon_from_slots(slots: dict) -> str:
@@ -2021,7 +2032,7 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     """
     from ..scheduler.queue import update_progress
     from .design_board import cn_gloss, cn_name, compose_prop_board, prop_part_prompt
-    from ..style_presets import is_flat_prop
+    from ..style_presets import is_flat_prop, is_card_prop
 
     slots = params.get("slots") or {}
     preset = params.get("style_preset") or "anime_2d"
@@ -2031,6 +2042,8 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     name = params.get("entity_name") or ""
     surface = (params.get("surface_text") or "").strip()
     flat = is_flat_prop(str(slots.get("subject") or ""), str(slots.get("details") or ""), name)
+    # 【#285】工牌/证件/银行卡：平的但不是纸，走卡片版式（见 prop_part_prompt 的 card 分支）
+    card = is_card_prop(name, str(slots.get("subject") or ""), str(slots.get("details") or ""))
 
     model_key, model = await pick_model("prop", params.get("prefer_tier"),
                                         params.get("model_key"),
@@ -2048,7 +2061,8 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     save_root.mkdir(parents=True, exist_ok=True)
     seed = random.randint(0, 2 ** 31 - 1)
 
-    kw = {"flat": flat, "surface_text": surface, "name": name, "lifelike": lifelike}
+    kw = {"flat": flat, "surface_text": surface, "name": name, "lifelike": lifelike,
+          "card": card}
     jobs = [
         ("hero", prop_part_prompt(slots, preset, "hero", **kw), 1024, 1024, ""),
         ("ortho", prop_part_prompt(slots, preset, "ortho", **kw), 1216, 832, ""),

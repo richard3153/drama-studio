@@ -334,7 +334,8 @@ def _material_focus(elems: str, space: str = "") -> str:
 
 def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True) -> str:
     """场景板单格提示词。"""
-    from ..style_presets import _scene_vocab, lifelike_tokens, quality_suffix, style_lock_for
+    from ..style_presets import (_scene_vocab, lifelike_tokens, quality_suffix,
+                                 style_lock_for, medium_pos as _medium_pos)
     space = _clip(slots, "space", 26)
     era = _clip(slots, "era", 8)
     elems = _clip(slots, "elements", 18)
@@ -349,12 +350,18 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
 
     if part == "main":
         # 建立镜头：全空间的"定妆照"，后面所有格都以它为视觉基准
+        # 【#280c】风格锁必须放**句首**：P13 这个位置在句中（第 8 位以后），实测
+        # anime_2d 项目的场景主图出成了 UE5 写实渲染——空镜首帧以它为底图，
+        # 于是 s1/s18 的画风跟角色板完全断裂。Qwen 对句首 token 权重最高。
+        # 【#284】锁后面紧跟一句媒材锚（"手绘平面动画背景"）：只靠风格锁词仍会被
+        # "雨夜街道 / 湿地反光 / 高对比阴影"的写实先验带走（P14 场景板复现）。
         return ", ".join(x for x in (
-            space, "wide establishing shot of the whole space",
+            lock, _medium_pos(preset), space,
+            "wide establishing shot of the whole space",
             "eye-level camera at the far end looking along the main axis",
             "clear foreground midground and background layers",
             era, elems, light, (f"mood: {mood}" if mood else ""),
-            "unoccupied interior space, empty set", lock, tail) if x)
+            "unoccupied interior space, empty set", tail) if x)
 
     if part == "angle2":
         # 第二角度：给美术和首帧一个"反向机位"参考，必须同空间同光
@@ -362,7 +369,7 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
             space, "the same location seen from the opposite camera angle",
             "medium-wide shot from the other end of the space looking back",
             "identical architecture, identical furniture layout, identical lighting",
-            era, light, "unoccupied empty space", lock, tail) if x)
+            era, light, "unoccupied empty space", lock, _medium_pos(preset), tail) if x)
 
     if part == "plan":
         # 顶视平面草图：这是工具图，故意不吃画风锁 —— 套上 anime/3D 词会变成插画版
@@ -390,7 +397,8 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
 
 
 def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
-                     surface_text: str = "", name: str = "", lifelike: bool = True) -> str:
+                     surface_text: str = "", name: str = "", lifelike: bool = True,
+                     card: bool = False) -> str:
     """道具板单格提示词。
 
     `surface_text`（牌面/券面上的字）**不再进提示词**（2026-12-07 改）：用户明确
@@ -430,6 +438,46 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
         _bc = "背面留白，仅一枚骑缝章"
     blank_surface = ("the surface is plain and unmarked: no brand name, no logo, "
                      "no engraved lettering, no decorations")
+
+    if flat and card:
+        # 【#285】硬质卡片分支：工牌/门禁卡/证件/银行卡不是"一张纸"。
+        # 走纸类模板时提示词会写 "the sheet is printed with Chinese text ... in aligned
+        # rows"，模型于是把**表格**印在卡面上（P14 s5 特写镜把这表格当了画面）。
+        # 卡片只给证件版式：照片框 + 姓名行 + 编号行 + 部门行，背面磁条/条码。
+        # 也不注入 paper_spec 的表格行——那是纸的写法。
+        _card_body = (f'printed in correct Chinese on the card face: "{_tc}"' if _tc
+                      else "printed with a photo box, a name line, a number line "
+                           "and a small department line, all in correct Chinese")
+        if part == "hero":
+            return ", ".join(x for x in (
+                f"product photograph of exactly one single rigid plastic {subject}, "
+                "thumbnail size 85.6mm by 54mm, rounded corners, glossy laminate surface "
+                "with a few rain droplets, a punched lanyard hole at the top edge",
+                _card_body,
+                "the card is a real object lying at a slight three-quarter tilt on a plain "
+                "surface with a soft shadow, not a sheet of paper, not a printout",
+                "no table, no rows of a list, no annotation labels beside it, no colour "
+                "swatches, no dimension lines, no parchment board, no design sheet layout",
+                "wide clean margins, no garbage symbols, no repeated letters, no watermark",
+                era, "soft neutral grey studio background", lock, tail) if x)
+        if part == "ortho":
+            _front = f'Chinese characters "{_tc}"' if _tc else "a photo box and a name line"
+            _back = f'Chinese characters "{_bc}"' if _bc else \
+                "a black magnetic stripe and a printed barcode"
+            return ", ".join(x for x in (
+                f"two flat product views of exactly one rigid plastic {subject}, "
+                "front face on the left and back face on the right, same card",
+                f"the left face carries {_front}, the right face carries {_back}, "
+                "the two faces never show the same content",
+                "glossy plastic laminate, rounded corners, punched lanyard hole, "
+                "no paper texture, no fibre",
+                "no table, no list rows, no annotation labels, no swatch row",
+                "plain neutral grey background, no perspective", lock) if x)
+        return ", ".join(x for x in (
+            f"macro close-up of the surface of a rigid plastic {subject}",
+            "glossy laminate sheen, fine scratches, a few water droplets, the moulded "
+            "rounded edge of the card in frame",
+            "no lettering, no table, no printed rows, no watermark", lock, tail) if x)
 
     if flat:
         if part == "hero":
@@ -1112,11 +1160,19 @@ def ensure_paper_slots(name: str, slots: dict) -> dict:
     if not isinstance(slots, dict) or not slots:
         return slots
     try:
-        from ..style_presets import is_flat_prop
+        from ..style_presets import is_flat_prop, is_card_prop
     except Exception:
         return slots
     _sub = str(slots.get("subject") or "")
     _det = str(slots.get("details") or "")
+    # 【#285】卡片类（工牌/证件/银行卡）不生成 paper_spec 的表格行：
+    # 那是"纸"的写法，注入后模型会把表格印到卡面上。
+    if is_card_prop(name, _sub, _det):
+        out = dict(slots)
+        if not str(out.get("text_content") or "").strip() and name.strip():
+            out["text_content"] = name.strip()
+        out.pop("paper_spec", None)
+        return out
     # 【#196】原 `is_book_prop()` 是配合"程序贴封面标题"写的，贴字下线后一并删除。
     # 这里只保留"书册类也必须有纸面内容"这一判断——书册同样要模型写出书名/内页。
     _blob = f"{name}{_sub}{_det}".lower()

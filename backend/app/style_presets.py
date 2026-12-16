@@ -588,6 +588,31 @@ FLAT_PROP_WORDS = (
 FLAT_PROP_EXCLUDE = ("bookend", "bookshelf", "bottle", "bag", "box", "case", "frame",
                      "album", "chest", "stand", "holder")
 
+# —— 硬质卡片类（2026-12-16，#285）——
+# 工牌/门禁卡/证件/银行卡这类"平的但不是纸"：判进纸类会把它们按"纸张样张"出图
+# —— 提示词写 "the sheet is printed with Chinese text ... arranged in aligned rows"，
+# 模型就给一张**印着"条目/内容"表格的卡片**（P14 s5 特写镜直接把这表格当画面）。
+# 卡片要的是正面证件版式（照片框 + 姓名 + 编号 + 部门）与背面（磁条/条码），
+# 且不许出现样张、色卡、羊皮纸底、尺寸线。
+CARD_PROP_WORDS = ("工牌", "门禁卡", "工作证", "员工证", "学生证", "身份证", "证件",
+                   "通行证", "银行卡", "信用卡", "会员卡", "名片", "驾照", "驾驶证",
+                   "id card", "id badge", "badge", "access card", "credit card",
+                   "bank card", "business card", "passport", "driver licence",
+                   "driver license", "key card")
+# 反例：写着"卡"但其实是纸片/票券，仍按纸类走
+CARD_PROP_EXCLUDE = ("卡纸", "卡片纸", "paper", "sheet")
+
+
+def is_card_prop(name: str = "", subject: str = "", details: str = "") -> bool:
+    """道具是不是"硬质卡片"（工牌/证件/银行卡…）：平的，但不是纸。"""
+    import re as _re
+    blob = " ".join(str(x or "") for x in (name, subject, details)).lower()
+    if not blob.strip():
+        return False
+    if any(_re.search(rf"\b{_re.escape(w)}\b", blob) for w in CARD_PROP_EXCLUDE):
+        return False
+    return any(w in blob for w in CARD_PROP_WORDS)
+
 
 def is_flat_prop(subject: str = "", details: str = "", name: str = "") -> bool:
     """道具是不是"扁平纸面类"（纸/卡/票/照/书页/地图）。
@@ -893,6 +918,44 @@ def _scene_vocab(preset_key: str) -> str:
     kinds = ("style", "atmosphere", "fx") if preset_key in _SCENE_FX_OK \
         else ("style", "atmosphere")
     return style_vocab_positive(preset_key, kinds=kinds)
+
+
+# ---------- 【#284】场景资产的"媒材锁"：光有正向画风词压不住写实 ----------
+# 现场（P13 s18/s19、P14 场景板主格）：anime_2d 项目的场景主图出成 UE5/写实渲染，
+# 空镜首帧以它为底图，于是同一集里角色是动漫、场景是照片。正向风格锁已经在句首
+# （#280c）仍然无效——环境类底模对"雨夜街道、湿地反光、高对比阴影"的写实先验
+# 极强，必须用**媒材负向**把它按住（角色板一直没这问题，因为它不提这些词）。
+_MEDIUM_NEG_BY_FAM = {
+    "anime": ("3d render, cgi render, unreal engine 5, octane render, ray tracing, "
+              "photorealistic photograph, hyperrealistic, architectural visualization, "
+              "3d screenshot, rendered mesh, subsurface scattering skin"),
+    "paint": ("3d render, cgi render, unreal engine 5, photorealistic photograph, "
+              "hyperrealistic, 3d screenshot, rendered mesh"),
+    "3d": "",
+    "photo": "",
+}
+_MEDIUM_POS_BY_FAM = {
+    # 【#284b】Qwen 模板的负向是 ConditioningZeroOut（cfg 2.5 下等于不做负向），
+    # 所以媒材只能靠正向反复重申：把"线稿"这个最能让观众一眼认出是动画的特征写实，
+    # 并明确"不是照片/不是 3D 渲染"（正向句里否定，模型也吃）。
+    "anime": ("2D anime background art, japanese animation background painting, "
+              "cel-shaded with visible ink lineart outlines on every edge, "
+              "flat color areas with minimal gradients, illustrated artwork, "
+              "not a photograph, not a 3d render"),
+    "paint": "hand-painted illustration background, brushwork visible, not a photograph",
+    "3d": "",
+    "photo": "",
+}
+
+
+def medium_neg(preset_key: str) -> str:
+    """场景/环境类资产的媒材负向（非写实族才有内容）。"""
+    return _MEDIUM_NEG_BY_FAM.get(style_family(preset_key), "")
+
+
+def medium_pos(preset_key: str) -> str:
+    """场景/环境类资产的媒材正向锚（贴在风格锁后面再强调一次）。"""
+    return _MEDIUM_POS_BY_FAM.get(style_family(preset_key), "")
 
 
 def quality_suffix(preset_key: str, human: bool = True, compact: bool = False) -> str:
