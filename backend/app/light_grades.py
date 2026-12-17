@@ -95,10 +95,25 @@ LIGHT_GRADES = [
      "hint": "低对比粉调 + 柔光——甜宠、少女、日常",
      "tokens": "creamy pastel palette, soft pink and peach tones, lifted shadows, "
                "low contrast, dreamy gentle highlights"},
+
+    # ---------- 美颜（#307 颜值层配套） ----------
+    # 为什么单开一组：用户看 P14 的原话是「人物太阴暗」，病灶之一是 photo 族的
+    # `no studio rim light` 与夜雨冷蓝——这两个预设直接把"亮面 + 眼神光 + 抬暗部"
+    # 写成词块，点了就是"人好看"的摄影版本，不靠 any 云端滤镜。
+    {"v": "beauty_soft", "zh": "柔光美颜", "group": "美颜",
+     "hint": "正面柔光贴脸 + 皮肤高光 + 眼神光 + 抬暗部——都市、言情、人物优先",
+     "tokens": "soft frontal beauty light on the face, luminous skin highlights, "
+               "catchlight in both eyes, lifted shadow detail, clean even face light, "
+               "gentle hair rim light"},
+    {"v": "fairy_glow", "zh": "仙光通透", "group": "美颜",
+     "hint": "顶光通透 + 空气感光雾 + 发丝轮廓光——玄幻仙侠、古偶、仙女下凡",
+     "tokens": "bright airy key light from above, translucent luminous skin, "
+               "catchlight in the eyes, glowing hair rim light, subtle volumetric haze, "
+               "lifted dark areas, ethereal clean atmosphere"},
 ]
 
 GRADE_BY_KEY = {g["v"]: g for g in LIGHT_GRADES}
-GROUPS = ["光线", "色彩"]
+GROUPS = ["光线", "色彩", "美颜"]
 
 # 短版词（分镜首帧/尾帧模板只给光位 ~12 词预算，见 prompt_templates.shot_first_frame）。
 # 长版 tokens 有 8-14 词，整段塞进短模板会把 77 token 预算挤爆、画面内容反而丢，
@@ -122,6 +137,8 @@ SHORT = {
     "vivid": "vivid red gold saturated",
     "bw": "black and white monochrome",
     "pastel": "creamy pastel pink",
+    "beauty_soft": "soft frontal beauty light, catchlight in eyes",
+    "fairy_glow": "bright airy key light, luminous skin, hair rim light",
 }
 
 

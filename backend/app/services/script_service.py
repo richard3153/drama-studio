@@ -561,6 +561,86 @@ def _char_budget(n: int) -> int:
     return 9 if n == 3 else 7
 
 
+_LOWER_BODY_RE = re.compile(
+    r"\b(shoes?|boots?|sandals?|slippers?|socks?|trousers?|pants?|jeans|skirt|slacks|"
+    r"leggings|stockings?|heels?|sneakers?)\b", re.I)
+
+
+def _head_shot_clothes(text: str) -> str:
+    """【#307 实测】特写/近景镜把"下半身"从外观串里摘掉。
+
+    现场（P14 S9，特写"瞳孔收缩"）：外观串是
+    `white silk robe - flowing white skirt - white cloth shoes` —— 正向又要
+    "close-up fills the frame edge to edge"。两条指令互相打架，模型于是画了
+    **一颗巨大的头 + 一个站在地上的小人**（头身比彻底崩）。摘掉裙子/鞋子后，
+    模型只剩"上半身 + 脸"可画，特写才落得下来。中景及更松的景别不动。
+    """
+    if not text:
+        return text
+    segs = [s.strip() for s in re.split(r"\s*-\s*|\s*,\s*", text) if s.strip()]
+    keep = [s for s in segs if not _LOWER_BODY_RE.search(s)]
+    return ", ".join(keep)
+
+
+def _is_head_shot(framing: str) -> bool:
+    f = (framing or "").lower()
+    return any(k in f for k in ("特写", "近景", "close-up", "close up", "closeup",
+                                "medium close", "extreme close"))
+
+
+def _soften_looks(level: str, looks: list) -> list:
+    """【#307】把外观短句里的「破 / 脏」软化（tattered→simple、grimy→删除）。
+
+    只动形容词，服装形制与颜色原文不变——跨镜一致性靠的正是那串形制词。
+    """
+    if level not in ("glow", "fresh"):
+        return looks
+    try:
+        from ..beauty import soften
+        return [soften(x) for x in looks]
+    except Exception:
+        return looks
+
+
+def _beauty_short_for(level: str, names: list, chars: dict) -> str:
+    """【#307】颜值层短词（分镜首帧用）：单人镜按该角色性别取，多人/未知取通用。
+
+    只加一次、不按人数叠加（三人镜加三份等于把 CLIP 预算全花在"漂亮"上，
+    景别与服装会被截掉）。raw/空档返回空串，行为与 #306 完全一致。
+    """
+    if level not in ("glow", "fresh") or not names:
+        return ""
+    try:
+        from ..beauty import subject_tokens
+        slots = (chars.get(names[0]) or {}) if len(names) == 1 else {}
+        return subject_tokens(level, slots, short=True)
+    except Exception:
+        return ""
+
+
+def _with_beauty_light(light_text: str, level: str, human: bool) -> str:
+    """【#307】把"亮面主光 + 眼神光 + 发丝轮廓光"接到短光词后面（仅人物镜）。
+
+    旧版 photo 族短光词写死 `no studio rim light`，而"人好看"在摄影上就靠眼神光与
+    轮廓光；glow/fresh 档在这里补回，raw 档原样返回。
+    """
+    if not human or level not in ("glow", "fresh"):
+        return light_text
+    try:
+        from ..beauty import light_tokens
+        add = light_tokens(level, short=True)
+    except Exception:
+        add = ""
+    if not add:
+        return light_text
+    base = (light_text or "").strip(" ,")
+    # 词面去重：已经写了 catchlight / rim light 就不再重复
+    low = base.lower()
+    add = ", ".join(w.strip() for w in add.split(",")
+                    if w.strip() and w.strip().lower() not in low)
+    return ", ".join(x for x in (base, add) if x)
+
+
 def _char_short(slots: dict, budget: int = 22) -> str:
     """角色短外观（≤22 词）：性别年龄 + 发型 + 服装 + 关键道具体征。
     角色名（林越）底模不认，一律用外观短语指代；服装必须是带颜色/材质的形制描述，
@@ -5335,6 +5415,13 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
     _genre = (getattr(_proj, "genre", "") if _proj else "") or ""
     # 全片光影/色彩预设（RHTV 节点底部那类滤镜层）：只写提示词，不耗 token、不调云端
     _proj_grade = (getattr(_proj, "light_grade", "") if _proj else "") or ""
+    # 【#307】颜值档：glow/fresh/raw。glow 时人物镜要"美型脸 + 亮面主光 + 眼神光"，
+    # 否则叠上 photo 族的减分链（细斑/妆不匀/无轮廓光）人物会被压成灰的。
+    try:
+        from ..beauty import level_of_project as _level_of_project
+        _beauty = _level_of_project(_proj) if _proj else ""
+    except Exception:
+        _beauty = ""
 
     chars = {c.name: json.loads(c.prompt_json or "{}")
              for c in db.scalars(select(Character)
@@ -5402,8 +5489,9 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         # 活人感词 + 画质尾互相去重：同一句画质词在两边各出现一次等于加了双倍权重
         _lf, _q = _dedupe_pair(
             lifelike_tokens(preset, human=bool(char_looks), pose=False,
-                            consistent=not lifelike_full) if lifelike else "",
-            _dedupe_tokens([quality_suffix(preset, human=bool(char_looks), compact=True),
+                            consistent=not lifelike_full, beauty=_beauty) if lifelike else "",
+            _dedupe_tokens([quality_suffix(preset, human=bool(char_looks), compact=True,
+                                           beauty=_beauty),
                             model_tokens("sdxl", "image")]))
         _props = single_moment(_prop_tokens_for(
             _props_named_first(shot.get("props") or _match_prop_names(
@@ -5421,6 +5509,14 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         _cs = [_char_short(chars.get(n, {}), _char_budget(len(shot["characters"])))
                for n in shot["characters"]]
         _cs = [x for x in _cs if x]
+        # 【#307】颜值层短词：只给人物镜，且只加一次（多人镜不按人数叠加）。
+        _beauty_short = _beauty_short_for(_beauty, shot["characters"], chars)
+        if _beauty_short:
+            _cs = [_beauty_short] + _cs
+        _cs = _soften_looks(_beauty, _cs)
+        # 【#307】特写/近景摘下半身词（见 _head_shot_clothes：白裙+白鞋会把特写拉成"巨头小人"）
+        if _is_head_shot(r.framing_start or r.shot_size or ""):
+            _cs = [_head_shot_clothes(x) for x in _cs]
         # 角色名 → 外观短句（供同一循环里渲染"单人版"提示词）
         # 预算放 30 词：22 词会把 age/职业先挤掉（s3 的 solo 只剩
         # "male, short black hair, ..."），而单人图正是合成时唯一的同脸依据。
@@ -5462,9 +5558,11 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                                                 _en_of(shot, "blocking", shot.get("blocking") or "")),
             "scene_short": _scene_short(scene_concept),
             "props_short": _props_short(_props),
-            "light_short": _light_short_grade(_en_of(shot, "light", slots_en.get("light", "")),
-                                               (shot.get("light_grade") or "") or _proj_grade,
-                                               shot.get("tod", "")),
+            "light_short": _with_beauty_light(
+                _light_short_grade(_en_of(shot, "light", slots_en.get("light", "")),
+                                   (shot.get("light_grade") or "") or _proj_grade,
+                                   shot.get("tod", "")),
+                _beauty, bool(char_looks)),
             "framing_short": _apply_hand_safe(
                 _two_shot_framing(
                     _framing_angle_short(
@@ -5887,6 +5985,12 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
     from ..db import Project as _Proj
     _proj = db.get(_Proj, project_id)
     _genre = (getattr(_proj, "genre", "") if _proj else "") or ""
+    # 【#307】颜值档（重算提示词也走同一档，否则改完档位重算出来的还是旧脸）
+    try:
+        from ..beauty import level_of_project as _level_of_project
+        _beauty = _level_of_project(_proj) if _proj else ""
+    except Exception:
+        _beauty = ""
     # 全片光影/色彩预设（RHTV 节点底部那类滤镜层）：只写提示词，不耗 token、不调云端
     _proj_grade = (getattr(_proj, "light_grade", "") if _proj else "") or ""
 
@@ -5994,8 +6098,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         char_looks = [x for x in char_looks if x]
         _lf, _q = _dedupe_pair(
             lifelike_tokens(preset, human=bool(char_looks), pose=False,
-                            consistent=not lifelike_full) if lifelike else "",
-            _dedupe_tokens([quality_suffix(preset, human=bool(char_looks), compact=True),
+                            consistent=not lifelike_full, beauty=_beauty) if lifelike else "",
+            _dedupe_tokens([quality_suffix(preset, human=bool(char_looks), compact=True,
+                                           beauty=_beauty),
                             model_tokens("sdxl", "image")]))
         _props = single_moment(_prop_tokens_for(
             _props_named_first(d.get("props") or _match_prop_names(
@@ -6008,6 +6113,14 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _cs = [_char_short(chars.get(n, {}), _char_budget(len(d["characters"])))
                for n in d["characters"]]
         _cs = [x for x in _cs if x]
+        # 【#307】颜值层短词（与拆解组装同一套规则）
+        _beauty_short = _beauty_short_for(_beauty, d["characters"], chars)
+        if _beauty_short:
+            _cs = [_beauty_short] + _cs
+        _cs = _soften_looks(_beauty, _cs)
+        # 【#307】特写/近景摘下半身词（否则"close-up"与"白裙+白鞋"打架，出一颗巨头）
+        if _is_head_shot(r.framing_start or r.shot_size or ""):
+            _cs = [_head_shot_clothes(x) for x in _cs]
         _char_short_join = ", ".join(_cs)
         _cs_map = {n: _char_short(chars.get(n, {}), 30) for n in d["characters"]}
 
@@ -6036,9 +6149,11 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                                            _en_of(d, "blocking", d.get("blocking", ""))),
             "scene_short": _scene_short(scene_concept),
             "props_short": _props_short(_props),
-            "light_short": _light_short_grade(_en_of(d, "light", r.light or ""),
-                                              (r.light_grade or "") or _proj_grade,
-                                              getattr(r, "tod", "") or ""),
+            "light_short": _with_beauty_light(
+                _light_short_grade(_en_of(d, "light", r.light or ""),
+                                   (r.light_grade or "") or _proj_grade,
+                                   getattr(r, "tod", "") or ""),
+                _beauty, bool(char_looks)),
             # 【#202】同上：首帧景别取起幅 framing_start，理由见拆解组装处
             "framing_short": _apply_hand_safe(
                 _two_shot_framing(

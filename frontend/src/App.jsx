@@ -2089,6 +2089,22 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
     } catch (e) { setGradeMsg('应用失败：' + e.message) }
   }
   const saveGenre = async (key) => { await put(`/projects/${project.id}`, { genre: key }); project.genre = key }
+
+  // 颜值层（#307）：角色往「美 / 帅」上靠。纯提示词实现（本地，不耗 token、不调云端），
+  // 切一档 = 角色/场景/道具 base_prompt + 全部镜头提示词一起重算。
+  const [beauty, setBeauty] = useState(project.beauty_level || '')
+  const [beautyMeta, setBeautyMeta] = useState(null)
+  const [beautyMsg, setBeautyMsg] = useState('')
+  useEffect(() => { api('/beauty-levels').then(setBeautyMeta).catch(() => {}) }, [])
+  const saveBeauty = async (v) => {
+    setBeauty(v)
+    try {
+      const r = await post(`/projects/${project.id}/beauty-level`, { level: v })
+      project.beauty_level = v
+      project.beauty_effective = r.beauty_effective
+      setBeautyMsg(`✔ 颜值档 = ${r.label}：${r.assets} 条资产提示词 + ${r.episodes} 集 / ${r.shots} 镜已重算（本地执行，未耗 token）`)
+    } catch (e) { setBeautyMsg('应用失败：' + e.message) }
+  }
   const currentGenre = project.genre || ''
   const [bridge, setBridge] = useState(project.transition_bridge === 1)
   const [fx, setFx] = useState(project.transition_fx || '')
@@ -2433,6 +2449,28 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
             {gradeMsg || (grade
               ? '点一次即全项目重算；单个镜头可在「🎥 摄像」里单独覆盖，覆盖优先于全片'
               : '不改画面内容，只改打光与调色倾向；改完需重新生成首帧/视频才落到画面上')}
+          </div>
+        </div>
+        <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--line)' }}>
+          <label style={{ fontSize: 12 }}
+            title="颜值层：决定「人长得好不好看」的四件事——正向美型词、皮肤质感、主光是否给亮面与眼神光、负向里是否保留 beauty filter / dead glassy eyes 这类反美词。只改提示词，全本地。">
+            角色颜值层（影响所有人物的脸与光 · 纯提示词 · 不耗 token）
+          </label>
+          <div className="row" style={{ marginTop: 4 }}>
+            <select value={beauty} onChange={e => saveBeauty(e.target.value)} style={{ flex: 1 }}
+              title="改的是：人物美型词 + 皮肤质感 + 主光/眼神光 + 负向反美词。影响：角色板、定妆照、每一镜首帧里那个人好不好看；不改剧情、不改构图、不改服装形制。">
+              <option value="">
+                自动（按题材：玄幻仙侠→仙气美型 / 犯罪战争→粗粝写实 / 其余→清透自然）{project.beauty_effective ? `，当前=${(beautyMeta?.levels || []).find(x => x.v === project.beauty_effective)?.label || project.beauty_effective}` : ''}
+              </option>
+              {(beautyMeta?.levels || []).map(x => (
+                <option key={x.v} value={x.v} title={x.hint}>{x.label} — {x.hint}</option>
+              ))}
+            </select>
+          </div>
+          <div className="page-sub" style={{ fontSize: 11, marginTop: 3 }}>
+            {beautyMsg || (beauty
+              ? '已锁定该档；切档即时重算全部提示词，重新出图/出视频才落到画面上'
+              : (beautyMeta?.auto || '空 = 按题材自动'))}
           </div>
         </div>
         {/* 生成设置：两列网格，每项「标题 → 控件 → 说明」，不再把 7 个开关挤成一行 */}

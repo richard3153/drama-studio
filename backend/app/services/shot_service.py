@@ -321,7 +321,8 @@ def _text_clause(items: list[tuple[str, str]]) -> str:
             "the rest of the page stays clean without extra rows of small text")
 
 
-def negative_for(preset_key: str, genre: str = "", no_hands: bool = False) -> str:
+def negative_for(preset_key: str, genre: str = "", no_hands: bool = False,
+                 beauty: str = "") -> str:
     """按风格族取负向（2026-11-26）：3D/动漫族不能带 "cgi plastic look / 3d render look"，
     否则 3D 国风被硬拽成写实电影风。
 
@@ -331,6 +332,9 @@ def negative_for(preset_key: str, genre: str = "", no_hands: bool = False) -> st
     - 皮肤材质：plastic skin / waxy skin / doll skin / airbrushed（"塑料感"）
     - 衣物与道具重复：double-layer clothing / duplicated objects / floating props
       （P14 s9 双层衣服、s22/s23 道具奇怪都是这两类）
+
+    `beauty`（#307）：glow/fresh 档摘掉 `beauty filter / dead glassy eyes` 这类
+    "禁止好看"的负向词（塑料感仍由 plastic/waxy/doll-like skin 守住）。
     """
     extra = ("extra fingers, fused fingers, six fingers, missing fingers, malformed hands, "
              "oversized hands, giant hand, macro hand, hand filling the frame, "
@@ -344,13 +348,33 @@ def negative_for(preset_key: str, genre: str = "", no_hands: bool = False) -> st
         # #305 实测：正向里明明一个 hand 词都没有（S5 拆分镜），图里右下角照样补了一只大前景手。
         # 病灶在负向——上面这串有 15 个 hand/finger 词，等于把"手"这个概念反复喂回注意力。
         # 这类镜（prop_out 拆分镜、无人物空镜）改给一份**不含任何 hand/finger 词**的负向。
-        return ("nsfw, lowres, bad anatomy, text, watermark, signature, "
-                "jpeg artifacts, worst quality, blurry, deformed, "
-                "cropped figure, extra limbs, "
-                + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key))
-    return ("nsfw, lowres, bad anatomy, bad hands, " + extra + ", text, watermark, "
-            "signature, jpeg artifacts, worst quality, blurry, deformed, "
-            + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key))
+        out = ("nsfw, lowres, bad anatomy, text, watermark, signature, "
+               "jpeg artifacts, worst quality, blurry, deformed, "
+               "cropped figure, extra limbs, "
+               + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key, beauty))
+        return _beauty_neg(beauty, out) if beauty else out
+    out = ("nsfw, lowres, bad anatomy, bad hands, " + extra + ", text, watermark, "
+           "signature, jpeg artifacts, worst quality, blurry, deformed, "
+           + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key, beauty))
+    return _beauty_neg(beauty, out) if beauty else out
+
+
+def _beauty_neg(beauty: str, text: str) -> str:
+    """【#307】把 neg 串里与颜值档冲突的词摘掉（glow 摘 6 条 / fresh 摘 2 条）。"""
+    try:
+        from ..beauty import neg_clean
+        return neg_clean(beauty, text)
+    except Exception:
+        return text
+
+
+def _beauty_of(project) -> str:
+    """【#307】项目 → 颜值档（glow/fresh/raw）。解析失败按空处理=旧行为。"""
+    try:
+        from ..beauty import level_of_project
+        return level_of_project(project) if project is not None else ""
+    except Exception:
+        return ""
 
 
 # 【#203】手部主语的镜头：action 开头就是"手/指/拳/腕"，这类镜的"特写"指手不指脸。
@@ -5988,6 +6012,23 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         else:
             prompt = _insert_comp(prompt, "full spatial layout readable, the subject stands "
                                           "small within the space, no face fills the frame")
+    # 【#307 实测】特写镜的"巨头 + 小人"：P14 S9 出过一颗占半幅的头，下面接一个站在
+    # 地上的小身体（头身比彻底崩）。正向摘掉裙/鞋（_head_shot_clothes）之后，
+    # 负向再挡一遍"头身分离 / 头大于身"，两头一起收。
+    _fs_h = str(getattr(shot, "framing_start", "") or getattr(shot, "shot_size", "") or "")
+    if any(k in _fs_h for k in ("特写", "近景", "close-up", "close up", "closeup")):
+        _ext_neg.append("detached head, floating head, head separated from torso, "
+                        "oversized head, tiny body, head larger than body, "
+                        "two bodies, mismatched head and body scale")
+        # 【#307 实测续】只挡"巨头小人"还不够：P14 S9 改完后变成一张站着的全身中景，
+        # 与镜头卡要的"瞳孔收缩特写"完全不是一个景别。正向把裁切位写死（胸线以上），
+        # 负向挡"站姿/腿/脚/全身"，两头夹住景别。
+        prompt = _insert_comp(
+            prompt,
+            "head and shoulders framing only, the face occupies most of the frame, "
+            "cropped at the chest, no legs, no feet, no standing full figure")
+        _ext_neg.append("full body, full-length figure, legs, feet, standing figure, "
+                        "wide shot, distant figure, tiny face, environment dominant")
     # 【2026-12-08】这里不再写底模名。上面 `pick_model` 选的是 SDXL 池里的模型，
     # 但真正走哪条通道要到下面 `_qwen_frame_ok` 才定；原来把 {model_key} 写进进度，
     # 于是 Qwen 任务在任务列表里显示"生成首帧（img_animaginexl）"，
@@ -5999,7 +6040,8 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
     _no_hands = (str(getattr(shot, "contact_kind", "") or "") == "prop_out"
                  or not str(getattr(shot, "characters_json", "") or "").strip("[]"))
-    neg = _shot_neg("shot_first_frame", preset, negative_for(preset, no_hands=_no_hands),
+    neg = _shot_neg("shot_first_frame", preset,
+                    negative_for(preset, no_hands=_no_hands, beauty=_beauty_of(project)),
                     genre=genre)
     if _ext_neg and not _no_hands:
         neg = (neg + ", " + ", ".join(_ext_neg)) if neg else ", ".join(_ext_neg)
@@ -8594,7 +8636,9 @@ async def generate_grid_storyboard(db, task, params: dict) -> dict:
             # 宫格也用 IPAdapter 锁脸：9 格构图不同、但必须是同一张脸
             try:
                 out = await _ipa_gen(comfy, model, prompt_i,
-                                    _shot_neg("shot_first_frame", preset, negative_for(preset), genre=genre), ref, w, h,
+                                    _shot_neg("shot_first_frame", preset,
+                                              negative_for(preset, beauty=_beauty_of(project)),
+                                              genre=genre), ref, w, h,
                                      base_seed + i, 22, 6.0,
                                      float(params.get("ipa_weight", 0.65)), save_root,
                                      prefix, timeout=600)
@@ -8605,7 +8649,9 @@ async def generate_grid_storyboard(db, task, params: dict) -> dict:
             continue
         overrides = {
             "positive_text": prompt_i,
-            "negative_text": _shot_neg("shot_first_frame", preset, negative_for(preset), genre=genre),
+            "negative_text": _shot_neg("shot_first_frame", preset,
+                                       negative_for(preset, beauty=_beauty_of(project)),
+                                       genre=genre),
             "EmptyLatentImage.width": w,
             "EmptyLatentImage.height": h,
             "KSampler.seed": base_seed + i,

@@ -45,6 +45,7 @@ class Project(Base):
     aspect_ratio: Mapped[str] = mapped_column(String(10), default="9:16")  # 全局画幅 16:9/21:9/4:3/1:1/3:4/9:16
     narrator_voice: Mapped[str] = mapped_column(String(80), default="")  # 旁白/无前缀台词音色（成片页锁定）
     light_grade: Mapped[str] = mapped_column(String(40), default="")   # 全片光影/色彩预设（RHTV 滤镜层，空=自动）
+    beauty_level: Mapped[str] = mapped_column(String(12), default="")  # 颜值档（#307）：glow/fresh/raw，空=按题材自动
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
@@ -381,6 +382,7 @@ def _migrate():
             ("aspect_ratio", "VARCHAR(10) DEFAULT '9:16'"),
             ("narrator_voice", "VARCHAR(80) DEFAULT ''"),
             ("light_grade", "VARCHAR(40) DEFAULT ''"),
+            ("beauty_level", "VARCHAR(12) DEFAULT ''"),
         ],
         "characters": [
             ("prompt_json", "TEXT DEFAULT '{}'"),

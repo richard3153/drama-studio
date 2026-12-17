@@ -958,23 +958,41 @@ def medium_pos(preset_key: str) -> str:
     return _MEDIUM_POS_BY_FAM.get(style_family(preset_key), "")
 
 
-def quality_suffix(preset_key: str, human: bool = True, compact: bool = False) -> str:
+def quality_suffix(preset_key: str, human: bool = True, compact: bool = False,
+                   beauty: str = "") -> str:
     """按风格族取质感尾巴。human=False 用无人版（场景/道具/空镜）。
     compact=True 返回分镜镜头用精简版（分镜提示词已很长，画质词只留锚点）。
 
     预设级覆盖优先（2026-12-06）：paint 族的"油画三件套"套到非油画画种上会
-    与专属词库对打，见 _QUALITY_OVERRIDE。"""
+    与专属词库对打，见 _QUALITY_OVERRIDE。
+
+    `beauty`（#307）：颜值档。glow/fresh 会摘掉"细斑 / 妆不匀"这类减分项
+    （`beauty.quality_fix`），raw 完全保持旧行为。"""
     ov = _QUALITY_OVERRIDE.get(preset_key)
     if ov:
-        return ov["shot" if compact else ("human" if human else "env")]
-    if compact:
-        return _SHOT_QUALITY_BY_FAM[style_family(preset_key)]
-    return (_QUALITY_BY_FAM if human else _QUALITY_ENV_BY_FAM)[style_family(preset_key)]
+        txt = ov["shot" if compact else ("human" if human else "env")]
+    elif compact:
+        txt = _SHOT_QUALITY_BY_FAM[style_family(preset_key)]
+    else:
+        txt = (_QUALITY_BY_FAM if human else _QUALITY_ENV_BY_FAM)[style_family(preset_key)]
+    if beauty:
+        from .beauty import quality_fix
+        txt = quality_fix(beauty, txt, human=human)
+    return txt
 
 
-def anti_over_render_neg(preset_key: str) -> str:
-    """按风格族取"去过度渲染"负向词。3D/动漫族不得含 cgi/3d render 类词。"""
-    return _ANTI_NEG_BY_FAM[style_family(preset_key)]
+def anti_over_render_neg(preset_key: str, beauty: str = "") -> str:
+    """按风格族取"去过度渲染"负向词。3D/动漫族不得含 cgi/3d render 类词。
+
+    `beauty`（#307）：photo 族原本把 `beauty filter / flawless doll face /
+    poreless glass skin / airbrushed / dead glassy eyes` 全列为负向——本意是防塑料感，
+    实际效果是**禁止好看的脸**。glow/fresh 档把这些词摘掉（塑料感仍由
+    `plastic skin / waxy skin / over-sharpened` 守住）；raw 档原样返回。"""
+    txt = _ANTI_NEG_BY_FAM[style_family(preset_key)]
+    if beauty:
+        from .beauty import neg_clean
+        txt = neg_clean(beauty, txt)
+    return txt
 
 
 # ---------- 单时刻化（2026-11-26 修复首帧上下分格/双人复制） ----------
@@ -1255,10 +1273,14 @@ def _carrier_safe(text: str, preset_key: str) -> str:
 
 
 def lifelike_tokens(preset_key: str, *, human: bool = True, pose: bool = False,
-                    consistent: bool = False) -> str:
+                    consistent: bool = False, beauty: str = "") -> str:
     """组装活人感词块。
     consistent=True（三视图/角色板/定妆照）→ 只用身份安全版瑕疵，保证跨集五官稳定；
-    human=False 为空镜（不加皮肤瑕疵）；pose=True 才加姿态词。"""
+    human=False 为空镜（不加皮肤瑕疵）；pose=True 才加姿态词。
+
+    `beauty`（#307）：glow 档会把「细斑 / 妆不匀 / 无轮廓光」换成正向的
+    「通透皮肤 / 干净妆面 / 发丝轮廓光」——**人物好看**在摄影上就是靠眼神光与轮廓光，
+    旧版把 `no studio rim light` 写死，等于把这两样一起禁掉。"""
     fam = style_family(preset_key)
     parts = []
     if human:
@@ -1267,7 +1289,11 @@ def lifelike_tokens(preset_key: str, *, human: bool = True, pose: bool = False,
     if human and pose and not consistent:
         parts.append(NATURAL_POSE)
     parts.append(_carrier_safe(_ANTI_POS_BY_FAM[fam], preset_key))
-    return ", ".join(parts)
+    out = ", ".join(parts)
+    if beauty:
+        from .beauty import quality_fix
+        out = quality_fix(beauty, out, human=human)
+    return out
 
 
 def character_view_prompt(slots: dict, preset_key: str, view: str,
@@ -1374,7 +1400,8 @@ def get_style(preset_key: str) -> dict:
 
 def assemble_character_design_prompt(slots: dict, preset_key: str,
                                      lifelike: bool = True,
-                                     fallback_subject: str = "") -> str:
+                                     fallback_subject: str = "",
+                                     beauty: str = "") -> str:
     """人物设计图版式的短组装（2026-11-27 版式改版专用）。
 
     为什么不是走九段式长串：SDXL 超过 77 token 会切成多块再池化平均，1200 字以上的
@@ -1385,6 +1412,13 @@ def assemble_character_design_prompt(slots: dict, preset_key: str,
     目标 55-70 词，落在一个 77-token 块内。
     """
     parts = [CHAR_DESIGN_SPEC_SHORT, shot_style_short(preset_key)]
+    # 【#307】颜值层：设计图版式是"定妆照"，人物美型词紧跟版式进正向（不是加在末尾，
+    # 末尾会被 77-token 截断吃掉），服装槽的脏破词同步软化（形制与颜色不动）。
+    if beauty in ("glow", "fresh"):
+        from .beauty import light_tokens, soften, subject_tokens
+        _bt = ", ".join(x for x in (subject_tokens(beauty, slots), light_tokens(beauty)) if x)
+        if _bt:
+            parts.append(_bt)
     eth = ethnicity_token(slots)
     # 【兜底主体词】槽位全空（拆解自动发现的候选）时，用「名字 + 身份」补一个主体，
     # 否则提示词只剩版式与风格 → 出成空设计板或无关人物（Qwen-Image 吃中文，
@@ -1394,6 +1428,14 @@ def assemble_character_design_prompt(slots: dict, preset_key: str,
     # 服装紧跟版式与身份：放到第三位，避免被发型/配色词稀释成"现代T恤"
     for key in ("identity", "clothing", "hair"):
         v = _take(slots, key)
+        if v and beauty in ("glow", "fresh") and key == "clothing":
+            from .beauty import soften
+            v = soften(v)
+        # 【#307】身份串里的「athletic build / tall stature」在写实底模上会画出
+        # 骨架偏宽、下颌偏方的硬朗脸（沈离实测）——glow 档只换形容词，身高不动。
+        if v and beauty == "glow" and key == "identity":
+            from .beauty import body_soften
+            v = body_soften(v)
         if v:
             parts.append(v)
         if key == "identity" and eth:
@@ -1408,6 +1450,9 @@ def assemble_character_design_prompt(slots: dict, preset_key: str,
                        ("makeup", "makeup: "), ("appearance", "build: "),
                        ("pose", "posture: "), ("accessories", "wearing ")):
         v = _clip_n(_take(slots, key), 6)
+        if v and beauty == "glow" and key == "appearance":
+            from .beauty import body_soften
+            v = body_soften(v)
         if v:
             parts.append((label + v).strip())
     # 材质尾：原先硬编码"古代中国农夫装"只适配林越一个角色，

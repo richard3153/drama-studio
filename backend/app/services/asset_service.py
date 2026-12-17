@@ -32,11 +32,33 @@ NEGATIVE = (
 )
 
 
-def _negative_for(role: str, preset_key: str) -> str:
-    """按风格族取负向：3D/动漫族不能带 "cgi plastic look / 3d render look"（会把 3D 拽成写实）。"""
+def _beauty_of(db, params: dict) -> str:
+    """本地解析颜值档（#307）：params 显式给的优先，否则按项目风格/题材自动推断。"""
+    lvl = str(params.get("beauty") or "").strip()
+    if lvl in ("glow", "fresh", "raw"):
+        return lvl
+    try:
+        from ..beauty import level_of_project
+        p = db.get(Project, params.get("project_id")) if db is not None else None
+        lvl = level_of_project(p) if p else ""
+    except Exception:
+        lvl = ""
+    if lvl:
+        params["beauty"] = lvl
+    return lvl
+
+
+def _negative_for(role: str, preset_key: str, beauty: str = "") -> str:
+    """按风格族取负向：3D/动漫族不能带 "cgi plastic look / 3d render look"（会把 3D 拽成写实）。
+
+    `beauty`（#307）：glow/fresh 档摘掉 `beauty filter / flawless doll face /
+    poreless glass skin / dead glassy eyes` 这类"禁止好看"的负向词。"""
     base = ("nsfw, lowres, bad anatomy, bad hands, text, watermark, "
             "signature, jpeg artifacts, worst quality, blurry, deformed, "
-            + anti_over_render_neg(preset_key))
+            + anti_over_render_neg(preset_key, beauty))
+    if beauty:
+        from ..beauty import neg_clean
+        base = neg_clean(beauty, base)
     if role in ("scene", "prop"):
         base += NEGATIVE_ENV_SUFFIX
     return base
@@ -560,6 +582,7 @@ async def generate_asset(db, task, params: dict) -> dict:
     prefer_tier?, width?, height?}"""
     reg = registry()
     role = params["role"]                     # portrait / scene / prop
+    beauty = _beauty_of(db, params)           # 【#307】颜值档：glow/fresh/raw
     # 【守卫】空提示词直接拒绝：拆解自动发现的角色（槽位未补全、base_prompt 空）
     # 一旦放行，提示词只剩风格填充词 → SDXL 出乱线稿垃圾图，浪费 GPU 且误导用户。
     # 场景/道具例外：它们下面会补一份最小槽位走拼版（名字就是主语），
@@ -655,12 +678,13 @@ async def generate_asset(db, task, params: dict) -> dict:
     wf = comfy.load_template(template_name)
     suffix = POSITIVE_SUFFIX[role]
     # 场景/道具：负向提示换 NEGATIVE_ENV（人形硬排除），画质尾词换无皮肤/发丝版
-    negative = _negative_for(role, params.get("style_preset") or "")
+    negative = _negative_for(role, params.get("style_preset") or "", beauty)
     quality = quality_suffix(params.get("style_preset") or "",
                              human=(role not in ("scene", "prop")),
                              # 角色设计图 prompt 已压到 60+ 词，画质词必须用精简版，
                              # 否则连同方言词一起溢出 SDXL 的 77-token 块（实测版式退化）
-                             compact=(role == "portrait"))
+                             compact=(role == "portrait"),
+                             beauty=beauty)
     if role == "portrait":
         # 【硬性要求】sheet 三视图专属词块：信息栏需画姓名/身高小字，全局 NEG 的裸
         # "text" 会压制它 → 剔除裸 text（watermark/乱码拦截仍在 NEG 与 CHAR_SHEET_NEG 里）。
@@ -702,7 +726,8 @@ async def generate_asset(db, task, params: dict) -> dict:
     else:
         # qwen_image_2512 是 qwen_image 的换代档，方言词/自强化词块同源复用
         dial_family = "qwen_image" if family.startswith("qwen_image") else family
-        prompt = ", ".join(x for x in (params['base_prompt'], suffix, quality,
+        _bb = _beauty_block(beauty, params.get("slots") or {}) if role == "portrait" else ""
+        prompt = ", ".join(x for x in (_bb, params['base_prompt'], suffix, quality,
                                        image_dialect(dial_family, role)) if x)
     seed = random.randint(0, 2**31 - 1)
     overrides = {
@@ -1101,7 +1126,8 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
     return {"assets": saved, "model_key": model_key, "compose": "A"}
 
 
-def _board_view_prompt(slots: dict, preset: str, view: str, lifelike: bool = True) -> str:
+def _board_view_prompt(slots: dict, preset: str, view: str, lifelike: bool = True,
+                       beauty: str = "") -> str:
     """三视图 / 面部特写用的「纯净」提示词。
 
     用户 2026-12-06 明确要求：三视图和面部特写里**不能出现随身道具和表情戏**——
@@ -1118,8 +1144,19 @@ def _board_view_prompt(slots: dict, preset: str, view: str, lifelike: bool = Tru
     # 视角词占了最前面的注意力，人的特征被稀释到第 50 词之后。
     # 改成「先人后视角」：identity / 国家 / 五官 / 发型 / 服装 打头，再给视角规格。
     parts = []
+    _bt = _beauty_block(beauty, slots)
+    if _bt:
+        parts.append(_bt)
     for key in ("identity", "face", "hair", "clothing"):
         v = " ".join(str(slots.get(key) or "").split()[:14])
+        if beauty == "glow" and key == "identity":
+            # 【#307】identity 里的「athletic build / tall stature」在写实底模上会画出
+            # 偏宽骨架 + 方下颌的硬朗脸（沈离实测），glow 档只换形容词、编号与身高不动。
+            from ..beauty import body_soften
+            v = body_soften(v)
+        if beauty in ("glow", "fresh") and key == "clothing":
+            from ..beauty import soften
+            v = soften(v)
         if v:
             parts.append(v)
         if key == "identity" and eth:
@@ -1127,17 +1164,29 @@ def _board_view_prompt(slots: dict, preset: str, view: str, lifelike: bool = Tru
     parts.extend([VIEW_SPEC[view], s["style_lock"]])
     for key in ("appearance", "makeup"):
         v = " ".join(str(slots.get(key) or "").split()[:14])
+        if v and beauty == "glow" and key == "appearance":
+            from ..beauty import body_soften
+            v = body_soften(v)
         if v:
             parts.append(v)
     parts.append("arms relaxed and hanging at both sides, empty hands, clean silhouette, "
                  "neutral calm face, nothing held in the hands")
     if lifelike:
-        parts.append(lifelike_tokens(preset, human=True, pose=False, consistent=True))
-    parts.append(quality_suffix(preset, human=True))
+        parts.append(lifelike_tokens(preset, human=True, pose=False, consistent=True,
+                                     beauty=beauty))
+    parts.append(quality_suffix(preset, human=True, beauty=beauty))
     return ", ".join(p for p in parts if p)
 
 
-def _board_face_prompt(slots: dict, preset: str) -> str:
+def _beauty_block(level: str, slots: dict) -> str:
+    """颜值层的正向词块（人物美型 + 亮面主光）。raw/空 返回空串。"""
+    if level not in ("glow", "fresh"):
+        return ""
+    from ..beauty import light_tokens, subject_tokens
+    return ", ".join(x for x in (subject_tokens(level, slots), light_tokens(level)) if x)
+
+
+def _board_face_prompt(slots: dict, preset: str, beauty: str = "") -> str:
     """面部特写：正脸、平静表情、无手持物。"""
     from ..style_presets import ethnicity_token, get_style, quality_suffix
     s = get_style(preset)
@@ -1146,16 +1195,24 @@ def _board_face_prompt(slots: dict, preset: str) -> str:
     def clip(key: str, n: int) -> str:
         return " ".join(str(slots.get(key) or "").split()[:14])
 
-    return (f"{clip('face', 14)}, {clip('hair', 10)}, {eth}, "
+    # 【#307】这张脸是全片的"脸锁源"，美型词必须在这里就位
+    _bt = ""
+    if beauty in ("glow", "fresh"):
+        from ..beauty import light_tokens, subject_tokens
+        _bt = ", ".join(x for x in (subject_tokens(beauty, slots, short=False),
+                                    light_tokens(beauty)) if x)
+
+    return (f"{_bt}, " if _bt else "") + (
+            f"{clip('face', 14)}, {clip('hair', 10)}, {eth}, "
             f"front-facing head and shoulders portrait of one adult person, adult facial "
             f"proportions, normal realistic eye size, looking straight into "
             f"the camera, neutral calm expression, relaxed mouth, no smiling, "
             f"{clip('clothing', 8)}, "
             f"plain warm beige background, {s['style_lock']}, clean studio headshot, "
-            f"{quality_suffix(preset, human=True)}")
+            f"{quality_suffix(preset, human=True, beauty=beauty)}")
 
 
-def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
+def _board_part_prompt(slots: dict, preset: str, part: str, beauty: str = "") -> str:
     """设计板分格提示词（board 通道）。
 
     【为什么不写 design sheet】2026-12-06 用户现场：设计板上的文字说明永远是伪字。
@@ -1197,7 +1254,11 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
         # 强行画成青年男性；② 它和 img2img 的 init（本角色的面部特写）互相打架，
         # 模型干脆"两个都不听"，8 格表情退化成同一张脸。现在只留本角色的槽位描述，
         # 并把"每格表情必须不同"写成可执行的具体差异。
-        return (f"eight head and shoulder portraits of the SAME adult person arranged in a grid of "
+        # 【#307】表情格是 img2img 重绘，denoise 0.82 会重画大半张脸 —— 这里不给美型词，
+        # 8 格表情就会把 init（美型脸）往"疲惫/憔悴"方向拽回去。
+        _bt = _beauty_block(beauty, slots)
+        return (f"{_bt}, " if _bt else "") + (
+                f"eight head and shoulder portraits of the SAME adult person arranged in a grid of "
                 f"four columns and two rows, adult facial proportions, normal realistic eye size, "
                 f"each cell showing a clearly different expression "
                 f"with different eyebrow angle, eyelid position and mouth shape, "
@@ -1214,7 +1275,9 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
         # face_ref，等于拿一张马赛克去当身份参考，分镜里"这个人每镜长一点不一样"
         # 首先是参考图本身没有细节可锁。提示词只描述"同一张脸 + 同发型 + 同领口"，
         # 表情保持中性（表情由表情条单独负责）。
-        return (f"head and shoulders portrait of a single adult person facing the camera, "
+        _bt = _beauty_block(beauty, slots)
+        return (f"{_bt}, " if _bt else "") + (
+                f"head and shoulders portrait of a single adult person facing the camera, "
                 f"neutral calm expression, eyes open looking at the lens, "
                 f"adult facial proportions, normal realistic eye size, sharp focus on the face, "
                 f"{clip('identity', 6)}, {face}, {hair}, {clip('clothing', 8)}, {eth}, "
@@ -1259,7 +1322,7 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
             f"{style}, painted illustration, object study")
 
 
-def _board_turnaround_prompt(slots: dict, preset: str) -> str:
+def _board_turnaround_prompt(slots: dict, preset: str, beauty: str = "") -> str:
     """三视图：**一次出图，画布上排三个人（正/侧/背）**，再由程序等分裁成三格。
 
     为什么不是三次独立采样：Qwen 每次重新采样就是重新掷骰子，三张脸会是三个人
@@ -1272,16 +1335,25 @@ def _board_turnaround_prompt(slots: dict, preset: str) -> str:
     eth = ethnicity_token(slots)
 
     def clip(key: str, n: int) -> str:
-        return " ".join(str(slots.get(key) or "").split()[:14])
+        v = " ".join(str(slots.get(key) or "").split()[:n])
+        if beauty and key in ("clothing", "appearance"):
+            from ..beauty import soften
+            v = soften(v)
+        return v
 
-    return (f"character turnaround sheet, three full body views of the SAME adult person standing "
-            f"side by side in a row, evenly spaced: leftmost front view facing the camera, "
-            f"middle side profile view facing left, rightmost back view seen from behind; "
-            f"{clip('identity', 8)}, {clip('face', 14)}, {clip('hair', 10)}, {eth}, "
-            f"{clip('clothing', 14)}, "
-            f"adult body proportions, normal head-to-body ratio, "
-            f"arms relaxed at sides, empty hands, standing straight, "
-            f"plain light gray background, no text, {s['style_lock']}")
+    # 【#307】颜值层词块放最前：三视图就是"这张脸/这身造型好不好看"的定妆照，
+    # 旧版第一个词是 `character turnaround sheet`（版式词），人物的"美"完全交给底模先验，
+    # 叠上 photo 族的减分链（细斑 + 妆不匀 + 无轮廓光）就成了"雨里淋了三天的难民"。
+    _bt = _beauty_block(beauty, slots)
+    return (f"{_bt}, " if _bt else "") + (
+        f"character turnaround sheet, three full body views of the SAME adult person standing "
+        f"side by side in a row, evenly spaced: leftmost front view facing the camera, "
+        f"middle side profile view facing left, rightmost back view seen from behind; "
+        f"{clip('identity', 8)}, {clip('face', 14)}, {clip('hair', 10)}, {eth}, "
+        f"{clip('clothing', 14)}, "
+        f"adult body proportions, normal head-to-body ratio, "
+        f"arms relaxed at sides, empty hands, standing straight, "
+        f"plain light gray background, no text, {s['style_lock']}")
 
 
 def _cut_turnaround(turn_path, save_root: Path, pid, seed: int) -> dict:
@@ -1593,7 +1665,8 @@ EXPR_DENOISE = 0.82   # 表情格 img2img 去噪；见 _heads_from_face 的注�
 
 
 async def _heads_from_face(comfy, face_sq, slots: dict, preset: str, save_root: Path,
-                           seed: int, pid, neg_text: str, unet: str) -> Path:
+                           seed: int, pid, neg_text: str, unet: str,
+                           beauty: str = "") -> Path:
     """表情格：以「面部特写」为 init 做 img2img，8 格同脸同装。
 
     用户要求「严格同脸，以面部特写为准；服装要与三视图保持一致」。纯文生图做不到——
@@ -1620,7 +1693,7 @@ async def _heads_from_face(comfy, face_sq, slots: dict, preset: str, save_root: 
 
     uploaded = await comfy.upload_image(init_path)
     wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
-        "positive_text": _board_part_prompt(slots, preset, "heads"),
+        "positive_text": _board_part_prompt(slots, preset, "heads", beauty=beauty),
         "negative_text": neg_text,
         "LoadImage.image": uploaded,
         "ImageScale.width": tw,
@@ -1639,7 +1712,7 @@ FACE_DENOISE = 0.42     # 高清正脸重绘去噪；见 _face_closeup
 
 async def _face_closeup(comfy, face_sq, slots: dict, preset: str, save_root: Path,
                         seed: int, pid, neg_text: str, unet: str,
-                        px: int = 768) -> Path | None:
+                        px: int = 768, beauty: str = "") -> Path | None:
     """把三视图裁出的 ~160px 面部特写，重绘成 px 见方的高清正脸（#290）。
 
     【为什么必须重画】三视图是一张 1216×832 上排三个人，每格只有 ~405px 宽，
@@ -1658,7 +1731,7 @@ async def _face_closeup(comfy, face_sq, slots: dict, preset: str, save_root: Pat
 
     uploaded = await comfy.upload_image(init_path)
     wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
-        "positive_text": _board_part_prompt(slots, preset, "face"),
+        "positive_text": _board_part_prompt(slots, preset, "face", beauty=beauty),
         "negative_text": neg_text,
         "LoadImage.image": uploaded,
         "ImageScale.width": px,
@@ -1687,6 +1760,7 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     preset = params.get("style_preset") or "anime_2d"
     lifelike = params.get("lifelike", True)
     full = params.get("lifelike_full", False)
+    beauty = _beauty_of(db, params)      # 【#307】颜值档：glow/fresh/raw
 
     model_key, model = await pick_model("portrait", params.get("prefer_tier"),
                                         params.get("model_key"),
@@ -1705,7 +1779,7 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     # 按格负面统一走模块级常量（BOARD_*_NEG），测试脚本复用同一份，避免生产/测试漂移
     jobs = [
         # 三视图：一次出图（画布上三个人），下面按格裁开 —— 保证同脸 + 真转身
-        ("turn", _board_turnaround_prompt(slots, preset), 1216, 832, CLEAN_NEG),
+        ("turn", _board_turnaround_prompt(slots, preset, beauty=beauty), 1216, 832, CLEAN_NEG),
         ("outfit", _board_part_prompt(slots, preset, "outfit"), 960, 640, OUTFIT_NEG),
         ("detail", _board_part_prompt(slots, preset, "detail"), 768, 768, OBJ_NEG),
         ("props", _board_part_prompt(slots, preset, "props"), 768, 768, OBJ_NEG),
@@ -1714,6 +1788,9 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     BASE_NEG = (f"{NEGATIVE}, {CHAR_VIEW_NEG}, two people, multiple figures, collage, "
                 f"panel grid, text, letters, chinese characters, watermark, headless body, "
                 f"disembodied eyes, floating facial features")
+    if beauty:
+        from ..beauty import neg_clean
+        BASE_NEG = neg_clean(beauty, BASE_NEG)
     got: dict[str, Path] = {}
     for i, (key, prompt, pw, ph, neg_extra) in enumerate(jobs):
         update_progress(db, task, 0.04 + i * 0.11, f"设计板 {i + 1}/{len(jobs)}：{key}")
@@ -1761,7 +1838,8 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
         update_progress(db, task, 0.56, "设计板：高清正脸（160px 重绘到 768，脸锁源）")
         try:
             _hi = await _face_closeup(comfy, face_sq, slots, preset, save_root, seed, pid,
-                                      f"{BASE_NEG}, {HEAD_NEG}", model["weight"])
+                                      f"{BASE_NEG}, {HEAD_NEG}", model["weight"],
+                                      beauty=beauty)
             if _hi:
                 from PIL import Image as _PImg
                 with _PImg.open(_hi) as _im:
@@ -1778,7 +1856,7 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
         try:
             got["heads"] = await _heads_from_face(
                 comfy, face_sq, slots, preset, save_root, seed, pid,
-                f"{BASE_NEG}, {HEAD_NEG}", model["weight"])
+                f"{BASE_NEG}, {HEAD_NEG}", model["weight"], beauty=beauty)
         except Exception as e:                      # 单格失败不毁整张板
             print(f"[board] heads(i2i) failed: {e}")
     elif face_sq is not None:
@@ -1786,7 +1864,7 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
         update_progress(db, task, 0.60, "设计板 5/5：表情（SDXL 回退文生图）")
         try:
             wf = comfy.apply_overrides(comfy.load_template(template_name), {
-                "positive_text": _board_part_prompt(slots, preset, "heads"),
+                "positive_text": _board_part_prompt(slots, preset, "heads", beauty=beauty),
                 "negative_text": ", ".join(x for x in (BASE_NEG, HEAD_NEG) if x),
                 "EmptyLatentImage.width": 1216, "EmptyLatentImage.height": 832,
                 "KSampler.seed": seed,

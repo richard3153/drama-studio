@@ -516,6 +516,7 @@ class ProjectUpdate(BaseModel):
     genre: str | None = None           # 题材锁（红果爆款题材词库 key，""=不挂题材词库）
     transition_bridge: int | None = None  # 转场镜开关：场景切换边界双帧 i2v 生成过渡镜
     transition_fx: str | None = None   # 成片兜底转场：''=不加 / fadeblack / fadewhite
+    beauty_level: str | None = None    # 颜值档（#307）：glow/fresh/raw，''=按题材自动
 
 
 @router.put("/projects/{pid}")
@@ -561,13 +562,20 @@ def update_project(pid: int, body: ProjectUpdate):
             p.transition_bridge = body.transition_bridge
         if body.transition_fx is not None:
             p.transition_fx = body.transition_fx
+        if body.beauty_level is not None:
+            from .beauty import LEVELS
+            v = (body.beauty_level or "").strip().lower()
+            if v and v not in LEVELS:
+                raise HTTPException(400, "颜值档仅支持 glow / fresh / raw，空=自动")
+            p.beauty_level = v
         db.commit()
         reassembled = 0
         # 【#85 根治】全局风格锁/活人感变更后，存量实体的 base_prompt 还是旧风格文本
         # （旧图均为 anime_2d 词块开头）。若不同步重算，角色通道（直接用 base_prompt）
         # 与无槽位资产会继续按旧锁出图，用户看到"改了锁但画风没变"。
         # 这里对有槽位的实体按新锁重新组装；手工改过 base_prompt 的（无槽位）不动。
-        if body.style_preset is not None or body.lifelike is not None or body.lifelike_full is not None:
+        if (body.style_preset is not None or body.lifelike is not None
+                or body.lifelike_full is not None or body.beauty_level is not None):
             lifelike = bool(p.lifelike)
             lifelike_full = bool(getattr(p, "lifelike_full", 0))
             for etype, model in (("character", Character), ("scene", Scene), ("prop", Prop)):
@@ -577,7 +585,7 @@ def update_project(pid: int, body: ProjectUpdate):
                         continue
                     if etype == "character":
                         row.base_prompt = assemble_character_design_prompt(
-                            slots, p.style_preset)
+                            slots, p.style_preset, beauty=_blev(p))
                     elif etype == "scene":
                         row.base_prompt = assemble_scene_prompt(
                             slots, p.style_preset, lifelike, fallback_subject=row.name)
@@ -590,9 +598,31 @@ def update_project(pid: int, body: ProjectUpdate):
                 "genre": getattr(p, "genre", ""),
                 "transition_bridge": getattr(p, "transition_bridge", 0),
                 "transition_fx": getattr(p, "transition_fx", ""),
+                "beauty_level": getattr(p, "beauty_level", "") or "",
+                "beauty_effective": _beauty_effective(p),
                 "lifelike": p.lifelike, "lifelike_full": p.lifelike_full,
                 "auto_polish": p.auto_polish, "grid_storyboard": p.grid_storyboard,
                 "aspect_ratio": p.aspect_ratio, "reassembled_prompts": reassembled}
+
+
+@router.get("/beauty-levels")
+def beauty_levels():
+    """颜值档（#307）：glow / fresh / raw + 自动规则说明，供前端配置弹窗下拉。"""
+    from .beauty import catalog
+    return catalog()
+
+
+def _beauty_effective(p) -> str:
+    from .beauty import level_of_project
+    return level_of_project(p)
+
+
+def _blev(p) -> str:
+    """颜值档（#307）短写：给提示词组装器传 beauty 用。解析失败返回空=旧行为。"""
+    try:
+        return _beauty_effective(p)
+    except Exception:
+        return ""
 
 
 @router.get("/projects")
@@ -604,6 +634,8 @@ def list_projects():
                  "genre": getattr(p, "genre", ""),
                  "transition_bridge": getattr(p, "transition_bridge", 0),
                  "transition_fx": getattr(p, "transition_fx", ""),
+                 "beauty_level": getattr(p, "beauty_level", "") or "",
+                 "beauty_effective": _beauty_effective(p),
                  "lifelike": p.lifelike, "lifelike_full": p.lifelike_full,
                  "auto_polish": p.auto_polish, "grid_storyboard": p.grid_storyboard,
                  "aspect_ratio": p.aspect_ratio,
@@ -1484,7 +1516,8 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                     # slots 有值时 fallback 不会被使用（组装器内部判断），无需分支
                     row.base_prompt = assemble_character_design_prompt(
                         slots, preset, lifelike,
-                        fallback_subject=_fb(c.name, c.description))
+                        fallback_subject=_fb(c.name, c.description),
+                        beauty=_blev(project))
                     # 音色纠偏：这行当初是拆解自动发现的占位（描述里没有任何性别词），
                     # 旧逻辑男女都落男声（P9 林晚被锁成云希男声）。现在 identity 到手了，
                     # 判出性别与现锁音色相反就换成同性别空闲音色。
@@ -1505,7 +1538,8 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 # 宁可出一张可用的设计图，也不派一个必失败的空提示词任务。
                 prompt = assemble_character_design_prompt(
                     slots, preset, lifelike,
-                    fallback_subject=_fb(c.name, c.description))
+                    fallback_subject=_fb(c.name, c.description),
+                    beauty=_blev(project))
                 row = Character(project_id=pid, name=c.name, description=c.description,
                                 base_prompt=c.base_prompt or prompt,
                                 prompt_json=json.dumps(slots, ensure_ascii=False),
@@ -3008,6 +3042,63 @@ def director_apply(sid: int, body: DirectorApply):
 class LightGradeIn(BaseModel):
     grade: str = ""             # 空串=关闭（回到按 tod/light 自动）
     reassemble: bool = True
+
+
+class BeautyLevelIn(BaseModel):
+    level: str = ""             # 空串=按题材自动（glow/fresh/raw）
+    reassemble: bool = True
+
+
+@router.post("/projects/{pid}/beauty-level")
+def set_project_beauty_level(pid: int, body: BeautyLevelIn):
+    """颜值层（#307）：让角色往「美 / 帅」上靠，而不是往「脏 / 暗 / 糙」上靠。
+
+    纯提示词实现（全本地、不调云端）：写 projects.beauty_level →
+    ① 重算全项目角色/场景/道具的 base_prompt（角色板与资产图直接变）→
+    ② 零 LLM 重算全部集的镜头提示词（首帧/尾帧/关键帧的"人好看"词块）。
+    """
+    from .beauty import LEVELS, LABELS, level_of_project
+    with SessionLocal() as db:
+        p = db.get(Project, pid)
+        if not p:
+            raise HTTPException(404, "项目不存在")
+        lvl = (body.level or "").strip().lower()
+        if lvl and lvl not in LEVELS:
+            raise HTTPException(400, "颜值档仅支持 glow / fresh / raw，空=自动")
+        p.beauty_level = lvl
+        db.commit()
+        eff = level_of_project(p)
+        # ① 存量实体 base_prompt 重算（角色板走 base_prompt，不重算就还是旧脸）
+        assets_n = 0
+        _lifelike = bool(p.lifelike)
+        for etype, model in (("character", Character), ("scene", Scene), ("prop", Prop)):
+            for row in db.scalars(select(model).where(model.project_id == pid)).all():
+                slots = json.loads(getattr(row, "prompt_json", "{}") or "{}")
+                if not slots:
+                    continue
+                if etype == "character":
+                    row.base_prompt = assemble_character_design_prompt(
+                        slots, p.style_preset, beauty=_blev(p))
+                elif etype == "scene":
+                    row.base_prompt = assemble_scene_prompt(
+                        slots, p.style_preset, _lifelike, fallback_subject=row.name)
+                else:
+                    row.base_prompt = assemble_prop_prompt(
+                        slots, p.style_preset, _lifelike, fallback_subject=row.name)
+                assets_n += 1
+        db.commit()
+        eps_n = shots_n = 0
+        if body.reassemble:
+            for ep in db.scalars(select(Episode).where(Episode.project_id == pid)).all():
+                n = script_service.reassemble_episode_prompts(
+                    db, ep.id, pid, p.style_preset or "anime_2d",
+                    bool(p.lifelike), bool(p.lifelike_full))
+                if n:
+                    eps_n += 1
+                    shots_n += n
+        return {"project_id": pid, "beauty_level": lvl, "beauty_effective": eff,
+                "label": LABELS.get(eff, eff), "assets": assets_n,
+                "episodes": eps_n, "shots": shots_n}
 
 
 @router.post("/projects/{pid}/light-grade")
