@@ -1,5 +1,13 @@
-"""分轨导出（#268 第 3 轮）：把成片的音轨拆成 4 条独立 WAV。
+"""分轨导出（#268 第 3 轮；#302 拆成两种导出口径）。
 
+两种口径，共用同一批全长 stems（保证两种导出听起来完全一样）：
+
+- `mode="full"` 整体导出：`tracks/` 下 4 条与成片等长的 WAV，直接丢进别的剪辑器重混。
+- `mode="shots"` 按分镜批量导出：`tracks_shots/s01…sNN/` 每镜一个文件夹、各 4 条 WAV，
+  长度=该镜在成片时间轴上的实际时长（含变速、含叠化重叠的扣减），另出一份 `shots_manifest.json`。
+- `mode="both"` 两份都出。
+
+轨名固定：
 - `01_台词.wav`  voice：每句配音按镜内落点铺（与渲染器同一套口径：0.15s 起播、行间 0.35s、越镜尾贴镜尾）
 - `02_BGM.wav`   bgm  ：自动剪好的那条 BGM，含音量/淡入淡出，**含台词闪避**（就是成片里听到的）
 - `03_音效.wav`  sfx  ：每镜的贴片音（audio_mix.shots）
@@ -26,6 +34,8 @@ from . import voice_service as vs
 
 FFMPEG, FFPROBE = vs.FFMPEG, vs.FFPROBE
 SR = 44100
+SHOT_TRACK_NAMES = {"voice": "01_台词.wav", "bgm": "02_BGM.wav",
+                    "sfx": "03_音效.wav", "amb": "04_环境音.wav"}
 
 
 def _run(args, hint):
@@ -100,7 +110,77 @@ def _balance(voice: np.ndarray, amb: np.ndarray, iv: list[tuple]) -> dict:
             "rows": rows}
 
 
-def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
+def _slice_shots(files: dict[str, Path], items: list[dict], card_off: float,
+                 total: float, outdir: Path, eid: int) -> dict:
+    """把四条全长 stems 按分镜边界切成一镜一套（#302）。
+
+    【为什么切全长 stems，而不是每镜单独跑一遍混音】每镜单独铺轨要重算 line_plan、
+    闪避区间、BGM 循环接缝，任何一处口径差一点，逐镜导出和整体导出就对不上，
+    拼回去会有跳变。切全长是"同一条轨上的剪切"，两种导出天然一致。
+
+    【片头卡偏移】`items` 的 start/end 是时间轴口径（不含片头卡），四条 stem 是成片口径
+    （含片头卡，前面垫了 2~3s 静音）。切片必须 +card_off，否则每一镜都提前一整个片头卡。
+    """
+    outdir.mkdir(parents=True, exist_ok=True)
+    raw, meta = {}, None
+    for key, p in files.items():
+        with wave.open(str(p), "rb") as w:
+            ch, sw, sr = w.getnchannels(), w.getsampwidth(), w.getframerate()
+            raw[key] = w.readframes(w.getnframes())
+        meta = meta or {"ch": ch, "sw": sw, "sr": sr}
+    ch, sw, sr = meta["ch"], meta["sw"], meta["sr"]
+    frame_bytes = ch * sw
+    n_total = len(raw["voice"]) // frame_bytes
+
+    rows = []
+    for i, s in enumerate(items):
+        st = max(0.0, float(s["start"]) + card_off)
+        du = max(0.05, float(s["dur"]))
+        a = min(int(round(st * sr)), n_total)
+        b = min(int(round((st + du) * sr)), n_total)
+        if b <= a:                      # 被片尾卡截掉的尾巴，跳过而不是写一条 0 长度空文件
+            continue
+        idx = int(s.get("shot_idx") or i + 1)
+        sub = outdir / f"s{idx:02d}"
+        sub.mkdir(parents=True, exist_ok=True)
+        row = {"idx": idx, "dir": sub.name, "start": round(st, 6),
+               "dur": round((b - a) / sr, 6), "kind": s.get("kind") or "video", "tracks": {}}
+        for key, fn in SHOT_TRACK_NAMES.items():
+            seg = raw[key][a * frame_bytes:b * frame_bytes]
+            fp = sub / fn
+            with wave.open(str(fp), "wb") as w:
+                w.setnchannels(ch)
+                w.setsampwidth(sw)
+                w.setframerate(sr)
+                w.writeframes(seg)
+            y = np.frombuffer(seg, dtype="<i2").astype(np.float32) / 32768.0
+            peak = float(np.abs(y).max()) if y.size else 0.0
+            rms = float(np.sqrt((y ** 2).mean())) if y.size else 0.0
+            row["tracks"][key] = {"file": fp.name,
+                                  "peak_db": round(20 * math.log10(max(peak, 1e-9)), 1),
+                                  "rms_db": round(20 * math.log10(max(rms, 1e-9)), 1),
+                                  "silent": peak < 1e-4}
+        rows.append(row)
+
+    manifest = {"episode_id": eid, "mode": "shots", "total": round(total, 3),
+                "card_offset": round(card_off, 3), "count": len(rows),
+                "track_names": SHOT_TRACK_NAMES,
+                "note": "每个 sNN 文件夹 = 该镜在成片时间轴上的同一段（含变速与叠化扣减）；"
+                        "四条同长，时间原点都是该镜起点。",
+                "shots": rows}
+    (outdir / "shots_manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    silent = [r["idx"] for r in rows if all(v["silent"] for v in r["tracks"].values())]
+    return {"dir": str(outdir), "count": len(rows), "card_offset": round(card_off, 3),
+            "all_silent_shots": silent, "shots": rows}
+
+
+def export_tracks(pid: int, eid: int, db, work: Path | None = None,
+                  mode: str = "full") -> dict:
+    """mode: full=整体导出 / shots=按分镜批量 / both=两份都出（#302）。"""
+    mode = (mode or "full").strip().lower()
+    if mode not in ("full", "shots", "both"):
+        mode = "full"
     doc = edit_edl.load(db, pid, eid)
     items = edit_edl.timeline(doc)
     if not items:
@@ -240,7 +320,8 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
               "-c:a", "pcm_s16le", str(ap)], "导出环境音轨（无环境音源）")
     files["amb"] = ap
 
-    report = {"episode_id": eid, "project_id": pid, "total": round(total, 3),
+    report = {"episode_id": eid, "project_id": pid, "mode": mode,
+              "total": round(total, 3),
               "planned": round(plan_total, 3), "aligned_to_film": film_dur > 0.5,
               "lines": len(plan), "truncated_lines": [p["text"][:20] for p in plan if p["truncated"]],
               "fixes": [{"t": p["start"], "gain_db": p["gain_db"], "tempo": p["tempo"],
@@ -257,6 +338,10 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None) -> dict:
         report["tracks"][key] = {"file": str(p), "name": p.name, **st,
                                  "note": why[key] if st["silent"] else ""}
     report["balance"] = _balance(arr["voice"], arr["amb"], iv) if iv else None
+    if mode in ("shots", "both"):
+        print("[#302] 开始按分镜切片", flush=True)
+        report["shots"] = _slice_shots(files, items, card_off, total,
+                                       outdir.parent / "tracks_shots", eid)
     (outdir / "track_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     return report

@@ -1302,3 +1302,7 @@ button.small.accent {
 .edit-track-row .pl em { font-style: normal; color: #7d8394; }
 .edit-track-row .pl a { color: #7aa7ff; text-decoration: none; font-size: 12px; }
 .edit-track-row .pl a:hover { text-decoration: underline; }
+
+/* #302：分轨导出的逐镜表 7 列（镜/起点/时长/台词/音效/环境/BGM），与 5 列的全长轨表分开 */
+.edit-shots .edit-track-row { grid-template-columns: 56px 96px 72px 76px 76px 76px 76px; }
+.edit-shots { border: 1px solid rgba(255,255,255,.06); border-radius: 8px; padding: 4px; margin-top: 8px; }

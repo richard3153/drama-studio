@@ -265,12 +265,14 @@ export default function EditPage({ project }) {
   }
 
   const TRACKS = [['voice', '台词'], ['bgm', 'BGM'], ['sfx', '音效'], ['amb', '环境音']]
-  const exportTracks = async () => {
-    setTkBusy(true); setMsg('')
+  const exportTracks = async (mode = 'full') => {
+    setTkBusy(mode); setMsg('')
     try {
-      const r = await post(`/episodes/${eid}/tracks/export`, {})
+      const r = await post(`/episodes/${eid}/tracks/export`, { mode })
       setTkRep(r); setTkTick(x => x + 1)
-      setMsg(`分轨已导出：${r.total}s × 4 条${r.aligned_to_film ? '（长度对齐成片）' : ''}`)
+      setMsg(mode === 'shots' || mode === 'both'
+        ? `按分镜导出完成：${r.shots?.count || 0} 镜 × 4 条（共 ${r.total}s 成片口径）`
+        : `整体分轨已导出：${r.total}s × 4 条${r.aligned_to_film ? '（长度对齐成片）' : ''}`)
     } catch (e) { setMsg('分轨导出失败：' + e.message) } finally { setTkBusy(false) }
   }
 
@@ -697,22 +699,40 @@ export default function EditPage({ project }) {
 
           <div className="section-head" style={{ marginTop: 18 }}>
             <h3>分轨导出<em>（台词 / BGM / 音效 / 环境音 四条独立 WAV）</em></h3>
-            <span className="section-hint">四条长度一致、相加≈成片音轨，可直接拖进别的剪辑器重混</span>
+            <span className="section-hint">两种口径共用同一批全长轨，逐镜切出来的和整体导出的逐样本一致，拼回去不会有跳变</span>
           </div>
 
           <div className="edit-bgm">
             <div className="edit-field">
-              <button className="small accent" disabled={tkBusy} onClick={exportTracks}>
-                {tkBusy ? '导出中…' : '📤 导出分轨（4 条 WAV）'}
+              <button className="small accent" disabled={!!tkBusy} onClick={() => exportTracks('full')}
+                title="整条成片口径：4 条与成片等长的 WAV。给人看片、整体重混、混音对账用这个。">
+                {tkBusy === 'full' ? '导出中…' : '📤 整体导出（4 条全长 WAV）'}
               </button>
-              {!!tkRep && (
-                <span className="edit-hint">
-                  长度 {tkRep.total}s（对齐成片）· 台词 {tkRep.lines} 句 ·
-                  闪避 {tkRep.duck.enabled ? `已开 -${tkRep.duck.amount_db}dB / ${tkRep.duck.intervals} 段` : '关'}
-                  {tkRep.planned !== tkRep.total ? ` · 计划 ${tkRep.planned}s` : ''}
-                </span>
+              <button className="small" disabled={!!tkBusy} onClick={() => exportTracks('shots')}
+                title="按镜切：每镜一个文件夹 s01…sNN，各 4 条同长 WAV，长度=该镜在成片时间轴上的实际时长（已含变速、已扣叠化重叠），另出 shots_manifest.json 记录每镜起点/时长/电平。只改某一镜的台词/音效时用这个。">
+                {tkBusy === 'shots' ? '切片中…' : '🎬 按分镜批量导出（每镜 4 条）'}
+              </button>
+              {!!tkRep?.shots && (
+                <a href={`/api/episodes/${eid}/tracks-zip?scope=shots&t=${tkTick}`}
+                  download={`ep${eid}_tracks_shots.zip`}>⬇ 打包下载（按分镜）</a>
+              )}
+              {!!tkRep?.tracks && (
+                <a href={`/api/episodes/${eid}/tracks-zip?scope=full&t=${tkTick}`}
+                  download={`ep${eid}_tracks_full.zip`}>⬇ 打包下载（整体）</a>
               )}
             </div>
+
+            {!!tkRep && (
+              <div className="edit-field">
+                <span className="edit-hint">
+                  口径 {tkRep.mode === 'shots' ? '按分镜' : tkRep.mode === 'both' ? '两份都出' : '整体'} ·
+                  成片 {tkRep.total}s（对齐成片）· 台词 {tkRep.lines} 句 ·
+                  闪避 {tkRep.duck.enabled ? `已开 -${tkRep.duck.amount_db}dB / ${tkRep.duck.intervals} 段` : '关'}
+                  {tkRep.planned !== tkRep.total ? ` · 计划 ${tkRep.planned}s` : ''}
+                  {!!tkRep.shots && ` · 切出 ${tkRep.shots.count} 镜 / 片头卡偏移 ${tkRep.shots.card_offset}s`}
+                </span>
+              </div>
+            )}
 
             {!!tkRep && (
               <div className="edit-tracks">
@@ -742,6 +762,25 @@ export default function EditPage({ project }) {
                     </div>
                   )
                 })}
+                {!!tkRep.shots?.shots?.length && (
+                  <div className="edit-shots" style={{ maxHeight: 300, overflow: 'auto' }}>
+                    <div className="edit-track-row head">
+                      <span>镜</span><span>起点</span><span>时长</span>
+                      <span>台词</span><span>音效</span><span>环境</span><span>BGM</span>
+                    </div>
+                    {tkRep.shots.shots.map(r => (
+                      <div className={`edit-track-row ${r.tracks.voice.silent && r.tracks.sfx.silent ? 'off' : ''}`} key={r.idx}>
+                        <span className="nm">s{String(r.idx).padStart(2, '0')}</span>
+                        <span>{r.start}s</span>
+                        <span>{r.dur}s</span>
+                        <span>{r.tracks.voice.silent ? '—' : `${r.tracks.voice.peak_db}dB`}</span>
+                        <span>{r.tracks.sfx.silent ? '—' : `${r.tracks.sfx.peak_db}dB`}</span>
+                        <span>{r.tracks.amb.silent ? '—' : `${r.tracks.amb.peak_db}dB`}</span>
+                        <span>{r.tracks.bgm.silent ? '—' : `${r.tracks.bgm.peak_db}dB`}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {!!tkRep.balance && tkRep.balance.buried > 0 && (
                   <div className="edit-field">
                     <span className="edit-label">电平</span>

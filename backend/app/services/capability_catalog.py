@@ -215,10 +215,12 @@ ITEMS = [
          does="节拍检测 + 场景/台词边界吸附 + 循环拼接 + 说话时自动闪避。",
          detail="闪避按台词时间算，渲染时生效；BGM 与台词的差值会进对账报告。",
          where="edit_bgm.py", status="on", tags=["BGM", "闪避"]),
-    dict(id="tracks", stage="finish", name="四轨分轨导出",
-         does="台词 / BGM / 音效 / 环境音四条独立 WAV，长度一致、相加≈成片音轨。",
-         detail="对账口径：四条相加与成片音轨相关 ≥0.999 才算出片。",
-         where="edit_tracks.py", status="on", tags=["分轨", "重混"]),
+    dict(id="tracks", stage="finish", name="四轨分轨导出（整体 / 按分镜）",
+         does="台词 / BGM / 音效 / 环境音四条独立 WAV，长度一致、相加≈成片音轨。"
+              "两种口径：#302 整体导出（4 条与成片等长）与按分镜批量导出（每镜 s01…sNN 各 4 条 + manifest）。",
+         detail="逐镜切片是从全长 stems 上按样本切下来的，与整体导出逐字节一致；切片必须 +片头卡偏移，"
+                "否则每镜都提前一整个片头卡。对账口径：四条相加与成片音轨相关 ≥0.999 才算出片。",
+         where="edit_tracks.py", status="on", tags=["分轨", "重混", "按镜"]),
     dict(id="upscale", stage="finish", name="成片超分（Real-ESRGAN）",
          does="只对最终 mp4 跑一次：抽帧 → 分块推理 → 按原 fps 重编码 → 音轨直拷。",
          detail="默认关：416×704→832×1408 实测 2.7s/帧，整片 148s 约 2.7 小时。",

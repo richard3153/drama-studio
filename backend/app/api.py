@@ -5063,17 +5063,50 @@ TRACK_KEYS = {"voice": "01_台词.wav", "bgm": "02_BGM.wav",
 
 
 @router.post("/episodes/{eid}/tracks/export")
-async def episode_tracks_export(eid: int):
-    """分轨导出：台词 / BGM / 音效 / 环境音四条独立 WAV（长度=成片，加起来≈成片音轨）。"""
+async def episode_tracks_export(eid: int, body: dict | None = Body(None)):
+    """分轨导出（#302 两种口径）。
+
+    body.mode:
+    - `full`  整体导出：4 条与成片等长的 WAV（默认，向后兼容）
+    - `shots` 按分镜批量导出：`tracks_shots/s01…sNN/` 每镜 4 条 + `shots_manifest.json`
+    - `both`  两份都出
+    """
+    mode = str((body or {}).get("mode") or "full").lower()
     with SessionLocal() as db:
         ep = db.get(Episode, eid)
         if not ep:
             raise HTTPException(404, "剧集不存在")
         pid = ep.project_id
         try:
-            return await asyncio.to_thread(edit_tracks.export_tracks, pid, eid, db)
+            return await asyncio.to_thread(edit_tracks.export_tracks, pid, eid, db,
+                                           None, mode)
         except Exception as e:
             raise HTTPException(400, f"分轨导出失败：{e}")
+
+
+@router.get("/episodes/{eid}/tracks-zip")
+def episode_tracks_zip(eid: int, scope: str = "shots"):
+    """把整份分轨打包下载。scope=shots（按分镜，默认）/ full（整体）。"""
+    import io
+    import zipfile
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        sub = "tracks_shots" if scope != "full" else "tracks"
+        base = voice_service.ASSETS_ROOT / str(ep.project_id) / "export" / \
+            f"edit_ep{eid}" / sub
+    if not base.is_dir():
+        raise HTTPException(404, "还没导出过这个口径，先点对应的导出按钮")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(base.rglob("*")):
+            if f.is_file():
+                z.write(f, f.relative_to(base).as_posix())
+    buf.seek(0)
+    name = f"ep{eid}_tracks_{'shots' if scope != 'full' else 'full'}.zip"
+    return StreamingResponse(buf, media_type="application/zip",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.get("/episodes/{eid}/track-file")
