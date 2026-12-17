@@ -1225,8 +1225,11 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
         # 于是出成皮靴特写 → 镜头钉死在布料本身。
         # 实测踩坑 2：正向里写 "no eyes / no person" 反而把眼睛画出来了 ——
         # 扩散模型读不懂否定，只会强化那个名词。所有排除项只放负面。
+        # 【#306】原来写死 "the grey cotton uniform cloth"：玄幻仙侠的粗布道袍、
+        # 影体的鳞甲全被画成灰棉制服布（墨瞳的设计板材质格出的竟是牛仔裤纹）。
+        # 现在把 clothing 槽位原文交给模型，只保留"要看到织纹/缝线/一颗扣子"的构图约束。
         return (f"extreme macro texture of woven fabric filling the whole frame: "
-                f"the grey cotton uniform cloth, visible weave threads, a stitched seam "
+                f"{cloth or 'coarse woven cloth'}, visible weave threads, a stitched seam "
                 f"and one button, raking side light, plain warm beige background, {style}, "
                 f"texture swatch")
     # 【实测】道具格写 "corporate ID badge" 时模型一定会往卡面上排小字，出来就是乱码。
@@ -1235,13 +1238,24 @@ def _board_part_prompt(slots: dict, preset: str, part: str) -> str:
     # 【2026-12-07 冒烟实测】这里原先硬编码的是「公交司机的四件东西：红色工牌+钥匙+笔+纸票」，
     # 于是任何角色（包括穿风衣的乘客）都出一模一样的工牌钥匙笔 —— 那不是"他的随身物"，
     # 是上一部戏的道具。现在改为按本角色 accessories 派生，缺省只给通用小物，且不出现卡面。
-    acc = [s.strip() for s in (clip("accessories", 12) or "").split(",") if s.strip()][:2]
-    personal = "".join(f"{a}, " for a in acc)
-    return (f"four small everyday personal items belonging to one person, laid out separately "
+    # 【#306】只"派生 + 追加"仍然不够：玄幻角色（守灯人林九 / 影体墨瞳）的道具格里
+    # 照样躺着现代钱包、金属钥匙串、圆珠笔 —— accessories 为空时那四件是写死的兜底。
+    # 现在的口径：道具格**只能**画 accessories 槽位里的东西；
+    # 槽位为空就画同期画的通用小物（布囊 / 玉佩 / 铜钱），绝不出现现代文具与钥匙。
+    acc = [s.strip() for s in (clip("accessories", 24) or "").split(",") if s.strip()][:4]
+    if acc:
+        personal = "".join(f"{a}, " for a in acc)
+        count = len(acc)
+        return (f"{count} small personal items belonging to the character, laid out separately "
+                f"with space between them on warm beige parchment, top-down flat lay, "
+                f"soft cast shadow under every object, subtle material sheen: "
+                f"{personal}each item exactly once, no extra items, plain blank surfaces, "
+                f"{style}, painted illustration, object study")
+    return (f"three small period personal items of one character, laid out separately "
             f"with space between them on warm beige parchment, top-down flat lay, "
             f"soft cast shadow under every object, subtle material sheen: "
-            f"{personal}a slim leather wallet, a ring of plain metal keys, "
-            f"a black ballpoint pen, a folded plain card with a completely blank surface, "
+            f"a small linen pouch tied with a cord, a plain jade pendant on a thin cord, "
+            f"a worn bronze coin, each item exactly once, plain blank surfaces, "
             f"{style}, painted illustration, object study")
 
 

@@ -145,11 +145,27 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
                                               "candidates": n_cand}))
         if err:
             failed.append({"shot_idx": sh.idx, "error": err})
+    # 【#306】批次末尾补检：逐镜出图时的自动质检与 ComfyUI 抢显存（8G 卡上
+    # ComfyUI 常驻 7.6/8.2GB），VL 被挤到 CPU 推理 → 预算内一句话都答不出来，
+    # 整批 31 镜里 13 镜落成 error。这里在整批做完、GPU 空下来之后统一补检
+    # （qc_episode_frames 第一镜会先让 ComfyUI 卸载模型，后面全能吃满显存）。
+    qc_stat = {}
+    if params.get("qc", True):
+        try:
+            update_progress(db, t, 0.99, "批次收尾：补检上轮竞显存失败的镜头")
+            qc_stat = await shot_service.qc_episode_frames(
+                db, t, {"episode_id": eid, "only_missing": True, "include_error": True})
+        except Exception as _e:
+            print(f"[#306] 批次补检失败：{_e}", flush=True)
     update_progress(db, t, 1.0,
-                    f"批量首帧完成：成功 {len(todo) - len(failed)}（接力 {chained}/独立 {standalone}），失败 {len(failed)}")
+                    f"批量首帧完成：成功 {len(todo) - len(failed)}（接力 {chained}/独立 {standalone}），"
+                    f"失败 {len(failed)}"
+                    + (f"；补检 {qc_stat.get('total', 0)} 镜"
+                       f"（过 {qc_stat.get('pass', 0)}/不合格 {qc_stat.get('fail', 0)}）"
+                       if qc_stat else ""))
     return {"total": len(shots), "generated": len(todo) - len(failed),
             "chained": chained, "standalone": standalone,
-            "skipped": len(shots) - len(todo), "failed": failed}
+            "skipped": len(shots) - len(todo), "failed": failed, "qc": qc_stat}
 
 
 async def batch_videos(db, t: TaskRecord, params: dict) -> dict:

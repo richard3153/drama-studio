@@ -6789,19 +6789,31 @@ async def generate_shot_qc(db, task, params: dict) -> dict:
 async def qc_episode_frames(db, task, params: dict) -> dict:
     """整集体检：把本集所有已出首帧的镜头过一遍 VL，供分镜页一次性标红。
 
-    params: episode_id, only_missing（默认 True，只查从未质检过的；False=全部重查）
+    params: episode_id, only_missing（默认 True，只查从未质检过的；False=全部重查）,
+            include_error（默认 False：顺带补检上轮判成 error 的镜）
     """
     from .frame_qc import qc_frame, qc_summary
 
     eid = int(params["episode_id"])
     only_missing = params.get("only_missing", True)
+    include_error = bool(params.get("include_error", False))
+
+    def _pending(s) -> bool:
+        st = (s.qc_status or "").strip()
+        if not only_missing:
+            return True
+        # 【#306】生成时的自动质检会和 ComfyUI 抢显存：VL 被挤到 CPU 推理，
+        # 31 镜里有 13 镜直接落成 error（"总预算内一句话都没答出来"）。
+        # error 不是"检查过"，是"没检查成"，补检时要把它们重新拉进来。
+        return (not st) or (include_error and st == "error")
+
     rows = db.scalars(select(Shot).where(Shot.episode_id == eid).order_by(Shot.idx)).all()
     todo = [s for s in rows if (s.first_frame_path or "").strip()
             and Path(s.first_frame_path).is_file()
             # 【#247】道具定格镜（程序画的道具静态图）不送 VL：没有生成误差，
             # 送检只会让模型在纸面上"看出"一个人/一堆字，把好帧标红。
             and not _still_prop_spec(s)
-            and (not only_missing or not (s.qc_status or "").strip())]
+            and _pending(s)]
     stat = {"total": len(todo), "pass": 0, "fail": 0, "error": 0, "skipped": len(rows) - len(todo)}
     if not todo:
         return stat

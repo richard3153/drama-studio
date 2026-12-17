@@ -201,6 +201,7 @@ async def _plan_chunk(scene: dict, assets: dict, project_name: str, model: str,
     prompt = (f"剧本场景：\n{text}\n\n{_assets_text(assets)}\n\n{head}请输出本段镜头表 JSON。")
     return await S._chat_json(prompt, _plan_system(project_name), model=model,
                               num_ctx=_PLAN_CTX, num_predict=num_predict, retries=1,
+                              cache_tag=f"plan:{scene.get('name')}:{head[:40]}",
                               recover_hint=("上次输出被截断。请重新输出**完整闭合**的 JSON："
                                             "shot 只保留 no/duration/shot_size/camera_move/"
                                             "beat/task/characters/props/brief 这些必需字段，"
@@ -435,7 +436,8 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
         try:
             detail = await S._chat_json(prompt, _detail_system(), model=s_model,
                                         num_ctx=_DETAIL_CTX, num_predict=_DETAIL_PREDICT,
-                                        retries=1)
+                                        retries=1,
+                                        cache_tag=f"detail:{scene.get('name')}:{j}:{brief}")
             if not isinstance(detail, dict):
                 detail = {}
         except Exception as e:

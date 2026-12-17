@@ -1130,7 +1130,7 @@ SHOT_STYLE_SHORT = {
     "game_cg": "AAA game cinematic CG",
     "low_poly": "low-poly 3D render",
     "photoreal": "photorealistic photo",
-    "cinematic_film": "cinematic film still",
+    "cinematic_film": "cinematic film still, 35mm film photography, natural skin texture",
     "film_noir": "black and white film noir",
     "documentary": "documentary photography",
     "anime_2d": "modern TV anime, 3-tone cel shading",

@@ -7714,8 +7714,28 @@ function MeshViewer({ shotId, characterId, meshKind = 'white', title, onClose, o
 export default function App() {
   // URL deep-link：?stage=script&project=1 直达任意页面（分享/演示/截图用）
   const _q = new URLSearchParams(location.search)
-  const [stage, setStageRaw] = useState(_q.get('stage') || 'projects')
-  const [projectId, setProjectId] = useState(Number(_q.get('project')) || null)
+  // 【#306】项目号必须落 localStorage + 写回地址栏：
+  // 以前只活在内存里，刷新页面 / 从别的标签页点 ?stage=xxx 进来就变成
+  // "还没有选中的项目"——分镜、剪辑、配音页全空白，得回项目页重选一次。
+  const _pidFromUrl = Number(_q.get('project')) || null
+  const _pidFromLS = (() => { try { return Number(localStorage.getItem('ds_project')) || null } catch { return null } })()
+  // 【#306 冒烟现场】`?stage=config` 会整页空白：配置是**弹窗**（cfgOpen）不是阶段，
+  // 不在 STAGES 里，于是 switch 里一个分支都不命中、正文区什么都不渲染（只剩侧栏）。
+  // 现在非法/未知 stage 一律回落 projects，避免深链把人带到白页。
+  const _stageFromUrl = (() => {
+    const s = _q.get('stage') || 'projects'
+    if (s === 'config' || s === 'settings') return 'projects'
+    return STAGES.some(x => x.key === s) ? s : 'projects'
+  })()
+  const [stage, setStageRaw] = useState(_stageFromUrl)
+  const [projectId, setProjectIdRaw] = useState(_pidFromUrl || _pidFromLS)
+  const setProjectId = id => {
+    setProjectIdRaw(id)
+    const u = new URL(location)
+    if (id) { u.searchParams.set('project', String(id)); try { localStorage.setItem('ds_project', String(id)) } catch { /* 忽略 */ } }
+    else { u.searchParams.delete('project'); try { localStorage.removeItem('ds_project') } catch { /* 忽略 */ } }
+    history.replaceState(null, '', u)
+  }
   const setStage = s => { setStageRaw(s); const u = new URL(location); u.searchParams.set('stage', s); history.replaceState(null, '', u) }
   const [projects, setProjects] = useState([])
   const [tasks, setTasks] = useState([])
@@ -7725,6 +7745,12 @@ export default function App() {
 
   const reloadProjects = () => api('/projects').then(setProjects)
   useEffect(() => { reloadProjects() }, [])
+  // 记着的项目被删掉时不至于整页空转：列表回来发现查不到就退回项目页
+  useEffect(() => {
+    if (projectId && projects.length && !projects.some(p => p.id === projectId)) {
+      setProjectId(null); setStageRaw('projects')
+    }
+  }, [projectId, projects.length])
 
   useEffect(() => {
     const es = new EventSource(`${API}/tasks/stream`)

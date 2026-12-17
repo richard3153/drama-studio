@@ -1180,6 +1180,48 @@ s03 中景/固定 task=action  comp=中景，居中 | light=局部顶光 | postu
 
 ![扁平道具设计板](docs/screenshots/82_prop_flat_board.png)
 
+## 一次换题材的验收：电影写实 + 玄幻仙侠
+
+前几轮冒烟都是都市悬疑、夜雨公交车这种「现代 + 悬疑」题材。这一轮故意换到完全不搭的赛道：风格锁选**电影写实**（`cinematic_film`）、题材选**玄幻仙侠**（`xuanhuan_xianxia`）、画幅 9:16，创意是「守灯人林九在九幽长明灯前守住最后一缕阳气，与夺灯的女修沈离对峙」。
+
+目的不是加功能，是看程序换个题材会不会自己塌。结论：主链路一次跑通，但沿途绊了 **16 个 bug**，其中 5 个只在「资产比提示词晚出现」这个时序上才暴露 —— 属于换任何题材都会踩、只是都市题材那几轮被光鲜的构图盖住的类型。
+
+| 环节 | 实测 |
+|---|---|
+| 大纲 → 剧本 | 1 集 / 1176 字（模型自己拆出 9 个同地点场号，`parse_script` 的连场合并把它们收回 1 个地点） |
+| 拆解 | 8 段镜头表 → **31 镜 / 121s**，候选：4 角色 + 1 场景 + 2 道具（凡油灯 / 长剑） |
+| 资产设计板 | 7 张：角色板 20–25 分钟/张（4 格 + 合成），场景板与道具板 5–8 分钟/张 |
+| 首帧 | 31/31，写实 9:16 单镜约 5 分钟（2 候选 + 多人镜单人合成） |
+| 首帧质检 | 第一轮 VL 质检 16 镜 fail（`identity 7 / content 5 / props 4 / size 4 / style 4 / people 1`）；修完重出后 **pass 13 / fail 18 / error 0**（8 条 error 全部补检成功，补出来的多数判 fail） |
+| 稳定性 | 本机在批量出帧期间蓝屏 5 次，队列每次都能把批次捡回来续跑；蓝屏顺带打坏了 ollama 的 CUDA 后端，质检因此改成「GPU 报 kernel 错就整进程降 CPU」 |
+
+修掉的 11 条里，最值得记住的是这一条：**资产比提示词晚出现**。拆解阶段就组装并落库了 31 镜的提示词，而角色/道具/场景三张表是拆解之后才被确认入库的 —— 于是整集提示词里没有服装、没有道具外观、没有场景短句，只有动作 + 肤色 + 画风。人靠 IPAdapter 认脸，衣服靠模型自由发挥，这才出现「上衣要灰、画面是黑长袍」「要长剑、画面没剑」。修法不是补一句提示词，而是把「资产入库」和「提示词重算」绑成一步（`confirm-candidates` 结尾自动重建全项目剧集提示词）。
+
+修完之后同一条 S1 的提示词：
+
+```
+修前: cinematic film still, extreme wide shot, standing, Lin Jiu stands on the left, he reacts…,
+      light warm skin tone, key object centered, sharp detail, night, cool blue key light…
+修后: cinematic film still, 35mm film photography, natural skin texture, extreme wide shot,
+      subject small in frame, environment fills most of the picture, …, male,
+      tattered grey linen shirt - ripped black trousers - worn leather sandals, light warm skin tone,
+      …, ancient stone courtyard with broken monument and oil lamp stand, night, cool blue key light…
+```
+
+**质检这件事要诚实说**：补检把 error 清零之后，18 条 fail 里有相当一部分是 2b 视觉模型的判据误判——它把写实夜景的柔和边缘读成「3D 渲染」，把油灯特写读成「像海报、占身高 50%」。这些不是画面缺陷，是判据在小模型上过粗。逐条列在文档第二节，没有为了让报表好看去放宽判据。
+
+逐条的根因、修法与实测数字在 [docs/smoke_p15_realistic_xianxia.md](docs/smoke_p15_realistic_xianxia.md)，31 镜总览见下（每格带镜号 / 景别 / 时长）：
+
+![写实玄幻 31 镜首帧总览](docs/screenshots/339_p15_frames_31.png)
+
+资产库（4 角色 / 1 场景 / 2 道具，全部设计板 + 中文信息栏）：
+
+![写实玄幻资产库](docs/screenshots/340_ui_p15_assets.png)
+
+后台配置（模型档位 / LoRA 与加速 / 服务与路径 / 音色源，全部本地文件，不联网）：
+
+![后台配置](docs/screenshots/341_ui_p15_config.png)
+
 ## 许可与声明
 
 - 代码随取随用；**模型权重不在本仓库**，请遵循各底模（SDXL / Flux / Wan / Qwen / MiniMax）自身的许可协议。

@@ -116,6 +116,22 @@ def health():
     return {"name": "Drama Studio API", "version": "0.2.0", "comfy": snapshot()}
 
 
+# 【#306】前端发版后浏览器拿旧页面：
+# `index.html` 没有任何缓存头，浏览器按启发式缓存一直用旧 HTML，里面写着旧的
+# `index-<hash>.js`，于是"代码改了、页面没变"（实测：dist 已是 CYd0vjmT，
+# 页面里跑的还是上一版 DBTTKGW9）。
+# 规则：HTML 一律 no-cache 走协商；带内容哈希的 /assets/* 长缓存 immutable。
+@app.middleware("http")
+async def _static_cache_headers(request, call_next):
+    resp = await call_next(request)
+    ctype = resp.headers.get("content-type", "")
+    if ctype.startswith("text/html"):
+        resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+    elif request.url.path.startswith("/assets/"):
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return resp
+
+
 # 前端构建产物（frontend/dist）静态托管；必须放在 /api 路由之后挂载，
 # 且不能挡住后注册的 /api/health（根前缀 mount 会按注册顺序先匹配）。
 _dist = BASE_DIR.parent / "frontend" / "dist"

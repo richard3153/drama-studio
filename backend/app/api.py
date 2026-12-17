@@ -1652,6 +1652,22 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
     # 全部入队后再统一启动（heavy 锁保证串行）
     for tid in created["task_ids"]:
         task_queue.spawn_bg(_run_bg(tid))
+    # 【#306 现场·写实玄幻 P14】资产入库后必须重算一遍分镜提示词。
+    # 拆解发生在资产之前，`shots.image_prompt` 组装时 chars/props/scenes 三张字典
+    # 还是空的 → 提示词里没有服装、没有道具外观、没有场景短句，只剩「动作 + 肤色 +
+    # 风格」。实测后果：31 镜全省略服装（7 镜身份判错：上衣要灰出黑长袍、下装要黑
+    # 出灰紧身裤）、4 镜道具整件消失（要长剑/油灯，画面没有）、远景没有环境锚而退成中景。
+    # 以前只能手动点 rebuild-prompts，冒烟时没人点，整集提示词一直是残的。
+    try:
+        with SessionLocal() as db2:
+            eps = db2.scalars(select(Episode).where(Episode.project_id == pid)).all()
+            _n = 0
+            for _ep in eps:
+                _n += script_service.reassemble_episode_prompts(
+                    db2, _ep.id, pid, preset, lifelike, lifelike_full) or 0
+        created["prompts_rebuilt"] = _n
+    except Exception as e:            # 提示词重算失败不能把资产入库整个拖垮
+        print(f"[#306] 资产入库后重算提示词失败：{type(e).__name__}: {e}", flush=True)
     return created
 
 
@@ -3148,6 +3164,7 @@ class QcBody(BaseModel):
     """视觉质检参数。"""
     retry: int = 0                        # 单镜：不合格自动重跑次数（0=只判不改）
     only_missing: bool | None = None      # 整集：True=只查从未质检的镜头
+    include_error: bool = False           # 整集：连上轮判成 error 的一起补检（#306）
 
 
 @router.post("/shots/{sid}/qc")
@@ -3182,7 +3199,8 @@ async def qc_episode(eid: int, body: QcBody | None = None):
             raise HTTPException(404, "剧集不存在")
         t = TaskRecord(type="episode_qc", status="pending", project_id=ep.project_id,
                        params_json=json.dumps({"episode_id": eid, "episode_idx": ep.idx,
-                                               "only_missing": b.only_missing if b.only_missing is not None else True},
+                                               "only_missing": b.only_missing if b.only_missing is not None else True,
+                                               "include_error": bool(b.include_error)},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()

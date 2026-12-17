@@ -255,13 +255,42 @@ def _pick_json(text: str) -> dict | None:
 
 # ---------------------------------------------------------------- 三次极简取证
 
+# 本进程的质检模型是否只能走 CPU（见 _ask 里 #306 的说明）
+_CPU_ONLY = False
+
+_GPU_KERNEL_HINTS = (
+    "device kernel image is invalid",
+    "no kernel image is available",
+    "CUDA error",
+    "0xc0000409",
+    "llama-server process has terminated",
+)
+
+
+def _is_gpu_kernel_error(exc: Exception) -> bool:
+    """判断这次失败是不是「ollama 的 CUDA 后端坏了」这类一次性的环境故障。"""
+    msg = str(getattr(exc, "response", "") or "") + " " + str(exc)
+    try:
+        msg += " " + str(exc.response.text)
+    except Exception:
+        pass
+    return any(h.lower() in msg.lower() for h in _GPU_KERNEL_HINTS)
+
 async def _ask(client: httpx.AsyncClient, model: str, b64: str, question: str,
                retries: int = 1) -> dict | None:
     """问一个极短问题，只要一个小 JSON。content 空则回读 thinking 兜底。
 
     2b 级模型偶尔会把小 JSON 写崩（少个括号/多塞一句），实测失败率约 20%，
     所以默认重发一次：重发成本 1~2 秒，比整条质检判成 error 便宜得多。
+
+    【#306】GPU 内核失效自动降级 CPU：本机反复蓝屏（0x3B / 0x1）之后，
+    ollama 的 CUDA 后端会整体坏掉（每次请求都返回 `CUDA error: device kernel
+    image is invalid` + `0xc0000409`，连纯文本模型也一样），而 ComfyUI 的 torch
+    CUDA 仍然正常。这时质检要么全判 error、要么整机都别想跑。做法：第一次撞到
+    这类错误就把本进程标成 `_CPU_ONLY`，之后每个问题带 `num_gpu: 0` 走 CPU
+    （2b 单问实测 8~15 秒，一轮 6 问约 1 分钟，比"全部判 error"有用）。
     """
+    global _CPU_ONLY
     payload = {
         "model": model,
         "stream": False,
@@ -275,22 +304,35 @@ async def _ask(client: httpx.AsyncClient, model: str, b64: str, question: str,
                       "images": (b64 if isinstance(b64, list) else [b64])}],
         "options": {"temperature": 0, "num_ctx": 4096, "num_predict": QC_NUM_PREDICT},
     }
+    if _CPU_ONLY:
+        payload["options"]["num_gpu"] = 0
+
+    async def _once(pl) -> dict | None:
+        r = await client.post(f"{OLLAMA_URL.rstrip('/')}/api/chat", json=pl)
+        r.raise_for_status()
+        msg = (r.json() or {}).get("message") or {}
+        data = _pick_json((msg.get("content") or "").strip())
+        if data is None:
+            data = _pick_json((msg.get("thinking") or "").strip())
+        return data
+
     last_err = None
     for attempt in range(retries + 1):
         try:
-            r = await client.post(f"{OLLAMA_URL.rstrip('/')}/api/chat", json=payload)
-            r.raise_for_status()
-            msg = (r.json() or {}).get("message") or {}
-            data = _pick_json((msg.get("content") or "").strip())
-            if data is None:
-                data = _pick_json((msg.get("thinking") or "").strip())
+            data = await _once(payload)
             if data is not None:
                 return data
         except Exception as e:
             last_err = e
+            if _is_gpu_kernel_error(e) and not _CPU_ONLY:
+                _CPU_ONLY = True
+                print("[#306] 质检模型 CUDA 后端失效（device kernel image is invalid），"
+                      "本次进程改用 CPU 推理", flush=True)
+                payload["options"]["num_gpu"] = 0
+                continue
             if attempt < retries:
                 await __import__("asyncio").sleep(1.0)
-    if last_err:
+    if last_err and not _CPU_ONLY:
         raise last_err
     return None
 
@@ -725,8 +767,12 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         # 因为镜头卡的 blocking 里带"局部"二字，`_local` 于是放行——判据看的是**镜头卡
         # 怎么写**，而不是**画面里是什么**。改成看 VL 对画面的描述：只要描述里出现
         # 脸/头/眼/人，就不再是"局部"，空镜必须判 fail。
-        _desc = " ".join(str((q4 or {}).get("action") or ""),
-                         str((q4 or {}).get("pose_why") or ""))
+        # 【#306 真 bug】这里写成了 `" ".join(a, b)`——`str.join` 只收一个可迭代对象，
+        # 于是每个"空镜 + VL 描述了动作"的镜都会抛 TypeError，整条质检任务直接 failed
+        # （P15 ep13 补检跑到第 15 镜炸掉，前 14 镜的结论白跑）。判定逻辑本身没变，
+        # 只是把两个字符串先放进一个列表。
+        _desc = " ".join([str((q4 or {}).get("action") or ""),
+                          str((q4 or {}).get("pose_why") or "")])
         if re.search(r"脸|头|眼|面容|表情|眉毛|嘴|侧脸|正脸|men|man|woman|person|face|head", _desc, re.I):
             _local = None
         _prop_hand = (bool(expect_props) and seen_people <= 1
@@ -985,6 +1031,12 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             if _local_shot and len(_char_names(shot)) <= 1:
                 items.append({"k": "identity", "ok": True,
                               "why": "本镜只拍角色局部（手/轮廓），未识别到人脸属正常"})
+            elif size_is_closeup and len(_char_names(shot)) <= 1:
+                # 【#306】与 ① 人数同口径：特写/近景本来就可能只拍到半张脸或一只手，
+                # 角色槽位问的是「发型/上衣/下装」，这些字段在局部镜里必然问不出来。
+                # P15 S2（手部近景）因此被判「角色没入画」，重跑多少次都不会变。
+                items.append({"k": "identity", "ok": True,
+                              "why": f"本镜是{shot_size}局部构图，没露脸不判外形一致"})
             else:
                 items.append({"k": "identity", "ok": False, "why": "角色没入画（画面里找不到人）"})
                 issues.append("角色没入画：这一镜要的人没有出现在画面里")
@@ -1228,10 +1280,15 @@ async def _as_budget(coro, t0: float):
 
     为什么要总预算：httpx 的 timeout 是"每次读"的超时，四次问答串行时单个 read 超时
     挡不住总时长（P10 s2 实测：两次 180s read timeout 叠加 = 361 秒，第 ② 步卡了 6 分钟）。
+
+    CPU 档要给足时间：`_CPU_ONLY` 时单问 15~40 秒（GPU 只要 2~4 秒），6~7 问
+    按 240s 根本不够，实测 S3 就撞预算直接判 error。这里按 4 倍放宽。
     """
-    left = QC_TOTAL_BUDGET - (time.time() - t0)
+    total = QC_TOTAL_BUDGET * (4 if _CPU_ONLY else 1)
+    left = total - (time.time() - t0)
     if left <= 5:
-        raise TimeoutError(f"质检总预算 {QC_TOTAL_BUDGET:.0f}s 已用尽（模型被挤到 CPU 推理）")
+        raise TimeoutError(f"质检总预算 {total:.0f}s 已用尽"
+                           + ("（CPU 推理档）" if _CPU_ONLY else "（模型被挤到 CPU 推理）"))
     return await asyncio.wait_for(coro, timeout=left)
 
 

@@ -11,6 +11,37 @@ from .. import settings as app_settings
 
 _COMFY_BASE = os.getenv("COMFY_BASE", "http://127.0.0.1:8188")
 
+# 【#306】首 token 看门狗：qwen3.5 的思考通道关不掉（think:false 只改输出字段），
+# 提示词一长它可能在思考里空转，连接开着但一个 token 都不回。
+# 90s 内连 thinking 都没吐，就当作卡死，立刻重试一次而不是白等到 600s。
+FIRST_TOKEN_TIMEOUT = float(os.getenv("LLM_FIRST_TOKEN_TIMEOUT", "120"))
+# 【#306 实测】显存被占（安卓模拟器 / ComfyUI 常驻）时这台 8G 卡掉到
+# 1.7~4 t/s，4000 字的拆解提示词光 prefill 就要 1 分钟以上。
+# 所以首 token 预算不能写死：按提示词长度估 prefill（3 t/s 保守档），
+# 下限 120s、上限 480s，否则会把正常的慢 prefill 误判成卡死、反复重试反而更慢。
+_PREFILL_TPS_FLOOR = 3.0
+
+
+def _first_token_budget(*texts: str, floor: float | None = None) -> float:
+    chars = sum(len(t or "") for t in texts)
+    est = chars / 1.6 / _PREFILL_TPS_FLOOR      # 中文约 1.6 字/token
+    return min(480.0, max(floor if floor is not None else FIRST_TOKEN_TIMEOUT, est))
+
+
+async def _reset_runner(model: str) -> None:
+    """卡死恢复：把模型从显存里踹掉，让下一次请求拉起干净的 runner。
+
+    【#306 现场】卡死的那次连接里 ollama 进程 5 分钟只跑了 2 秒 CPU（等于没算），
+    但连接一直 ESTABLISHED；手动 unload 之后同一提示词 63s 就正常出稿。
+    说明 runner/slot 被前一次的僵尸请求占着，不踹掉就一直卡。
+    """
+    try:
+        async with httpx.AsyncClient(timeout=20) as c:
+            await c.post(f"{OLLAMA_URL.rstrip('/')}/api/generate",
+                         json={"model": model, "keep_alive": 0})
+    except Exception:
+        pass
+
 
 async def _comfy_yield(max_wait: float = 60.0) -> None:
     """调 LLM 前先把 ComfyUI 的显存让出来（8GB 卡的硬约束）。
@@ -86,15 +117,30 @@ class OllamaAdapter:
         if disable_think:
             payload["think"] = False  # 新版 Ollama 支持关闭思考模式；旧版会忽略/报错则走降级
         await _comfy_yield()
+        # 首 token 预算按提示词长度自适应（见 _first_token_budget）
+        ft = _first_token_budget(prompt, system)
         try:
             try:
-                content = await self._post_chat(payload, timeout)
+                content = await self._post_chat(payload, timeout, ft)
             except httpx.HTTPStatusError as e:
                 if disable_think and e.response.status_code == 400:
                     payload.pop("think", None)
-                    content = await self._post_chat(payload, timeout)
+                    content = await self._post_chat(payload, timeout, ft)
                 else:
                     raise
+            except httpx.ReadTimeout as e:
+                # 【#306】看门狗判定卡死：踹掉僵尸 runner 后重试一次，
+                # system 末尾挂 /no_think 软开关（实测能把首 token 压到 0.1s）。
+                if "first-token" not in str(e):
+                    raise
+                await _reset_runner(model)
+                retry = json.loads(json.dumps(payload))
+                msgs = retry.get("messages") or []
+                if msgs and msgs[0].get("role") == "system":
+                    msgs[0]["content"] = msgs[0]["content"].rstrip() + " /no_think"
+                elif msgs:
+                    msgs.insert(0, {"role": "system", "content": "/no_think"})
+                content = await self._post_chat(retry, timeout, ft)
         except httpx.TimeoutException as e:
             # httpx 的超时异常 str 是空串，直接往上抛会让任务错误变成一句空的
             # "LLM 结构化输出失败:"，查不出是超时还是解析失败。
@@ -106,11 +152,57 @@ class OllamaAdapter:
         # 硬校验会把本来能被 _extract_json 救回来的输出直接判死。解析交给上层。
         return content
 
-    async def _post_chat(self, payload: dict, timeout: float) -> str:
-        async with httpx.AsyncClient(timeout=timeout) as c:
-            r = await c.post(f"{self.base}/api/chat", json=payload)
-            r.raise_for_status()
-            return r.json()["message"]["content"]
+    async def _post_chat(self, payload: dict, timeout: float,
+                         first_token_timeout: float = FIRST_TOKEN_TIMEOUT) -> str:
+        """流式收 token。
+
+        【#306 现场】非流式下整段等一条 JSON，模型把预算全烧在思考通道时
+        连接一直开着、一个字节都不回：任务卡在 0.2 进度，600s 后只报
+        "本地 LLM 超时"，看不出是"慢"还是"根本没吐字"。改成流式后可以
+        用「首 token 看门狗」把这种卡死提前定性（默认 90s 无任何 token 即判卡死），
+        顺便把 thinking 通道与正文分开收，只有 content 进返回值。
+        """
+        payload = dict(payload)
+        payload["stream"] = True
+        chunks: list[str] = []
+        seen_any = False
+        loop = asyncio.get_event_loop()
+        t0 = loop.time()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=15.0)) as c:
+            async with c.stream("POST", f"{self.base}/api/chat", json=payload) as r:
+                if r.status_code >= 400:
+                    await r.aread()
+                    r.raise_for_status()
+                # 【#306 关键】不能靠 `async for` + 事后检查：完全没有字节时
+                # aiter_lines 会一直挂在读上，看门狗根本没机会跑（实测卡了 10 分钟）。
+                # 改成逐行 wait_for 轮询，每 15s 醒一次看有没有吐过东西。
+                it = r.aiter_lines().__aiter__()
+                while True:
+                    try:
+                        line = await asyncio.wait_for(anext(it), timeout=15.0)
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        if not seen_any and loop.time() - t0 > first_token_timeout:
+                            raise httpx.ReadTimeout("first-token watchdog")
+                        continue
+                    if not line.strip():
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    msg = d.get("message") or {}
+                    if msg.get("thinking"):
+                        seen_any = True
+                    if msg.get("content"):
+                        seen_any = True
+                        chunks.append(msg["content"])
+                    if d.get("done"):
+                        break
+                    if not seen_any and loop.time() - t0 > first_token_timeout:
+                        raise httpx.ReadTimeout("first-token watchdog")
+        return "".join(chunks)
 
     async def list_models(self) -> list[str]:
         async with httpx.AsyncClient(timeout=5) as c:

@@ -31,6 +31,42 @@ from . import golden_structure as golden   # 爆款结构库（单集节拍表/�
 
 LLM_TEMP = 0.3
 
+
+def _desc_skeleton(s: str) -> str:
+    """把描述里的数字抹平，用来判断两句是不是"同一句话只差一个计数"。"""
+    return re.sub(r"\d+", "#", (s or "").strip())
+
+
+def _desc_count(s: str) -> int:
+    m = re.search(r"(\d+)", s or "")
+    return int(m.group(1)) if m else -1
+
+
+def _merge_desc(d1: str, d2: str) -> str:
+    """合并同名实体的描述，但**同义句只保留一条**。
+
+    【#306】原来是无脑 `d1 + "；" + d2`，靠 `d2 not in d1` 去重。可是拆解占位描述
+    带计数：「剧本关键道具（全片出现4次，自动晋升）」和「…（全片出现2次…）」字面
+    不同，两句都留下，资产卡上就成了
+    「剧本关键道具（全片出现4次，自动晋升）；剧本关键道具（全片出现2次，自动晋升）」
+    ——用户看到的是同一句话说了两遍，还以为道具重了。现在按"去数字后的骨架"
+    判定重复，重复时保留计数更大的那句。
+    """
+    parts: list[str] = [p for p in (d1 or "").split("；") if p.strip()]
+    for p in (d2 or "").split("；"):
+        p = p.strip()
+        if not p:
+            continue
+        hit = next((i for i, q in enumerate(parts) if _desc_skeleton(q) == _desc_skeleton(p)), None)
+        if hit is None:
+            # 句子不同但已被某句包含（长句覆盖短句）时不重复追加
+            if not any(p in q for q in parts):
+                parts.append(p)
+            continue
+        if _desc_count(p) > _desc_count(parts[hit]):
+            parts[hit] = p
+    return "；".join(parts)[:200]
+
 # ---------- 结构化槽位 schema（LLM 只填这些，不再自由发挥提示词） ----------
 
 CANDIDATE_SCHEMA = {
@@ -566,35 +602,41 @@ def _char_short(slots: dict, budget: int = 22) -> str:
             _mk_short.append(x2)
         out = ", ".join(x for x in (head, hair, ", ".join(_mk_short), clothing) if x)
         return _clip_words(out, budget + 6)
-    parts = []
+    # 【#306 现场·写实玄幻 P14】旧版是「先拼再硬裁 24 词」，而 #302 把 marks 插在
+    # 发型之后、服装之前 → 发型 + 五官 + 痣/疤/肤色 已经吃掉 24 词，**服装整段被裁掉**。
+    # 31 镜的 image_prompt 里因此一句话都没写衣服（实测林九只剩
+    # "male, messy black hair..., light warm skin tone"），身份完全交给 IPAdapter 猜，
+    # 于是出现「上衣要灰、画面是黑色长袍」「下装要黑、画面是灰色紧身裤」7 镜 identity 判错。
+    # 现在改成**按优先级配额填**：性别(3) > 服装(10) > marks(6) > 发型(3) > 五官(5) > 配件(3)，
+    # 服装排第二，任何裁剪都不会先把衣服扔掉。
     sex_age = [x for x in ident if _GENDER_RE.search(x)]
-    if sex_age:
-        parts.append(", ".join(sex_age[:2]))
-    elif ident:
-        parts.append(_clip_words(ident[0], 5))
-    hair = _clip_words(_clean(slots.get("hair")).split(",")[0], 6)
-    if hair:
-        parts.append(hair)
-    # 【#295】单人镜补五官锚 + 固定面部标记（痣/疤/肤色）。#302 起 marks 紧跟在发型后，
-    # 且下面按「marks 必须留」重算一次，宁可少写衣服也不丢识别锚。
-    _fv = _clip_words(_clean(slots.get("face_visual")), 9) if budget >= 22 else ""
-    if _fv:
-        parts.append(_fv)
-    parts.append(marks)
-    clothing = _clean(slots.get("clothing"))
-    if clothing:
-        parts.append(_clip_words(clothing, 14))
-    acc = _clip_words(_clean(slots.get("accessories")), 6)
-    if acc:
-        parts.append(acc)
-    out = ", ".join(x for x in parts if x)
-    clipped = _clip_words(out, 24)
-    # 【#302】识别锚是「痣 + 疤 + 肤色」三件套，缺一项就会出现「同一个人肤色一镜深一镜浅」。
-    # 24 词上限会把最后一项（肤色）裁掉，所以这里按「marks 是否被完整保留」判，不只看第一项。
-    if _clip_words(marks, 6).split(",")[-1].strip().lower() not in clipped.lower():
-        clipped = ", ".join(x for x in (
-            parts[0] if parts else "", hair, marks, _clip_words(clothing, 5)) if x)
-    return clipped
+    head = _clip_words(sex_age[0] if sex_age else (ident[0] if ident else ""), 3)
+    quota = [
+        (head, 3),
+        (_clip_words(_clean(slots.get("clothing")), 10), 10),
+        (marks, 6),
+        (_clip_words(_clean(slots.get("hair")).split(",")[0], 3), 3),
+        (_clip_words(_clean(slots.get("face_visual")), 5) if budget >= 22 else "", 5),
+        (_clip_words(_clean(slots.get("accessories")), 3), 3),
+    ]
+    cap = budget + 6
+    out, used = [], 0
+    for seg, cap_w in quota:
+        seg = (seg or "").strip(" ,")
+        if not seg:
+            continue
+        w = len(seg.split())
+        if used + w > cap:
+            # 还剩余量就截断塞进去（宁可只留半个服装句，也不能一件不写）
+            room = cap - used
+            if room >= 2:
+                seg = _clip_words(seg, room)
+                w = len(seg.split())
+            else:
+                continue
+        out.append(seg)
+        used += w
+    return ", ".join(out)
 
 
 def _scene_short(scene_concept: str) -> str:
@@ -1385,11 +1427,28 @@ def _strip_dup_size(composition: str, framing: str) -> str:
     return ", ".join(out)
 
 
+# 【#306 现场·写实玄幻 P14】景别只剩一个形态词时，底模对「远景/全景/特写」的
+# 理解会往中间退：S1 写着 "extreme wide shot" 却交出中景（人占满画幅、环境看不见），
+# S17/S22 写着 "close-up" 却交出中景。原因是形态词没有给出**画幅占比**这个唯一
+# 能被扩散模型执行的信息。这里给三档补一句占比锚（≤9 词，不挤爆 77 token）。
+_SIZE_ANCHOR = {
+    # 第一版只有 "subject small in frame"，VL 仍读作中景（人物占到画高 40%）：
+    # 补「远距离 / 极小占比 / 只占画高几分之几」这组可数的信息，再压一次机位。
+    "远景": ("the figure is tiny and far away in the distance, seen from far, "
+           "the character is less than one-fifth of the frame height, "
+           "the empty environment fills most of the picture"),
+    "全景": "full body from head to feet with headroom above",
+    "特写": "the subject fills the frame edge to edge, no empty room around it",
+}
+
+
 def _framing_short(size_raw: str) -> str:
     """景别短语（只留第一个形态词，如 "close-up"）。
     _en_size 会带解释从句（"close-up, face fills the frame, subtle micro-expression visible"），
-    短提示词里只要景别本身。"""
-    return _clip_words(_en_size(size_raw or "").split(",")[0], 4)
+    短提示词里只要景别本身；远景/全景/特写再补一句画幅占比锚（#306）。"""
+    head = _clip_words(_en_size(size_raw or "").split(",")[0], 4)
+    anchor = _SIZE_ANCHOR.get((size_raw or "").strip())
+    return f"{head}, {anchor}" if head and anchor else head
 
 
 def _strip_hand_macro(comp: str, size_raw: str) -> str:
@@ -1661,7 +1720,7 @@ def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "") -
 async def _chat_json(prompt: str, system: str, *, model: str = "",
                      retries: int = 2, on_stage=None,
                      num_ctx: int = 8192, num_predict: int | None = None,
-                     recover_hint: str = "") -> dict:
+                     recover_hint: str = "", cache_tag: str = "") -> dict:
     """调 LLM 并解析 JSON。
 
     返回的 JSON 被截断（本地 4B 写长分镜很容易撞上下文上限）时，
@@ -1670,6 +1729,27 @@ async def _chat_json(prompt: str, system: str, *, model: str = "",
     """
     ollama = OllamaAdapter()
     model = (model or "").strip() or effective_model()
+    # 【#306】拆解断点续跑：相机表/单镜画面这类「同一输入必然同一输出」的结构化调用
+    # 落一份磁盘缓存（data/llm_cache）。8G 卡被别的程序占着时 tg 只有 1~4 t/s，
+    # 重新点一次拆解 = 白等半小时；有缓存后重跑只补没跑完的那几段。
+    cache_fp = None
+    if cache_tag:
+        import hashlib
+        from pathlib import Path
+        key = hashlib.sha1(
+            f"{cache_tag}|{model}|{num_ctx}|{prompt}|{system}".encode("utf-8")).hexdigest()[:20]
+        cdir = Path(__file__).resolve().parent.parent.parent / "data" / "llm_cache"
+        try:
+            cdir.mkdir(parents=True, exist_ok=True)
+            cache_fp = cdir / f"{key}.json"
+            if cache_fp.exists():
+                hit = json.loads(cache_fp.read_text("utf-8"))
+                if isinstance(hit, dict) and hit:
+                    if on_stage:
+                        on_stage("命中本地缓存，跳过这次 LLM")
+                    return hit
+        except Exception:
+            cache_fp = None
     last_err = None
     for attempt in range(retries + 1):
         p = prompt if not (attempt and recover_hint) else f"{prompt}\n\n{recover_hint}"
@@ -1677,7 +1757,13 @@ async def _chat_json(prompt: str, system: str, *, model: str = "",
             raw = await ollama.chat(p, system=system, model=model,
                                     json_mode=True, temperature=LLM_TEMP,
                                     num_ctx=num_ctx, num_predict=num_predict)
-            return _extract_json(raw)
+            data = _extract_json(raw)
+            if cache_fp is not None and isinstance(data, dict) and data:
+                try:
+                    cache_fp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+                except Exception:
+                    pass
+            return data
         except Exception as e:
             # 【#193】str(e) 可能是空串（httpx.TimeoutException），必须带类型名，
             # 否则任务错误只剩 "LLM 结构化输出失败:" 一个空尾巴，现场无从定位。
@@ -1935,9 +2021,25 @@ async def write_episode_script(db, task, params: dict) -> dict:
     ep = db.get(Episode, params["episode_id"])
     update_progress(db, task, 0.2, "按影视标准格式写剧本")
     prompt = f"本集标题：{ep.title}\n本集大纲：\n{ep.outline}\n\n请写本集完整剧本。"
-    text = await OllamaAdapter().chat(prompt, system=SCRIPT_FORMAT_SYSTEM,
+    # 【#306】两条硬约束（实测得来）：
+    # 1) 必须给 num_predict。不给时 Ollama 一直写到上下文塞满，800-1200 字的剧本
+    #    会在中途被切断或整段卡在思考通道里（实测 600s 零 token，任务只报"超时"）。
+    # 2) system 末尾挂 /no_think：qwen3.5 的 think:false 只改输出字段，
+    #    思考照样吃预算；/no_think 才是真正让首 token 立刻出来的软开关。
+    text = await OllamaAdapter().chat(prompt, system=SCRIPT_FORMAT_SYSTEM + " /no_think",
                                       model=params.get("model") or effective_model(),
-                                      temperature=LLM_TEMP)
+                                      temperature=LLM_TEMP, num_predict=1800)
+    if len((text or "").strip()) < 200:
+        # 空/半截剧本以前会被当成功写进库，后面拆解拿到空剧本直接 0 镜。
+        update_progress(db, task, 0.5, "剧本过短，换档重试")
+        text = await OllamaAdapter().chat(
+            prompt, system=SCRIPT_FORMAT_SYSTEM + " /no_think",
+            model=params.get("model") or effective_model(),
+            temperature=min(0.9, LLM_TEMP + 0.15), num_predict=2200)
+    if len((text or "").strip()) < 200:
+        raise RuntimeError(
+            f"剧本生成失败：模型两次返回都短于 200 字（本次 {len((text or '').strip())} 字），"
+            "多半是思考通道把输出预算吃光了，可重试或换 LLM 档")
     ep.script_text = text
     ep.status = "script"
     db.commit()
@@ -4174,7 +4276,7 @@ def _merge_prop_aliases(all_shots: list[dict], new_props: list[dict],
             d1 = _s(keep[c].get("description"))
             d2 = _s(p.get("description"))
             if d2 and d2 not in d1:
-                keep[c]["description"] = (d1 + "；" + d2)[:200]
+                keep[c]["description"] = _merge_desc(d1, d2)
             continue
         item = dict(p)
         item["name"] = c
@@ -4466,7 +4568,7 @@ def _merge_character_aliases(all_shots: list[dict], assets: dict,
             d1 = _s(keep[nm].get("description"))
             d2 = _s(c.get("description"))
             if d2 and d2 not in d1:
-                keep[nm]["description"] = (d1 + "；" + d2)[:200]
+                keep[nm]["description"] = _merge_desc(d1, d2)
         else:
             c = dict(c)
             c["name"] = nm
@@ -4571,7 +4673,7 @@ async def _merge_character_aliases_llm(all_shots: list[dict], new_chars: list[di
             d1 = _s(keep[nm].get("description"))
             d2 = _s(c.get("description"))
             if d2 and d2 not in d1:
-                keep[nm]["description"] = (d1 + "；" + d2)[:200]
+                keep[nm]["description"] = _merge_desc(d1, d2)
         else:
             item = dict(c)
             item["name"] = nm
@@ -5462,9 +5564,12 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             vars_ff["action"] = ", ".join(x for x in (
                 vars_ff.get("action") or "",
                 "looking down at the ground") if x)
-        if (not any(k in _sz_ff for k in ("特写", "大特写"))
+        if (not any(k in _sz_ff for k in ("特写", "大特写", "远景", "全景"))
                 and not _prop_out   # 道具出画镜不写"腰以上"（会和中全景打架）
                 and not _handish   # 已退回中全景时不能再写"腰以上"，两句会打架
+                # 【#306】远景/全景更不能写"腰以上"：S1 提示词里同时有
+                # "extreme wide shot" 与 "framed from the waist up"，模型只认后者，
+                # 于是远景被画成中景（QC 判 fail）。景别锚与裁剪锚只能留一个。
                 and (shot.get("contact_kind") or shot.get("props"))):
             vars_ff["action"] = ", ".join(x for x in (
                 vars_ff.get("action") or "",
@@ -6006,7 +6111,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             v["action"] = ", ".join(x for x in (
                 v.get("action") or "",
                 "looking down at the ground") if x)
-        if (not any(k in (r.shot_size or "") for k in ("特写", "大特写"))
+        if (not any(k in (r.shot_size or "") for k in ("特写", "大特写", "远景", "全景"))
                 and not _prop_out2
                 and not _handish2   # 已退回中全景时不能再写"腰以上"
                 and (d.get("contact_kind") or d.get("contact") or (d.get("props") or []))):
@@ -6684,6 +6789,16 @@ async def prefill_candidates_batch(db, project_id: int, items: list[dict],
               "只输出 JSON，不要解释。")
     prompt = (f"项目题材：{genre or '通用'}\n一句话设定：{idea[:200] or '（无）'}\n"
               f"画面风格：{style_hint or '（不限）'}\n\n"
+              # 【#306】时代口径必须由题材硬推：冒烟 P15（玄幻仙侠·九幽长明灯）里
+              # 场景卡的「时代」被填成"现代都市配古风元素"，设计板标题跟着打出来，
+              # 角色随身道具格里还躺着一整套现代钱包/钥匙/圆珠笔。时代混用是画风
+              # 崩坏的源头，直接写成硬约束。
+              "【时代硬约束】时代/服饰/器物必须与题材一致，不得混用：\n"
+              "  玄幻仙侠 / 古装 / 宫廷 → 架空古代（汉服、道袍、法器、油灯、铜器；"
+              "禁止现代都市、现代文具、家电、汽车、塑料制品）；\n"
+              "  都市 / 霸总 / 豪门 → 当代（西装、手机、车钥匙）；\n"
+              "  年代 / 民国 → 对应年代（旗袍、电车、旧式文具）。\n"
+              "  时代槽位只写一个时代，不要出现「A 配 B」这类混搭描述。\n\n"
               "以下是需要补全的资产（可能角色名是缩写/称谓，如「赵总」「保安」，按身份设计）：\n\n"
               + "\n\n".join(blocks) +
               "\n\n输出 JSON（顺序与上面一致）：\n"
