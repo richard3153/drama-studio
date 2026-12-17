@@ -1,0 +1,516 @@
+"""分镜流水线（#301）：层 2「场景 → 镜头表」+ 层 3「单镜 → 画面」。
+
+## 为什么要拆两层（2026-12-17 本机实测，8GB 卡）
+
+现状（`script_service._breakdown_scene`）一次调用要带：
+
+    CUTTING_RULES + RHYTHM_RULES + 语法档 + 转场 + 镜头任务表 + 节拍表 + 30+ 字段 schema
+    = 6559 字 ≈ 3900 prompt token
+
+8k 上下文里只剩 2k 给正文和输出，于是每 4 行切一段、每段只敢出 3~6 镜，
+而且 1200 token 以内就被切断（实测 4b 22.5s / 8b 35.8s 都交了断 JSON）。
+
+拆层后的实测（同机、同模型、关思考）：
+
+    单镜任务（瘦 system）：prompt 427 token、输出 131 token、4b 5.8s / 8b 7.0s，JSON 完整
+    三镜塞一次：4b 只回 1 镜（漏 2 镜）／8b 正确 3 镜 8.6s
+
+结论：**切镜要看全场，交给 8b 一次只出「镜头表」（16 个瘦字段）；
+画面落地只看一镜，交给 4b 每镜一次。** 两边都不再撞输出预算。
+
+## 分工边界（重要）
+
+- 层 2 负责"切几刀、谁在画面里、多大景别、镜头动不动"——这些要跨镜看阶梯，单镜看不出来；
+- 层 3 只负责"这一镜画成什么样"——`subject_action`（身体部位级）/构图/局部光/接触/特效；
+- **最终英文提示词仍然由 `shot_service` 的模板 + 词库组装**，层 3 不产出英文提示词，
+  避免 LLM 文本和风格锁/负面词库/物理守卫两套体系打架（这是 #90~#96 反复踩过的坑）。
+
+## 失败策略
+
+- 层 2 整场失败 → 由调用方回落到老的分段拆解（`_breakdown_scene`），不丢整集；
+- 层 3 单镜失败 → 用层 2 的 `brief` 当 `subject_action` 兜底，记进 `_detail_failed`，
+  镜头照样入库（宁可描述粗一点，也不要让一镜失败把整场拖下水）。
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Callable
+
+from ..adapters.ollama_adapter import OllamaAdapter, effective_model
+from .. import settings as app_settings
+
+# 层 2 的瘦 schema：只保留"切镜决策"必须的字段。
+# 30+ 字段的老 schema 正是把输出预算吃光的元凶（schema 本身 2459 字）。
+PLAN_SCHEMA = {
+    "shots": [{
+        "no": 1,
+        "duration": 4,
+        "shot_size": "远景/全景/中景/近景/特写",
+        "camera_move": "固定|推|拉|横摇|竖摇|移|跟|升降|环绕|手持",
+        "camera_speed": "slow|normal|fast|whip",
+        "camera_angle": "平视|俯拍|仰拍|过肩|POV|航拍|斜角",
+        "framing_end": "落幅景别（只有运镜镜需要；固定镜填空串）",
+        "beat": "hook|pressure|escalation|turn|peak|cliffhanger|atmosphere",
+        "task": "establish|reveal|action|reaction|insert|transition",
+        "characters": ["入镜角色名（只能引用资产清单）"],
+        "props": ["本镜动作里真的出现的道具名（没有就空数组）"],
+        "dialogue": "本镜台词原文（无则空串；多句用换行，格式「角色名（语气）：台词」）",
+        "state": "本镜结束时的持久状态（流血/湿透/攥着某物；无则空串）",
+        "transition_in": "hard_cut|match_cut|whip_pan|object_pass|light_flash|dissolve",
+        "brief": "这一镜拍什么（中文 ≤25 字：画面主体 + 动作，不写氛围不写形容词）",
+        "posture": {"角色名": "sit|stand|kneel|crouch|lie|run|walk|lean"},
+        "axis_left": "画面左侧固定站谁（只在本场第 1 镜填，其余留空串）",
+        "axis_right": "画面右侧固定站谁（只在本场第 1 镜填，其余留空串）",
+        "light_baseline": "本场主光基线（只在本场第 1 镜填：主光方向+色温+明暗反差）",
+    }]
+}
+
+# 层 3 的 schema：一镜的画面落地字段，全部中文（英文由后台词库组装）。
+DETAIL_SCHEMA = {
+    "subject_action": "谁 + 哪个身体部位 + 做什么 + 朝向（中文 ≤20 汉字，禁止形容词）",
+    "composition": "构图（**必填**：主体在画面左侧/右侧/中间/前景 + 构图法如 三分/居中/过肩/对称）",
+    "blocking": "多人镜必填：谁在画面左、谁在右、谁在前景（如 周城在左侧、苏芮在右侧）；单人镜空串",
+    "light": "本镜**局部**光源（中文 ≤20 汉字，如 手机屏从下方照亮下巴）；没有额外光源填空串",
+    "atmosphere": "氛围（中文，可空串）",
+    "flare": "强光源直射镜头时：在画面哪一侧 + 什么色（无则空串）",
+    "contact_kind": "none|grip|weight|open",
+    "contact": "谁碰谁 + 碰到哪个部位 + 力往哪去（无接触空串）",
+    "vfx_type": "none|slow_motion|time_freeze|glow|energy|explosion|lightning|rain|fog|petals|light_rays|wind|shatter|water|flashback",
+    "vfx_note": "特效是什么 + 什么时机触发 + 环境如何反应（无则空串）",
+    "impact_at": "打击命中在本镜第几秒（仅打斗/碰撞镜，如 1.8；无则空串）",
+    "sfx": "本镜音效（如 雨声/车门开合；无则空串）",
+    "end_action": "动作结束时的姿态（无则空串）",
+}
+
+# 层 2 单次最多拆几条叙事行 / 出几镜。
+# 【实测 2026-12-17】ep12 单场 57 块：4 块/次 ≈12.5s 出 3 镜，6 块/次 ≈20s 出 3 镜。
+# 4 块一档总耗时更省，且 3 镜的输出预算（700）不会被写断。
+_PLAN_CHUNK_BLOCKS = 4
+_PLAN_SHOTS_SOFT_MAX = 5
+# 层 2 / 层 3 的上下文与输出预算：4096 足够（规则 2000 token + 剧本 300 + 输出 700）。
+# 刻意不用 8192——8GB 卡上 KV cache 多一倍，模型会往 CPU 掉页，实测 8b+8k 一次调用 5 分钟起。
+_PLAN_CTX = 4096
+_PLAN_PREDICT = 900
+_DETAIL_CTX = 4096
+_DETAIL_PREDICT = 420
+
+
+def _setting(key: str, default: str = "") -> str:
+    try:
+        return str(app_settings.get("server", key) or default).strip()
+    except Exception:
+        return default
+
+
+def breakdown_mode() -> str:
+    """拆解模式：pipeline（新流水线）/ chunk（老的分段拆解）。"""
+    m = _setting("breakdown_mode", "pipeline").lower()
+    return "chunk" if m == "chunk" else "pipeline"
+
+
+def _ollama_models() -> list[str]:
+    """本机 ollama 已有的模型名（失败返回空表，交给调用方兜底）。"""
+    import httpx
+    url = _setting("ollama_url", "http://127.0.0.1:11434")
+    try:
+        r = httpx.get(f"{url.rstrip('/')}/api/tags", timeout=5)
+        r.raise_for_status()
+        return [str(m.get("name") or "") for m in (r.json().get("models") or [])]
+    except Exception:
+        return []
+
+
+def plan_model() -> str:
+    """层 2（切镜）模型：默认跟全局配置档（4b）。
+
+    【2026-12-17 实测纠正】原本想用 8b 换"不漏镜"，但这台 8GB 卡上 8b + 8k 上下文
+    会往 CPU 掉页：一次 1600 token 的镜头表跑了 5 分钟还没收尾（GPU 100% 但 tok/s
+    掉到个位数）。4b 同任务 12.5~20s，而且带切镜规则后要求 3 镜就真给 3 镜。
+    16G 以上的卡可以在后台把 `breakdown_plan_model` 设成 qwen3:8b 再试。
+    """
+    want = _setting("breakdown_plan_model", "")
+    models = _ollama_models()
+    if want and (not models or want in models):
+        return want
+    return effective_model()
+
+
+def shot_model() -> str:
+    """层 3（单镜画面）模型：默认用全局配置档（4b 足够，实测 5.8s/镜）。"""
+    return effective_model()
+
+
+def _assets_text(assets: dict) -> str:
+    chars = "\n".join(f"- {c['name']}：{str(c.get('look') or '')[:60]}"
+                      for c in (assets.get("characters") or [])) or "（无）"
+    scenes = "\n".join(f"- {s['name']}" for s in (assets.get("scenes") or [])) or "（无）"
+    props = "\n".join(f"- {p['name']}" for p in (assets.get("props") or [])) or "（无）"
+    return (f"【已确认角色（characters 只能填这些名字）】\n{chars}\n"
+            f"【已确认场景】\n{scenes}\n"
+            f"【已确认道具（props 只能填这些名字）】\n{props}")
+
+
+def _plan_system(project_name: str) -> str:
+    from . import script_service as S
+    from . import shot_grammar as G
+    from . import golden_structure as golden
+    schema = json.dumps(PLAN_SCHEMA, ensure_ascii=False)
+    return (
+        f"你是拥有20年资历的影视导演，为短剧《{project_name}》做**切镜决策**："
+        "把剧本段落拆成镜头表，只决定「切几刀、每刀拍什么、多大景别、镜头动不动」。\n\n"
+        f"{S.CUTTING_RULES}\n\n{S.RHYTHM_RULES}\n\n{G.profile_text()}\n\n"
+        f"{golden.tasks_guide()}\n{golden.episode_beat_plan(90)}\n\n"
+        "输出 JSON，结构严格遵守：\n" + schema + "\n"
+        "铁律：\n"
+        "- 每镜 3~6 秒；镜数不限，戏多就多拆，**不许把两件事压进一镜**，也不许为凑数注水\n"
+        "- brief 只写「画面主体 + 动作」，≤25 汉字；氛围/光影/修辞留给后面的环节\n"
+        "- characters / props 只能引用资产清单里的名字；清单里没有的人或物写进台词或 brief 也算，"
+        "但**不要自己起新名字**——新实体由后续环节统一登记\n"
+        "- 本镜动作里真的出现（拿着/摊开/指着/看着/被用上）的道具才写进 props，其余一个都不要写\n"
+        "- 室内镜不写降水；单镜里只允许一个人物动作回合 + 一个入场事件\n"
+        "- 每场第 1 镜填 axis_left / axis_right / light_baseline，其余镜头这三项留空串\n"
+        "- 相邻镜景别至少差一级，禁止连续同景别（除非是刻意排比）\n"
+        "- camera_move 只有画面里真有由头才动（人物移动/视线转移/信息揭示）写不出由头填「固定」\n"
+        "- **只输出 JSON，不要再输出其它文字**"
+    )
+
+
+def _detail_system() -> str:
+    return (
+        "你是短剧的分镜摄影师，只把一个**已经定好的镜头**写成可执行的画面描述。\n"
+        "铁律：\n"
+        "- 只输出 JSON；一镜只写一件事，不许把别的镜头的内容写进来\n"
+        "- subject_action 写到身体部位级（谁 + 哪个部位 + 做什么 + 朝向），禁止形容词和氛围词；"
+        "**只能是一句话**，不要输出数组或对象\n"
+        "- subject_action 必须就是「本镜要拍」那一件事，**不许换成别的动作**"
+        "（例：本镜要拍「水里漂着的信封」，就不能写成「主角把工牌塞进口袋」）\n"
+        "- composition 必填：写清主体在画面左/右/中/前景 + 构图法（三分/居中/过肩/对称）\n"
+        "- light 只写这一镜的**局部**光源；主光方向由本场基线决定，不要重新指定\n"
+        "- 画面里出现的道具只能是给定清单里的，没给的一个都不要写\n"
+        "- 室内/车厢/电梯里不许出现雨丝、雨点、积水、湿透的地面\n"
+        "- 没有强光直射镜头就填空串；没有特效填 none；没有接触填 none\n"
+        "- 所有字段都用中文（camera/vfx/contact 的枚举值除外）"
+    )
+
+
+async def _plan_chunk(scene: dict, assets: dict, project_name: str, model: str,
+                      blocks: list[dict], head: str, num_predict: int) -> dict:
+    from . import script_service as S
+    text = S._blocks_text(scene, blocks)
+    prompt = (f"剧本场景：\n{text}\n\n{_assets_text(assets)}\n\n{head}请输出本段镜头表 JSON。")
+    return await S._chat_json(prompt, _plan_system(project_name), model=model,
+                              num_ctx=_PLAN_CTX, num_predict=num_predict, retries=1,
+                              recover_hint=("上次输出被截断。请重新输出**完整闭合**的 JSON："
+                                            "shot 只保留 no/duration/shot_size/camera_move/"
+                                            "beat/task/characters/props/brief 这些必需字段，"
+                                            "其余一律留空串或空数组，务必写完最后的 }。"))
+
+
+async def _fill_candidates(scene: dict, assets: dict, project_name: str, model: str,
+                           unknown_chars: list[str], unknown_props: list[str]) -> dict:
+    """层 2 之后：把镜头表里出现、但资产库没有的新实体补成完整槽位。
+
+    单独一次调用（而不是塞进切镜提示词）的原因：候选槽位有 15 个字段/角色，
+    和"切几刀"完全是两种注意力，混在一起两边都写不细——这也是老方案
+    "资产描述被写糊"的直接来源。只在真有新实体时才发这一次。
+    """
+    from . import script_service as S
+    todo = []
+    if unknown_chars:
+        todo.append(f"新角色（只需这些）：{'、'.join(unknown_chars)}")
+    if unknown_props:
+        todo.append(f"新道具（只需这些）：{'、'.join(unknown_props)}")
+    if not todo:
+        return {"new_characters": [], "new_scenes": [], "new_props": []}
+    schema = json.dumps(S.CANDIDATE_SCHEMA, ensure_ascii=False)
+    system = (
+        f"你是短剧的美术指导，为《{project_name}》把新出现的角色/道具写成资产槽位。\n"
+        "只填给定的这几个实体，一个都不要多写；剧本没写的细节按人物身份合理推断，"
+        "但**不要编造剧本里没有的身份、地名、线路号**。\n"
+        "输出 JSON（只需有内容的那些数组）：\n" + schema + "\n只输出 JSON。"
+    )
+    prompt = (f"剧本场景：\n{S._scene_script_text(scene)}\n\n" + "\n".join(todo) +
+              "\n\n已知资产（不要重复登记）：" + "、".join(
+                  [c["name"] for c in assets.get("characters") or []] +
+                  [p["name"] for p in assets.get("props") or []]) +
+              "\n请输出这些新实体的槽位 JSON。")
+    try:
+        data = await S._chat_json(prompt, system, model=model, num_ctx=_PLAN_CTX,
+                                  num_predict=1400, retries=1,
+                                  recover_hint="上次输出被截断。请压短每个字段（英文≤12词），"
+                                               "只保证 JSON 闭合。")
+    except Exception as e:
+        print(f"[#301] 候选槽位补全失败（不影响镜头）：{type(e).__name__}: {e}", flush=True)
+        return {"new_characters": [], "new_scenes": [], "new_props": []}
+    out = {}
+    for k in ("new_characters", "new_scenes", "new_props"):
+        items = data.get(k)
+        out[k] = [x for x in items if isinstance(x, dict) and str(x.get("name") or "").strip()] \
+            if isinstance(items, list) else []
+    return out
+
+
+def _as_text(v, keep: int = 0) -> str:
+    """把 LLM 可能给出的 list/dict 压成一句中文。
+
+    【实测】单镜任务里 `subject_action` 有 ~1/6 的概率返回
+    `[{"character":"周城","body_part":"全身","action":"站立在积水中"}]`——
+    直接 str() 会变成一堆引号和花括号进提示词，模型照着画就没法看。
+    """
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        out = v.strip()
+    elif isinstance(v, dict):
+        parts = [str(x).strip() for x in v.values() if isinstance(x, (str, int, float))]
+        out = "，".join([p for p in parts if p])
+    elif isinstance(v, (list, tuple)):
+        parts = [_as_text(x) for x in v]
+        out = "，".join([p for p in parts if p])
+    else:
+        out = str(v).strip()
+    return out[:keep] if keep else out
+
+
+def _as_list(v) -> list[str]:
+    """角色/道具名列表归一：LLM 偶发给 "「周城、苏芮」" 这样的整串字符串。"""
+    if isinstance(v, str):
+        return [x.strip() for x in re.split(r"[、,，/；;\s]+", v) if x.strip()]
+    if isinstance(v, (list, tuple)):
+        return [str(x).strip() for x in v if str(x).strip()]
+    return []
+
+
+def _clean_action(text: str, fallback: str = "") -> str:
+    """把"写坏的动作句"洗一遍，洗不干净就用 brief 兜底。
+
+    【实测 2026-12-17】单镜任务会稳定犯两类错：
+    1. 把摄影机写进动作："镜头下焦对准周城右手……随后向上摇动至积水倒影"；
+    2. 用「+」罗列部位代替动词："苏芮的脸 + 手部 + 被雨水打湿并紧握"、"苏芮用手部扫视四周"。
+    这两类句子进提示词后，模型会照着画"一个镜头"或"一只手在扫视"，比 brief 还差。
+    """
+    t = (text or "").strip()
+    # 先剥「特写镜头：/镜头推进，」这类前缀——剥完内容本身可能是好的
+    t = re.sub(r"^(远景|全景|中景|近景|特写|长焦|广角|过肩|俯拍|仰拍|手持)?(镜头|画面)?"
+               r"(推进|拉远|推近|摇过|扫过|下焦|对焦|跟拍|跟镜)?\s*[：:，,]\s*", "", t)
+    t = re.sub(r"^(镜头|摄影机)(推进|拉远|推近|摇过|扫过|下焦|对焦|跟拍)?\s*[，,]?\s*", "", t)
+    # 只认"摄影机动作"这类明确措辞——「朝向画面右侧」是有效的站位信息，不能误杀
+    bad = ("镜头", "对焦", "下焦", "变焦", "运镜", "摇过", "摇向", "摇至", "摇镜", "摇动",
+           "推近", "推至", "拉远", "跟拍", "跟镜", "扫过画面")
+    if any(b in t for b in bad) or "+" in t or "＋" in t \
+            or re.search(r"用手部|部位扫视|部位看向", t):
+        t = ""
+    if not t:
+        t = (fallback or "").strip()
+    if not t:
+        # 连 brief 都没有时，宁可留着原句（把「镜头」降级成「画面」），也不能返回空串——
+        # 空动作句会让 slot 组装整段缺主语，比一句带摄影机的描述更糟。
+        t = re.sub(r"[+＋]", "、", (text or "").strip())
+    t = re.sub(r"^(远景|全景|中景|近景|特写|长焦|广角|过肩|俯拍|仰拍|手持)?"
+               r"(镜头|画面)?\s*[：:，,]\s*", "", t)
+    t = re.sub(r"^(镜头|摄影机)(推进|拉远|推近|摇过|扫过|下焦|对焦|跟拍)?\s*[：:，,]?\s*", "", t)
+    # 兜底用的 brief 自己也可能带「跑过镜头/镜头外」——把「镜头」换成「画面」，
+    # 语义不变，但不会让后面的物理守卫把这句当成摄影机指令。
+    t = t.replace("镜头外", "画面外").replace("镜头内", "画面内").replace("镜头", "画面")
+    return t.strip()
+
+
+def _camera_word(move: str, speed: str) -> str:
+    """camera_move + camera_speed → 镜头卡上的中文 camera 字段（"缓推"/"推"）。"""
+    if not move or move == "固定":
+        return "固定"
+    if move in ("推", "拉") and speed == "slow":
+        return "缓" + move
+    return move
+
+
+async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
+                          model: str = "", on_progress: Callable | None = None) -> dict:
+    """单场景 → 镜头（层 2 表 + 层 3 画面），返回结构与 `_breakdown_scene` 一致。
+
+    on_progress(phase: str, done: int, total: int)
+    """
+    from . import script_service as S
+
+    p_model = model or plan_model()
+    s_model = shot_model() if not model else model
+    blocks = scene.get("blocks") or []
+    chunks = S._scene_chunks(blocks, per=_PLAN_CHUNK_BLOCKS)
+
+    plan_shots: list[dict] = []
+    prev_tail = ""
+    used_sizes: list[str] = []
+    for i, chunk in enumerate(chunks):
+        if on_progress:
+            on_progress("plan", i + 1, len(chunks))
+        head = ""
+        if len(chunks) > 1:
+            head = (f"【分段切镜】本场共 {len(chunks)} 段，这是第 {i + 1} 段，"
+                    f"**只拆下面这段剧本**，输出 3~{_PLAN_SHOTS_SOFT_MAX} 镜，"
+                    f"no 从 1 开始编写（程序会统一重排），段与段的交界处不要重复别人的动作。\n")
+            if prev_tail:
+                head += f"【承接】上一段最后一镜：{prev_tail}\n"
+            if used_sizes:
+                head += f"【已用景别】{'/'.join(used_sizes[-4:])}（本段开头别再用同一级）\n"
+        data = await _plan_chunk(scene, assets, project_name, p_model, chunk, head,
+                                num_predict=_PLAN_PREDICT)
+        shots = data.get("shots")
+        if not isinstance(shots, list):
+            continue
+        for sh in shots:
+            if not isinstance(sh, dict):
+                continue
+            plan_shots.append(sh)
+            _sz = str(sh.get("shot_size") or "").strip()
+            if _sz:
+                used_sizes.append(_sz)
+        if plan_shots:
+            tail = plan_shots[-1]
+            prev_tail = f"{str(tail.get('shot_size') or '')}{str(tail.get('brief') or '')[:24]}"
+
+    if not plan_shots:
+        raise RuntimeError(f"层2 镜头表为空：{scene.get('name')}")
+
+    # 新实体：镜头表里出现、资产库没有的 → 一次调用补成完整槽位
+    known_c = {c["name"] for c in assets.get("characters") or []}
+    known_p = {p["name"] for p in assets.get("props") or []}
+    unk_c = sorted({n for sh in plan_shots for n in _as_list(sh.get("characters"))
+                    if n not in known_c})
+    unk_p = sorted({n for sh in plan_shots for n in _as_list(sh.get("props"))
+                    if n not in known_p})
+    cand = {"new_characters": [], "new_scenes": [], "new_props": []}
+    if unk_c or unk_p:
+        if on_progress:
+            on_progress("candidates", 1, 1)
+        cand = await _fill_candidates(scene, assets, project_name, p_model, unk_c, unk_p)
+
+    # 层 3 的上下文：角色外观表（含刚补的新角色）
+    looks: dict[str, str] = {c["name"]: str(c.get("look") or "")[:80]
+                             for c in assets.get("characters") or []}
+    for c in cand.get("new_characters") or []:
+        nm = str(c.get("name") or "").strip()
+        if nm:
+            looks[nm] = " ".join(str(c.get(k) or "") for k in
+                                 ("clothing", "face", "hair")).strip()[:80]
+    prop_names = [p["name"] for p in assets.get("props") or []]
+    prop_names += [str(p.get("name") or "").strip() for p in cand.get("new_props") or []]
+    prop_names = [p for p in dict.fromkeys(prop_names) if p]
+    # 整场剧本只喂前 700 字：单镜任务要的是"这镜在戏里的位置"，不是整场全文；
+    # 全文会把 prefill 拉到 1000+ token，34 镜累计就是几分钟白等。
+    scene_text = S._scene_script_text(scene)[:700]
+    baseline = next((str(sh.get("light_baseline") or "").strip() for sh in plan_shots
+                     if str(sh.get("light_baseline") or "").strip()), "")
+
+    out_shots: list[dict] = []
+    failed: list[int] = []
+    prev_act = ""
+    for j, plan in enumerate(plan_shots, 1):
+        if on_progress:
+            on_progress("detail", j, len(plan_shots))
+        size = _as_text(plan.get("shot_size")) or "中景"
+        move = _as_text(plan.get("camera_move")) or "固定"
+        speed = _as_text(plan.get("camera_speed")).lower() or "normal"
+        who = _as_list(plan.get("characters"))
+        props = _as_list(plan.get("props"))
+        brief = _as_text(plan.get("brief"), 80)
+        brief = _clean_action(brief) or brief
+        detail = {}
+        prompt = (
+            f"剧本场景：\n{scene_text}\n\n"
+            f"本场主光基线：{baseline or '（本场未给，按场景时段自然写）'}\n"
+            f"角色外观：" + ("；".join(f"{n}={looks.get(n, '（沿用资产卡）')}" for n in who) or "（空镜）") + "\n"
+            f"可用道具：{'、'.join(prop_names) or '（无）'}\n\n"
+            f"上一镜画面：{prev_act or '（本场首镜）'}\n"
+            f"本镜：第 {j} 镜 / {size} / {move}（{speed}）/ "
+            f"{str(plan.get('camera_angle') or '平视')} / {plan.get('duration') or 4} 秒 / "
+            f"拍点 {str(plan.get('beat') or '')}\n"
+            f"本镜要拍：{brief}\n"
+            f"本镜入镜角色：{'、'.join(who) or '空镜'}\n"
+            f"本镜道具：{'、'.join(props) or '无'}\n"
+            f"本镜台词：{str(plan.get('dialogue') or '无')}\n"
+            f"镜头结束时的状态：{str(plan.get('state') or '无')}\n\n"
+            "请只写这一镜的画面 JSON。"
+        )
+        try:
+            detail = await S._chat_json(prompt, _detail_system(), model=s_model,
+                                        num_ctx=_DETAIL_CTX, num_predict=_DETAIL_PREDICT,
+                                        retries=1)
+            if not isinstance(detail, dict):
+                detail = {}
+        except Exception as e:
+            print(f"[#301] 第 {j} 镜画面落地失败，用镜头表兜底：{type(e).__name__}: {e}", flush=True)
+            failed.append(j)
+            detail = {}
+        act = _clean_action(_as_text(detail.get("subject_action"), 120), brief)
+        if not act:
+            act = brief
+        _angle = _as_text(plan.get("camera_angle"))
+        comp = _as_text(detail.get("composition"), 60)
+        if not comp:
+            # 构图留空会让 image_slots.composition 空着，下游只能靠模板兜底；
+            # 这里用「角度 + 景别 + 居中/三分」给一个诚实的底线值。
+            comp = f"{_angle}{size}，主体居中" if _angle else f"{size}，主体居中"
+        blocking = _as_text(detail.get("blocking"), 80) if len(who) > 1 else ""
+        prev_act = (f"{size}{act[:26]}") or ""
+        dur = 4
+        try:
+            dur = max(1, int(float(str(plan.get("duration") or 4))))
+        except (TypeError, ValueError):
+            dur = 4
+        out_shots.append({
+            "no": j,
+            "duration": dur,
+            "shot_size": size,
+            "camera": _camera_word(move, speed),
+            "camera_move": move,
+            "camera_speed": speed if speed in ("slow", "normal", "fast", "whip") else "normal",
+            "camera_angle": _as_text(plan.get("camera_angle")),
+            "framing_start": size,
+            "framing_end": _as_text(plan.get("framing_end")),
+            "focus_transition": "",
+            "focal_length": "",
+            "camera_dir": "",
+            # 切镜阶段没有由头就不许动：层 2 要求写不出由头填固定，
+            # 这里补一条空动机，让 `_enforce_motivated_camera` 照样能执法。
+            "camera_motivation": "",
+            "impact_at": _as_text(detail.get("impact_at")),
+            "contact_kind": _as_text(detail.get("contact_kind")) or "none",
+            "contact": _as_text(detail.get("contact"), 200),
+            "contact_at": "",
+            "blocking": blocking,
+            "axis_left": _as_text(plan.get("axis_left")),
+            "axis_right": _as_text(plan.get("axis_right")),
+            "axis_cross": "",
+            "light_baseline": _as_text(plan.get("light_baseline"), 200),
+            "flare": _as_text(detail.get("flare"), 160),
+            "posture": plan.get("posture") if isinstance(plan.get("posture"), dict) else {},
+            "character_path": "",
+            "end_action": _as_text(detail.get("end_action"), 120),
+            "characters": who,
+            "props": props,
+            "dialogue": _as_text(plan.get("dialogue")),
+            "sfx": _as_text(detail.get("sfx")),
+            "subject_action": act,
+            "light": _as_text(detail.get("light"), 80),
+            "composition": comp,
+            "atmosphere": _as_text(detail.get("atmosphere"), 120),
+            "beat": _as_text(plan.get("beat")),
+            "task": _as_text(plan.get("task")),
+            "state": _as_text(plan.get("state"), 80),
+            "transition_in": _as_text(plan.get("transition_in")),
+            "vfx_type": _as_text(detail.get("vfx_type")) or "none",
+            "vfx_note": _as_text(detail.get("vfx_note"), 160),
+            "mood_tags": [],
+            # 供下游诊断：这一镜的画面是 LLM 写的还是 brief 兜底的
+            "_detail_ok": 0 if j in failed else 1,
+            "_brief": brief,
+        })
+
+    return {
+        "shots": out_shots,
+        "new_characters": cand.get("new_characters") or [],
+        "new_scenes": [],
+        "new_props": cand.get("new_props") or [],
+        "_detail_failed": failed,
+    }

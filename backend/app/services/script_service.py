@@ -4473,6 +4473,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     project = db.get(Project, ep.project_id)
     preset = project.style_preset if project else "anime_2d"
     model = params.get("model") or effective_model()
+    # #301 拆解模式："" = 跟随后台配置；pipeline / chunk 可由任务参数强制指定
+    mode = str(params.get("mode") or "").strip().lower()
+    if mode not in ("pipeline", "chunk"):
+        mode = ""
 
     update_progress(db, task, 0.05, "规则解析剧本场景块（零 LLM）")
     scenes = parse_script(ep.script_text)
@@ -4496,16 +4500,41 @@ async def breakdown_episode(db, task, params: dict) -> dict:
             update_progress(db, task, _b + _s * (i - 1) / max(n, 1),
                             f"拆解场景 {_si + 1}/{len(scenes)}：{_nm} 第 {i}/{n} 段")
 
-        data = await _breakdown_scene(scene, assets, project.name if project else "",
-                                      model, on_chunk=_onchunk)
+        # 【#301】两条拆解路径：pipeline（层2 镜头表 + 层3 单镜画面）/ chunk（老的分段拆解）。
+        # pipeline 任何一步抛错都回落到 chunk，绝不让新链路把整集拆解带死。
+        from . import shot_pipeline as _pipe
+        _mode = mode or _pipe.breakdown_mode()
+
+        async def _run_scene():
+            if _mode == "pipeline":
+                def _onpipe(phase, done, total, _b=_base, _s=_span, _nm=scene["name"], _si=si):
+                    label = {"plan": "镜头表", "candidates": "新实体补全",
+                             "detail": "单镜画面"}.get(phase, phase)
+                    update_progress(db, task, _b + _s * 0.9 * (done - 1) / max(total, 1),
+                                    f"拆解场景 {_si + 1}/{len(scenes)}：{_nm} {label} {done}/{total}")
+                try:
+                    got = await _pipe.breakdown_scene(scene, assets,
+                                                      project.name if project else "",
+                                                      on_progress=_onpipe)
+                    if got.get("shots"):
+                        for _f in got.get("_detail_failed") or []:
+                            prop_notes.setdefault("detail_fallback", []).append(f"{_nm}#{_f}")
+                        return got
+                    print(f"[#301] 层2 未产出镜头，回落分段拆解：{_nm}", flush=True)
+                except Exception as _e:
+                    print(f"[#301] 流水线失败，回落分段拆解：{_nm} "
+                          f"{type(_e).__name__}: {_e}", flush=True)
+            return await _breakdown_scene(scene, assets, project.name if project else "",
+                                          model, on_chunk=_onchunk)
+
+        data = await _run_scene()
         _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
         problems = _validate_scene_result(data, assets)
         # 【#193】原来是"有任何 problem 就整场重跑一次"。分段拆镜后整场 = 8 次 LLM 调用，
         # 为了补几个空 subject_action 再全跑一遍＝白等 8 分钟（实测第 2 遍又从头开始）。
         # 现在只有"一条镜头都没出"才值得重跑；其余就地补占位（中文）。
         if problems and not data.get("shots"):
-            data = await _breakdown_scene(scene, assets, project.name if project else "",
-                                          model, on_chunk=_onchunk)
+            data = await _run_scene()
             _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
         for shot in data["shots"]:
             if not shot.get("subject_action"):
@@ -4575,6 +4604,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 "focal_length": _s(shot.get("focal_length")),
                 "focus_transition": _s(shot.get("focus_transition")) or "none",
                 "blocking": _s(shot.get("blocking")),
+                # 【#301】体位表透传：老链路里 posture 只存在 LLM 原始结果里，
+                # 落进 all_shots 时被丢掉，组装阶段只能靠 `_norm_posture` 猜；
+                # 流水线的层 2 明确产出体位，丢了等于白问一次。
+                "posture": shot.get("posture") if isinstance(shot.get("posture"), dict) else {},
                 "axis_left": _s(shot.get("axis_left"))[:40],
                 "axis_right": _s(shot.get("axis_right"))[:40],
                 "axis_cross": _s(shot.get("axis_cross"))[:120],

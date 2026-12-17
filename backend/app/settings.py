@@ -33,6 +33,14 @@ DEFAULTS: dict[str, Any] = {
         # prefill 0.56 t/s、生成 1.6 t/s，一张图要 10 分钟以上（ollama 强制
         # --image-min-tokens 1024，每张图至少 1024 个视觉 token，躲不掉）。
         "qc_model": "qwen3-vl:2b",
+        # 【#301】拆解模式：pipeline = 层2 镜头表 + 层3 单镜画面；
+        # chunk = 老的分段拆解（一次出 3~6 镜的全字段）。
+        # pipeline 任一步失败会自动回落 chunk，不会让整集拆解作废。
+        "breakdown_mode": "pipeline",
+        # 【#301】层2（切镜）用的模型。留空 = 跟 ollama_model（4b）。
+        # 实测这台 8GB 卡上 qwen3:8b + 8k 上下文会往 CPU 掉页，一次镜头表 5 分钟起，
+        # 所以默认不用 8b；16G 以上的卡可以改成 qwen3:8b 再试。
+        "breakdown_plan_model": "",
         # Blender 可执行文件（真 3D previz 后端）。留空则回退到
         # D:\WFMJ\tools\blender-4.2.23-windows-x64\blender.exe
         "blender_exe": "",
@@ -141,7 +149,7 @@ DEFAULTS: dict[str, Any] = {
 # 允许写入的键（白名单；避免前端误传把 yaml 写坏）
 _ALLOWED = {
     "server": {"comfyui_url", "comfyui_dir", "extra_model_paths", "ollama_url", "ollama_model",
-               "qc_model", "blender_exe"},
+               "qc_model", "blender_exe", "breakdown_mode", "breakdown_plan_model"},
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
                "default_video", "ref_video", "talk_video", "upscale_model",
                "h3_long_side", "video_stall_minutes", "video_sampling", "video_shift"},
