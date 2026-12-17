@@ -161,6 +161,7 @@ SHOT_SIZE_EN = {
     "远景": "extreme wide shot, subject small in the environment, environment dominates the frame",
     "全景": "wide shot, full body visible with breathing room, blocking and spatial context readable",
     "中景": "medium shot, framed from the waist up, body language readable",
+    "中全景": "cowboy shot, from mid-thigh up, the character fills two thirds of the frame height, hands at the sides",
     "中近景": "medium close-up, framed from the chest up, facial expression prominent",
     "近景": "medium close-up, chest and face fill most of the frame",
     "特写": "close-up, face fills the frame, subtle micro-expression visible",
@@ -1282,7 +1283,12 @@ def _carry_state(prev_state: str | None, cur_state: str | None = None,
         r"reaches?|lifting|lifts|raising|raises|stops?|stopping)\b", re.I)
     _KEEP_V = re.compile(r"\b(holding|holds|grip\w*|clutch\w*|carrying|wearing|wear|"
                          r"blood\w*|wet|damp|torn|bandage\w*)\b", re.I)
-    _FRAMEY = re.compile(r"\b(only|frame|capture|in shot|fills the frame|composition)\b", re.I)
+    # 【#304】构图词也一起剔除：上一镜是手部特写时，它的 blocking 常常整句就是
+    # "Close-up of Zhou Cheng's lowered hand at center"，照抄进下一镜等于命令模型
+    # 把镜头推到手上去（S5 拆成中全景后提示词里还带着这句，模型继续出巨手）。
+    _FRAMEY = re.compile(r"\b(only|frame|capture|in shot|fills the frame|composition|"
+                         r"close-?ups?|medium shot|wide shot|extreme wide|two-shot|"
+                         r"framed from|in frame|at center|centered)\b", re.I)
     _segs_keep = []
     for _sg in [x.strip() for x in t.split(",") if x.strip()]:
         if _FRAMEY.search(_sg):
@@ -5304,6 +5310,11 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 (shot.get("action") or shot.get("subject_action") or ""),
                 _en_of(shot, "action", shot.get("action", ""))),
             props_db))
+        # 【#304】拆分出来的「人物镜」（contact_kind=prop_out）：道具在上一镜就掉地上了，
+        # 这镜只拍人。`_match_prop_names` 会从动作文本里把"工牌"重新匹配回来，于是
+        # 道具外观串又进提示词，模型就又去画手举工牌——直接清空道具槽。
+        if str(shot.get("contact_kind") or "") == "prop_out":
+            _props = ""
         # 短版变量（分镜走 77-token 一块，见 prompt_templates.shot_first_frame）
         _cs = [_char_short(chars.get(n, {}), _char_budget(len(shot["characters"])))
                for n in shot["characters"]]
@@ -5445,7 +5456,14 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         # S22 掏芯片）模型会把手当主体放大（实测出一只占满下半幅的巨手）。
         # 触发条件放宽到"有接触或手里有道具"，因为动作原文常常只写 push/hold、不写 hand。
         _sz_ff = slots_en.get("shot_size", "") or ""
+        _prop_out = str(shot.get("contact_kind") or "") == "prop_out"
+        if _prop_out:
+            # 拆分出来的人物镜：手在身侧、空着，动作里明确"低头看地面"
+            vars_ff["action"] = ", ".join(x for x in (
+                vars_ff.get("action") or "",
+                "looking down at the ground") if x)
         if (not any(k in _sz_ff for k in ("特写", "大特写"))
+                and not _prop_out   # 道具出画镜不写"腰以上"（会和中全景打架）
                 and not _handish   # 已退回中全景时不能再写"腰以上"，两句会打架
                 and (shot.get("contact_kind") or shot.get("props"))):
             vars_ff["action"] = ", ".join(x for x in (
@@ -5849,6 +5867,19 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
 
     for d in dicts:
         r = d["row"]
+        # 【#304】道具定格镜（motion_json 带 still_prop）**不组装提示词**：
+        # 它的首帧直接落道具纯净主视图，一次模型都不碰；硬组装出来会是
+        # "detail shot of the empty space, no people"——空镜模板套在道具镜上，
+        # 既不对也没用，还容易被人当成"这镜要出空镜"。
+        try:
+            _mj = json.loads(getattr(r, "motion_json", "") or "{}")
+        except Exception:
+            _mj = {}
+        if isinstance(_mj, dict) and str(_mj.get("still_prop") or "").strip():
+            r.image_prompt = (f"props only, no people, no hands, {_mj['still_prop']} centered, "
+                              f"product still on a blurred night background")
+            r.video_prompt = ""
+            continue
         # 单镜头可挂自己的模板（特殊镜头：开场、定格、空镜等），未挂则回落到项目默认
         tpl_ff_shot, tid_x = (resolve(db, project_id, "shot_first_frame", r.prompt_template_id)
                               if getattr(r, "prompt_template_id", None) else (tpl_ff, tid_ff))
@@ -5867,6 +5898,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                  _en_of(d, "blocking", d.get("blocking", ""))], props_db),
                 d.get("action") or "", _en_of(d, "action", d.get("action", ""))),
             props_db))
+        if str(d.get("contact_kind") or "") == "prop_out":   # 同上：拆分出的人物镜不写道具槽
+            _props = ""
         _cs = [_char_short(chars.get(n, {}), _char_budget(len(d["characters"])))
                for n in d["characters"]]
         _cs = [x for x in _cs if x]
@@ -5968,7 +6001,13 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         v["action"] = _dehand_subject(v.get("action") or "", r.shot_size or "")
         # 模型会把手当主体放大成巨手；动作原文常只写 push/hold、不含 hand 一词，
         # 所以判据看"有无接触 / 手里有无道具"，不看动词。
+        _prop_out2 = str(d.get("contact_kind") or "") == "prop_out"
+        if _prop_out2:
+            v["action"] = ", ".join(x for x in (
+                v.get("action") or "",
+                "looking down at the ground") if x)
         if (not any(k in (r.shot_size or "") for k in ("特写", "大特写"))
+                and not _prop_out2
                 and not _handish2   # 已退回中全景时不能再写"腰以上"
                 and (d.get("contact_kind") or d.get("contact") or (d.get("props") or []))):
             v["action"] = ", ".join(x for x in (

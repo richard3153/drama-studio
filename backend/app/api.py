@@ -3080,6 +3080,32 @@ class ShotGenBody(BaseModel):
     candidates: int | None = None
 
 
+@router.post("/shots/{sid}/split-prop")
+def split_prop(sid: int, body: dict | None = None):
+    """把手部动作镜拆成「人物中景 + 道具定格特写」两镜（#304）。
+
+    只改分镜表（时长、镜号、动作/构图、motion_json），不跑模型；拆完自己再点
+    「重出首帧」和「重组装提示词」。拆完总时长不变。
+    """
+    b = body or {}
+    prop = str(b.get("prop") or "").strip()
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        if not prop:
+            try:
+                pl = json.loads(s.props_json or "[]")
+            except Exception:
+                pl = []
+            prop = str((pl or [""])[0] or "")
+        if not prop:
+            raise HTTPException(400, "这镜没有道具，拆不了道具特写")
+        out = shot_service.split_prop_shot(db, s, prop, float(b.get("main_ratio") or 0.6))
+        db.commit()
+        return {"ok": True, **out}
+
+
 @router.post("/shots/{sid}/frame")
 async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
     b = body or ShotGenBody()

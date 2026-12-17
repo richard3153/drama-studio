@@ -540,6 +540,46 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 - ~~逐镜包只含音频，不含画面~~ → 已加「同时出逐镜 mp4」勾选（见下节）。
 - ~~本集 BGM 与贴片音效整列为空~~ → 已加「按剧情一键选曲」，并把特效层的音效点合进 03 音效轨（见下节）。
 
+## 最新实测（#305：巨手从根上消失——「拆成两镜」落地为可复用能力）
+
+> 用户拍板：「拆成两镜 —— 人物中景（手在身侧 / 插兜，道具不入画）+ 单条道具特写，用已有 #185 的道具正面定格镜能力，巨手从根上消失」。S5（工牌）与 S22（金属芯片）都是「手 + 小道具」动作镜，#304 里七轮提示词机制试完仍出巨手，这轮换机制不改措辞。
+
+### 一、新增能力：`split_prop_shot()` + `POST /api/shots/{sid}/split-prop`
+
+一条镜拆成两条，**总时长守恒**（按 `main_ratio` 分，默认 0.6）：
+
+- **人物镜**：景别退回中全景，`props_json=[]`，动作改成「角色站在雨里，低头看向地面」，`contact_kind="prop_out"` 作拆分标记；
+- **道具镜**：`characters_json=[]` + `motion_json={"still_prop":"工牌"}`，走 #185 的道具定格镜（模型不重画文字，ffmpeg 轻推镜）。
+
+配套修的 4 处组装缺陷（都会让拆分失效）：
+
+| 缺陷 | 症状 | 修法 |
+|---|---|---|
+| `SHOT_SIZE_EN` 缺「中全景」 | 拆分后的人物镜要么极远全景、要么仍是近景巨手 | 加 `"中全景": "cowboy shot, …"`；注意 `_framing_short()` 只取第一个逗号段，真正进提示词的是 `cowboy shot` |
+| `reassemble` 把定格镜当空镜组装 | 道具镜被写成 `detail shot of the empty space, no people`，道具没了 | 循环里跳过 `still_prop` 镜，单独给 `props only, no people, no hands, {prop} centered` |
+| `_carry_state` 承接上一镜 blocking | S4 的手部特写 blocking「Close-up of … lowered hand at center」被原样搬进 S5，模型继续出巨手 | `_FRAMEY` 正则扩到 `close-?ups?|medium shot|wide shot|framed from|in frame|at center|centered` |
+| `_props` 槽被动作文本反匹配 | 动作里出现「工牌」三个字，`_match_prop_names` 又把道具外观串塞回提示词 | `contact_kind=="prop_out"` 时强制清空 `_props`（两条组装路径都加） |
+
+### 二、这轮又找到的 3 个真 bug
+
+- **负向里的 15 个 hand 词在反向招手。** 正向提示词里一个 hand 都没有的拆分镜，右下角照样补一只大前景手（00028）。修法：`negative_for(preset, no_hands=True)` —— prop_out 镜与无人物镜改用**完全不含 hand/finger 词**的负向。S5 00029 一次就干净。
+- **`_paper_bbox` 对「浅灰底白卡」失效。** 定格镜上下两条灰带；补 `_plate_bbox()`（四角底色 + 逐像素差 >54）裁紧，再补 `_plate_alpha()`（底色差分 >8、最大连通块、闭运算填洞、羽化 1.2px）抠出卡片轮廓 —— 贴图不再是「一块产品图糊在夜景上」。实测工牌覆盖率 20.6%，圆角、挂绳孔、自带投影全保住。
+- **头身比判据在远景上瞎估。** 人物只占画高四成的中景，2B 视觉模型报 `head 0.5 / body 0.7` → 判「2.4 头身」、白烧 8 分钟重跑。判据收紧到 `body_h ≥ 0.78`（真全身才判），修前修后各有一例误杀。
+
+### 三、实测（P14 ep12）
+
+| 项 | 结果 |
+|---|---|
+| 分镜结构 | 34 镜 → **36 镜 / 141s**（S5 工牌、S22 金属芯片各拆成一人物镜 + 一道具镜） |
+| S5 / S23 人物镜 | `cowboy shot` 全人物、无前景手、比例正常（QC pass 100），i2v 3.0s / 2.3s |
+| S6 / S24 道具镜 | 轮廓抠图后是「卡片浮在雨夜前景」的姿态，文字原样（不过模型），ffmpeg 推镜 2s |
+| 成片 | `final_ep12_edit.mp4` **158.83s / 36 段 / motion={video:36, still:0}** —— 全片没有静图段 |
+| 踩坑 | EDL reset 后 clip 按新镜号取配音，`s9` 对不上旧 mp3 → 渲染直接失败；先跑 `POST /episodes/{eid}/tts` 再渲染 |
+
+![拆分前后对照：巨手/畸形手 → 人物镜 + 道具定格特写](docs/screenshots/327_p14_split_before_after.png)
+
+![拆分后 36 镜首帧总览](docs/screenshots/328_p14_frames_v3_36.png)
+
 ## 最新实测（#304：18 条画面缺陷第二轮返修，巨手剩一项）
 
 > 用户这轮的原话：「从之前的图来看，S3、S4 的脸和手比例有问题……s7、s30 夜间光照场景不一致。以上问题都需要重新查问题并修复」。上一轮（#302b）只做到「查因 + 改组装」，这一轮逐镜重出验证，**改到第 6 轮机制才把 S9 和双人特写修干净，S5/S22 的巨手仍是硬骨头**。

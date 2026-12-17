@@ -321,7 +321,7 @@ def _text_clause(items: list[tuple[str, str]]) -> str:
             "the rest of the page stays clean without extra rows of small text")
 
 
-def negative_for(preset_key: str, genre: str = "") -> str:
+def negative_for(preset_key: str, genre: str = "", no_hands: bool = False) -> str:
     """按风格族取负向（2026-11-26）：3D/动漫族不能带 "cgi plastic look / 3d render look"，
     否则 3D 国风被硬拽成写实电影风。
 
@@ -340,6 +340,14 @@ def negative_for(preset_key: str, genre: str = "") -> str:
              "two of the same object, stray hands, disembodied hand, "
              "floating hand in foreground, hand larger than head, hand detached from body, "
              "two hands at different scales")
+    if no_hands:
+        # #305 实测：正向里明明一个 hand 词都没有（S5 拆分镜），图里右下角照样补了一只大前景手。
+        # 病灶在负向——上面这串有 15 个 hand/finger 词，等于把"手"这个概念反复喂回注意力。
+        # 这类镜（prop_out 拆分镜、无人物空镜）改给一份**不含任何 hand/finger 词**的负向。
+        return ("nsfw, lowres, bad anatomy, text, watermark, signature, "
+                "jpeg artifacts, worst quality, blurry, deformed, "
+                "cropped figure, extra limbs, "
+                + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key))
     return ("nsfw, lowres, bad anatomy, bad hands, " + extra + ", text, watermark, "
             "signature, jpeg artifacts, worst quality, blurry, deformed, "
             + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key))
@@ -5989,8 +5997,11 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     comfy = ComfyUIAdapter()
     w, h = _frame_res(project)   # 【#288】首帧落 1MP，不再压回 480x832
     save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
-    neg = _shot_neg("shot_first_frame", preset, negative_for(preset), genre=genre)
-    if _ext_neg:
+    _no_hands = (str(getattr(shot, "contact_kind", "") or "") == "prop_out"
+                 or not str(getattr(shot, "characters_json", "") or "").strip("[]"))
+    neg = _shot_neg("shot_first_frame", preset, negative_for(preset, no_hands=_no_hands),
+                    genre=genre)
+    if _ext_neg and not _no_hands:
         neg = (neg + ", " + ", ".join(_ext_neg)) if neg else ", ".join(_ext_neg)
     aneg = _action_tokens(shot, "negative")
     if aneg:
@@ -5998,7 +6009,7 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 【#242】道具尺度/结构防线（用户点名的三类画面病：物品像海报、多一双手、杯子悬空）
     # 正向已经写死了物理尺寸，负向再挡一遍"尺度失控 + 结构断裂"：
     # 悬浮物、没人拿的物体、多出来的手臂/手、物体与手分离。
-    if _psc:
+    if _psc and not _no_hands:
         neg += (", oversized prop, prop as large as a poster, prop bigger than the torso, "
                 "prop floating in the air, object floating unsupported, prop detached from "
                 "the hand, object not held by any hand, extra hands, extra pair of hands, "
@@ -6180,6 +6191,92 @@ def _still_prop_spec(shot: Shot) -> dict | None:
     return d
 
 
+def split_prop_shot(db, shot: Shot, prop_name: str, main_ratio: float = 0.6) -> dict:
+    """把手部动作镜拆成「人物中景 + 道具定格特写」两镜（#304）。
+
+    【为什么不再靠提示词】P14 S5「把滑落的工牌掖回口袋」、S22「抽出金属芯片」，
+    只要画面要讲清手上的小物件，Qwen Image 就交一张"手凑到镜头前"的 POV，人手必然
+    巨大。七轮机制都压不住：构图槽去手部、动作主语降级、contact 段整段删空、负向堆到
+    6 个 hand 词组、景别从中近退回中全景——退回中全景后变成"人物正常 + 前景一只手举着
+    工牌"，更难看。真因是任务本身：**让模型同时画"人"和"手上的小物件"，它只会二选一**。
+
+    所以这类镜头按电影语法拆两镜：
+      ① 人物镜：双手垂在身侧或插兜、道具**不入画**——模型只管脸和身体；
+      ② 道具镜：直接拿道具纯净主视图当画面（#185 still_prop），首帧+ffmpeg 轻推，
+         一次模型都不碰，中文也不会被重画成伪字。
+    总时长守在原镜时长上：①取 main_ratio，②拿剩下的（各自至少 1s）。
+
+    返回 {"main_id","prop_id","main_duration","prop_duration","prop"}。
+    """
+    from datetime import datetime
+    total = int(shot.duration or 4)
+    main_d = max(1, min(total - 1, int(round(total * main_ratio))))
+    prop_d = max(1, total - main_d)
+    names = ""
+    try:
+        names = "、".join(json.loads(shot.characters_json or "[]"))
+    except Exception:
+        names = ""
+
+    # ① 后面的镜号整体后移一位（倒序改，避免 (episode_id, idx) 撞车）
+    later = db.scalars(
+        select(Shot).where(Shot.episode_id == shot.episode_id, Shot.idx > shot.idx)
+        .order_by(Shot.idx.desc())).all()
+    for s in later:
+        s.idx = int(s.idx) + 1
+    db.flush()
+
+    # ② 原镜改写成人物质感镜：道具出画、手回身侧
+    old_action = shot.subject_action or ""
+    shot.duration = main_d
+    shot.shot_size = "中全景"
+    shot.framing_start = "中全景"
+    shot.framing_end = "中全景"
+    shot.composition = "中全景构图，人物从膝盖以上入画，双手自然垂在身侧，画面里没有道具"
+    shot.subject_action = (f"{names}站在雨里，低头看向地面上的{prop_name}，"
+                           f"双手自然垂在身侧" if names else
+                           f"人物站在雨里，低头看向地面上的{prop_name}，双手自然垂在身侧")
+    shot.contact_kind = "prop_out"   # 拆分标记：道具在这镜不入画（组装期靠它清空道具槽）
+    shot.contact = ""
+    shot.props_json = "[]"
+    shot.motion_json = ""
+    # 承接锚（state/prev_summary）里常写着"手上/手部特写"这类描述，不清掉会原样
+    # 进提示词，和"双手垂在身侧"直接打架（2026-12-17 实测：S5 重装后动作句是
+    # "still Close-up of Zhou Cheng's lowered hand at center"）。
+    shot.state = ""
+    shot.prev_summary = ""
+    shot.blocking = ""
+    shot.first_frame_path = ""
+    shot.video_path = ""
+    shot.qc_status = ""
+    shot.qc_note = ""
+    shot.qc_json = ""
+    shot.status = "prompted"
+
+    # ③ 新镜：道具定格特写
+    s2 = Shot(
+        project_id=shot.project_id, episode_id=shot.episode_id, idx=int(shot.idx) + 1,
+        scene_no=shot.scene_no, scene_name=shot.scene_name, int_ext=shot.int_ext, tod=shot.tod,
+        duration=prop_d, shot_size="特写", camera_move="固定", camera_speed="", camera_dir="",
+        framing_start="特写", framing_end="特写", camera_angle="平视",
+        focal_length=shot.focal_length, transition_in="cut", beat=shot.beat, task="", state="",
+        posture_json="[]", char_looks_json="[]", solo_prompts_json="[]",
+        blocking="", character_path="",
+        subject_action=f"道具「{prop_name}」正面特写，居中，占满画面",
+        light=shot.light, composition="道具正面特写，居中，占画幅九成",
+        characters_json="[]", props_json=json.dumps([prop_name], ensure_ascii=False),
+        dialogue="", sfx=shot.sfx, atmosphere=shot.atmosphere,
+        mood_tags_json=shot.mood_tags_json, light_grade=shot.light_grade,
+        motion_json=json.dumps({"still_prop": prop_name, "fill": 0.92, "zoom": 0.03,
+                                "hold": True}, ensure_ascii=False),
+        needs_end_frame=0, status="prompted", created_at=datetime.now(),
+    )
+    db.add(s2)
+    db.flush()
+    return {"main_id": shot.id, "prop_id": s2.id, "main_duration": main_d,
+            "prop_duration": prop_d, "prop": prop_name, "old_action": old_action}
+
+
 def _prop_plate_image(db, shot: Shot, prop_name: str) -> str | None:
     """取道具的**纯净主视单图**（带真实中文内容的那张），供定格镜直接当画面。
 
@@ -6255,6 +6352,84 @@ def _paper_bbox(im) -> tuple[int, int, int, int]:
     return (max(0, x0), max(0, y0), min(W, x1), min(H, y1))
 
 
+def _plate_bbox(im) -> tuple[int, int, int, int]:
+    """道具是**卡片/芯片这类中性色物件**时，用"和四角底色不一样"来裁。
+
+    【2026-12-17 现场】`_paper_bbox` 靠饱和度找纸（白纸 vs 暖黄底），可工牌是
+    "浅灰底上的白卡"：两者饱和度都近乎 0、亮度都 >150，于是整张图被当成纸，
+    定格镜出来是一张带灰边的产品图——上下两条灰带，像没渲染完。
+    这里改成背景差分：四角取底色，逐像素和底色差 >18 的算主体，
+    再用行/列投影找包围盒。
+    """
+    from PIL import Image
+    W, H = im.size
+    small = im.resize((min(200, W), min(200, int(200 * H / W)) or 1))
+    w, h = small.size
+    px = small.load()
+    cx = [px[2, 2], px[w - 3, 2], px[2, h - 3], px[w - 3, h - 3]]
+    bg = tuple(sum(c[i] for c in cx) // 4 for i in range(3))
+
+    rows, cols = [0] * h, [0] * w
+    for y in range(h):
+        for x in range(w):
+            r, g, b = px[x, y]
+            if abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2]) > 54:
+                rows[y] += 1
+                cols[x] += 1
+    def _span(v, n):
+        idx = [i for i, c in enumerate(v) if c > 0.02 * n]
+        return (idx[0], idx[-1]) if idx else None
+    ry, rx = _span(rows, w), _span(cols, h)
+    if not ry or not rx:
+        return (0, 0, W, H)
+    x0, x1 = int(rx[0] * W / w), int((rx[1] + 1) * W / w)
+    y0, y1 = int(ry[0] * H / h), int((ry[1] + 1) * H / h)
+    # 留一点边，别把卡片圆角和投影切掉
+    pad = int(0.012 * max(W, H))
+    x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
+    x1, y1 = min(W, x1 + pad), min(H, y1 + pad)
+    if (x1 - x0) < W * 0.12 or (y1 - y0) < H * 0.12:
+        return (0, 0, W, H)
+    return (x0, y0, x1, y1)
+
+
+def _plate_alpha(im, bg_src=None):
+    """道具图的主体轮廓蒙版（L 模式）。
+
+    【#305 现场】裁掉灰带之后，S6 工牌仍是"一张浅灰底产品图被贴进夜景"——
+    卡片自身轮廓之外那圈浅灰底还在，一眼就是贴图。这里改成按四角底色做差分：
+    |像素-底色| > 8 的算主体，取最大连通块、闭运算、填洞、羽化 1.2px。
+    实测工牌（#E5E4E4 底上的白卡）覆盖率 20.6%，卡片圆角、挂绳孔、自带投影都保住了。
+    抠不出来（覆盖 <3% 或 >97%）时返回 None，调用方回落圆角矩形蒙版。
+    """
+    import numpy as np
+    from PIL import Image, ImageFilter
+    from scipy import ndimage
+
+    src = bg_src if bg_src is not None else im
+    a = np.asarray(src.convert("RGB")).astype(np.int16)
+    h, w, _ = a.shape
+    q = max(4, min(h, w) // 12)
+    pads = [a[:q, :q], a[:q, -q:], a[-q:, :q], a[-q:, -q:]]
+    bg = np.median(np.concatenate([x.reshape(-1, 3) for x in pads], 0), axis=0)
+    b = np.asarray(im.convert("RGB")).astype(np.int16)
+    d = np.abs(b - bg).max(axis=2)
+    m = d > 8
+    if m.mean() < 0.03 or m.mean() > 0.97:
+        return None
+    lab, n = ndimage.label(m)
+    if n < 1:
+        return None
+    sizes = ndimage.sum(m, lab, range(1, n + 1))
+    m = lab == (int(np.argmax(sizes)) + 1)
+    m = ndimage.binary_closing(m, np.ones((9, 9)))
+    m = ndimage.binary_fill_holes(m)
+    if m.mean() < 0.02:
+        return None
+    alpha = Image.fromarray((m * 255).astype(np.uint8))
+    return alpha.filter(ImageFilter.GaussianBlur(1.2))
+
+
 def _compose_still_frame(db, shot: Shot, project: Project, src: str,
                          spec: dict) -> Path:
     """把道具图摆进项目画幅：**纸面完整不裁字**，四周用场景/纸色虚化延展填满。
@@ -6268,7 +6443,12 @@ def _compose_still_frame(db, shot: Shot, project: Project, src: str,
     from PIL import Image, ImageDraw, ImageFilter
     W, H = _frame_res(project)   # 【#288】与首帧同尺寸，避免 0.4MP 画布二次放大
     im = Image.open(src).convert("RGB")
-    im = im.crop(_paper_bbox(im))
+    _full = im.copy()          # 底色采样必须用未裁的原图（裁完四角就全是卡片了）
+    # 先按"纸"（饱和度高、偏白）裁；纸裁不出来（中性底上的白卡/芯片）就换背景差分裁
+    bb = _paper_bbox(im)
+    if (bb[2] - bb[0]) > im.width * 0.94 and (bb[3] - bb[1]) > im.height * 0.94:
+        bb = _plate_bbox(im)
+    im = im.crop(bb)
     fill = float(spec.get("fill") or 0.96)
 
     tw = int(W * fill)
@@ -6301,15 +6481,28 @@ def _compose_still_frame(db, shot: Shot, project: Project, src: str,
     canvas = canvas.point(lambda v: int(v * dim))
 
     x, y = (W - paper.width) // 2, (H - paper.height) // 2
-    # 纸张投影：模糊黑块，压住"纸浮在背景上"的假
+    # 【#305】贴图不再整块方形糊上去：旧版 paste 会把道具图自带的浅灰底色一起贴成
+    # 一个可见的"产品图方块"（S6 工牌实测一眼假）。改为按圆角矩形 alpha 蒙版贴，
+    # 边缘羽化，卡片轮廓之外全透明，方块边消失；投影也用同一个蒙版，不再是矩形黑块。
+    mask = _plate_alpha(im, _full)
+    if mask is None:
+        rad = float(spec.get("mask_radius") if spec.get("mask_radius") is not None else 0.06)
+        _m = min(paper.width, paper.height)
+        _rad = max(2, int(_m * max(0.0, min(0.3, rad))))
+        _pad = max(1, int(_m * 0.008))
+        mask = Image.new("L", paper.size, 0)
+        ImageDraw.Draw(mask).rounded_rectangle(
+            (_pad, _pad, paper.width - 1 - _pad, paper.height - 1 - _pad),
+            radius=_rad, fill=255)
+        mask = mask.filter(ImageFilter.GaussianBlur(radius=max(0.8, paper.width / 500)))
+    else:
+        mask = mask.resize(paper.size, Image.LANCZOS)
     sh = Image.new("L", (W, H), 0)
-    d = ImageDraw.Draw(sh)
-    d.rounded_rectangle((x - 10, y - 2, x + paper.width + 10, y + paper.height + 16),
-                        radius=12, fill=120)
-    sh = sh.filter(ImageFilter.GaussianBlur(radius=max(10, W / 30)))
+    sh.paste(mask, (x + max(4, W // 100), y + max(6, H // 90)))
+    sh = sh.filter(ImageFilter.GaussianBlur(radius=max(10, W / 40)))
     black = Image.new("RGB", (W, H), (0, 0, 0))
     canvas = Image.composite(black, canvas, sh)
-    canvas.paste(paper, (x, y))
+    canvas.paste(paper, (x, y), mask)
 
     out_dir = ASSETS_ROOT / str(shot.project_id) / "shots"
     out_dir.mkdir(parents=True, exist_ok=True)

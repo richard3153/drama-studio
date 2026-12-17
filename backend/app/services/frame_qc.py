@@ -1065,9 +1065,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     if size_is_closeup:
         items.append({"k": "anatomy", "ok": True,
                       "why": f"{shot_size}构图会切掉身体，头身比不判"})
-    elif _hh <= 0 or _bh <= 0 or _hh > 0.95 or _bh > 1.2 or _bh < 0.45:
+    elif _hh <= 0 or _bh <= 0 or _hh > 0.95 or _bh > 1.2 or _bh < 0.78:
+        # 【#305】_bh 抬到 0.78：这一项要判"全身"，人物必须真的占满画高（≥78%）。
+        # 0.45 的老阈值放过了两例瞎估——P12 s1（head 0.5 / body 0.7）和 P14 s5
+        # 00028（中景，全景人物只占画高四成，2B 报 head 0.5 / body 0.7 → 判 2.4 头身），
+        # 两次都是模型编数，结果触发换种子重跑白烧 8 分钟显卡。
         items.append({"k": "anatomy", "ok": True,
-                      "why": "比例未取证（没有完整人体，只拍到局部）"})
+                      "why": "比例未取证（人物没占满画高，多半是半身/远景，头身比不判）"})
     else:
         _hr = _hh / max(0.02, _hh + _bh)
         _heads = 1.0 / _hr if _hr > 0 else 0.0
