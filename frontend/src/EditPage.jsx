@@ -82,6 +82,7 @@ export default function EditPage({ project }) {
   const [tkRep, setTkRep] = useState(null)
   const [tkBusy, setTkBusy] = useState(false)
   const [tkTick, setTkTick] = useState(0)
+  const [tkVideo, setTkVideo] = useState(true)
 
   useEffect(() => {
     get('/sfx?track=bgm&size=60&dur=long').then(r => setBgmList(r?.items || []))
@@ -268,12 +269,25 @@ export default function EditPage({ project }) {
   const exportTracks = async (mode = 'full') => {
     setTkBusy(mode); setMsg('')
     try {
-      const r = await post(`/episodes/${eid}/tracks/export`, { mode })
+      const withVideo = mode !== 'full' && tkVideo
+      const r = await post(`/episodes/${eid}/tracks/export`, { mode, video: withVideo })
       setTkRep(r); setTkTick(x => x + 1)
+      const clips = r.clips ? `，逐镜 mp4 ${r.clips.count} 个${r.clips.failed?.length ? `（${r.clips.failed.length} 个失败）` : ''}`
+        : (r.clips?.error ? `，逐镜画面没出：${r.clips.error}` : '')
       setMsg(mode === 'shots' || mode === 'both'
-        ? `按分镜导出完成：${r.shots?.count || 0} 镜 × 4 条（共 ${r.total}s 成片口径）`
+        ? `按分镜导出完成：${r.shots?.count || 0} 镜 × 4 条（共 ${r.total}s 成片口径）${clips}`
         : `整体分轨已导出：${r.total}s × 4 条${r.aligned_to_film ? '（长度对齐成片）' : ''}`)
     } catch (e) { setMsg('分轨导出失败：' + e.message) } finally { setTkBusy(false) }
+  }
+
+  // 一键选曲：按剧情从本地曲库挑一首并铺满整集（就是「02_BGM 整列为空」的解法）
+  const pickBgm = async () => {
+    setTkBusy('pick'); setMsg('')
+    try {
+      const r = await post(`/episodes/${eid}/bgm/pick`, { apply: true })
+      setBgmTick(x => x + 1); setTkTick(x => x + 1)
+      setMsg(`已按剧情选曲：${r.picked?.name}（${Math.round(r.picked?.duration || 0)}s）· ${r.picked?.why}`)
+    } catch (e) { setMsg('选曲失败：' + e.message) } finally { setTkBusy(false) }
   }
 
   if (!eps.length) return <div className="page-sub">本项目还没有剧集。</div>
@@ -669,6 +683,10 @@ export default function EditPage({ project }) {
               <button className="small accent" disabled={!bgmRef || !!bgmBusy} onClick={bgmAuto}>
                 {bgmBusy === 'auto' ? '剪曲中…' : '✂️ 自动剪 BGM 并写入混音'}
               </button>
+              <button className="small" disabled={!!tkBusy} onClick={pickBgm}
+                title="不知道选哪首时点这个：读本集剧本/场景/台词的情绪，从本机曲库里挑一首最贴的（排除卡通、惊悚、热血、试听版），按成片长度循环铺满并开启台词闪避。满意后可在左侧下拉换成别的曲子。">
+                {tkBusy === 'pick' ? '选曲中…' : '🎵 按剧情一键选曲'}
+              </button>
               {!!bgmPlan && (
                 <span className="edit-hint">
                   锚点 {bgmPlan.scenes.length} 个（场景 {bgmPlan.scenes.filter(s => s.kind === 'scene').length} +
@@ -712,6 +730,11 @@ export default function EditPage({ project }) {
                 title="按镜切：每镜一个文件夹 s01…sNN，各 4 条同长 WAV，长度=该镜在成片时间轴上的实际时长（已含变速、已扣叠化重叠），另出 shots_manifest.json 记录每镜起点/时长/电平。只改某一镜的台词/音效时用这个。">
                 {tkBusy === 'shots' ? '切片中…' : '🎬 按分镜批量导出（每镜 4 条）'}
               </button>
+              <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center', margin: 0, fontSize: 12 }}
+                title="勾上后每镜再多出一个 sNN_clip.mp4：画面从成片里按镜切（所见即所得），音轨用该镜四轨现混。不勾只出 WAV，省 20 秒左右。">
+                <input type="checkbox" checked={tkVideo} onChange={e => setTkVideo(e.target.checked)} />
+                同时出逐镜 mp4
+              </label>
               {!!tkRep?.shots && (
                 <a href={`/api/episodes/${eid}/tracks-zip?scope=shots&t=${tkTick}`}
                   download={`ep${eid}_tracks_shots.zip`}>⬇ 打包下载（按分镜）</a>

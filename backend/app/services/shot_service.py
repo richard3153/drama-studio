@@ -196,8 +196,10 @@ QWEN_CHAIN_DENOISE = 0.55
 # 上下各画一遍）。提示词里并没有 panel 类词，是 "TV anime + 竖向窄画幅" 的常见退化解；
 # 首帧是 i2v 的驱动图，一旦分成两格，视频会照着两格运动。这里统一从负向挡掉分格/边框/拼贴。
 NO_PANEL_NEG = ("comic panel, manga page, multiple panels, split screen, two panels, "
-                "stacked panels, frame border, white border, black border, "
-                "collage, contact sheet, storyboard grid, film strip")
+                "three panels, stacked panels, triptych, diptych, frame border, "
+                "white border, black border, panel gutter, divided frame, "
+                "collage, contact sheet, storyboard grid, film strip, "
+                "two images on one canvas, inset image")
 
 NEGATIVE = ("nsfw, lowres, bad anatomy, bad hands, text, watermark, "
             "gibberish letters, printed words, typography, logo, badge text, signage, "
@@ -321,8 +323,24 @@ def _text_clause(items: list[tuple[str, str]]) -> str:
 
 def negative_for(preset_key: str, genre: str = "") -> str:
     """按风格族取负向（2026-11-26）：3D/动漫族不能带 "cgi plastic look / 3d render look"，
-    否则 3D 国风被硬拽成写实电影风。"""
-    return ("nsfw, lowres, bad anatomy, bad hands, text, watermark, "
+    否则 3D 国风被硬拽成写实电影风。
+
+    #302 起补三组**具体**负向（用户点名的「畸形手 / 塑料感 / 水印」）：
+    - 手与解剖：extra fingers / fused fingers / six fingers / oversized hands……
+      （只写 bad hands 太笼统，Qwen 在竖幅近距离手部镜几乎每张多一根）
+    - 皮肤材质：plastic skin / waxy skin / doll skin / airbrushed（"塑料感"）
+    - 衣物与道具重复：double-layer clothing / duplicated objects / floating props
+      （P14 s9 双层衣服、s22/s23 道具奇怪都是这两类）
+    """
+    extra = ("extra fingers, fused fingers, six fingers, missing fingers, malformed hands, "
+             "oversized hands, giant hand, macro hand, hand filling the frame, "
+             "disproportionate hands, deformed wrists, extra limbs, "
+             "plastic skin, waxy skin, doll-like skin, airbrushed skin, "
+             "double-layer clothing, duplicated objects, floating props, "
+             "two of the same object, stray hands, disembodied hand, "
+             "floating hand in foreground, hand larger than head, hand detached from body, "
+             "two hands at different scales")
+    return ("nsfw, lowres, bad anatomy, bad hands, " + extra + ", text, watermark, "
             "signature, jpeg artifacts, worst quality, blurry, deformed, "
             + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key))
 
@@ -4620,7 +4638,13 @@ def _prop_scale_tokens(db, shot: Shot, prompt: str) -> str:
         _act = " ".join(str(getattr(shot, k, "") or "") for k in
                         ("subject_action", "blocking", "beat")).lower()
         low_prompt = (prompt or "").lower()
-        for n in names:
+        # 【#302】本镜点名了几个道具时，**只锚动作里真在用的那一个**。
+        # 旧版按 props_json 顺序返回第一个命中项，P14 s16（动作：抽出信封夹层露出文件，
+        # props=[工牌, 文件]）于是被锚成「工牌 = 一张卡」，画面里就出现一张卡大小的
+        # 文件、以及一只巨型手——用户说的「道具奇怪 / 手巨型化」。
+        _act_raw = str(getattr(shot, "subject_action", "") or "")
+        _named = [n for n in names if n and n in _act_raw]
+        for n in (_named or names):
             obj = by_name.get(n)
             if obj is None:
                 continue
@@ -6860,6 +6884,11 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                 if "framing_boost" in repair:
                     p2["framing_boost"] = True
                     acts.append("构图重插")
+                if "panel" in repair:
+                    # 【#303】分格拼版：主修法是换种子（版式退化是随机事件），
+                    # 同时把反拼版负面再加一档——P14 s5 实测负向里已有 panel 词仍出了 3 格。
+                    p2["neg_boost"] = True
+                    acts.append("换种子+反拼版负面")
                 if "text_route" in repair:
                     # 伪字/字不清：有纸面合成目标就转"空手 + 程序贴字"，否则只压伪字
                     _pt = None

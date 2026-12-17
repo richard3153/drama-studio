@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
 from pathlib import Path
 
@@ -208,14 +209,33 @@ _NIGHT = ("夜", "night", "晚", "凌晨", "深夜")
 _NEON = ("霓虹", "neon", "招牌", "灯箱", "赛博")
 
 
+def _has_kw(s: str, words) -> bool:
+    """中文按子串、英文按整词匹配。
+
+    【#303 真 bug】P14 全片场次是"末班公交站台"（夜景、雨、室外），旧实现裸字符串
+    `"car" in s` 匹配到了提示词里的 **"plastic card"**（工牌），于是整集被判成
+    warm_indoor——夜雨站台被调成室内暖调，S7 / S30 两镜的"光照不一致"就是这么来的。
+    英文词必须加词边界，否则 car 会吃掉 card/carpet，room 会吃掉 broom。
+    """
+    for k in words:
+        if not k:
+            continue
+        if k.isascii():
+            if re.search(rf"\b{re.escape(k)}\b", s):
+                return True
+        elif k in s:
+            return True
+    return False
+
+
 def look_of(scene: str = "", text: str = "") -> str:
     """场景 → 调色档位。只看"这一镜是什么空间、什么时段"，不看情绪。"""
     s = f"{scene or ''} {text or ''}".lower()
-    if any(k in s for k in _NEON):
+    if _has_kw(s, _NEON):
         return "neon"
-    if any(k in s for k in _INDOOR):
+    if _has_kw(s, _INDOOR):
         return "warm_indoor"
-    if any(k in s for k in _NIGHT):
+    if _has_kw(s, _NIGHT):
         return "night_rain"
     return "day"
 

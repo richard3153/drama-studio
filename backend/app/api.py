@@ -5045,6 +5045,33 @@ async def episode_bgm_auto(eid: int, body: BgmAutoIn):
         raise HTTPException(400, f"自动剪 BGM 失败：{e}")
 
 
+@router.post("/episodes/{eid}/bgm/pick")
+async def episode_bgm_pick(eid: int, body: dict | None = Body(None)):
+    """一键选曲：按剧情从本地曲库挑一首，并直接铺满整集（#302）。
+
+    body.apply=False 时只给候选（不改混音配置）。选曲口径见 `edit_bgm.pick()`。
+    """
+    apply = bool((body or {}).get("apply", True))
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        pid = ep.project_id
+    try:
+        info = await asyncio.to_thread(edit_bgm.pick, pid, eid)
+    except Exception as e:
+        raise HTTPException(400, f"选曲失败：{e}")
+    if not info.get("picked"):
+        raise HTTPException(400, "本地曲库里没有可用的 BGM（先下载几首）")
+    if not apply:
+        return {"ok": True, "applied": False, **info}
+    try:
+        made = await asyncio.to_thread(edit_bgm.auto, pid, eid, info["picked"]["ref"])
+    except Exception as e:
+        raise HTTPException(400, f"选曲成功但铺轨失败：{e}")
+    return {"ok": True, "applied": True, **info, "auto": made}
+
+
 @router.get("/episodes/{eid}/bgm-file")
 def episode_bgm_file(eid: int):
     """自动剪出来的 BGM 轨（波形已归一，长度=成片长度），供界面试听。"""
@@ -5072,6 +5099,7 @@ async def episode_tracks_export(eid: int, body: dict | None = Body(None)):
     - `both`  两份都出
     """
     mode = str((body or {}).get("mode") or "full").lower()
+    video = bool((body or {}).get("video"))
     with SessionLocal() as db:
         ep = db.get(Episode, eid)
         if not ep:
@@ -5079,7 +5107,7 @@ async def episode_tracks_export(eid: int, body: dict | None = Body(None)):
         pid = ep.project_id
         try:
             return await asyncio.to_thread(edit_tracks.export_tracks, pid, eid, db,
-                                           None, mode)
+                                           None, mode, video)
         except Exception as e:
             raise HTTPException(400, f"分轨导出失败：{e}")
 

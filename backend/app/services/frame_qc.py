@@ -91,6 +91,125 @@ def _img_b64(path: str | Path) -> str:
         return base64.b64encode(p.read_bytes()).decode("ascii")
 
 
+# ---------------------------------------------------------------- 分格/拼版检测
+# 【#303】S5 重出后成了一张竖排 3 格拼版（上：手+工牌 / 中：脸+长椅 / 下：手+工牌）。
+# NO_PANEL_NEG 已经写在负向里，Qwen Image 仍然会退化成拼版；而 QC 十项里没有一项看版式，
+# 于是"3 格拼版"以 style 不合格一条混过去，还照样被 i2v 拿去当驱动图。
+# 这里不再求模型，直接用像素找"贯穿整幅的窄条分隔线"——拼版一定有条纯色横/竖分隔带，
+# 正常画面几乎不可能有 >92% 宽度都是同一个近似纯色的窄条。
+
+def detect_panels(path: str | Path) -> dict:
+    """检测拼版分格线。返回 {"panels": 格数估计, "hbars": [...], "vbars": [...], "why": str}。
+
+    判据（全部是像素统计，不调模型）：
+    1. 分隔带那一行/列必须**几乎单色**（行内 90% 像素落在中位数 ±12 内）——
+       夜空、玻璃、雨幕都有渐变或噪点，达不到；
+    2. 带宽要**薄**（≤ 长边的 2.5%）——大块暗部不算；
+    3. 与上下（左右）各 5~15 像素的平均亮度差 ≥14——真正的分隔带是"画一条线"；
+    4. 位置必须在幅面内部（12%~88%），贴边的不算。
+    """
+    out = {"panels": 1, "hbars": [], "vbars": [], "why": ""}
+    try:
+        from PIL import Image
+        import numpy as np
+    except Exception:
+        return out
+    try:
+        im = Image.open(path).convert("L")
+        w, h = im.size
+        k = 900.0 / max(w, h)
+        if k < 1:
+            im = im.resize((max(1, int(w * k)), max(1, int(h * k))), Image.BILINEAR)
+        a = np.asarray(im, dtype=np.int16)
+    except Exception:
+        return out
+    L = max(a.shape)
+
+    def _find(arr: np.ndarray, ratio: float = 0.025) -> list[tuple[int, int]]:
+        # arr: (L, N) —— 每一行（或每一列）当一条带
+        flat = np.abs(arr - np.median(arr, axis=1, keepdims=True)) <= 12
+        frac = flat.mean(axis=1)
+        lum = arr.mean(axis=1)
+        cand = frac >= 0.90
+        runs, cur = [], None
+        for i, ok in enumerate(cand):
+            if ok:
+                cur = i if cur is None else cur
+            else:
+                if cur is not None:
+                    runs.append((cur, i))
+                cur = None
+        if cur is not None:
+            runs.append((cur, len(cand)))
+        keep = []
+        for s, e in runs:
+            if not (1 <= e - s <= max(3, int(ratio * L))):
+                continue
+            mid = (s + e) / 2.0
+            if not (0.12 * len(lum) <= mid <= 0.88 * len(lum)):
+                continue
+            above = lum[max(0, s - 15):max(1, s - 3)]
+            below = lum[min(len(lum) - 1, e + 3):min(len(lum), e + 15)]
+            if len(above) < 2 or len(below) < 2:
+                continue
+            ref = float((above.mean() + below.mean()) / 2.0)
+            if abs(ref - float(lum[s:e].mean())) >= 14:
+                # 【#303 四次现场】还要**沿带方向够平**：拼版的分隔带是"填色画出来的一条线"，
+                # 整条带子上亮度几乎不变（std<8）；而画面里真实存在的暗竖条（站台棚下暗部、
+                # 玻璃边、立杆）虽然行内够均匀，沿长度方向却有明暗起伏（s30 实测 std 12~17）。
+                if float(arr[s:e].mean(axis=0).std()) <= 8:
+                    keep.append((s, e))
+        return keep
+
+    def _seam(arr: np.ndarray) -> list[tuple[int, int]]:
+        """接缝检测（第二判据）：相邻两行/列整体亮度断崖 + 方向一致。
+
+        【#303 二次现场】P14 s22 重出后是上下两格拼版（上：掏芯片，下：掌心里的芯片），
+        中间那条缝是**硬切**不是"画一条黑带"：缝的近旁仍是图像内容，行内均匀度
+        只有 0.5~0.7，第一判据完全看不到它，QC 给了 100 分。
+        硬切的真实特征在**跨缝差分**上：整行 80% 以上的像素同时变亮或变暗。
+        """
+        d = (arr[1:] - arr[:-1]).astype(np.int32)
+        md = np.abs(d).mean(axis=1)
+        cons = np.maximum((d > 0).mean(axis=1), (d < 0).mean(axis=1))
+        cand = (md >= 14) & (cons >= 0.75)
+        idx = np.where(cand)[0]
+        res = []
+        for i in idx:
+            mid = int(i + 1)
+            if not (0.10 * len(arr) <= mid <= 0.90 * len(arr)):
+                continue
+            # 局部极值：±6 行内它必须是最强的那一条，避免纹理边缘连成片
+            lo, hi = max(0, i - 6), min(len(md), i + 7)
+            if md[i] < md[lo:hi].max() - 1e-6:
+                continue
+            res.append((mid, mid))
+        return res
+
+    hb = _find(a)
+    # 竖带更严（1.2% 而不是 2.5%）：站牌立杆、玻璃边这类"一条窄的暗竖条"宽度常到
+    # 1.5%~2%，落在 2.5% 阈值里就会把单幅画面判成 2 格（s9 00015 实测）。
+    vb = _find(a.T, 0.012)
+    # 接缝判据只用在**横向**：真实拼版都是上下切（s22 上下两格、s5 三条横带），
+    # 而竖向接缝在正常画面里到处都是——公交站台的立柱、玻璃边、门框都是一条贯穿
+    # 整幅的竖直硬边，跨列差分同样满足"整列一起变亮/变暗"。
+    # 【#303 三次现场】s5 00021（x=456 立柱）和 s9 00015（x=428 站牌边）都被误判成 2 格，
+    # 好图被当成拼版重出。竖带仍由上面更严的"几乎单色窄条"判据负责。
+    for s, e in _seam(a):
+        if not any(abs(s - x[0]) <= 12 for x in hb):
+            hb.append((s, e))
+    out["hbars"] = [list(x) for x in hb]
+    out["vbars"] = [list(x) for x in vb]
+    n = 1
+    if hb or vb:
+        n = (len(hb) + 1) * (len(vb) + 1)
+    out["panels"] = n
+    if n > 1:
+        out["why"] = (f"检测到 {len(hb)} 条横分隔带、{len(vb)} 条竖分隔带，"
+                      f"画面被切成约 {n} 格")
+    return out
+
+
 # ---------------------------------------------------------------- JSON 兜底解析
 
 def _pick_json(text: str) -> dict | None:
@@ -561,7 +680,7 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
           q4: dict | None = None, q5: dict | None = None, q6: dict | None = None,
           expect_look: dict | None = None, free_comfy: bool = True,
           expect_prop_ratio: float = 0.0, q7: dict | None = None,
-          expect_style: str = "") -> dict:
+          expect_style: str = "", panels: dict | None = None) -> dict:
     """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
     items: list[dict] = []
     issues: list[str] = []
@@ -599,9 +718,17 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         # 【#247】空镜里只出现"手/手臂/局部"不算违规：镜头卡写的就是"手攥住车票"
         # （P11 s9），VL 数到"1 人"其实是那只手。物件镜（本镜有道具）且 VL 没描述头发
         # （只有手没有头）时同样放过——道具不可能自己悬空，必然有一只手。
-        _local = re.search(r"手|手臂|指节|局部|背影|脚尖",
+        _local = re.search(r"手|手臂|指节|指|腕|局部|脚尖",
                            " ".join(str(getattr(shot, k, "") or "") for k in
                                     ("subject_action", "blocking")))
+        # 【#303 真 bug】P14 s9（空镜·站台）出成一张男性侧脸大特写，QC 却给了 100 分：
+        # 因为镜头卡的 blocking 里带"局部"二字，`_local` 于是放行——判据看的是**镜头卡
+        # 怎么写**，而不是**画面里是什么**。改成看 VL 对画面的描述：只要描述里出现
+        # 脸/头/眼/人，就不再是"局部"，空镜必须判 fail。
+        _desc = " ".join(str((q4 or {}).get("action") or ""),
+                         str((q4 or {}).get("pose_why") or ""))
+        if re.search(r"脸|头|眼|面容|表情|眉毛|嘴|侧脸|正脸|men|man|woman|person|face|head", _desc, re.I):
+            _local = None
         _prop_hand = (bool(expect_props) and seen_people <= 1
                       and not str((q6 or {}).get("hair") or "").strip())
         ok = seen_people == 0 or bool(_local) or _prop_hand
@@ -639,12 +766,15 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         items.append({"k": "size", "ok": True, "why": f"景别无法比对（懂{seen_size or '?'}／要{shot_size}）"})
     else:
         delta = abs(a - b)
-        ok = delta <= 1
+        # 【#303】双人「特写」的容差放到两档：镜头卡要「特写」却塞两个人，
+        # 画面必然是双人中景（two-shot），差两档是镜头卡自身的矛盾，不算出图错。
+        _tol = 2 if (expect_people >= 2 and "特写" in (shot_size or "")) else 1
+        ok = delta <= _tol
         # 差一档算通过（VL 判景别本身有漂移，差两档才叫错），但文案要说清，
         # 否则「要全景，画面是中景，ok=true」看起来像自相矛盾。
         why = f"要 {shot_size}，画面是 {seen_size}"
-        if ok and delta == 1:
-            why += "（相差一档，容差内通过）"
+        if ok and delta >= 1:
+            why += f"（相差{_tol if _tol == 1 else '一~两'}档，容差内通过）"
         items.append({"k": "size", "ok": ok, "why": why})
         if not ok:
             issues.append(f"景别偏了：要 {shot_size}，画面接近 {seen_size}")
@@ -989,12 +1119,24 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         items.append({"k": "pose", "ok": False, "why": f"姿势不符合人体/物理：{_pw}"})
         issues.append(f"姿势与人体结构不对（{_pw}），这种帧一动起来就是橡皮人")
 
+    # ⑫ 【#303】分格/拼版（像素级判定，不依赖模型）：首帧一旦是 2~4 格拼版，
+    # i2v 会照着格线运动，成片直接废掉。这一项必须 fail，否则它会以"画风跑偏"
+    # 一条混过去，重出链路也只当风格问题调负向、不改种子。
+    if isinstance(panels, dict) and panels:
+        _pn = int(panels.get("panels") or 1)
+        ok = _pn <= 1
+        items.append({"k": "panel", "ok": ok,
+                      "why": "单幅完整画面" if ok else (panels.get("why") or f"画面被切成 {_pn} 格")})
+        if not ok:
+            issues.append(f"画面是分格拼版（约 {_pn} 格），不是单幅镜头："
+                          f"i2v 会照着格线运动，必须重出")
+
     fails = [it for it in items if not it["ok"]]
     verdict = "fail" if fails else ("pass" if len(items) >= 5 else "error")
     # 评分：fail 项按严重度扣（人数/道具/比例扣满，其它扣 10 分）
     score = 100 - sum(18 if it["k"] in ("people", "props", "extra", "prop_scale",
                                         "identity", "content", "anatomy",
-                                        "style", "pose") else 10
+                                        "style", "pose", "panel") else 10
                       for it in fails)
     score = max(30, min(100, score))
     # 【#241】"先分类、再定点修"（DramaAgent 的做法）：把失败项翻成**修复动作**，
@@ -1008,7 +1150,10 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             "anatomy": "framing_boost",
             # 【#263】画风跑偏不是换种子能修的，要动风格头/负向；
             # 姿势崩了则要动构图与人体约束句，跟 anatomy 走同一条修复动作。
-            "style": "neg_boost", "pose": "framing_boost"}
+            "style": "neg_boost", "pose": "framing_boost",
+            # 【#303】分格是"版式退化"，换种子最有效；负向已经写了 panel 词也没挡住，
+            # 所以主修法是 reseed，并顺手加强负向。
+            "panel": "reseed"}
     repair = []
     for it in fails:
         act = _ACT.get(it["k"])
@@ -1149,7 +1294,19 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
     finally:
         await _unload_model(model)   # 用完即卸，别占着 ComfyUI 要用的显存
 
+    _pn = detect_panels(image_path)   # 【#303】像素判据，模型一句话没答也要有结论
     if not any((q1, q2, q3, q4, q5, q7)):
+        if _pn.get("panels", 1) > 1:
+            # 分格是"版式坏了"，不需要 VL 也能定案：直接判 fail 让上层换种子重出，
+            # 别落成 error（error 不触发重跑，坏帧会被留在盘上）。
+            return {"verdict": "fail",
+                    "note": f"{_pn.get('why') or '画面是分格拼版'}（质检模型未答，按版式直接判）",
+                    "issues": [f"画面是分格拼版（约 {_pn.get('panels')} 格）"],
+                    "items": [{"k": "panel", "ok": False,
+                               "why": _pn.get("why") or "画面被切成多格"}],
+                    "score": 60, "repair": ["reseed"], "fail_cats": ["panel"],
+                    "evidence": {"panels": _pn}, "model": model,
+                    "elapsed": round(time.time() - t0, 1)}
         return {"verdict": "error",
                 "note": ("质检模型在总预算内一句话都没答出来（多半被挤到 CPU 推理）"
                          if budget_hit else "质检模型没给出可解析的 JSON"),
@@ -1167,7 +1324,8 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
     except Exception:
         _style_fam = ""
     res = judge(shot, q1, q2, q3, q4, q5, q6, expect_look=_expect_look,
-                expect_prop_ratio=_prop_ratio, q7=q7, expect_style=_style_fam)
+                expect_prop_ratio=_prop_ratio, q7=q7, expect_style=_style_fam,
+                panels=detect_panels(image_path))
     if budget_hit:
         res["note"] = ((res.get("note") or "") +
                        f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/6 项）").strip("；")

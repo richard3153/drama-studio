@@ -535,15 +535,36 @@ def _char_short(slots: dict, budget: int = 22) -> str:
     """
     slots = slots or {}
     ident = [x.strip() for x in _clean(slots.get("identity")).split(",") if x.strip()]
+    # 【#302】面部识别锚（肤色 + 痣/疤）先算出来，后面按余量分，
+    # 绝不允许被 `_clip_words(..., 22)` 截尾吃掉：这是「同一集里脸上的痣时有时无、
+    # 肤色一镜深一镜浅」的唯一原因——旧版把它排在外形/服装之后，22 词一裁就没了。
+    _face = str(slots.get("face") or "")
+    _mk = []
+    _m = re.search(r"(small mole[^,，]*)", _face, re.I)
+    if _m:
+        _mk.append(_m.group(1).strip())
+    _s = re.search(r"(small scar[^,，]*)", _face, re.I)
+    if _s:
+        _mk.append(_s.group(1).strip())
+    _skin = ("porcelain skin" if "porcelain" in (_face + str(slots.get("makeup") or "")).lower()
+             else "light warm skin tone")
+    _mk.append(_skin)
+    marks = ", ".join(_mk)
     if budget < 22:
         sex_age = [x for x in ident if _GENDER_RE.search(x)]
         head = _clip_words(sex_age[0] if sex_age else (ident[0] if ident else ""), 2)
-        clo_n = max(3, min(8, budget - 4))
-        clothing = _clip_words(_clean(slots.get("clothing")), clo_n)
+        clothing = _clip_words(_clean(slots.get("clothing")), max(3, min(6, budget - 8)))
         hair = _clip_words(_clean(slots.get("hair")).split(",")[0] if _clean(
             slots.get("hair")) else "", 2)
-        out = ", ".join(x for x in (head, hair, clothing) if x)
-        return _clip_words(out, budget) or _clip_words(out, budget + 4)
+        # 多人同框预算只有 12 词，痣/疤/肤色用短形也要在场：
+        # 「small mole under left eye」压成「mole under left eye」，「light warm skin tone」压成「warm skin」。
+        _mk_short = []
+        for x in _mk:
+            x2 = re.sub(r"^(small|a small|light)\s+", "", x, flags=re.I)
+            x2 = re.sub(r" skin tone$", " skin", x2, flags=re.I)
+            _mk_short.append(x2)
+        out = ", ".join(x for x in (head, hair, ", ".join(_mk_short), clothing) if x)
+        return _clip_words(out, budget + 6)
     parts = []
     sex_age = [x for x in ident if _GENDER_RE.search(x)]
     if sex_age:
@@ -553,33 +574,26 @@ def _char_short(slots: dict, budget: int = 22) -> str:
     hair = _clip_words(_clean(slots.get("hair")).split(",")[0], 6)
     if hair:
         parts.append(hair)
-    # 【#295】单人镜补五官锚 + 固定面部标记。短版模板（TPL 49–54）的 char_short
-    # 原来只有「性别年龄 + 发型 + 服装 + 配件」，**一个五官词都没有**：
-    # P14 s14/s16/s17 全是这套模板，脸只能靠底模先验，出的就是"同一位通用动漫帅哥"。
-    # 这里补 face_visual（脸锁图反读出来的五官）+ 痣/疤/肤色（跨镜不能丢的识别锚）。
-    if budget >= 22:
-        _fv = _clip_words(_clean(slots.get("face_visual")), 9)
-        if _fv:
-            parts.append(_fv)
-        _face = str(slots.get("face") or "")
-        _marks = []
-        _m = re.search(r"(small mole[^,，]*)", _face, re.I)
-        if _m:
-            _marks.append(_m.group(1).strip())
-        _s = re.search(r"(small scar[^,，]*)", _face, re.I)
-        if _s:
-            _marks.append(_s.group(1).strip())
-        _skin = ("porcelain skin" if "porcelain" in (_face + str(slots.get("makeup") or "")).lower()
-                 else "light warm skin tone")
-        _marks.append(_skin)
-        parts.append(", ".join(_marks))
+    # 【#295】单人镜补五官锚 + 固定面部标记（痣/疤/肤色）。#302 起 marks 紧跟在发型后，
+    # 且下面按「marks 必须留」重算一次，宁可少写衣服也不丢识别锚。
+    _fv = _clip_words(_clean(slots.get("face_visual")), 9) if budget >= 22 else ""
+    if _fv:
+        parts.append(_fv)
+    parts.append(marks)
     clothing = _clean(slots.get("clothing"))
     if clothing:
         parts.append(_clip_words(clothing, 14))
     acc = _clip_words(_clean(slots.get("accessories")), 6)
     if acc:
         parts.append(acc)
-    return _clip_words(", ".join(x for x in parts if x), 22)
+    out = ", ".join(x for x in parts if x)
+    clipped = _clip_words(out, 24)
+    # 【#302】识别锚是「痣 + 疤 + 肤色」三件套，缺一项就会出现「同一个人肤色一镜深一镜浅」。
+    # 24 词上限会把最后一项（肤色）裁掉，所以这里按「marks 是否被完整保留」判，不只看第一项。
+    if _clip_words(marks, 6).split(",")[-1].strip().lower() not in clipped.lower():
+        clipped = ", ".join(x for x in (
+            parts[0] if parts else "", hair, marks, _clip_words(clothing, 5)) if x)
+    return clipped
 
 
 def _scene_short(scene_concept: str) -> str:
@@ -617,12 +631,19 @@ def _props_short(props: str) -> str:
         s = re.sub(r"\bprops? in scene:\s*", "", s, flags=re.I)
         # "a crumpled piece of paper resembling a currency voucher" → "a currency voucher"
         s = re.sub(r"\ba [\w\s]{1,40}?resembling (?:an? )?", "a ", s, flags=re.I)
-        s = _clip_words(re.sub(r"\s+", " ", s).strip(" ,"), 5)
+        # 【#303】每件压到 4 词：两件合起来才塞得进 12 词预算。
+        # 原来每件 5 词，P14 s16（工牌 + 文件）6+11 词直接超预算，
+        # `_clip_words` 在第一件就 break —— 文件整件消失，画面只剩工牌。
+        s = _clip_words(re.sub(r"\s+", " ", s).strip(" ,"), 4)
         if s and s not in subs:
             subs.append(s)
     if not subs:
         return ""
-    paper = [s for s in subs if _PAPER_LIKE_RE.search(s)]
+    # 纸优先也分档：documents/paper 比 "plastic card" 更像叙事证据，
+    # 否则 `card` 会先占位把文件挤掉（s16 实测）。
+    _paper_hi = re.compile(r"\b(paper|document|letter|note|list|roster|ticket|photo|contract)\b", re.I)
+    paper = ([s for s in subs if _paper_hi.search(s)]
+             or [s for s in subs if _PAPER_LIKE_RE.search(s)])
     keep = []
     if paper:
         keep.append(paper[0])
@@ -1041,7 +1062,11 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
     z = (zh_action or "").strip()
     if not z:
         return None
-    if not any(k in (shot_size or "") for k in ("特写", "近景", "close")):
+    # 【#302】只有**真特写**才允许把人裁掉。旧版把「近景」也算进来，于是
+    # P14 s5（近景：周城把滑落的工牌推回口袋）、s11/s22（近景双人夺文件 / 掏芯片）
+    # 全被改写成「只有手和物件、脸和头出画」——观众看到一只凭空的手，
+    # 比例、解剖、剧情三样一起崩。近景/中景里手是动作的一部分，不是画面主体。
+    if "特写" not in (shot_size or ""):
         return None
     if (_PART_OFF_ZH.search(z) or _PART_FACE_ZH.search(z)
             or not _PART_NOUN_ZH.search(z) or not _PART_ANATOMY_ZH.search(z)):
@@ -1155,6 +1180,10 @@ def _best_action(beat: str, full: str) -> str:
         return b
     norm = lambda x: re.sub(r"[\s,.;:]+", " ", x.lower()).strip()
     nb, nf = norm(b), norm(f)
+    # 【#303】拍到一半是中文就等于没动作：翻译漏项时 beat 仍是中文原句，
+    # 而英文 full 已经译好（P14 s14 实测）。这种情况下必须选英文那句。
+    if _has_cn(b) and not _has_cn(f):
+        return f
     if len(nb.split()) < 8 and nf.startswith(nb):
         return f
     return b
@@ -1355,6 +1384,124 @@ def _framing_short(size_raw: str) -> str:
     _en_size 会带解释从句（"close-up, face fills the frame, subtle micro-expression visible"），
     短提示词里只要景别本身。"""
     return _clip_words(_en_size(size_raw or "").split(",")[0], 4)
+
+
+def _strip_hand_macro(comp: str, size_raw: str) -> str:
+    """非特写镜的构图里删掉"强调手部动作"这类微距指令。
+
+    【#303 现场】P14 s5 构图原文是「近景构图，强调手部动作与工牌落地的动态关系」。
+    构图槽是模型最当真的指令，于是它照着"强调手部"拍了只手的大特写，
+    景别槽（medium close-up）被完全无视。手部强调只对特写成立，其余镜删掉这半句。
+    """
+    if not comp or any(k in (size_raw or "") for k in ("特写", "大特写")):
+        return comp
+    out = []
+    for part in comp.split(","):
+        if re.search(r"手部|手指|手掌|指尖|\bhand\b|\bhands\b|\bfingers?\b|\bpalm\b",
+                     part, re.I):
+            continue
+        if part.strip():
+            out.append(part.strip())
+    return ", ".join(out)
+
+
+_HAND_SUBJ_RE = re.compile(
+    r"^([A-Z][\w'\-]*(?:\s+[A-Z][\w'\-]*)?)'s\s+(?:right\s+|left\s+)?"
+    r"(hand|hands|fingers|fingertips|thumb|palm|arm)\b\s*(.*)$", re.S)
+
+
+def _dehand_subject(action: str, size_raw: str) -> str:
+    """把「某某的手在做…」改写成「某某用一只手做…」。
+
+    【#303 第三次现场】P14 s5 / s22 连改三轮提示词都还是巨手：
+    action 槽的主语本身就是 hand（"Zhou Cheng's right hand slowly pulls out…"），
+    Qwen Image 见到"手 + 具体微动作"就当手部微距来拍，景别槽写 medium close-up 也没用。
+    主语换成人以后，"手"退回工具位，模型才会按景别画上半身。
+    特写镜不改：特写本来就该拍手。
+    """
+    if not action or any(k in (size_raw or "") for k in ("特写", "大特写")):
+        return action
+    m = _HAND_SUBJ_RE.match(action.strip())
+    if not m:
+        return action
+    name, _part, rest = m.group(1), m.group(2), m.group(3).strip()
+    if not rest:
+        return action
+    rest = rest[0].lower() + rest[1:] if rest[:1].isupper() else rest
+    return f"{name} {rest}, using one hand"
+
+
+def _empty_prompt_clean(prompt: str, n_people: int) -> str:
+    """空镜提示词里不许留 close-up。
+
+    【#303 二次现场】S9 的景别槽已经换成 "detail shot of the empty space"，
+    但动作句原文 "Empty shot at the last bus station, close-up" 里的 close-up 还在，
+    Qwen 依旧交了张人脸侧脸大特写。空镜的 close-up 一律降级成 detail view。
+    """
+    if n_people or not prompt:
+        return prompt
+    out = re.sub(r"\b(?:extreme\s+|medium\s+|macro\s+)?close-?up\b", "detail view",
+                 prompt, flags=re.I)
+    return out
+
+
+def _empty_shot_framing(framing: str, n_people: int) -> str:
+    """空镜不许用 close-up 当景别。
+
+    【#303 现场】P14 s9 是「空镜·末班站台特写」，提示词因此写成
+    "Empty shot at the last bus station, close-up"。Qwen Image 读到 close-up 就交了一张
+    占满画面的**人脸大特写**——空镜的 close-up 在模型语料里几乎只对应"人脸特写"，
+    负向里的 people/face 压不住（Qwen 对负向本来就钝）。
+    空镜要"特写"，正确说法是"空场地的细节"（长椅、站牌、积水），不是 close-up。
+    """
+    if n_people or not framing:
+        return framing
+    if re.search(r"\bclose-?up\b|\bmedium\b", framing, re.I):
+        return "detail shot of the empty space, no people, the place itself is the subject"
+    return framing
+
+
+def _two_shot_framing(framing: str, n_people: int) -> str:
+    """双人「特写」改写成「双人特写 two-shot」。
+
+    【#303 现场】P14 s16 镜头卡写的是「特写」，画面里却要同时装下周城和苏芮——
+    "close-up + 两个人的全身锚" 是自相矛盾的指令，模型只能往中景退，
+    QC 判「要特写、画面是中景」，重跑再多遍也过不了。
+    双人特写本来就该是 "two-shot"：两个头肩占满画幅，不是把两个人拍成远景。
+    """
+    if n_people < 2 or not framing:
+        return _empty_shot_framing(framing, n_people)
+    if re.search(r"\bclose-?up\b", framing, re.I) and "medium" not in framing.lower():
+        return framing.replace("close-up", "close-up two-shot").replace("closeup", "close-up two-shot")
+    return framing
+
+
+_HAND_RE = re.compile(r"手部|手指|手掌|指尖|手腕|手背|hand|finger|palm|thumb", re.I)
+
+
+def _hand_safe_framing(framing: str, hand_centric: bool) -> str:
+    """手部动作镜的景别退回「中全景」。
+
+    【#303 六次现场】P14 s5 镜头卡是「近景 + 把滑落的工牌掖回口袋」，构图槽原文
+    "强调手部动作与工牌落地的动态关系"。手部在这类镜里一旦进画就必须**很近**才算
+    "讲清楚动作"，于是 Qwen 每次都交一张"人物正常 + 画面底部一只占半幅的巨手"：
+    构图槽去手部、动作主语降级、contact 段整段删空、负向堆到 6 个 hand 词组，全都没用
+    —— 因为"近景 + 手上动作"本身就把手推到了镜头前。
+    手进近景就一定会被放大；解法不是继续骂手，而是把景别退回中全景（膝盖以上），
+    手自然落回正常比例。代价是这镜少了一点压迫感，换来解剖正确、可进 i2i。
+    """
+    if not hand_centric or not framing:
+        return framing
+    if re.search(r"\b(?:extreme\s+|medium\s+)?close-?up\b", framing, re.I):
+        return "medium full shot, framed from mid-thigh up"
+    return framing
+
+
+def _apply_hand_safe(framing: str, hand_text: str, size_raw: str) -> str:
+    """组合判据：非特写 + 文本里提到手 → 景别退回中全景。"""
+    if "特写" in (size_raw or ""):
+        return framing
+    return _hand_safe_framing(framing, bool(_HAND_RE.search(hand_text or "")))
 
 
 def _framing_angle_short(size_raw: str, angle_raw: str = "") -> str:
@@ -2368,6 +2515,23 @@ def _match_prop_names(texts: list[str], props_db: dict) -> list[str]:
     return hits
 
 
+def _props_named_first(names: list, zh_action: str, en_action: str = "") -> list:
+    """动作原文点名的道具优先；没点名就用全列表。
+
+    【#303】P14 s16 的 props 是「工牌 + 文件」，动作是"抽出信封夹层露出文件"，
+    但道具槽按 props 顺序把工牌写成了主体（“rectangular plastic card”），
+    文件被挤掉 → 画面变成一只巨手攥着一张卡，用户看到的就是"道具奇怪 / 巨手"。
+    点名判据用中文动作（拆解原文）＋英文动作（译文）各查一遍。
+    """
+    names = [n for n in (names or []) if n]
+    if len(names) <= 1:
+        return names
+    za = zh_action or ""
+    ea = (en_action or "").lower()
+    hit = [n for n in names if (n in za) or (n.lower() and n.lower() in ea)]
+    return hit or names
+
+
 def _prop_tokens_for(prop_names: list[str] | None, props_rows: dict) -> str:
     """镜头引用道具 → 英文 token + 角色-道具互动整合词。
 
@@ -3116,6 +3280,18 @@ def _contact_seg(shot: dict, en_of) -> str:
     if kind not in _CONTACT_CONSEQ:
         return ""
     en = (en_of(shot, "contact", desc) or desc) if desc else ""
+    # 【#303 二次现场】P14 s5 重出后**依旧**是"一只手占满下半幅 + 前景多一只巨手"。
+    # 查因：光把 contact 截到 14 词没用——"right thumb digs hard at badge edge"
+    # 这半句本身就是一个手部微距指令，模型读到它就切微距，contact physics 的尾巴
+    # （"the pushed object swings…"）再强化一次"物件是主体"。近景的景别承诺是
+    # "人物上半身入画"，和手部微距天然冲突，正确做法是**近景不写接触微距**，
+    # 只留一句中性的手部位置锚，把"手多大、在哪"说死，不给微距解读空间。
+    _size = (shot.get("framing_start") or shot.get("shot_size") or "")
+    if not any(k in _size for k in ("特写", "大特写")):
+        # 中性手部锚也没用：只要有 "hands" 这个词，Qwen 就会在画面底部再补一只巨手
+        #（S5 第三次重出实测：人物已经正确按腰以上入画，前景仍多出一只占半幅的手）。
+        # 近景的接触信息本来就由动作句承担，这里直接不写。
+        return ""
     tail = _CONTACT_CONSEQ[kind]
     if en:
         return f"contact physics: {en}, {tail}"
@@ -4820,6 +4996,22 @@ def _has_cn(s: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", s or ""))
 
 
+def _strip_cn_glue(s: str) -> str:
+    """把译文里残留的汉字摘掉并收干净标点。
+
+    【#303 现场】本地小模型翻「裂开的牛皮纸信封」会给 `torn牛皮纸 envelope`——
+    夹着一个词，整句就被 `_has_cn` 判死、丢掉，动作槽随之变空（P14 s14 实测：
+    首帧提示词整条动作消失，画面出成"年轻人拿着纸回望"）。
+    宁可掉一个修饰词，也不能把整句动作丢掉。
+    """
+    t = re.sub(r"[\u4e00-\u9fff]+", " ", s or "")
+    t = re.sub(r"\s+", " ", t)
+    t = re.sub(r"\s+([,.;:])", r"\1", t)
+    t = re.sub(r",\s*,+", ",", t)
+    t = re.sub(r"\b(the|a|an)\s+\1\b", r"\1", t, flags=re.I)
+    return t.strip(" ,.;")
+
+
 # 镜头卡上"内容描述"字段：前端/数据库一律中文，组装英文提示词时读 `_en` 副本。
 _EN_SLOT_FIELDS = ("action", "blocking", "light", "composition", "end_action",
                    "state", "atmosphere", "vfx_note", "character_path",
@@ -4925,20 +5117,56 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
              "键名为 light_baseline 的项是**本场主光基线**，译成一句可执行的英文光位描述："
              "光源方向 + 色温 + 明暗反差（如 cool blue key light raking in from upper left, "
              "deep crushed shadows），不要写成 lighting: 前缀、不要写成调色预设名。"
+             "译文里**绝对不能出现汉字**：道具名拿不准就用英文通用名"
+             "（牛皮纸信封 → kraft paper envelope，工牌 → ID badge），人名用拼音。"
              "只输出一个 JSON 对象，键与输入完全一致，值为英文字符串。")
     prompt = json.dumps(items, ensure_ascii=False)
-    try:
-        data = await _chat_json(prompt, sys_p, model=model, num_ctx=8192, num_predict=6144)
-    except Exception:
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    for k, zh in items.items():
-        i_s, f = k.split("|", 1)
-        v = data.get(k)
-        if isinstance(v, str) and v.strip() and not _has_cn(v):
-            shots[int(i_s)].setdefault("_en", {})[f] = v.strip()
-            cache[_zh2en_key(zh)] = v.strip()
+    # 【#303】批量翻译会漏项：P14 s14 的动作「周城松开被攥住的手腕，目光死死盯着裂开的
+    # 牛皮纸信封」在 34 镜一次批量里没被译出来，于是 `_action_short` 吃中文返回空串，
+    # 首帧提示词**整条动作消失**，模型只能照着道具和 "key object centered" 瞎画
+    # （s14 出成"年轻人拿着纸回望"）。
+    # 挖到两层原因，都已修：
+    # a) 小模型会把长 sys_p 里那几个"键名规则"当成模板，**只回 camera_motivation/
+    #    axis_left/light_baseline 三个键**，输入键被整组丢弃（插桩实测三次全这样）；
+    #    → 重问时改用极短 sys_p，并把"只有一个待译项时取任意一个非空值"作为兜底。
+    # b) 译文里夹汉字（`torn牛皮纸 envelope`）会被 `_has_cn` 整句判死；
+    #    → 改成 `_strip_cn_glue` 摘字重收。
+    sys_p_short = ("你是影视分镜的中文→英文译者。把输入 JSON 里每个值译成简洁、具体、"
+                   "可视觉化的英文短语（人名用拼音，动词具体，不加引号句号）。"
+                   "译文里绝对不能出现汉字。"
+                   "**输出的键必须与输入完全一致，不要增删键、不要换键名**。"
+                   "只输出一个 JSON 对象。")
+    for _round in range(3):
+        if not items:
+            break
+        _sys = sys_p if (_round == 0 and len(items) > 3) else sys_p_short
+        try:
+            data = await _chat_json(json.dumps(items, ensure_ascii=False), _sys,
+                                    model=model, num_ctx=8192, num_predict=6144)
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        # 兜底：只问一项、模型却换了键名——只要它回了唯一一个像译文的字符串就认。
+        if len(items) == 1 and not any(k in data for k in items):
+            _vals = [v for v in data.values() if isinstance(v, str)]
+            if len(_vals) == 1:
+                data = {list(items)[0]: _vals[0]}
+        still: dict[str, str] = {}
+        for k, zh in items.items():
+            i_s, f = k.split("|", 1)
+            v = data.get(k)
+            if isinstance(v, str) and v.strip():
+                v2 = v.strip()
+                if _has_cn(v2):
+                    # 译文里夹了汉字就摘掉再收，别整句扔掉（见 _strip_cn_glue）
+                    v2 = _strip_cn_glue(v2)
+                if v2 and not _has_cn(v2) and len(v2.split()) >= 2:
+                    shots[int(i_s)].setdefault("_en", {})[f] = v2
+                    cache[_zh2en_key(zh)] = v2
+                    continue
+            still[k] = zh
+        items = still
     _zh2en_cache_save(cache)
 
 
@@ -5070,9 +5298,11 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             _dedupe_tokens([quality_suffix(preset, human=bool(char_looks), compact=True),
                             model_tokens("sdxl", "image")]))
         _props = single_moment(_prop_tokens_for(
-            shot.get("props") or _match_prop_names(
+            _props_named_first(shot.get("props") or _match_prop_names(
                 [_en_of(shot, "action", shot.get("action", "")),
                  _en_of(shot, "blocking", shot.get("blocking", ""))], props_db),
+                (shot.get("action") or shot.get("subject_action") or ""),
+                _en_of(shot, "action", shot.get("action", ""))),
             props_db))
         # 短版变量（分镜走 77-token 一块，见 prompt_templates.shot_first_frame）
         _cs = [_char_short(chars.get(n, {}), _char_budget(len(shot["characters"])))
@@ -5122,9 +5352,15 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             "light_short": _light_short_grade(_en_of(shot, "light", slots_en.get("light", "")),
                                                (shot.get("light_grade") or "") or _proj_grade,
                                                shot.get("tod", "")),
-            "framing_short": _framing_angle_short(
-                slots_en.get("framing_start") or slots_en.get("shot_size", ""),
-                shot.get("camera_angle", "")),
+            "framing_short": _apply_hand_safe(
+                _two_shot_framing(
+                    _framing_angle_short(
+                        slots_en.get("framing_start") or slots_en.get("shot_size", ""),
+                        shot.get("camera_angle", "")),
+                    len(shot.get("characters") or [])),
+                " ".join(str(x or "") for x in (shot.get("composition"), shot.get("action"),
+                                                shot.get("blocking"), shot.get("subject_action"))),
+                shot.get("shot_size", "")),
             "framing_end_short": _framing_angle_short(
                 slots_en.get("framing_end", "") or slots_en.get("shot_size", ""),
                 shot.get("camera_angle", "")),
@@ -5164,10 +5400,18 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         lens_tok = _en_lens(shot.get("focal_length", ""))
 
         # 1) 首帧：动作起拍（trigger），构图/景别/光影
-        _fr = _en_size(slots_en.get("shot_size", ""))
+        # 手部动作镜（非特写）景别退回中全景，见 _hand_safe_framing 的现场记录
+        _handish = bool(_HAND_RE.search(" ".join([
+            str(shot.get("composition") or ""), str(shot.get("action") or ""),
+            str(shot.get("composition_anchor") or ""), str(slots_en.get("subject_action") or "")]))
+        ) and "特写" not in str(shot.get("shot_size") or "")
+        _fr = _hand_safe_framing(
+            _two_shot_framing(_en_size(slots_en.get("shot_size", "")),
+                              len(shot.get("characters") or [])), _handish)
         _comp = _clean(", ".join(x for x in [
             _en_of(shot, "composition", slots_en.get("composition", "")),
             shot.get("composition_anchor", "")] if x))
+        _comp = _strip_hand_macro(_comp, slots_en.get("shot_size", ""))
         vars_ff = dict(common)
         _act_ff = ", ".join(x for x in (_posture_phrase(_posture, shot.get("characters") or [], slots_en.get("shot_size", "")),
                                         _bind_subject(
@@ -5182,6 +5426,7 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         if not _act_ff.strip() and (shot.get("characters") or []):
             _nm0 = shot["characters"][0]
             _act_ff = f"{_nm0} is in frame, upper body in view, facing the other party"
+        _act_ff = _dehand_subject(_act_ff, slots_en.get("shot_size", ""))
         vars_ff.update({
             # 动作必须挂住人（见 _bind_subject 的现场记录：s2 动作只有"门弹开"，
             # 模型只好自己编姿势，出成迎战站姿）
@@ -5196,6 +5441,16 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                                         (shot.get("light_grade") or "") or _proj_grade)),
             "composition": _strip_dup_size(_comp, _fr),
         })
+        # 【#303】手部尺度守卫：近景/中景里"手 + 道具"的镜头（S5 把工牌推回口袋、
+        # S22 掏芯片）模型会把手当主体放大（实测出一只占满下半幅的巨手）。
+        # 触发条件放宽到"有接触或手里有道具"，因为动作原文常常只写 push/hold、不写 hand。
+        _sz_ff = slots_en.get("shot_size", "") or ""
+        if (not any(k in _sz_ff for k in ("特写", "大特写"))
+                and not _handish   # 已退回中全景时不能再写"腰以上"，两句会打架
+                and (shot.get("contact_kind") or shot.get("props"))):
+            vars_ff["action"] = ", ".join(x for x in (
+                vars_ff.get("action") or "",
+                "framed from the waist up, the whole upper body and face stay inside the frame") if x)
         # 【#292】部位特写改口径：外观锚词让位给"只手"，动作句前补画面主语。
         _pv = _part_shot_vars(
             str(shot.get("action") or shot.get("subject_action") or ""),
@@ -5233,6 +5488,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             {**slots_en, "light": apply_grade(_en_of(shot, "light", slots_en.get("light", "")),
                                               (shot.get("light_grade") or "") or _proj_grade)},
             preset, scene_concept, char_looks, lifelike, lifelike_full)
+        shot["image_prompt"] = _empty_prompt_clean(shot["image_prompt"],
+                                                   len(shot.get("characters") or []))
         # 每人一版"单人首帧提示词"（供多人镜"先出单人再合成"）。
         # 【为什么在组装层做】运行时从拼好的整句里回剥另一人的外观并不可靠：
         # `_look_tokens` 会在 `_gen_frame` 里把**所有**登场角色的外观再插一遍，
@@ -5605,9 +5862,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             _dedupe_tokens([quality_suffix(preset, human=bool(char_looks), compact=True),
                             model_tokens("sdxl", "image")]))
         _props = single_moment(_prop_tokens_for(
-            d.get("props") or _match_prop_names(
+            _props_named_first(d.get("props") or _match_prop_names(
                 [_en_of(d, "action", d.get("action", "")),
                  _en_of(d, "blocking", d.get("blocking", ""))], props_db),
+                d.get("action") or "", _en_of(d, "action", d.get("action", ""))),
             props_db))
         _cs = [_char_short(chars.get(n, {}), _char_budget(len(d["characters"])))
                for n in d["characters"]]
@@ -5644,8 +5902,13 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                                               (r.light_grade or "") or _proj_grade,
                                               getattr(r, "tod", "") or ""),
             # 【#202】同上：首帧景别取起幅 framing_start，理由见拆解组装处
-            "framing_short": _framing_angle_short(
-                r.framing_start or r.shot_size or "", r.camera_angle or ""),
+            "framing_short": _apply_hand_safe(
+                _two_shot_framing(
+                    _framing_angle_short(r.framing_start or r.shot_size or "", r.camera_angle or ""),
+                    len(d.get("characters") or [])),
+                " ".join(str(x or "") for x in (r.composition, d.get("action"),
+                                                d.get("blocking"), r.subject_action)),
+                r.shot_size or ""),
             "framing_end_short": _framing_angle_short(
                 r.framing_end or r.shot_size or "", r.camera_angle or ""),
             "lifelike": _lf,
@@ -5673,7 +5936,12 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "state_short": _state_short,
         }
         v = dict(common)
-        _fr2 = _en_size(r.shot_size)
+        _handish2 = bool(_HAND_RE.search(" ".join([
+            str(r.composition or ""), str(d.get("action") or ""),
+            str(r.subject_action or ""), str(r.composition_anchor or "")]))
+        ) and "特写" not in str(r.shot_size or "")
+        _fr2 = _hand_safe_framing(
+            _two_shot_framing(_en_size(r.shot_size), len(d.get("characters") or [])), _handish2)
         v.update({
             # 与拆解组装同一套规则（_bind_subject / _strip_dup_size）：
             # 重组装是"就地重算全部镜头提示词"的入口，两处不一致的话，
@@ -5694,6 +5962,18 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 _en_of(d, "composition", r.composition or ""),
                 d.get("composition_anchor", "")] if x)), _fr2),
         })
+        # 【#303】构图槽里"强调手部"这类微距指令：手部强调只对特写成立
+        v["composition"] = _strip_hand_macro(v.get("composition") or "", r.shot_size or "")
+        # 【#303】手部主语降级：action 主语是"某某的手"时改写成"某某用一只手…"
+        v["action"] = _dehand_subject(v.get("action") or "", r.shot_size or "")
+        # 模型会把手当主体放大成巨手；动作原文常只写 push/hold、不含 hand 一词，
+        # 所以判据看"有无接触 / 手里有无道具"，不看动词。
+        if (not any(k in (r.shot_size or "") for k in ("特写", "大特写"))
+                and not _handish2   # 已退回中全景时不能再写"腰以上"
+                and (d.get("contact_kind") or d.get("contact") or (d.get("props") or []))):
+            v["action"] = ", ".join(x for x in (
+                v.get("action") or "",
+                "framed from the waist up, the whole upper body and face stay inside the frame") if x)
         # 【#292】与拆解组装同一处口径：部位特写不写外观锚词，只写"一只手"。
         _pv2 = _part_shot_vars(str(d.get("action") or ""), r.shot_size or "")
         if _pv2:
@@ -5711,6 +5991,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                     v.get("action") or "", _ov2["suffix"]) if x)
                 d["_obj_only"] = True   # 【#294】纯物件特写：不写轴线站位
         r.image_prompt = render(tpl_ff_shot, v)
+        r.image_prompt = _empty_prompt_clean(r.image_prompt, len(d.get("characters") or []))
         # 180 度轴线（#174）：与拆解组装同一处追加，保证「重组装」也能把站位打进去
         _stg_r = _staging_seg(d, _en_of)
         if _stg_r:

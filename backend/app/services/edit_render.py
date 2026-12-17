@@ -729,13 +729,23 @@ def render(db, t: TaskRecord, params: dict) -> dict:
     update_progress(db, t, 0.03, f"逐段 conform {len(clips)} 段（{w}×{h}@{fps:g}）")
     segs, auds, any_sound = [], [], False
     styles: list[str] = []
+    look_cache: dict[str, str] = {}
     for i, c in enumerate(clips):
         seg = work / f"seg{i + 1:03d}.mp4"
         aud = work / f"seg{i + 1:03d}.m4a"
         sh = shots.get(c.get("shot_idx"))
         text = " ".join([str(getattr(sh, "image_prompt", "") or ""),
                          str(getattr(sh, "subject_action", "") or "")]) if sh else ""
-        look = edit_fx.look_of(c.get("scene") or "", text)
+        # 【#302】调色按**场次**统一，不按单镜文本判定。
+        # 旧版把这一镜的 image_prompt 一起喂给 look_of，同一场夜戏里台词/道具词不同，
+        # 判定就会在「夜雨青蓝」和「室内暖调」之间跳（P14 s7 / s30 就是这样一片冷一片暖）。
+        # 同场只算一次：取该场第一条镜的场景+动作当代表，整场共用同一个 look。
+        # 【#303 真 bug】上一版直接用 scene_key 却**从没定义过它**，渲染在第一次
+        # conform 就 NameError 崩掉。场次键取 clip 的 scene 字段（回落到镜号，单镜成场）。
+        scene_key = str(c.get("scene") or "") or f"shot_{c.get('shot_idx') or i}"
+        if scene_key not in look_cache:
+            look_cache[scene_key] = edit_fx.look_of(scene_key, text)
+        look = look_cache[scene_key]
         prev = clips[i - 1] if i else None
         style = "over"
         if (cfg.get("transition") or {}).get("on"):

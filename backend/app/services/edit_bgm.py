@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 from pathlib import Path
@@ -318,6 +319,113 @@ def build(src: Path, plan_doc: dict, out: Path, fade_in: float = 0.8,
 
 
 # ---------------------------------------------------------------- 一步到位
+def pick(pid: int, eid: int, limit: int = 4) -> dict:
+    """按剧情给一集自动选 BGM（#302：让「02_BGM 整列为空」有一个一键解法）。
+
+    选曲口径（都不是随手取的）：
+    1. 只在本机已下载的库里选（离线硬约束，且不碰云端）；
+    2. 时长要够铺满成片——短曲要在场景切换点重入，接缝越多越容易出「突然安静」，
+       所以时长 ≥ 成片 60% 的优先，越接近整条越好；
+    3. 情绪对得上：拿整集剧本 + 场景文本，和曲名/描述/标签做中文情绪词命中，
+       夜雨/悬疑/告别这套文本要的是「压抑、克制的钢琴/氛围」，不是史诗鼓点。
+    返回 top-N 候选与命中理由，调用方自己决定要不要真用第一首。
+    """
+    import re
+    from sqlalchemy import select
+    from .. import audio_mix, sfx_library as sfx
+    from ..db import Episode, SessionLocal, Shot
+
+    with SessionLocal() as db:
+        doc = edit_edl.load(db, pid, eid)
+        ep_row = db.get(Episode, eid)
+        text = ""
+        if ep_row is not None:
+            text = " ".join(str(getattr(ep_row, k, "") or "") for k in
+                            ("title", "synopsis", "outline", "content"))
+        text += " " + " ".join(str(s.get("note") or "") for s in doc.get("shots") or [])
+        rows = db.scalars(select(Shot).where(Shot.episode_id == eid)).all()
+        text += " " + " ".join(f"{s.subject_action or ''}{(s.dialogue or '')}" for s in rows)
+    total = 0.0
+    for c in doc.get("clips") or []:
+        sp = float(c.get("speed") or 1.0) or 1.0
+        total += max((float(c.get("out") or 0) - float(c.get("in") or 0)) / sp
+                     - float(c.get("xfade") or 0), 0.0)
+    # 渲染/分轨过的话，对账报告里的 total 才是含片头卡的真长度，优先用它
+    rep = Path(edit_edl.edit_dir(pid)) / f"edit_ep{eid}" / "tracks" / "track_report.json"
+    try:
+        if rep.is_file():
+            total = float(json.loads(rep.read_text(encoding="utf-8")).get("total") or total)
+    except Exception:
+        pass
+    total = total or 1.0
+
+    # 剧情 → 想要的曲风：从剧本/场景/台词里读情绪，再拿这套词去比曲名。
+    # （旧版要求「曲名命中」且「剧本也命中同一个词」，两个都得中才算分，结果只剩「夜」这种
+    #   泛词，最后挑出「蟋蟀夜间氛围」「侏儒行走卡通」——比没有 BGM 更糟。）
+    MOOD = {
+        "雨": ("雨", "rain"), "夜": ("夜", "night"), "离别": ("离别", "告别", "离开"),
+        "孤独": ("孤独", "一个人", "独自"), "压抑": ("压抑", "低落", "沉重"),
+        "悬疑": ("悬疑", "秘密", "信", "信封", "不解"), "紧张": ("紧张", "对峙", "冲突"),
+    }
+    mood_tags = set()
+    ctx = (text or "").lower()
+    for tag, kws in MOOD.items():
+        if any(k in ctx for k in kws):
+            mood_tags.add(tag)
+
+    # 曲风词：想要（加）/ 明确不要（减）。这套是「夜雨站台、克制、留白」的取向。
+    want = {"氛围": 6, "ambient": 5, "drone": 5, "钢琴": 6, "piano": 6, "弦乐": 5,
+            "strings": 4, "低沉": 5, "缓慢": 4, "slow": 4, "忧伤": 5, "sad": 4,
+            "emotional": 4, "cinematic": 3, "电影感": 3, "阴暗": 3, "dark": 3,
+            "悬疑": 4, "mystery": 4, "tension": 4, "雨": 3, "rain": 3, "夜": 2, "night": 2}
+    avoid = {"epic": -7, "action": -5, "war": -5, "trailer": -5, "battle": -6,
+             "恐怖": -9, "horror": -9, "惊悚": -9, "scary": -9, "命中": -6, "jump": -6,
+             "卡通": -9, "cartoon": -9, "鬼祟": -9, "搞笑": -9, "funny": -9, "儿歌": -9,
+             "蟋蟀": -9, "昆虫": -9, "鸟": -6, "自然": -6, "动物": -7, "欢快": -8,
+             "热血": -8, "震撼": -4, "鼓": -4, "节奏快": -5, "战斗": -8,
+             "preview": -6, "试听": -6, "短版": -5}
+    cand = []
+    for r in sfx.rows():
+        if r.get("track") != "bgm" or not r.get("downloaded"):
+            continue
+        d = float(r.get("duration") or 0) or 0.0
+        if d < 12:
+            continue
+        name = f"{r.get('name') or ''} {r.get('desc') or ''} {' '.join(r.get('tags') or [])}".lower()
+        score = 0.0
+        hits = []
+        for k, w in want.items():
+            if k in name:
+                score += w
+                hits.append(k)
+        for k, w in avoid.items():
+            if k in name:
+                score += w
+        # 剧本情绪点到曲名同族词，额外加权（只有「夜」时加得很少，避免泛词主导）
+        for tag in mood_tags:
+            if tag in name:
+                score += 3 if tag in ("夜", "雨") else 5
+        # 时长：够长加分（最多 +10，短曲要在场景点循环重入，接缝越多越容易「突然安静」）
+        ratio = d / total
+        score += min(ratio, 1.0) * 10
+        if ratio < 0.3:
+            score -= 5
+        # 长曲偏好：本地库里 BGM 全在 12~57s，循环点就是接缝点，能少循环一次就少一次
+        if d >= 50:
+            score += 6
+        elif d >= 40:
+            score += 4
+        elif d >= 30:
+            score += 2
+        cand.append({"ref": r["id"], "name": r.get("name"), "duration": d,
+                     "score": round(score, 2), "hits": hits,
+                     "why": ("命中 " + "、".join(dict.fromkeys(hits)) if hits else "无曲风词命中") +
+                            f"；时长 {d:.0f}s / 成片 {total:.0f}s"})
+    cand.sort(key=lambda x: (-x["score"], -x["duration"]))
+    return {"episode_id": eid, "total": round(total, 3), "picked": cand[0] if cand else None,
+            "candidates": cand[:limit], "pool": len(cand)}
+
+
 def auto(pid: int, eid: int, ref: str, mode: str = "global", bars: int = 4,
          volume: float = 0.22, fade_in: float = 0.8, fade_out: float = 2.0,
          duck: bool = True, amount_db: float = 12.0) -> dict:

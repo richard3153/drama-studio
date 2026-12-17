@@ -10,11 +10,13 @@
 轨名固定：
 - `01_台词.wav`  voice：每句配音按镜内落点铺（与渲染器同一套口径：0.15s 起播、行间 0.35s、越镜尾贴镜尾）
 - `02_BGM.wav`   bgm  ：自动剪好的那条 BGM，含音量/淡入淡出，**含台词闪避**（就是成片里听到的）
-- `03_音效.wav`  sfx  ：每镜的贴片音（audio_mix.shots）
-- `04_环境音.wav` amb ：从逐段人声底噪抽出来的环境音（渲染时那张 ambient.m4a）
+- `03_音效.wav`  sfx  ：成片页的每镜贴片音 + 特效层的「音效点」（脚步/门/手机/纸/撞击）
+- `04_环境音.wav` amb ：原生底噪 + 按场景生成的环境音床（渲染时的 ambient_bed.m4a）
 
-四条加起来 ≈ 成片音轨（amix normalize=0，无压缩），所以能直接丢进别的剪辑器重混。
+四条加起来 = 成片音轨（amix normalize=0，无压缩），所以能直接丢进别的剪辑器重混。
 另外出一份 `track_report.json`：每条的长度/峰值/RMS/是否为空，避免"导出了但整条是静音"这种假成功。
+
+`video=True` 时逐镜再出 mp4：画面从成片里按镜切，音轨用该镜四轨现混（切点与 stems 完全同源）。
 """
 from __future__ import annotations
 
@@ -175,9 +177,45 @@ def _slice_shots(files: dict[str, Path], items: list[dict], card_off: float,
             "all_silent_shots": silent, "shots": rows}
 
 
+def _mux_shot_clips(rows: list[dict], film: Path, outdir: Path) -> dict:
+    """逐镜 mp4 = 成片里该镜的画面段 + 该镜四轨混音（#302 补画面）。
+
+    【为什么从成片里切，而不是从镜头原片重拼】原片有变速、有叠化、有定格兜底、
+    有调色/颗粒/字幕烧录，重拼一遍等于把渲染器再实现一次，且很难保证和成片一模一样。
+    直接从成片切：所见即所得，切出来的段和观众看到的完全同源。
+    """
+    if not film.is_file():
+        return {"count": 0, "error": "成片还没渲染（先点「按工程渲染」），逐镜画面无法从成片切"}
+    made, fail = [], []
+    for r in rows:
+        sub = outdir / r["dir"]
+        files = [sub / SHOT_TRACK_NAMES[k] for k in ("voice", "bgm", "sfx", "amb")]
+        if not all(f.is_file() for f in files):
+            fail.append({"idx": r["idx"], "why": "缺轨文件"})
+            continue
+        mix = sub / "mix.wav"
+        out = sub / f"{r['dir']}_clip.mp4"
+        try:
+            _run(["-i", str(files[0]), "-i", str(files[1]), "-i", str(files[2]), "-i", str(files[3]),
+                  "-filter_complex",
+                  "[0:a][1:a][2:a][3:a]amix=inputs=4:duration=longest:normalize=0[a]",
+                  "-map", "[a]", "-ac", "2", "-c:a", "pcm_s16le", str(mix)],
+                 f"逐镜混音 s{r['idx']:02d}")
+            _run(["-ss", f"{r['start']:.3f}", "-t", f"{r['dur']:.3f}", "-i", str(film),
+                  "-i", str(mix), "-map", "0:v", "-map", "1:a",
+                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                  "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)],
+                 f"逐镜出片 s{r['idx']:02d}")
+            made.append({"idx": r["idx"], "file": out.name,
+                         "bytes": out.stat().st_size if out.is_file() else 0})
+        except Exception as e:
+            fail.append({"idx": r["idx"], "why": str(e)[:120]})
+    return {"count": len(made), "failed": fail, "items": made}
+
+
 def export_tracks(pid: int, eid: int, db, work: Path | None = None,
-                  mode: str = "full") -> dict:
-    """mode: full=整体导出 / shots=按分镜批量 / both=两份都出（#302）。"""
+                  mode: str = "full", video: bool = False) -> dict:
+    """mode: full=整体导出 / shots=按分镜批量 / both=两份都出；video=True 时逐镜再出 mp4（#302）。"""
     mode = (mode or "full").strip().lower()
     if mode not in ("full", "shots", "both"):
         mode = "full"
@@ -256,51 +294,86 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None,
     files["bgm"] = bp
 
     print("[#269] 开始 音效轨", flush=True)
-    # ③ 音效（每镜贴片音）
+    # ③ 音效 = 成片页的「每镜贴片音」 + 特效层的「音效点」（脚步/开关门/手机震动/翻纸/撞击）
+    #
+    # 【#302 修的真问题】旧版只贴 mixcfg.shots，成片里真正听到的音效点（edit_sfx 合成、
+    # 在渲染时并进 ambient_sfx.m4a 的那条）完全没进分轨。于是 04 环境音拿的是没有音效点的
+    # ambient，四条相加对不上成片——「相加≈成片音轨」这句话是假的。现在把音效点单独合进 03。
     fp = outdir / "03_音效.wav"
-    shots = [s for s in items if (mixcfg.get("shots") or {}).get(str(s.get("shot_idx")))]
-    if shots:
+    sfx_inputs = []          # (path, volume, delay_sec, why)
+    for s in items:
+        item = (mixcfg.get("shots") or {}).get(str(s.get("shot_idx")))
+        if not item or not item.get("ref"):
+            continue
+        p = sfx.resolve(item.get("ref"))
+        if p:
+            sfx_inputs.append((p, float(item.get("volume") or 0.6),
+                               float(s["start"]) + max(float(item.get("offset") or 0), 0.0),
+                               "贴片音"))
+    fx_cfg = {}
+    try:
+        fx_cfg = edit_fx.load(pid, eid)
+    except Exception as e:
+        print(f"[#302] 读特效配置失败，音效点按关处理：{e}", flush=True)
+    points_on = bool((fx_cfg.get("sfx") or {}).get("on"))
+    kinds_used = ""
+    if points_on:
+        try:
+            from sqlalchemy import select
+            from ..db import Shot
+            from . import edit_sfx
+            sdict = {r.idx: r for r in db.scalars(
+                select(Shot).where(Shot.episode_id == eid)).all()}
+            fx_sfx = fx_cfg.get("sfx") or {}
+            pw = edit_sfx.build_track(
+                items, sdict, work / "sfx_points.wav",
+                volume=float(fx_sfx.get("volume") or 0.55),
+                max_per_shot=int(fx_sfx.get("max_per_shot") or 3),
+                offset=card_off, total=total)
+            if pw and Path(pw).is_file():
+                sfx_inputs.append((Path(pw), 1.0, 0.0, "音效点"))
+        except Exception as e:
+            print(f"[#302] 音效点生成失败，只贴贴片音：{e}", flush=True)
+    if sfx_inputs:
         args, fc, labels = [], [], []
-        k = 0
-        for s in shots:
-            item = mixcfg["shots"][str(s["shot_idx"])]
-            p = sfx.resolve(item.get("ref")) if item.get("ref") else None
-            if not p:
-                continue
+        for k, (p, vol, st, _why) in enumerate(sfx_inputs):
             args += ["-i", str(p)]
-            vol = float(item.get("volume") or 0.6)
-            st = float(s["start"]) + max(float(item.get("offset") or 0), 0.0)
-            ms = int(st * 1000)
+            ms = max(int(round(st * 1000)), 0)
             fc.append(f"[{k}:a]aresample={SR},aformat=channel_layouts=stereo,volume={vol},"
-                      f"adelay={ms}|{ms},atrim=0:{st + float(s['dur']):.3f},"
-                      f"asetpts=PTS-STARTPTS[f{k}]")
+                      f"adelay={ms}|{ms},asetpts=PTS-STARTPTS[f{k}]")
             labels.append(f"[f{k}]")
-            k += 1
-        if labels:
-            fc.append("".join(labels) + f"amix=inputs={len(labels)}:duration=longest:normalize=0,"
-                      f"apad,atrim=0:{t},asetpts=PTS-STARTPTS[aout]")
-            _run(args + ["-filter_complex", ";".join(fc), "-map", "[aout]",
-                         "-t", t, "-ac", "2", "-c:a", "pcm_s16le", str(fp)], f"导出音效轨（{len(labels)} 条）")
-        else:
-            _run(["-f", "lavfi", "-i", f"anullsrc=r={SR}:cl=stereo", "-t", t,
-                  "-c:a", "pcm_s16le", str(fp)], "导出音效轨（空白）")
+        fc.append("".join(labels) + f"amix=inputs={len(labels)}:duration=longest:normalize=0,"
+                  f"apad,atrim=0:{t},asetpts=PTS-STARTPTS[aout]")
+        kinds_used = "、".join(sorted({w for *_x, w in sfx_inputs}))
+        _run(args + ["-filter_complex", ";".join(fc), "-map", "[aout]",
+                     "-t", t, "-ac", "2", "-c:a", "pcm_s16le", str(fp)],
+             f"导出音效轨（{len(labels)} 条：{kinds_used}）")
     else:
         _run(["-f", "lavfi", "-i", f"anullsrc=r={SR}:cl=stereo", "-t", t,
-              "-c:a", "pcm_s16le", str(fp)], "导出音效轨（本集没配贴片音）")
+              "-c:a", "pcm_s16le", str(fp)], "导出音效轨（本集没配贴片音、也没开音效点）")
     files["sfx"] = fp
 
     print("[#269] 开始 环境音轨", flush=True)
-    # ④ 环境音（复用渲染器那一份 ambient.m4a；没有就从逐段 m4a 现抽）
+    # ④ 环境音 = 原生底噪 + 按场景生成的环境音床（= 成片里 ambient_sfx 之前那一条）
+    #
+    # 【#302】旧版拿 ambient_delay.m4a（只有原生底噪），漏了「环境音床」这一层，
+    # 所以 04 注定比成片安静一大截。ambient_bed.m4a 才是渲染时 native+bed 的合成结果，
+    # 且已按片头卡后移过，直接用它。
     ap = outdir / "04_环境音.wav"
-    # 渲染器会把环境音按片头卡后移（ambient_delay.m4a）；分轨要用同一份，否则环境音比画面早一整个片头卡
-    amb_src = work / "ambient_delay.m4a"
-    if not amb_src.is_file():
-        amb_src = work / "ambient.m4a"
-    if not amb_src.is_file():
+    amb_src, amb_why = None, ""
+    for cand, why_ in (("ambient_bed.m4a", "原生底噪 + 场景环境音床"),
+                       ("ambient_delay.m4a", "只有原生底噪（没渲染过环境音床）"),
+                       ("ambient.m4a", "只有原生底噪（未后移片头卡）")):
+        if (work / cand).is_file():
+            amb_src, amb_why = work / cand, why_
+            break
+    if amb_src is None:
         auds = sorted(work.glob("seg*.m4a"))
         if auds:
             try:
-                amb_src = edit_render._ambient_track(auds, amb_src, work, True, expect=plan_total)
+                amb_src = edit_render._ambient_track(auds, work / "ambient.m4a", work, True,
+                                                     expect=plan_total)
+                amb_why = "从逐段人声现抽的底噪"
             except Exception as e:
                 print(f"[#268] 环境音抽取失败（{e}），本条留空", flush=True)
     amb_cfg = mixcfg.get("ambient") or {}
@@ -328,9 +401,12 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None,
                          "text": p["text"][:16]}
                         for p in plan if p["gain_db"] or p["tempo"] > 1.001],
               "duck": {"enabled": duck_on, "amount_db": duck_amt, "intervals": len(iv)},
+              "sources": {"sfx": kinds_used, "amb": amb_why},
               "tracks": {}}
-    why = {"voice": "本集没有台词", "bgm": "混音配置里没选 BGM",
-           "sfx": "本集没配贴片音效", "amb": "没有环境音源（镜头视频本身无音）"}
+    why = {"voice": "本集没有台词",
+           "bgm": "混音配置里没选 BGM（成片页可一键自动选曲）",
+           "sfx": "既没配贴片音、特效层也没开音效点",
+           "amb": "没有环境音源（镜头视频本身无音、也没渲染环境音床）"}
     arr = {}
     for key, p in files.items():
         st, mono = _fix_len(p, total)
@@ -340,8 +416,20 @@ def export_tracks(pid: int, eid: int, db, work: Path | None = None,
     report["balance"] = _balance(arr["voice"], arr["amb"], iv) if iv else None
     if mode in ("shots", "both"):
         print("[#302] 开始按分镜切片", flush=True)
-        report["shots"] = _slice_shots(files, items, card_off, total,
-                                       outdir.parent / "tracks_shots", eid)
+        shots_dir = outdir.parent / "tracks_shots"
+        report["shots"] = _slice_shots(files, items, card_off, total, shots_dir, eid)
+        if video:
+            print("[#302] 开始逐镜出片（画面从成片切）", flush=True)
+            # 成片在 export/ 根下（不是 tracks 的父目录 edit_epNN 里），两条路都试一遍
+            film = None
+            for cand in (outdir.parent.parent / f"final_ep{eid}_edit.mp4",
+                         outdir.parent / f"final_ep{eid}_edit.mp4"):
+                if cand.is_file():
+                    film = cand
+                    break
+            report["clips"] = _mux_shot_clips(report["shots"].get("shots") or [],
+                                              film or (outdir.parent.parent / f"final_ep{eid}_edit.mp4"),
+                                              shots_dir)
     (outdir / "track_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     return report
