@@ -976,6 +976,12 @@ def state() -> dict:
             stale += 1
     if stale:
         js.setdefault("meta", {})["stale_items"] = stale
+    # 排序口径是「适配度第一键、旧总分第二键」，不能只在扫描末尾排一次：
+    # 老存档是按旧总分存的，直接读出来会把"适配度高但总分低"的条目压在后面，
+    # 而界面上明写着"列表已按适配度从高到低排"——读的时候也必须按同一口径排。
+    if js.get("items"):
+        js["items"].sort(key=lambda x: (-x.get("fit", 0), -x.get("score", 0),
+                                        x.get("topic", ""), x.get("title", "")))
     return js
 
 
