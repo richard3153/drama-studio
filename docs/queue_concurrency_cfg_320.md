@@ -56,6 +56,8 @@ while _light_running >= light_limit():
 
 「⚙️ 配置」tabs 加 `任务队列`（第 3 个），组内一个数字输入 1–4 + 「恢复 1」+ 说明（显卡任务始终串行 / CPU 通道是另一条队列 / 不用等显卡），底部实时显示 `effective.queue.light_concurrency` 与 `light_running`。
 
+底部任务栏的 tooltip 原来写死"同时只跑 1 条"，上限可配之后会骗人；改成读 `effective.queue.light_concurrency`（挂载时取一次 + 每 60 s 刷），实测设 1 显示「同时跑 1 条」、设 2 刷新后显示「同时跑 2 条」。
+
 **踩坑**：`index.css` 里 tab 显隐是一条白名单规则
 
 ```css
