@@ -722,7 +722,8 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
           q4: dict | None = None, q5: dict | None = None, q6: dict | None = None,
           expect_look: dict | None = None, free_comfy: bool = True,
           expect_prop_ratio: float = 0.0, q7: dict | None = None,
-          expect_style: str = "", panels: dict | None = None) -> dict:
+          expect_style: str = "", panels: dict | None = None,
+          hands: dict | None = None) -> dict:
     """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
     items: list[dict] = []
     issues: list[str] = []
@@ -1187,12 +1188,27 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             issues.append(f"画面是分格拼版（约 {_pn} 格），不是单幅镜头："
                           f"i2v 会照着格线运动，必须重出")
 
+    # ⑬ 【#315】手部畸形（21 点关键点数值判据，CPU，不占 GPU）
+    # 补的是"手指畸形/六指/巨手只能靠人眼"这个缺口：VL 看不见指骨比例，
+    # 也数不清手指。判据只抓"超出一大截"的量级（见 hand_qc 的注释），
+    # 阈值在 661 帧真实 AI 首帧上标定过：只有 P14 s12 那只巨手被判死，
+    # 真人四张标准手图全部通过，正常帧不会被误伤重跑。
+    if isinstance(hands, dict) and "ok" in hands:
+        _hok = bool(hands.get("ok"))
+        _hn = int(hands.get("hands") or 0)
+        items.append({"k": "hands", "ok": _hok,
+                      "why": (hands.get("why") or ("手型正常" if _hok else "手型异常"))
+                             if _hn else "未检出手，跳过"})
+        if not _hok:
+            issues.append(f"手部畸形：{hands.get('why') or '指骨比例异常'}——"
+                          f"这种帧一出特写就露馅，必须重出")
+
     fails = [it for it in items if not it["ok"]]
     verdict = "fail" if fails else ("pass" if len(items) >= 5 else "error")
     # 评分：fail 项按严重度扣（人数/道具/比例扣满，其它扣 10 分）
     score = 100 - sum(18 if it["k"] in ("people", "props", "extra", "prop_scale",
                                         "identity", "content", "anatomy",
-                                        "style", "pose", "panel") else 10
+                                        "style", "pose", "panel", "hands") else 10
                       for it in fails)
     score = max(30, min(100, score))
     # 【#241】"先分类、再定点修"（DramaAgent 的做法）：把失败项翻成**修复动作**，
@@ -1209,7 +1225,10 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             "style": "neg_boost", "pose": "framing_boost",
             # 【#303】分格是"版式退化"，换种子最有效；负向已经写了 panel 词也没挡住，
             # 所以主修法是 reseed，并顺手加强负向。
-            "panel": "reseed"}
+            "panel": "reseed",
+            # 【#315】手部畸形：多出/长出一节手指基本是这一个种子的偶发，换种子最省；
+            # 巨手那种（手占满画面）还得同时改构图句，所以跟 anatomy 一样带上 framing_boost。
+            "hands": "reseed"}
     repair = []
     for it in fails:
         act = _ACT.get(it["k"])
@@ -1292,6 +1311,24 @@ async def _as_budget(coro, t0: float):
     return await asyncio.wait_for(coro, timeout=left)
 
 
+async def _hand_check(image_path: str) -> dict | None:
+    """【#315】手部关键点判据（CPU，ONNX，不占显存、不排 ComfyUI 队列）。
+
+    权重缺失/依赖缺失就返回 None（这一项跳过，不影响其它判据）。单帧 20~500 ms，
+    相对 VL 取证的分钟级开销可以忽略，所以**每帧都跑**，不再按景别/动作词筛：
+    实测 661 帧里只有 1 帧被判死，筛了反而漏掉"远景里伸过来一只巨手"这种。
+    """
+    try:
+        from . import hand_qc
+        _ok, _why = hand_qc.available()
+        if not _ok:
+            return None
+        return await asyncio.to_thread(hand_qc.analyze, image_path)
+    except Exception as e:      # 判据出问题不能把整条质检带崩
+        return {"ok": True, "hands": 0, "per_hand": [],
+                "why": f"手部判据不可用（{type(e).__name__}）", "skip": True}
+
+
 async def qc_frame(db, shot, image_path: str, *, model: str = "",
                    free_comfy: bool = True) -> dict:
     """对一张首帧做质检。永不抛异常——出错也返回 verdict=error 的结果字典。"""
@@ -1356,6 +1393,7 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         await _unload_model(model)   # 用完即卸，别占着 ComfyUI 要用的显存
 
     _pn = detect_panels(image_path)   # 【#303】像素判据，模型一句话没答也要有结论
+    _hands = await _hand_check(image_path)   # 【#315】同样不依赖 VL
     if not any((q1, q2, q3, q4, q5, q7)):
         if _pn.get("panels", 1) > 1:
             # 分格是"版式坏了"，不需要 VL 也能定案：直接判 fail 让上层换种子重出，
@@ -1366,7 +1404,16 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
                     "items": [{"k": "panel", "ok": False,
                                "why": _pn.get("why") or "画面被切成多格"}],
                     "score": 60, "repair": ["reseed"], "fail_cats": ["panel"],
-                    "evidence": {"panels": _pn}, "model": model,
+                    "evidence": {"panels": _pn, "hands": _hands}, "model": model,
+                    "elapsed": round(time.time() - t0, 1)}
+        # 【#315】手部判据同样不依赖 VL：巨手是"画面级硬缺陷"，模型没答也照样判。
+        if isinstance(_hands, dict) and _hands.get("hands") and not _hands.get("ok"):
+            return {"verdict": "fail",
+                    "note": f"手部畸形：{_hands.get('why')}（质检模型未答，按关键点直接判）",
+                    "issues": [f"手部畸形：{_hands.get('why')}"],
+                    "items": [{"k": "hands", "ok": False, "why": _hands.get("why")}],
+                    "score": 60, "repair": ["reseed"], "fail_cats": ["hands"],
+                    "evidence": {"panels": _pn, "hands": _hands}, "model": model,
                     "elapsed": round(time.time() - t0, 1)}
         return {"verdict": "error",
                 "note": ("质检模型在总预算内一句话都没答出来（多半被挤到 CPU 推理）"
@@ -1386,7 +1433,7 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         _style_fam = ""
     res = judge(shot, q1, q2, q3, q4, q5, q6, expect_look=_expect_look,
                 expect_prop_ratio=_prop_ratio, q7=q7, expect_style=_style_fam,
-                panels=detect_panels(image_path))
+                panels=detect_panels(image_path), hands=_hands)
     if budget_hit:
         res["note"] = ((res.get("note") or "") +
                        f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/6 项）").strip("；")
@@ -1395,7 +1442,8 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
     res.update({"model": model, "elapsed": round(time.time() - t0, 1), "image": str(image_path),
                 "people_expected": len(_char_names(shot)), "props_expected": _prop_names(shot)})
     res["evidence"].update({"raw_q1": q1, "raw_q2": q2, "raw_q3": q3, "raw_q4": q4,
-                            "raw_q5": q5, "raw_q6": q6, "expect_look": _expect_look})
+                            "raw_q5": q5, "raw_q6": q6, "expect_look": _expect_look,
+                            "hands": _hands})
     return res
 
 

@@ -1,6 +1,16 @@
-# 开发日志 / Changelog
-
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
+
+- **#315 集成①：手部 21 点关键点数值判据进 QC 第 ⑬ 项（2026-12-18）**：落地雷达 #314 判「适用」的头号条目 `yakhyo/mediapipe-hand-landmark-onnx`（fit 82，Apache-2.0），补的是"手指畸形 / 六指 / 巨手只能靠人眼"这个缺口——VL 看不见指骨比例，也数不清手指。
+  - **不装 torch、不占显存**：官方 `models/onnx_model.py` 原样内置成 `backend/app/services/vendor/hand_landmark_onnx.py`（LICENSE 一并拷入 vendor），自写 `services/hand_qc.py` 做判据层，只用后端 venv 现成的 onnxruntime 1.32 + cv2 5.1 + numpy 2.5，**CPU provider**，不跟 ComfyUI 抢显存、不排它的队列。权重 `tools/hand_landmark/palm_detection_full.onnx`（4,602,493 B）+ `hand_landmark_full.onnx`（10,914,166 B）。
+  - **第一版判据全崩（教训）**：用"指骨总长 / 腕到指尖直线距离"+"2D 指骨交叉数"，官方四张**正常手**全被判死（victory 报"交叉 3 处"、thumb_up 报"交叉 4 处"）。根因：握拳时腕到指尖很短、比值天然飙高；2D 投影下拇指横穿食指是正常姿势。改成**与姿势无关**的量：`每指三关节骨长之和 / 3D 掌长（world[9]→world[0]）`，伸直度与交叉数降级为只报数。
+  - **阈值在 661 帧真实 AI 首帧上标定，不是拍脑袋**：P13/P14/P15 共量到 320 只手，`palm_ratio` p10/50/90 = 0.278/0.47/0.628（真人 0.63–0.77）→ **掌宽/掌长比只报数不判死**（侧握、透视都会压扁；P13 s10 双手抱文书那种正常帧会被误杀）；指骨比按"真人 4 张 ∪ AI 320 只手"的并集取区间。
+  - **判死方向不对称**：短于下限给 45% 区宽余量（几乎都是被道具挡住/透视压缩，或关键点没落准），长于上限只给 30%（骨头不会凭空变长，长了就是巨手）。再叠两道门槛：手部置信 <0.75 或手宽 <画面 6% 只报数不判定。
+  - **两个真 bug**：① BlazePalm 对同一只手出两个锚点，歪的那次解码把指骨比量得离谱（P13 s11 拿纸那只手 index 0.387）→ 加 bbox IoU>0.5 去重，取高置信那份；② `draw()` 画的是**未过滤**的全部手掌，图上有骨架、结果里却没这只手，验收时看不出问题出在哪 → 统一走 `_detect()`。
+  - **实测**：真人 4 张验收图**全部 `ok=True`**（16.8–503.7 ms，首调含建 session）；661 帧 AI 首帧里**只判死 1 帧 = P14 s12 那只巨手**（middle 1.542 / ring 1.293），另 6 帧降到 warn 级（如 P14 s8 跪姿手 0.888 置信但肉眼看正常），误杀率 0.2%。单帧 15–280 ms。
+  - **接线**：`frame_qc.py` 新增 ⑬ `hands` 项（扣 18 分，修复动作 `reseed`），`_hand_check()` 走 `asyncio.to_thread` 每帧都跑（相对 VL 的分钟级开销可忽略，按景别筛反而会漏掉"远景里伸过来一只巨手"）；**不依赖 VL**——模型一句话没答出来时，分格与手部两条像素判据照样能定案 fail，不再落成 error 把坏帧留在盘上。证据进 `res.evidence.hands`。
+  - 验收图 `docs/screenshots/357_hand_qc_rule.png`（上排真人正常手 pass，下排 P14 s12 巨手 fail）。
+
+EADME 迁出以保持主文档可读。
 
 - **#315 Wan2.2-Fun-5B 相机档补 48ch VAE 打通出图：相机控制是真的，但 8 GB 卡上只能当验证档（2026-12-18）**：用户原话「补 48 通道 VAE 把 ② 出图打通（约 1.3 GB，路径已清楚，出了图才能验相机控制到底值不值）」。
   - **两个旧结论被推翻**（上一轮文档写错了，`docs/wan5b_camera_profile_313.md` 已整篇重写）：① 相机适配器入口是 **24 通道 + `PixelUnshuffle(16)`**，不是 96——`config.json` 的 `in_dim_control_adapter: 24` 本来就是对的，`6144 = 24×16²`；上一轮把 ComfyUI 硬编码的 `PixelUnshuffle(8)` 当成唯一解才反推出 96。② **不需要 24→96 的相机嵌入桥**：官方 pipeline 的 24 通道就是 6 条 plücker × 4 帧时域打包（`repeat_interleave`→`view(b,f//4,4,c,h,w)`→`permute`→`view(...,c*4,...)`），与 ComfyUI `WanCameraEmbedding` 的输出逐位一致，直连即可。

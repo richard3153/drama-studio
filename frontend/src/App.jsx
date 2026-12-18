@@ -1452,7 +1452,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   const qcOne = async (s, retry = 0) => {
     if (!s.first_frame_path) { setGenMsg('本镜还没有首帧：先出首帧再质检'); return }
     setBusy(b => ({ ...b, [s.id]: 'qc' }))
-    setGenMsg(`第 ${s.idx} 镜质检中：视觉模型正在对照镜头卡核人数/景别/道具/伪字/多余元素/动作（首次含模型加载，约 20~60 秒）`)
+    setGenMsg(`第 ${s.idx} 镜质检中：视觉模型正在对照镜头卡核人数/景别/道具/伪字/多余元素/动作，另跑手部关键点与分格像素判据（首次含模型加载，约 20~60 秒）`)
     try {
       const r = await post(`/shots/${s.id}/qc`, { retry })
       for (let i = 0; i < 150; i++) {
