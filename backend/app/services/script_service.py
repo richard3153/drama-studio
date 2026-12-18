@@ -5515,7 +5515,12 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             _cs = [_beauty_short] + _cs
         _cs = _soften_looks(_beauty, _cs)
         # 【#307】特写/近景摘下半身词（见 _head_shot_clothes：白裙+白鞋会把特写拉成"巨头小人"）
-        if _is_head_shot(r.framing_start or r.shot_size or ""):
+        # 【#322 修】这里原来写的是 `r.framing_start or r.shot_size`——外层循环变量叫 `shot`，
+        # `r` 是别处的局部名，拆解走到这一步直接 NameError（整集拆解在 0.95 掉成 failed）。
+        if _is_head_shot(slots_en.get("framing_start", "")
+                         or slots_en.get("shot_size", "")
+                         or shot.get("framing_start", "")
+                         or shot.get("shot_size", "")):
             _cs = [_head_shot_clothes(x) for x in _cs]
         # 角色名 → 外观短句（供同一循环里渲染"单人版"提示词）
         # 预算放 30 词：22 词会把 age/职业先挤掉（s3 的 solo 只剩

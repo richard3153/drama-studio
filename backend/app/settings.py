@@ -28,6 +28,12 @@ DEFAULTS: dict[str, Any] = {
         "extra_model_paths": r"D:\Comfy-Desktop\extra_paths.yaml",
         "ollama_url": "http://127.0.0.1:11434",
         "ollama_model": "qwen3.5:4b",
+        # 【#322】给 Ollama 的 num_gpu（同时上几张卡的层）。留空 = 不指定（Ollama 自己决定）。
+        # 现场：Ollama 0.40.23 在 621.47 驱动上拉起 llama-server 直接崩
+        # `CUDA error: device kernel image is invalid`（GPU 路径不可用），
+        # 但同一模型 `num_gpu=0` 纯 CPU 跑得通（4B 短答 2.3s）。
+        # 所以做成可配：显卡/Runner 出问题时填 0 先保功能，修好驱动再清空回 GPU。
+        "ollama_num_gpu": "",
         # 首帧视觉质检模型（看图对照镜头卡）。必须用 2b 级：
         # 实测 qwen3-vl:8b 在 8G 卡 + ComfyUI 常驻下只能部分上 GPU，
         # prefill 0.56 t/s、生成 1.6 t/s，一张图要 10 分钟以上（ollama 强制
@@ -169,6 +175,7 @@ DEFAULTS: dict[str, Any] = {
 # 允许写入的键（白名单；避免前端误传把 yaml 写坏）
 _ALLOWED = {
     "server": {"comfyui_url", "comfyui_dir", "extra_model_paths", "ollama_url", "ollama_model",
+               "ollama_num_gpu",
                "qc_model", "blender_exe", "breakdown_mode", "breakdown_plan_model"},
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
                "default_video", "ref_video", "talk_video", "upscale_model",

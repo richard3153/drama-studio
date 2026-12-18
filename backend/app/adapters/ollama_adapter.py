@@ -112,6 +112,15 @@ class OllamaAdapter:
         # 长 JSON（分镜拆解 12~18 镜）就是在这一步被切断成 Unterminated string。
         if num_predict:
             payload["options"]["num_predict"] = int(num_predict)
+        # 【#322】num_gpu 可配：留空不写（Ollama 自动分层）。填 0 = 纯 CPU——
+        # 现场 GPU 路径崩在 `CUDA error: device kernel image is invalid`，
+        # CPU 档能保剧本/拆解/槽位这些文本环节继续跑通。
+        _ng = (app_settings.get("server", "ollama_num_gpu") or "").strip()
+        if _ng:
+            try:
+                payload["options"]["num_gpu"] = int(_ng)
+            except ValueError:
+                pass
         if json_mode:
             payload["format"] = "json"
         if disable_think:

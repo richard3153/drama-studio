@@ -481,7 +481,8 @@ def _seg_duration(p: Path, fallback: float) -> float:
 
 def _jianying_canvas(db, project_id: int) -> tuple[int, int]:
     """按项目画幅定剪映画布（#246）：以前硬编码 1080×1920，16:9/1:1 项目导进去会变形。"""
-    from .db import Project
+    from ..db import Project          # 2026-12-19：原写 `from .db`（app.services.db 不存在），
+    # 剪映导出必炸 ModuleNotFoundError；且该 import 落在 try 之外，连兜底都进不去。
     try:
         pj = db.get(Project, project_id)
         ratio = (getattr(pj, "aspect_ratio", "") or "9:16").strip()
