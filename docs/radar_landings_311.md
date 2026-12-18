@@ -8,7 +8,7 @@
 | 1 | `riponcm/nextgenUp`（MIT，桌面超分/抠图套件） | **部分落地**：核心能力我们已有更完整的，缺的"抠图"补上了 | `POST /api/assets/{id}/cutout` + 资产卡「✂️ 抠成透明底」 |
 | 2 | `Kwai-Kolors/Kolors-IP-Adapter-FaceID-Plus`（apache-2.0） | **不落地**（8G 卡装不下，见第四节） | — |
 | 3 | `Ivan-Ayub97/Warlock-Studio`（MIT，超分/修复/插帧套件） | **已有且更强**：RIFE 走独立 ONNX，不依赖 ComfyUI | `edit_motion.model_interp()`（#299） |
-| 4 | `alibaba-pai/Wan2.2-Fun-5B-Control-Camera`（apache-2.0） | **下载中**，链路待接（见第五节） | 权重落 `models/diffusion_models/` |
+| 4 | `alibaba-pai/Wan2.2-Fun-5B-Control-Camera`（apache-2.0） | 权重**已下完并校验**；本机 ComfyUI 0.45.2 **认不出这个 5B 变体**（见第五节），需重打包或等上游 | 权重落 `models/diffusion_models/` |
 | 5 | `onnx-community/kitten-tts-nano-0.1-ONNX`（apache-2.0） | **不落地**（要 espeak-ng 系统库 + 只有英文，见第六节） | — |
 | 6 | `imgly/background-removal-js`（AGPL-3.0） | **换成同族本地权重落地**：BiRefNet，不用 AGPL、不从 CDN 拉模型 | 同第 1 条 |
 | 7 | `sisniha/frame_interpolation`（rife/film safetensors） | **权重已就位**，作为 ComfyUI 侧长片插帧通路备用 | `models/frame_interpolation/`（5 个文件） |
@@ -90,27 +90,47 @@ P14/P15 六张角色板的相似度已经够用。**结论：不引入**，把�
 
 ---
 
-## 五、Wan2.2-Fun-5B-Control-Camera：权重下载中，链路方案已定型
+## 五、Wan2.2-Fun-5B-Control-Camera：权重到位，但本机 loader 认不出这个 5B 变体
 
 **它解决什么**：现在导演台的 13 条运镜只写进提示词，模型"理解个大概"；这条模型吃的是**相机位姿**
 （plücker 嵌入），推/拉/摇/移是几何约束，不是形容词。
 
-**现状**（可复现）：
+**权重状态（已验证，不是"应该没问题"）**：
 
-- 权重 `diffusion_pytorch_model.safetensors` = **10,491,690,400 B（10.5 GB）**，
-  走 hf-mirror 断点续传脚本 `D:\WFMJ\tools\_hfdl.py` 下到
-  `models/diffusion_models/Wan2.2-Fun-5B-Control-Camera.safetensors`；本轮结束时仍在跑（约 14%）。
-- 节点侧**不用装新东西**：`Wan22FunControlToVideo` 来自 ComfyUI 原生 `comfy_extras.nodes_wan`
-  （吃 `positive/negative/vae/width/height/length`，可选 `ref_image`、`control_video`）；
-  相机位姿走 WanVideoWrapper 的 **`WanVideoFunCameraEmbeds`**（输出 `CAMERACTRL_POSES` 编码，
-  带 `strength / start_percent / end_percent`）。
-- 复用的现成资产：`umt5_xxl_fp8_e4m3fn_scaled.safetensors`（6.4 GB）、`wan_2.1_vae.safetensors`（242 MB）
-  本机都在，**只需补 5B 主权重这一个文件**。
+- 文件 `models/diffusion_models/Wan2.2-Fun-5B-Control-Camera.safetensors`，
+  **10,491,690,400 B，与 HF HEAD 的 Content-Length 完全一致**（hf-mirror + Range 续传，中途断过一次已续上）。
+- 解析 safetensors 头：**831 个张量，全部 BF16**（不是 fp16），`dim 3072 / 30 层 / ffn 14336`，
+  `head.head.weight [192, 3072]` → `out_dim 48`，`patch_embedding [3072, 100, 1, 2, 2]` → **in_dim 100**，
+  另有 `control_adapter.conv` 6 个张量（WanCamAdapter，`in_dim_control_adapter 24`）。
+  与仓库 `config.json` 完全对得上（`model_type: ti2v`, `in_dim 100`, `out_dim 48`, `add_control_adapter: true`）。
 
-**接法（下一轮直接照做）**：导演台的运镜预设 → 生成 81 帧相机轨迹（pan/tilt/zoom/dolly 参数化）→
-`WanVideoFunCameraEmbeds` → 采样 → 对比"提示词运镜 vs 位姿运镜"同镜同种子两条。
-**风险**：5B fp16 = 10.5 GB > 8 GB 显存，必须靠 block-swap / fp8 量化，
-81 帧 480p 预计单镜 8–15 分钟（待实测，不预设结论）。
+**实测：跑不起来，卡在加载（不是显存）**。17 帧 480×832、4 步的冒烟图提交后 14.5 s 报错：
+
+```
+UNETLoader -> ERROR: Could not detect model type of: ...Wan2.2-Fun-5B-Control-Camera.safetensors
+```
+
+**根因（读源码定位，不是猜）**：
+
+1. `comfy/model_detection.py:775` 看到 `control_adapter.conv.weight` 就把模型判成
+   `model_type = camera_2.2`；
+2. 而 `comfy/supported_models.py:1448 WAN22_Camera` 的配置档写死 **`in_dim: 36`**，
+   我们这颗权重是 **in_dim 100**（Wan2.2 TI2V 5B 的 48 latent × 2 + 4 mask，正是
+   `nodes_wan.py:124 Wan22FunControlToVideo` 拼出来的通道数）；
+3. `model_config_from_unet_config` 用 `in_dim` 做全字段匹配 → 没有一档命中 → 返回 None → 报"认不出类型"。
+4. 全库 grep `"in_dim": 100` **零命中**：ComfyUI 0.45.2 只给 14B 的 camera/fun 建了配置档，
+   **5B 的 camera 变体压根没有档**。
+
+**结论**：这不是"显存不够"，是"没有配置档"。三条路，按性价比排：
+
+- **A（等）**：ComfyUI 上游补 5B camera 档后直接可用；权重留着不浪费。
+- **B（重打包，半天量级）**：把 `control_adapter` 折成 ComfyUI 期望的 concat 口径，
+  或写一个自定义 `supported_models` 注册项（`in_dim 100 + WanCamAdapter`）——技术上确定可行，
+  但需要先确认 `WanCamAdapter` 的 `camera_conditions` 通道顺序与 `WanVideoFunCameraEmbeds` 输出一致。
+- **C（换栈）**：走 WanVideoWrapper 的 `WanVideoModelLoader`（本机已装，`WanVideoFunCameraEmbeds` 就是它的），
+  它对原始单文件的宽容度更高；代价是 8 GB 上必须 `blocks_to_swap`，速度未知。
+
+**显存提醒仍然成立**：BF16 10.5 GB > 8 GB，任何一条路都要 block-swap / fp8，单镜耗时未实测。
 
 ---
 
@@ -135,5 +155,5 @@ P14/P15 六张角色板的相似度已经够用。**结论：不引入**，把�
 - 改 `backend/app/api.py`：`cutout` 任务注册 + `POST /api/assets/{aid}/cutout`
 - 改 `frontend/src/App.jsx`：资产卡新增「✂️ 抠图」卡片（角色/道具/场景三类可见）
 - 权重：`models/frame_interpolation/`（rife47/49.pth + rife/film safetensors）、
-  `models/diffusion_models/Wan2.2-Fun-5B-Control-Camera.safetensors`（下载中）
+  `models/diffusion_models/Wan2.2-Fun-5B-Control-Camera.safetensors`（已下完，10,491,690,400 B，待重打包/等上游）
 - 依赖：`backend/.venv` 装了 `kittentts`（仅为验证，当前未接任何链路，可在需要时 `pip uninstall`）
