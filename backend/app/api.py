@@ -279,9 +279,20 @@ def settings_put(body: dict):
     # 这种操作永远 400（"models.yaml 里没有这个档"），8G 卡只能去手改 yaml。
     # 数值键在这里只校验"是正整数（或正数）"，不查 registry。
     _NUM_MODEL_KEYS = {"h3_long_side", "ltx_long_side", "ltx_short_shot_max",
-                       "video_stall_minutes", "video_shift"}
+                       "video_stall_minutes", "video_shift",
+                       "previz_control_strength", "previz_control_end"}
+    # 【#310】`models` 组里还有两个**字符串参数**（不是档位名）：控制开关与权重文件名。
+    # 不在这里放行的话，改它们会被当成"models.yaml 里没有这个档"直接 400。
+    _STR_MODEL_KEYS = {"previz_control", "previz_control_patch"}
     for k, v in models.items():
         if k not in S._ALLOWED["models"]:
+            continue
+        if k in _STR_MODEL_KEYS:
+            s = str(v or "").strip()
+            if k == "previz_control" and s.lower() not in ("auto", "off"):
+                errs.append("models.previz_control 只能是 auto / off")
+            if k == "previz_control_patch" and s and not s.endswith(".safetensors"):
+                errs.append("models.previz_control_patch 必须是 .safetensors 文件名")
             continue
         if k in _NUM_MODEL_KEYS:
             try:
@@ -3159,6 +3170,7 @@ class ShotGenBody(BaseModel):
     octree: int | None = None        # 3D 白模八叉树分辨率（默认 256）
     steps: int | None = None         # 3D 白模采样步数（默认 20）
     max_faces: int | None = None     # 3D 白模减面目标（默认 120000，浏览器 previz）
+    seed: int | None = None          # 【#310】固定种子：A/B 实测要同一噪声起点才可比
     # 尾帧续接（2026-12-05）：尾帧默认以本镜首帧为底图 img2img，保证首尾同源，
     # 双帧 i2v 才不会在 4 秒里把 A 形变成 B（s10"糊成色块"的根因）。
     end_from_first: bool | None = None   # False = 退回旧行为（独立文生图）
@@ -3964,7 +3976,8 @@ async def gen_shot_video_api(sid: int, body: ShotGenBody | None = None):
         t = TaskRecord(type="shot_video", status="pending",
                        params_json=json.dumps({"shot_id": sid, "prefer_tier": b.prefer_tier,
                                                "duration": b.duration,
-                                               "model_key": b.model_key}, ensure_ascii=False))
+                                               "model_key": b.model_key,
+                                               "seed": b.seed}, ensure_ascii=False))
         db.add(t)
         db.commit()
         db.refresh(t)

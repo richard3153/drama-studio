@@ -594,7 +594,10 @@ else:
     box("wall_back", (8.0, 0.12, 3.0), (0, 4.0, 1.5))
     box("wall_l", (0.12, 8.0, 3.0), (-4.0, 0, 1.5))
     box("wall_r", (0.12, 8.0, 3.0), (4.0, 0, 1.5))
-    box("table", (1.6, 0.8, 0.75), (0.0, 1.6, 0.37))
+    # 默认摆一张桌子当"房间里有件家具"的尺度参照；但 #310 的深度控制片不能带它——
+    # 分镜没写道具时这张桌子是模板凭空加的，当硬几何喂给 H3 会在画面正中长出一张桌子。
+    if not P.get("no_table"):
+        box("table", (1.6, 0.8, 0.75), (0.0, 1.6, 0.37))
 '''
 
 # 人形：优先导入角色真身（MPFB 人体 / 着衣 GLB），拿不到才退回圆柱+球体替身。
@@ -749,8 +752,10 @@ for p in P["people"]:
     h.color = (0.88, 0.88, 0.90, 1)
 
 pts = P["people"]
-tx = sum(p["x"] for p in pts) / len(pts)
-ty = sum(p["y"] for p in pts) / len(pts)
+# 空名单（#310 的"只锁场景"深度片就是故意不出人）：瞄点退回原点/场景中心，
+# 否则 sum/len 会 ZeroDivisionError，整条深度序列渲不出来。
+tx = sum(p["x"] for p in pts) / len(pts) if pts else 0.0
+ty = sum(p["y"] for p in pts) / len(pts) if pts else 0.0
 # 道具特写镜由 build_params 直接指定瞄准点（道具中心），不按人群均值瞄
 if P.get("aim_xy"):
     tx, ty = float(P["aim_xy"][0]), float(P["aim_xy"][1])
@@ -826,7 +831,7 @@ if P.get("prop_focus") and P.get("props"):
 '''
 
 # 固定机位静帧：原 previz 行为（车厢退不到位的焦距补偿也留在这里）
-_SCRIPT_STILL = r'''
+_SCRIPT_CAM_STATIC = r'''
 camp = bpy.data.cameras.new("cam")
 camp.lens = P["lens"]
 camp.sensor_fit = 'VERTICAL'
@@ -848,6 +853,12 @@ if P["scene_kind"] == "bus":
     cy = min(cy, 5.2)
 elif P["scene_kind"] == "tunnel":
     cy = min(cy, 34.0)
+else:
+    # room：#310 才发现的坑 —— 房间后墙在 y=4.0（内表面约 3.94），而相机在 ty+dist
+    # （人站 y=2、中景 3.8 米 → y=5.8）直接站到墙外面去了，渲出来是一整张纯灰。
+    # 这里跟车厢一样夹在墙内侧，下面的 `_actual` 焦段补偿会自动把被吃掉的
+    # 距离换成广角，构图密度不会塌。
+    cy = min(cy, 3.85)
 # 车厢只有 11 米，全景想要的 6.2 米机位根本退不到——相机被墙夹住后按实际距离
 # 反算焦距补偿（广角补距离），构图密度才不会一进车厢就从"全景"变成"半身"。
 _actual = abs(cy - ty)
@@ -873,7 +884,12 @@ con.target = tgt
 con.track_axis = 'TRACK_NEGATIVE_Z'
 con.up_axis = 'UP_Y'
 sc.camera = cam
+'''
 
+# 【#310】静帧相机与"渲一张"分开：深度控制序列（previz_depth.py）要复用**同一套
+# 机位补偿**（按人数拉远 / 场景夹墙 / 焦段反算），只是把"渲一帧"换成"沿轨迹渲 N 帧"。
+# 机位数学写两份必然漂，所以这里切开，两边都吃同一段。
+_SCRIPT_STILL = r'''
 sc.render.filepath = P["out"]
 bpy.ops.render.render(write_still=True)
 
@@ -944,7 +960,7 @@ with open(P["out"].rsplit(".", 1)[0] + ".json", "w", encoding="utf-8") as f:
 
 # 老入口保持原样：五段拼回去，等价于拆分前的单块脚本（中间多了道具体块）
 _SCRIPT = (_SCRIPT_HEAD + _SCRIPT_SCENE + _SCRIPT_PEOPLE + _SCRIPT_PROPS
-           + _SCRIPT_STILL)
+           + _SCRIPT_CAM_STATIC + _SCRIPT_STILL)
 
 
 def render_previz(shot, out_png: str | Path, w: int, h: int,

@@ -2,6 +2,14 @@
 
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#310 previz → H3 Fun-ControlNet Depth：把白模从"参考图"变成"几何硬条件"（2026-12-18）**：`#309` 对照里排第一的 tela 能力（ControlNet-Union Depth）落地。核心是**不用估深器**：白模本来就是实心体块，`DepthAnything` 会把相邻物体糊成一片，而 Blender 的 `Camera Data > View Distance` 是逐像素精确距离、零推理成本。
+  - **深度源**：CYCLES **CPU**（EEVEE 里 View Distance 恒 0，整张纯白）、纯 emission 材质 + `MapRange` 归一、`max_bounces=0`、4 采样，544×960 每帧 <0.1 s，124 帧整条 **3.7–7.3 秒**（三轮实测）。序列按几何指纹（人/道具/场景/机位/焦段/blocking/画幅 sha1[:10]）命名缓存，改站位自动换新文件。
+  - **挂链**：新 workflow `video_h3_funcontrol.json` = turbo 图 + `ModelPatchLoader`（v1 int8, 2.14 GB）→ `MiniMaxH3FunControlNetApply`（strength 0.7 / start 0 / end 0.75）→ `BasicGuider.model`，控制片走 `VHS_LoadVideoPath`（**`format` 必须 `None`**，默认 `AnimateDiff` 会重采样成 8 fps 加黑边）。`shot_service` 在 H3 分支按开关挂链，异常一律 `warning` 后退回纯 i2v；`.meta.json` 新增 `seed` / `control_depth`（复现靠 `seed`）。
+  - **顺带修掉一个 #123 就存在的老缺陷**：`room` 后墙在 y=4.0，静帧相机 `cy = ty + dist` 会站到墙外，白模静帧本身是一整张纯灰（实测 s6 全 `#8c8c8c`）。修法 `cy = min(cy, 3.85)`，被吃掉的距离用广角补。
+  - **两种锁法**：`with_people=True` 连人锁；分镜`blocking` 为空时**只锁壳体**（同时 `no_table` 关掉房间模板硬编码的 1.6 m 桌）。实测 A（连人）75 min 冷启动、人物落点全程稳但对手被压掉；B（无控制）6 min、末段凭空多一个蓝衣男贴镜头、整场换成月下巨石门；**C（只锁场景）34 min 31 s，殿/柱/长明灯/地面石板三帧全对得上**，但人从右侧漂到中央、尾段拉远、并带出黄色虚线方框伪影（推断是 scene 深度图里孤立的剑体块被当成画面结构）。
+  - **结论**：默认 `off`、按镜开；只锁壳体是更安全的默认形态——它治"环境漂移"，治不了"人在画面里乱走"，后者得先把 `blocking` 写实。25 帧热态 **129 s → 96 s**（几乎零成本），124 帧 **2071 s**（8 G 卡显存换页，超线性 5.7×）。
+  - **文档**：`docs/previz_depth_control.md`（链路 / 7 个坑 / 节点语义 / 三组实测表 / 用法 / 未做项）；对比图 `docs/screenshots/348_previz_control_B_vs_C.png`，成片 `docs/media/310_s6_C_scene.mp4`、`310_s6_with_depth.mp4`、`310_s6_depth_input.mp4`、`310_s6_ab_compare.mp4`。
+
 - **#309 借鉴 tela：生成中实时预览（+ 12 项功能对照与路线）（2026-12-18）**：tela（sfumato-ai 的 C++/CUDA 本地 H3 引擎）12/12–12/16 连发 v0.5.20→v0.5.23，一批能力正是我们要自己做的（`--extend` 无缝延长、`--dub` 只重算音轨、`--guidance`/`--slg` 叠 CFG、ControlNet-Union v2 Depth/Pose、`--preview` 生成中出画、`--vram-budget` 预算前置、OpenAI 兼容 serve、W4A8 文本编码器、Spectral Tracing 0.65× 起步）。逐条对照后**先抄最便宜的一项**：`--preview`。
   - **改动 4 处**：① `comfy_supervisor._launch_spec` 拉 ComfyUI 时补 `--preview-method auto --preview-size 384`（ComfyUI 默认 `none`，一个预览帧都不推；`auto` = latent2rgb 纯数学近似，不加载模型、几乎不吃显存）；② `comfyui_adapter` 把 ws 二进制预览帧落 `data/_preview/last.png`（节流 1.2s，原子替换），新增 `latest_preview()` 按**文件 mtime** 判新旧（后端重启后不会把昨天那单的残帧当成"正在画"）；③ `GET /api/preview/latest`（`no-store`，无帧 404）；④ 前端任务条右下 `LivePreview` 浮窗，有 running 任务时每 2.5 秒取一帧，拿不到就显示"暂无预览帧"，不打扰。
   - **两个踩出来的坑**：① **帧头是大端**——ComfyUI 用 `struct.pack(">I", event)`，预览是 `00 00 00 01` + 4 字节图片类型 + 图字节；第一版按小端判 `01 00 00 00`，条件永不成立，帧全丢且无任何报错。② **必须先连 ws 再提交**——先 `POST /prompt` 再连 `/ws`，45 秒内只收到 1 条 status（`bin=0`）、progress 也没有；改成"先建连→等 ready→再提交→回填 prompt_id"，并把 ws 订阅从"有进度回调才挂"改成**无条件挂**（否则不传 `on_progress` 的调用永远没有预览）。

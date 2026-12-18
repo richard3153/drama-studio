@@ -76,6 +76,19 @@ DEFAULTS: dict[str, Any] = {
         "video_sampling": "flow",
         # 采样 shift（flow matching 的时间步位移）。Wan2.1 内置就是 8.0，改这里等于覆盖它。
         "video_shift": 8.0,
+        # 【#310】previz 白模 → H3 Fun-ControlNet 深度硬条件：
+        #   off  = 默认关（白模只是"体块示意"，还没写 blocking 的分镜锁不出真实站位，
+        #          自动全开会把模板里的默认路人/默认桌子焊进成片）
+        #   auto = 每镜自动（有白模就渲深度片；渲不出/画面没层次时自动退回纯 i2v）
+        # 单镜还能在 `fx_off` 里写 `no_previz` 摘掉某一镜。
+        "previz_control": "off",
+        # 权重档：v1（2.14GB / 每 10 层注入）= 8G 卡默认；v2（4.22GB / 每 5 层）= 更贴
+        # 官方口径但更吃换页，16G 以上再换。
+        "previz_control_patch": "minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors",
+        # 控制强度与前 75% 生效：H3 官方 T8 节点的默认档（depth / 0.7 / 0.75）。
+        # 强度拉满会把白模的方头方肩画进成片，0.5-0.8 是"管站位不管造型"的区间。
+        "previz_control_strength": 0.7,
+        "previz_control_end": 0.75,
     },
     "lora": {
         "dir": r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\models\loras",
@@ -152,7 +165,9 @@ _ALLOWED = {
                "qc_model", "blender_exe", "breakdown_mode", "breakdown_plan_model"},
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
                "default_video", "ref_video", "talk_video", "upscale_model",
-               "h3_long_side", "video_stall_minutes", "video_sampling", "video_shift"},
+               "h3_long_side", "video_stall_minutes", "video_sampling", "video_shift",
+               "previz_control", "previz_control_patch", "previz_control_strength",
+               "previz_control_end"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
     "accel": {"attention", "video_steps"},
     "fx": {"enabled", "allow_fire", "rain_density", "fog_density", "strip_video_prompt",

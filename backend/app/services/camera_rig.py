@@ -296,7 +296,11 @@ def apply_fields(rig: dict) -> dict:
 # 复用 blender_previz 的前三段（着色/场景/人形），只把"架一台不动相机"换成
 # "按 spec 逐帧驱动一台相机"。逐帧算位置而不是交给 Blender 的 F 曲线，
 # 是因为缓动曲线要跟提示词里写的"两端缓/先静后动"严格一致，独立实现保证可解释。
-_ANIM = r'''
+#
+# 【#310】拆成 `_CAM_PATH`（建相机 + 逐帧算轨迹，渲什么由调用方接）与 `_RENDER_MP4`：
+# previz 深度控制序列（previz_depth.py）要的是**同一条相机轨迹**、只是把工作台着色
+# 换成深度图。相机数学写两份迟早会漂，所以轨迹只留一份。
+_CAM_PATH = r'''
 fps = int(P["fps"])
 dur = float(P["duration"])
 n = max(2, int(round(dur * fps)))
@@ -371,7 +375,9 @@ for i in range(1, n + 1):
     camp.keyframe_insert(data_path="lens", frame=i)
     if i % max(1, n // 12) == 1 or i == n:
         path.append([i, round(x, 2), round(y, 2), round(z, 2), round(camp.lens, 1)])
+'''
 
+_RENDER_MP4 = r'''
 sc.render.image_settings.file_format = 'FFMPEG'
 sc.render.ffmpeg.format = 'MPEG4'
 sc.render.ffmpeg.codec = 'H264'
@@ -384,6 +390,8 @@ with open(P["out"] + ".path.json", "w", encoding="utf-8") as f:
     json.dump({"frames": n, "fps": fps, "duration": dur, "spec": P["spec"],
                "path": path}, f, ensure_ascii=False)
 '''
+
+_ANIM = _CAM_PATH + _RENDER_MP4
 
 
 def render_preview(shot, rig: dict, out_mp4: str | Path, w: int, h: int,

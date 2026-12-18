@@ -63,7 +63,8 @@
 
 ### P2 · 要装节点或下权重，但收益大
 
-- **previz → Depth ControlNet（最值得做）**：`#123` 已经能出逐镜白模，现在只当参考图。把白模渲成 depth 序列喂 H3 ControlNet-Union v2，等于把"站位、走位、运镜"从提示词里搬到几何层——这是 tela v0.5.20 补上的能力，也正好治我们反复出现的"站位漂移/多人生成乱"。
+- **previz → Depth ControlNet（最值得做）**：`#123` 已经能出逐镜白模，现在只当参考图。把白模渲成 depth 序列喂 H3 ControlNet-Union，等于把"站位、走位、运镜"从提示词里搬到几何层——这是 tela v0.5.20 补上的能力，也正好治我们反复出现的"站位漂移/多人生成乱"。
+  → **已落地（#310）**：见 [`previz_depth_control.md`](previz_depth_control.md)。链路、7 个坑、A/B 实测与"默认关、按镜开"的结论都在里面。
 - **CFG / SLG 质量档**：`video_h3_turbo.json` 换成 `CFGGuider`（cfg 3.0–4.5）+ 负向，turbo 4 步只用于草稿，终稿走"8 步 + cfg"。SLG 需要对应节点，暂列可选。
 - **W4A8 文本编码器**：先确认本机 ComfyUI 是否已支持 `--quant text=int4` 等价物；编码提速对"批量 31 镜"是直接的墙钟收益。
 - **两段式超分（抄 Spectral Tracing 的思路）**：0.7× 起步 → 潜空间放大 → 二次采样，比"整片 ESRGAN 后处理"便宜，也比一刀降 `h3_long_side` 保画质。

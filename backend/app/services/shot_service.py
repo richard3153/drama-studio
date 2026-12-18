@@ -422,6 +422,28 @@ def _h3_length(duration: int) -> int:
     return min(362, n + (5 - n % 17) % 17)
 
 
+def _previz_control_on(shot: Shot) -> bool:
+    """【#310】这一镜要不要走 previz 深度硬控制。
+
+    开关在 `settings.yaml → models.previz_control`（`auto` 默认 / `off` 全局关），
+    单镜可以在 `fx_off` 里写 `no_previz` 摘掉——链路已经跑通、也能一眼看出开关，
+    暂时不为了一个布尔值加一次表结构迁移。
+    """
+    mode = (app_settings.get("models", "previz_control", "auto") or "auto").strip().lower()
+    if mode in ("off", "0", "false", "no"):
+        return False
+    off = {x.strip().lower() for x in (getattr(shot, "fx_off", "") or "").split(",") if x.strip()}
+    if "no_previz" in off or "previz" in off:
+        return False
+    return bool(getattr(shot, "first_frame_path", ""))
+
+
+def _previz_patch_name() -> str:
+    """Fun-ControlNet 权重档：v1（911MB→2.14GB / 5 注入层）默认，v2（4.22GB / 10 层）可切。"""
+    name = (app_settings.get("models", "previz_control_patch", "") or "").strip()
+    return name or "minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors"
+
+
 def _ltx_length(duration: int) -> int:
     """LTX-2.3 帧数网格 8k+1 @25fps（97≈4s，121≈4.8s 是蒸馏档的实用上限）。
 
@@ -8292,6 +8314,10 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     start_name = await comfy.upload_image(shot.first_frame_path)
 
     seed = random.randint(0, 2**31 - 1)
+    # 【#310】params 里给了 seed 就用它：验深度控制开关的 A/B 实测必须同一噪声起点，
+    # 否则两条片子的差异分不清是控制片的作用还是种子抖动。
+    if params.get("seed"):
+        seed = int(params["seed"])
     # 【#263】结构类负面词（反折关节/多余肢体/悬空/穿模）：视频模型对这些尤其敏感。
     _struct_neg = ""
     try:
@@ -8299,6 +8325,8 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         _struct_neg = _pg_neg(shot)
     except Exception:
         _struct_neg = ""
+    # 【#310】深度控制片文件名（空 = 这镜没走控制），落进 .meta.json 侧车便于回溯
+    _ctrl_rel = ""
     if is_ltx:
         # LTX-2.3：提示词进两个 CLIPTextEncode（模板里正/负各一，顺序固定），
         # 采样走 CFGGuider(cfg=1) + ManualSigmas 蒸馏步表，没有 KSampler 的 seed 字段，
@@ -8340,6 +8368,31 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         else:
             overrides["MiniMaxH3ImageToVideo.last_frame"] = None
             overrides["LoadImage@1.image"] = start_name
+        # 【#310】previz 白模 → 深度硬条件。白模以前只"给人看"，人物站位和机位
+        # 全靠 i2v 自己猜，同一场戏相邻镜经常一人两米高、一人贴墙。这里把白模
+        # 机位渲成一条逐帧深度片，喂 H3 Fun-ControlNet，几何由 Blender 说了算。
+        # 失败必须退回纯 i2v：控制片是锦上添花，不该让整条视频挂掉。
+        if _previz_control_on(shot):
+            try:
+                from . import previz_depth
+                update_progress(db, task, 0.12, "渲 previz 深度控制片（Blender / Cycles CPU）")
+                ctrl = await asyncio.to_thread(
+                    previz_depth.control_clip, shot,
+                    ASSETS_ROOT / str(shot.project_id) / "shots",
+                    w, h, length, fps, None, False)
+                wf = comfy.load_template("video_h3_funcontrol.json")
+                _ctrl_rel = ctrl.name
+                overrides["VHS_LoadVideoPath.video"] = ctrl.as_posix()
+                overrides["ModelPatchLoader.name"] = _previz_patch_name()
+                overrides["MiniMaxH3FunControlNetApply.strength"] = float(
+                    app_settings.get("models", "previz_control_strength", 0.7) or 0.7)
+                overrides["MiniMaxH3FunControlNetApply.end_percent"] = float(
+                    app_settings.get("models", "previz_control_end", 0.75) or 0.75)
+                logger.info("[#310] 镜 %s 深度控制片 %s（%.1f MB）",
+                            shot.id, ctrl.name, ctrl.stat().st_size / 1048576)
+            except Exception as e:
+                logger.warning("[#310] 镜 %s 深度控制片不可用，退回纯 i2v：%s", shot.id, e)
+                wf = comfy.load_template(wf_name)
         wf = comfy.apply_overrides(wf, overrides)
     else:
         neg = dialect_negative(family, _shot_neg("shot_video", preset, extra=_struct_neg, genre=genre))
@@ -8564,7 +8617,8 @@ async def generate_shot_video(db, task, params: dict) -> dict:
              "height": int(h) if is_h3 else None, "end_frame": bool(end_name),
              "first_frame": Path(shot.first_frame_path).name if shot.first_frame_path else "",
              "end_frame_file": Path(shot.end_frame_path).name if end_name else "",
-             "video_prompt": prompt, "video_sampling": app_settings.get("models", "video_sampling", "flow")}
+             "video_prompt": prompt, "video_sampling": app_settings.get("models", "video_sampling", "flow"),
+             "seed": seed, "control_depth": _ctrl_rel}
     _write_meta_sidecar(out[0], _meta)
     db.add(AssetImage(project_id=shot.project_id, kind="shot_video",
                       file_path=str(out[0]), prompt=prompt,
