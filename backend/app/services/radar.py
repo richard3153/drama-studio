@@ -242,6 +242,145 @@ TOPICS = [
     },
 ]
 
+# ---------------------------------------------------------------- 本程序能力表
+# 对照基准：每个缺口主题下，本程序**现在实际有什么**（模块 / 权重 / 实测数字），以及已知上限。
+# 这张表是"扫到的东西 vs 我们自己"的比照物 —— 没有它，雷达只能按热度排序，分不清
+# "真的补缺口"和"我们早就有了"。
+#
+# keys 只放**具体实现名**（rife / esrgan / birefnet…），不放 onnx、cuda 这种形态词，
+# 否则所有本地权重都会被误判成"已有"。
+CAPS = {
+    "interp": {
+        "have": {
+            "rife": "RIFE 4.9 ONNX（20MB，纯 CPU 推理，独立进程不抢显存）",
+            "minterpolate": "ffmpeg minterpolate 兜底（质量一般，零依赖）",
+        },
+        "limit": "只有 CPU 推理这一条路，2s→4s 要几十秒；慢放镜一多就成整片瓶颈。",
+        "keys": ["rife", "minterpolate"],
+        "blockers": [],
+    },
+    "upscale": {
+        "have": {
+            "esrgan": "Real-ESRGAN x4plus 逐帧 + 断点续跑（整片 3533 帧约 2.7 h）",
+            "lanczos": "ffmpeg lanczos 兜底",
+        },
+        "limit": "逐帧推理、无分块无批量，是单步最贵环节；8G 卡上大图还要降 tile。",
+        "keys": ["esrgan", "real-esrgan", "realesrgan"],
+        "blockers": [],
+    },
+    "ipadapter": {
+        "have": {
+            "ip-adapter": "IPAdapter（双路加权）+ face_ref 直灌",
+            "character bible": "角色圣经六层固化（脸型/痣/肤色/发型/服装/随身物）",
+            "faceid-plusv2": "ip-adapter-faceid-plusv2_sdxl_lora 权重已在本地（355MB，未接线）",
+        },
+        "limit": "跨镜仍会漂；再加一条身份编码要跟 H3 长镜抢显存。",
+        "keys": ["ip-adapter", "ipadapter", "character bible"],
+        "blockers": [],
+    },
+    "foley": {
+        "have": {
+            "sfx library": "音效库拼接 + numpy 合成（命中率低）",
+        },
+        "limit": "本机没有任何音频生成模型，脚步/开门/震动这类点音效只能靠库。",
+        "keys": [],
+        "blockers": [],
+    },
+    "matting": {
+        "have": {
+            "birefnet": "BiRefNet General / Portrait（844MB×2，ComfyUI 节点，实测 alpha 0.8434）",
+            "paper compose": "纸面合成与程序拼版（保字形）",
+        },
+        "limit": "走 ComfyUI 占顺序；批量抠图没有独立 CLI 通道。",
+        "keys": ["birefnet", "rmbg", "bria"],
+        "blockers": [],
+    },
+    "qc": {
+        "have": {
+            "qwen3-vl": "Qwen3-VL 质检（11 项，语义描述）",
+            "frame qc": "frame_qc 分类 → 定点修复闭环",
+        },
+        "limit": "全是语义判断，手指畸形/比例失调没有数值判据，仍靠人眼。",
+        "keys": ["qwen-vl", "qwen3-vl", "frame qc"],
+        "blockers": [],
+    },
+    "vram": {
+        "have": {
+            "lowvram": "ComfyUI --lowvram + 自动降档（按实测显存建议 h3_long_side）",
+            "fp8": "fp8 / gguf 文本编码器（umt5 fp8、Q8_0）",
+            "offload": "模型 offload + 分块（8G 跑 H3 长镜的现行办法）",
+        },
+        "limit": "靠降档换显存，画质与时长都要让；batch 一开就 OOM。",
+        "keys": ["sageattention", "flash attention", "flash-attn", "xformers"],
+        "blockers": [],
+    },
+    "asr": {
+        "have": {
+            "tts timeline": "字幕时间轴来自 TTS 合成时间戳（不是识别）",
+        },
+        "limit": "外录人声/改台词后没有对齐手段，只能重合成。",
+        "keys": [],
+        "blockers": [],
+    },
+    "lipsync": {
+        "have": {
+            "infinitetalk": "InfiniteTalk（8G 卡勉强跑，单镜排队久）",
+        },
+        "limit": "只有这一档，长台词镜排队严重，没有轻量备选。",
+        "keys": ["infinitetalk", "infinite talk"],
+        "blockers": [],
+    },
+    "bgm": {
+        "have": {
+            "music library": "曲库循环 + 节拍检测/边界吸附/闪避（BGM 自动剪辑引擎）",
+            "minimax music": "MiniMax Music 3 权重齐（dit int8 2.4GB），**未接线**",
+        },
+        "limit": "生成侧没接进链路，片头/转场仍是曲库拼。",
+        "keys": [],
+        "blockers": ["已有的 MiniMax Music 3 权重还没接线，先接线再谈换模型"],
+    },
+    "tts": {
+        "have": {
+            "edge-tts": "edge-tts 在线音色（14 个，零显存，但与全离线冲突）",
+            "indextts": "IndexTTS-2 常驻克隆（CUDA，加载 ~40s，抢显存）",
+            "kitten": "Kitten-TTS-2（115 音色，英文可用、**中文实测塌成 0.16–0.24s 气音**，默认关）",
+        },
+        "limit": "中文只剩 IndexTTS-2 一档能打，且要跟渲染抢卡。",
+        "keys": ["edge-tts", "indextts", "index-tts", "kitten"],
+        "blockers": ["Kitten 中文档已实测不可用，替换前先解决它（换 emb4 打包 / 走 C++ GGUF）"],
+    },
+    "control": {
+        "have": {
+            "previz": "Blender+MPFB 白模 previz（blocking 已按米数写实）",
+            "funcontrol": "H3 Fun-ControlNet Depth（白模 View Distance 当几何硬条件，默认 off 按镜开）",
+            "wan5b": "Wan2.2-Fun-5B-Control-Camera 配置档（in_dim 100 已能加载，831 张量全对）",
+        },
+        "limit": "运镜仍以文字词为主；5B 相机档还出不了图。",
+        "keys": ["fun-control", "funcontrol", "previz"],
+        "blockers": ["5B 相机档缺 48 通道 Wan2.2 VAE 与 96ch 相机嵌入桥，先补前置才出得了图"],
+    },
+    "deflicker": {
+        "have": {
+            "manual grade": "手工调色（逐镜改，没有时序平滑）",
+        },
+        "limit": "画面侧完全没有时序处理，相邻镜亮度跳变只能靠人眼挑。",
+        "keys": [],
+        "blockers": [],
+    },
+    "previz": {
+        "have": {
+            "blender": "Blender + MPFB 人体（GLB，可拖关节/整体转向）",
+            "mpfb assets": "MPFB 官方资产包（裙/发/外套）",
+        },
+        "limit": "动作靠手摆，没有动作库/IK，previz 只到静态站位。",
+        "keys": ["blender", "mpfb"],
+        "blockers": [],
+    },
+}
+
+APPLY_CN = {"apply": "适用", "partial": "部分适用", "no": "不适用"}
+FEAS_CN = {"ok": "可落地", "cond": "有条件", "no": "不可行"}
+
 # ---------------------------------------------------------------- 过滤词表
 # 硬剔除：明摆着是云服务 / 收费 / 要靠 key 才能跑
 HARD_BLOCK = [
@@ -562,8 +701,257 @@ def _analyse(topic, it, bucket, soft):
             "license_cn": BUCKET_CN[bucket]}
 
 
+# ---------------------------------------------------------------- 与本程序逐条对照
+LOCAL_GB = 8.0          # 本机 RTX 4070 Laptop 8188 MiB，判定显存是否够用时以此为准
+_GB_RE = re.compile(r"(\d+(?:\.\d+)?)\s*gb\b", re.I)
+_QUANT = ["fp8", "int8", "int4", "gguf", "quantiz", "quantized", "lowvram", "low vram",
+          "offload", "cpu", "onnx"]
+_ARTIFACT = ["safetensors", "onnx", "gguf", "ckpt", ".pth", ".pt", "bin", "onnxruntime"]
+# 苹果端特有词：CoreML / Metal / Swift 这几个出现，基本就是只能在 Mac/iPhone 上跑。
+# 必须加 \b —— _hit 用 re.search，"ios" 会把 "scenarios" 也命中了（yolo26 就这样被判成 iOS 应用）。
+MOBILE_ONLY = [r"\bios\b", r"\bandroid\b", r"\biphone\b", r"\bipad\b", r"\bxcode\b",
+               r"\bcoreml\b", r"\bcore ml\b", r"\bswift\b", r"\bswiftui\b",
+               r"\bapp store\b", r"\bmobile app\b"]
+
+
+def _text_of(it) -> str:
+    return " ".join([it["title"], it["desc"], " ".join(it["extra"].get("topics") or []),
+                     " ".join(it["extra"].get("tags") or [])])
+
+
+def _self_compare(topic, it):
+    """拿这条结果跟本程序现有实现比：重合在哪、还剩多少增量。
+    keys 只放具体实现名（rife / esrgan / birefnet…），所以命中 = 它做的正是我们已经做了的事。"""
+    cap = CAPS.get(topic["id"]) or {}
+    have = cap.get("have") or {}
+    keys = cap.get("keys") or []
+    low = _text_of(it).lower()
+    hits = [k for k in keys if k in low]
+    overlap = 0
+    if hits:
+        overlap = min(90, 30 + 30 * len(hits))
+        if any(k in it["title"].lower() for k in keys):
+            overlap = min(95, overlap + 15)     # 标题直接报出同名实现 → 基本是同一个东西
+    return {
+        "overlap": overlap,
+        "matched": [have[k] for k in hits if k in have],
+        "matched_keys": hits,
+        "have_total": len(have),
+        "gap": topic["gap"],
+        "module": topic["module"],
+        "limit": cap.get("limit", ""),
+        "blockers": list(cap.get("blockers") or []),
+    }
+
+
+def _feasibility(topic, it, bucket, soft, cmp_):
+    """技术可行性：分成 6 个必须过的关卡，逐条给判定和证据，而不是一句话"可行"。
+    state: ok 满足 / cond 有条件（要额外做事）/ no 直接不行。"""
+    text = _text_of(it)
+    low = text.lower()
+    checks = []
+
+    def add(k, state, note):
+        checks.append({"k": k, "state": state, "note": note})
+
+    # 1) 运行面：我们后端是 Python + ffmpeg，权重走 ComfyUI，界面是 React 单页。
+    #    这一关必须**总有结论**：老版本只在命中词表时才写，结果 iOS/CoreML 的仓库一条 check 都没有，
+    #    直接按"六关全过"排到第一（真事：carlo-/sepconv-ios 拿过 87 分）。
+    mobile = _hit(MOBILE_ONLY, text)
+    if _hit(WEB_ONLY, text):
+        if _hit(_ARTIFACT, text):
+            add("运行面", "cond", "JS/浏览器侧封装，但带 onnx/safetensors 权重 —— 只取权重，别搬它的前端")
+        else:
+            add("运行面", "no", "浏览器/JS 侧实现，没有可复用的权重，我们这边得整段重写")
+    elif mobile:
+        add("运行面", "no", "iOS / Android / CoreML 端实现，与本机 Windows + CUDA 链路不通用")
+    elif _hit(DENY_APP, text):
+        add("运行面", "no", "依附别的宿主（移动端/别的引擎），接不进现有链路")
+    elif _hit(BROAD_APP, text):
+        add("运行面", "cond", "整包应用/平台，只能用其中一块，得先拆出来")
+    elif it["extra"].get("lang") in ("Python", "C++", "C", "Rust", "CUDA"):
+        add("运行面", "ok", f"{it['extra'].get('lang')} 实现，跟我们后端/CLI 同栈")
+    elif it["source"] == "hf-mirror":
+        add("运行面", "ok", "权重与语言无关，safetensors/onnx 都能在本机加载")
+    elif it["extra"].get("lang"):
+        add("运行面", "cond", f"{it['extra'].get('lang')} 实现，不是我们的主力语言，得包一层 CLI")
+    elif it["source"] == "arxiv":
+        add("运行面", "cond", "论文没有现成代码，运行面等于自己写一遍（Python 侧无障碍，成本在实现）")
+    else:
+        add("运行面", "cond", "没标语言/平台，先看仓库根目录再判")
+
+    # 2) 显存：8G 卡是硬门槛。描述里的 GB 多指"推荐/训练"，所以超了判"有条件"而不是"不行"，
+    #    只有明确写死推理显存且远超本机才拦。
+    gbs = [float(x) for x in _GB_RE.findall(text)]
+    big = max(gbs) if gbs else 0.0
+    if big >= 32:
+        add("显存", "no", f"标注 {big:g}GB，量级就不是 8G 卡能碰的")
+    elif big > LOCAL_GB:
+        add("显存", "cond", f"标注 {big:g}GB > 本机 {LOCAL_GB:g}GB：先确认是训练还是推理需求，推理上分块/offload")
+    elif _hit(_QUANT, text):
+        add("显存", "ok", "自带量化/CPU/onnx 路径，8G 卡能塞")
+    elif big:
+        add("显存", "ok", f"标注 {big:g}GB，本机放得下")
+    else:
+        add("显存", "ok", "未标注显存需求，按小模型/CPU 路径对待")
+
+    # 3) 交付形态：权重能直接接、代码能 clone，论文只能当思路
+    if it["source"] == "arxiv":
+        add("交付形态", "cond", "论文，没有现成权重或代码，落地要自己写一遍")
+    elif it["source"] == "hf-mirror":
+        add("交付形态", "ok", "权重直接下，进 ComfyUI 或自写 CLI 都行")
+    elif _hit(_ARTIFACT, text):
+        add("交付形态", "ok", "有现成权重/可执行文件，接上就能跑")
+    elif _hit(["release", "weights", "checkpoint", "download"], text):
+        add("交付形态", "cond", "代码有了，权重还要另找/另下")
+    else:
+        add("交付形态", "ok", "开源代码仓库，clone 即用（权重看 release）")
+
+    # 4) 许可：能不能改、能不能商用
+    lic_note = {"permissive": ("ok", f"许可 {it['license'] or '宽松'}，可直接引用与修改"),
+                "weak": ("cond", "弱著佐：改了要按同许可放出改动"),
+                "strong": ("cond", "强著佐：改过的部分必须开源，闭源产品慎用"),
+                "nc": ("cond", "非商用：自用可以，商用要另找"),
+                "unknown": ("cond", "许可未标注，只能参考思路、不搬代码")}
+    add("许可", *lic_note.get(bucket, ("cond", "许可情况不明")))
+
+    # 5) 纯离线：用户的硬约束
+    if soft:
+        add("纯离线", "cond", "描述里出现 cloud / api / hosted，得先确认能完全离线跑")
+    elif it["source"] == "hf-mirror":
+        add("纯离线", "ok", "权重可走 hf-mirror 拉下来本地跑")
+    else:
+        add("纯离线", "ok", "代码/权重可落本地，无云端依赖")
+
+    # 6) 前置依赖：本机自己还差什么（这条最容易被忽略，往往才是真阻塞）
+    if cmp_["blockers"]:
+        add("前置依赖", "cond", "本机还有未解决前置：" + "；".join(cmp_["blockers"]))
+    else:
+        add("前置依赖", "ok", "现有链路无需先补别的")
+
+    states = [c["state"] for c in checks]
+    level = "no" if "no" in states else ("cond" if "cond" in states else "ok")
+    return {"level": level, "level_cn": FEAS_CN[level], "checks": checks,
+            "local_gb": LOCAL_GB}
+
+
+def _fit(topic, it, parts, cmp_, feas):
+    """适配度 = 缺口痛感 34% + 可行性 30% + 增量（1−重合）22% + 质量 14%。
+    可行性是硬顶：不可行的东西再热门也不许排前面 —— 这正是老版本"只看热度"的病。"""
+    need = min(100.0, max(0.0, (topic["base"] - 60) / 35.0 * 100))
+    feas_s = {"ok": 100.0, "cond": 55.0, "no": 15.0}[feas["level"]]
+    novelty = 100.0 - cmp_["overlap"]
+    qual = min(100.0, parts["pop"] / 14.0 * 60 + parts["fresh"] / 6.0 * 40)
+    raw = 0.34 * need + 0.30 * feas_s + 0.22 * novelty + 0.14 * qual
+    if feas["level"] == "no":
+        raw = min(raw, 25.0)
+    elif feas["level"] == "cond":
+        raw = min(raw, 78.0)
+    if cmp_["overlap"] >= 90:
+        raw = min(raw, 40.0)          # 本程序已经有了，增量几乎为零
+    if cmp_["blockers"]:
+        raw = min(raw, 82.0)          # 前置没通，再好也只能排期
+    # 显存这一关单独再压一点：8G 卡是本机最硬的现实约束，"要 offload 才能跑"和
+    # "许可要确认"不是一个量级的风险。
+    vram = next((c for c in feas["checks"] if c["k"] == "显存"), None)
+    if vram and vram["state"] == "cond":
+        raw -= 6.0
+    return {"fit": int(round(max(0.0, raw))),
+            "fit_parts": {"need": int(round(need)), "feas": int(round(feas_s)),
+                          "novelty": int(round(novelty)), "quality": int(round(qual))}}
+
+
+def _apply_of(feas, cmp_):
+    """三档判定。重合 ≥90% 不当"不适用"：说明它跟我们同源（比如都基于 Real-ESRGAN），
+    模型本身没价值，但外壳/批处理/工程细节可能有 —— 那正是"部分适用"。"""
+    if feas["level"] == "no":
+        return "no"
+    if feas["level"] == "ok" and not cmp_["blockers"] and cmp_["overlap"] < 60:
+        return "apply"
+    return "partial"
+
+
+def _pros_cons(topic, it, cmp_, feas, bucket, parts):
+    pros, cons = [], []
+    if cmp_["have_total"] == 0:
+        pros.append(f"真空白：{topic['name']}这块本程序没有任何现成实现，扫到即增量")
+    elif cmp_["overlap"] == 0:
+        pros.append(f"与现有 {cmp_['have_total']} 项实现零重合，是另一条路")
+    else:
+        cons.append(f"与本程序已有重合 {cmp_['overlap']}%：" + "；".join(cmp_["matched"] or cmp_["matched_keys"])[:120])
+    if feas["level"] == "ok":
+        pros.append("六项关卡全过：拿到就能接，不用改架构")
+    if bucket == "permissive":
+        pros.append(f"许可 {it['license'] or '宽松'}，可直接改")
+    m = _months_ago(it["updated"])
+    if m is not None and m <= 6:
+        pros.append("近半年仍在更新")
+    if it["source"] == "github" and it["stars"] >= 500:
+        pros.append(f"社区成熟（★{it['stars']}），踩坑有人踩过")
+    elif it["source"] == "github" and it["stars"] < 20:
+        cons.append(f"社区极小（★{it['stars']}），出问题只能自己啃")
+    for c in feas["checks"]:
+        if c["state"] == "no":
+            cons.append(f"{c['k']}不合：{c['note']}")
+        elif c["state"] == "cond":
+            cons.append(f"{c['k']}要额外做：{c['note']}")
+    if m is not None and m > 24:
+        cons.append("两年没更新，依赖多半已烂")
+    if not pros:
+        pros.append("暂时只算个备选思路")
+    return pros[:4], cons[:5]
+
+
+def _verdict(it, cmp_, feas, apply_):
+    """适配度的中文结论 —— 必须和 apply 三档一致，不能"判 partial 却写适用"。"""
+    conds = [c for c in feas["checks"] if c["state"] == "cond"]
+    if apply_ == "no":
+        if feas["level"] == "no":
+            bad = next(c["note"] for c in feas["checks"] if c["state"] == "no")
+            return f"不适用 —— {bad}。"
+        return "不适用 —— 关键关卡没过。"
+    if apply_ == "apply":
+        return f"适用 —— 直接补「{it['topic_name']}」这个缺口，按下面步骤接就行。"
+    if cmp_["overlap"] >= 90:
+        return (f"部分适用 —— 与本程序同源（重合 {cmp_['overlap']}%："
+                f"{(cmp_['matched'] or cmp_['matched_keys'])[0]}），模型别搬，只抽它的外壳/批处理/工程写法。")
+    if cmp_["overlap"] >= 60:
+        tail = f"本机现有方案的天花板是「{cmp_['limit']}」" if cmp_["limit"] else "增量和现有实现有重叠"
+        return f"部分适用 —— 与本程序已有方案重合 {cmp_['overlap']}%，只有当它能突破这点才值得换：{tail}"
+    if cmp_["blockers"]:
+        return "部分适用 —— 本机前置没通（" + "；".join(cmp_["blockers"])[:80] + "），补完再谈接这条。"
+    if conds:
+        return f"部分适用 —— 主体可用，但要先过「{conds[0]['k']}」：{conds[0]['note']}"
+    return f"部分适用 —— 能做，但只是现有「{it['topic_name']}」链路的一处补强，不是换方案。"
+
+
 def _id(url):
     return hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+
+
+def _rejudge(o):
+    """已拍板、但本轮没再扫到的条目：原始 desc 已经不在存档里，就拿 what 当文本重算一遍判定，
+    免得页面上出现"已采用 + 没有判定"的空壳（imgly 那种浏览器实现，本该被判不适用）。"""
+    topic = next((t for t in TOPICS if t["id"] == o.get("topic")), None)
+    if not topic:
+        return o
+    it = {"title": o.get("title") or "", "desc": o.get("what") or "", "url": o.get("url") or "",
+          "license": o.get("license") or "", "stars": o.get("stars") or 0,
+          "source": o.get("source") or "github", "updated": o.get("updated") or "",
+          "extra": {"lang": o.get("lang") or ""}, "topic": topic["id"], "topic_name": topic["name"]}
+    text = _text_of(it)
+    soft, bucket = _hit(SOFT_CLOUD, text), _bucket(it["license"])
+    parts = o.get("score_parts") or _score(topic, it, soft, bucket)
+    cmp_ = _self_compare(topic, it)
+    feas = _feasibility(topic, it, bucket, soft, cmp_)
+    fv = _fit(topic, it, parts, cmp_, feas)
+    apply_ = _apply_of(feas, cmp_)
+    pros, cons = _pros_cons(topic, it, cmp_, feas, bucket, parts)
+    o.update({"fit": fv["fit"], "fit_parts": fv["fit_parts"], "apply": apply_,
+              "apply_cn": APPLY_CN[apply_], "verdict": _verdict(it, cmp_, feas, apply_),
+              "self_cmp": cmp_, "feas": feas, "pros": pros, "cons": cons,
+              "rejudged": True})
+    return o
 
 
 # ---------------------------------------------------------------- 主流程
@@ -577,6 +965,17 @@ def state() -> dict:
         js = {"version": 1, "last_scan": "", "items": [], "meta": {}}
     js["running"] = _running
     js.setdefault("topics", [{"id": t["id"], "name": t["name"]} for t in TOPICS])
+    # 老存档（没有适配度字段的那批）只补一个占位，别假装算过 —— 前端会提示"重新检索才有判定"
+    stale = 0
+    for it in js.get("items") or []:
+        if "fit" not in it:
+            it["fit"] = it.get("score") or 0
+            it["apply"] = ""
+            it["apply_cn"] = ""
+            it["fit_parts"] = {}
+            stale += 1
+    if stale:
+        js.setdefault("meta", {})["stale_items"] = stale
     return js
 
 
@@ -674,6 +1073,12 @@ def _scan_impl(on_progress: Optional[Callable[[float, str], None]] = None) -> di
         bucket = _bucket(it["license"])
         parts = _score(t, it, soft, bucket)
         ana = _analyse(t, it, bucket, soft)
+        # 与本程序对照 → 技术可行性 → 适配度（三者的顺序不能换：可行性要用到对照结论里的前置依赖）
+        cmp_ = _self_compare(t, it)
+        feas = _feasibility(t, it, bucket, soft, cmp_)
+        fitv = _fit(t, it, parts, cmp_, feas)
+        apply_ = _apply_of(feas, cmp_)
+        pros, cons = _pros_cons(t, it, cmp_, feas, bucket, parts)
         tier = _tier(parts["total"])
         if it["source"] == "arxiv" and tier[0] == "A":
             # 论文永远不排进"可立刻落"：它只能给思路，落地还得自己写一遍
@@ -684,24 +1089,30 @@ def _scan_impl(on_progress: Optional[Callable[[float, str], None]] = None) -> di
             "id": iid, "source": it["source"], "title": it["title"], "url": it["url"],
             "topic": t["id"], "topic_name": t["name"],
             "stars": it["stars"], "updated": (it["updated"] or "")[:19],
+            "lang": it["extra"].get("lang") or "",
             "score": parts["total"], "score_parts": parts,
             "tier": tier[0], "tier_cn": tier[1],
             "seen_first": keep.get("seen_first") or datetime.now().strftime("%Y-%m-%d %H:%M"),
             "seen_last": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "status": keep.get("status") or "new", "decided_at": keep.get("decided_at") or "",
             "note": keep.get("note") or "",
+            "fit": fitv["fit"], "fit_parts": fitv["fit_parts"],
+            "apply": apply_, "apply_cn": APPLY_CN[apply_],
+            "verdict": _verdict(it, cmp_, feas, apply_),
+            "self_cmp": cmp_, "feas": feas,
+            "pros": pros, "cons": cons,
             **ana,
         })
 
     # 同一条（同 url）被多个主题命中时只留分高的那次
     best = {}
     for it in kept:
-        if it["id"] not in best or it["score"] > best[it["id"]]["score"]:
+        if it["id"] not in best or (it["fit"], it["score"]) > (best[it["id"]]["fit"], best[it["id"]]["score"]):
             best[it["id"]] = it
     # 每个主题最多留 4 条，且同一主题里来源要摊开（代码 / 权重 / 论文各一条优先），
-    # 否则一个热词会把整页占满，人反而不想看了。
+    # 否则一个热词会把整页占满，人反而不想看了。同主题内先按适配度取。
     by_topic = {}
-    for it in sorted(best.values(), key=lambda x: -x["score"]):
+    for it in sorted(best.values(), key=lambda x: (-x["fit"], -x["score"])):
         by_topic.setdefault(it["topic"], []).append(it)
     items = []
     per_src = {"github": 2, "hf-mirror": 2, "arxiv": 1}   # 论文只留一条，别让它把整页占满
@@ -719,8 +1130,13 @@ def _scan_impl(on_progress: Optional[Callable[[float, str], None]] = None) -> di
     kept_ids = {i["id"] for i in items}
     for iid, o in old.items():
         if iid not in kept_ids and o.get("status") in ("accepted", "deferred", "rejected"):
+            if not o.get("feas"):
+                try:
+                    o = _rejudge(o)
+                except Exception:
+                    pass
             items.append(o)
-    items.sort(key=lambda x: (-x["score"], x["topic"], x["title"]))
+    items.sort(key=lambda x: (-x.get("fit", 0), -x.get("score", 0), x["topic"], x["title"]))
 
     st = {
         "version": 1,
@@ -740,6 +1156,14 @@ def _scan_impl(on_progress: Optional[Callable[[float, str], None]] = None) -> di
                        "必须本地可落地：无本地运行证据或强著佐/非商用/未知许可 → 只参考思路",
                        "论文只取思路，自行实现，不搬代码",
                        "是否采用由用户拍板，程序不自动改代码"],
+            "fit_policy": ["排序第一键 = 适配度：缺口痛感 34% + 技术可行性 30% + 增量(1−与我们已有重合) 22% + 质量(热度/新鲜) 14%",
+                           "可行性 6 关：运行面 / 显存(8G 硬门槛) / 交付形态 / 许可 / 纯离线 / 前置依赖，任一关不过就压到 25 分以内",
+                           "对照基准是 radar.py 里的 CAPS：每主题写明本程序已有实现、实测数字、已知上限、未解前置",
+                           "重合 ≥90% 判为不适用（我们早就这么做了），60–90% 判部分适用"],
+            "caps": [{"id": t["id"], "name": t["name"],
+                      "have": len((CAPS.get(t["id"]) or {}).get("have") or {}),
+                      "blockers": len((CAPS.get(t["id"]) or {}).get("blockers") or []),
+                      "limit": (CAPS.get(t["id"]) or {}).get("limit", "")} for t in TOPICS],
         },
         "topics": [{"id": t["id"], "name": t["name"], "base": t["base"]} for t in TOPICS],
     }

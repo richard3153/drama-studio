@@ -2,6 +2,17 @@
 
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#314 研究雷达：先跟本程序自己比，再判可行性，按适配度排序（2026-12-18）**：用户原话「扫到的内容先和本程序自己做个对比，分析哪些适用、哪些不适用，并增加技术可行性判定、优劣势说明，适配度越高的越靠前」。
+  - **病灶**：老雷达只跟"主题锚词"比，从不跟程序本体比。三轮扫描实测出三个盲区——① iOS/CoreML 的 `sepconv-ios` 拿 **87 分排第一**（运行面只在命中词表时才写 check，没命中就一条都没有，被当"六关全过"）；② `Austat/ComfyUI-RIFE-ONNX` 与本机 RIFE 4.9 重合 75% 仍给 90 分（不知道我们已经有了）；③ Wan2.2-Fun-5B 相机档按"可立刻落"排，实际缺 48ch VAE 出不了图（不知道我们卡在哪）。
+  - **CAPS 能力表**：`radar.py` 里给 14 个缺口主题各写一条对照基准——`have`（已有实现 + 实测数字，如 `Real-ESRGAN x4plus 逐帧 3533 帧约 2.7h`）、`limit`（现有天花板）、`keys`（专有实现名，用于判重合）、`blockers`（本机未解前置）。**keys 只放 `rife`/`esrgan`/`birefnet` 这类专有名词，不放 onnx/fp8 这种形态词**——第一版把 `fp8` 放进 vram 的 keys，SageAttention 3 立刻被判"重合 95%，本程序已经这么做"，纯属胡说。
+  - **六关可行性**：运行面（语言/宿主平台）/ 显存（文本 `\d+GB`，本机 8G 为门槛，≥32G 才算 no）/ 交付形态（权重·代码·论文）/ 许可 / 纯离线 / **前置依赖（CAPS 的 blockers，最容易被忽略，往往才是真阻塞）**。逐条给 ✓/△/✗ 和理由，不是一句话"可行"。
+  - **适配度**：`34% 缺口痛感 + 30% 可行性 + 22% 增量(1−重合) + 14% 质量`；硬顶：不可行 ≤25、有前置未通 ≤82、重合 ≥90% ≤40、显存 cond 再 −6。排序主键换成 fit，旧总分退为第二键。
+  - **适用三档**：适用（六关全过 + 无前置 + 重合 <60%）/ 部分适用 / 不适用（有一关 no）。**重合 ≥90% 不当"不适用"**：说明与我们同源（`nextgenUp` = Real-ESRGAN + GFPGAN，正是 #313 ① 做的那套），模型别搬、只抽外壳/批处理——这条改完，`nextgenUp` 从"不适用 40"变成"部分适用（模型别搬，抽它的 8K 批处理外壳）"。
+  - **两个真 bug**：`_hit` 是 `re.search`，`ios` 命中了 `scenarios` → yolo26 被判成 iOS 应用，移动端词全部加 `\b`；`imgly/background-removal-js` 提示"要整段重写"——区分开"JS 壳 + onnx 权重"（cond，只取权重）和纯浏览器实现（no）。
+  - **前端**：卡片头徽章改「适配 N」，正文第一行直接给 verdict，展开后新增「跟本程序比（重合度 / 本机缺什么 / 撞上了哪项已有实现 / 现有天花板 / 未解前置）→ 技术可行性（六关）→ 优势 / 劣势」三块；筛选条加一排适用性；老存档在 `state()` 补占位 + 顶部提示"重扫才有判定"，不假装算过。
+  - **实测**：第三轮 198 s / 原始 112 条 / 入选 33 条 / 剔除 31 条；头部 `mediapipe-hand-landmark-onnx` 82 适用（QC 缺手部数值判据）、`audio-srt-aligner` 76 适用（我们没有独立 ASR）、`Kolors-IP-Adapter-FaceID-Plus` 72 重合 75%（撞现成 IPAdapter 双路）、`Wan2.2-Fun-5B-Control-Camera` 59 直指"缺 48ch VAE"。截图 `docs/screenshots/352_radar_self_compare.png`，文档 `docs/radar_self_compare_314.md`。
+  - **配套**：`tools/radar_recheck.py` 改 CAPS/规则后离线重判（读存档 `what`+`lang`，不必再等两分钟联网），条目落盘新增 `lang` 字段专供它用。
+
 - **#313 GFPGAN 人脸修复全链路落地：资产图 / 镜头首尾帧 / 成片视频（2026-12-18）**：`#311` 判定"Warlock-Studio 唯一值得抄的是人脸修复"，这轮把它接进程序。
   - **不装包、只借结构**：`pip install gfpgan` 会拖 `basicsr`，而 basicsr 仍在 `from torchvision.transforms.functional_tensor import rgb_to_grayscale`（torchvision 0.17 就删了这个模块），在 torch 2.12 环境里 import 必炸；`comfy_mtb` 的 `MTB_RestoreFace` 同样依赖 gfpgan 包且模型路径找 `models/face_restore`（不存在）。所以新写 `tools/face_restore_cli.py`：**打桩 basicsr**（造 4 个假模块 + registry 装饰器透传）、**包伪装**（`types.ModuleType` 造 `gfpgan`/`gfpgan.archs`，`__path__` 指向 `comfy_mtb/extern/GFPGAN`），只加载 `GFPGANv1Clean` 网络结构与 `GFPGANv1.4.pth` 权重；人脸检测对齐用本机已有的 insightface SCRFD `det_10g.onnx`（640 输入，CPU provider 就够）+ arcface 112 五点模板仿射。
   - **SCRFD 解码是真坑**：输出 9 个张量（3 stride × score/bbox/kps），bbox/kps 是**到锚点中心的距离**不是坐标，且每格有 2 个锚点要 replicate。第一版把距离当坐标 + 没处理锚点数 → 1344 高的首帧检出 **0 张脸**、布尔索引长度不匹配。另 `forward` 返回的是 `(image, out_rgbs)` 元组，不接元组会报 `can't multiply sequence by non-int`。

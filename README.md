@@ -101,7 +101,7 @@
 | 图上的文字 · **自动迭代判字** | 「📝 改字」默认开自动迭代：每轮画完用**本地 OCR**（RapidOCR / PP-OCRv4 ONNX，CPU 即可跑，零 token、零显存占用，不与 ComfyUI 抢 8G 卡）读一遍框内的字，与目标逐字比对；不达标就按生成情况**重新框选再画**，直到读对或用完轮次（默认 3 轮，可选 1–5）。判定口径：中文短句（≤4 字）要求全对、长句命中 ≥90%，英文单词 ≥85%，另看 OCR 置信度；尺寸标注（300 / 507.68 / 620×840）不算文字内容，判定前剔除。缩框**看情况而不是机械等比缩小**：目标字只占框的一部分（<55%）时收到"目标字最集中"的那一块、面积压到上一轮 85% 以内；目标字本来就占满框（竖排五字顶到框边）时**不缩**——实测缩到 26%×46% 会把第五个字切掉、出「券」+ 叠笔残影。短边到 56px 即停（再小模型写不出清晰字）。每轮换 seed、重绘强度 +0.05（上限 0.95）、第 2 轮起追加"蒙版内原有字形必须完全擦除，不得保留旧笔画或残影"，并且**每轮都回到原始图重画**（不在上一轮产物上再叠一遍，否则错字残笔会一层层堆着，越迭越糊）。能定位到"具体是第几个字写错了"时（整串 ≥3 字、OCR 读数与目标逐位对齐），**把框收窄到那一个字**、提示词也只写这一个字——整段重写经常"改对一个、又写坏另一个"。**落库取最好的一轮而不是最后一轮**（按命中率 + 置信度挑），中间轮文件物理删除；连续两轮读不出字、或命中率不再提升会自动停，不白烧时间。弹窗里可开/关、选轮次，任务进度与结果里能看到每轮命中率、框尺寸与 OCR 读数。**已知盲区**：旧字的下半截若落在框底之外，会以一小块"残笔"留在图上（OCR 不把它算作字，判定看不出来）——拖框时把下缘多留 5% 即可；发光红字 / 极小标注 OCR 读不出，会在两轮后判"读不出字"停止 | `app/services/text_ocr.py` · `app/services/text_judge.py` · `app/services/text_edit_service.py` · `POST /api/assets/{aid}/text-edit` |
 | 带文字道具 · 双本地文字模型 | 带文字道具按**要写的字**自动分流，两条都是本地权重、零云端：**中文 → MOSS-Image SFT INT8 + 8 步 DMD 蒸馏**（`img_moss_text`，768×1344 约 36–40 秒；毛笔竖排五字逐字准，皱纸 / 朱印 / 水墨 / 边缘光保真）；**英文 → Ideogram 4 fp8 双模型 + Qwen3-VL 8B 编码器**（`img_ideogram4_text`，`Ideogram4Scheduler` 20 步、`CFGOverride` 3.0（0.7–1.0）、`DualModelGuider` cfg 7、mu 0.0 / std 1.5，约 85 秒；`QING YUN SECT TOKEN` 逐字母准确）。**Ideogram 4 必须吃结构化 JSON caption**：自然语言 prompt 一律回灰底「Image blocked by safety filter」（连 "a red apple on a wooden table" 都被拦，int8 与 bf16 编码器均复现），换成 caption 结构立刻正常 —— 英文档由 `text_caption.build_caption()` 用槽位现拼 caption；两条硬经验：obj 描述里必须剔掉要写的同一串字（否则模型把文字画两遍、重叠错位），文字块要给"宽块 + 每词一行"（窄高块会把 `SECT` 压成 `SEC` 并混入中文伪字）。中文档反向强调"画面中只出现这几个字"，压掉周边装饰小字。分流位置 `asset_service.generate_asset`：`role=prop` + 有 `surface_text` + 未显式指定 `model_key` → `text_prop.detect_lang` 判语言 → 点名 `img_moss_text` / `img_ideogram4_text`（两档 `auto: false`，不会被自动选档误选）；文字档画幅强制 16 倍数（`Ideogram4Scheduler` / `EmptyFlux2LatentImage` 的硬约束）。 | `app/text_prop.py` · `app/text_caption.py` · `app/services/asset_service.py` · `workflows/prop_text_moss.json` · `workflows/prop_text_ideogram4.json` · `data/models.yaml` |
 | 光影 / 色彩滤镜预设 | 对齐 RHTV 图片/视频节点底部的"滤镜条"：18 条预设（**光线 12**：黄金时刻 / 蓝调时刻 / 阴天柔光 / 烛火暖光 / 月光冷调 / 霓虹夜 / 正午硬光 / 柔光棚拍 / 逆光剪影 / 底光诡异 / 窗棂光柱 / 薄雾漫射；**色彩 6**：青橙电影调 / 漂白高对比 / 胶片低饱和 / 国潮高饱和 / 黑白水墨 / 奶油柔粉），点选即把成套光影词塞进首帧提示词，一串镜头观感自动统一。**三级作用域**：单镜（导演台）> 全片（剧本页「全片光影 / 色彩」下拉）> 空（各镜自己的光位描述）。**纯提示词层，零 token、零云端调用**：写入即本地重算全项目提示词（不重跑 LLM），无后期 LUT、无额外模型；只进图片侧（首帧 / 尾帧 / 关键帧），不进 I2V 视频提示词（避免逐帧重新想象颜色导致闪烁）。分镜短模板只给 4 词短版词组，防止挤掉内容项 | `app/light_grades.py` · `GET /api/director/meta` · `POST /api/shots/{id}/director-apply` · `POST /api/projects/{pid}/light-grade` |
-| 研究雷达（#300） | 「📡 雷达」页：每天从 GitHub / arXiv / hf-mirror 三处免费源头检索一轮，只留能本地落地的技能/方法论/程序，按本程序 14 个真实缺口的痛感排序，逐条给「优化内容 / 改进点 / 解决什么问题 / 落地步骤 / 出处 / 合规风险」。云端与收费项硬剔除（计数照实显示），强著佐/非商用/未标注许可一律标"只参考思路"。程序不改代码，采用/搁置/不采用由人拍板，记录跨轮保留。启动时距上次满 24h 自动跑，后台协程、不占 GPU | `app/services/radar.py` · `GET /api/radar` · `POST /api/radar/scan` · `POST /api/radar/decide` |
+| 研究雷达（#300 / #314） | 「📡 雷达」页：每天从 GitHub / arXiv / hf-mirror 三处免费源头检索一轮，只留能本地落地的技能/方法论/程序。**每条先跟本程序已有实现对照**（重合度、撞上哪项已有能力、现有天花板、本机未解前置），再过**六关技术可行性**（运行面 / 显存 / 交付形态 / 许可 / 纯离线 / 前置依赖，逐关给 ✓△✗），写出优势/劣势，最后**按适配度从高到低排**（缺口 34% + 可行性 30% + 增量 22% + 质量 14%），并给「适用 / 部分适用 / 不适用」三档结论。云端与收费项硬剔除，强著佐/非商用/未标注许可一律标"只参考思路"。程序不改代码，采用/搁置/不采用由人拍板，记录跨轮保留。启动时距上次满 24h 自动跑，后台协程、不占 GPU | `app/services/radar.py` · `tools/radar_recheck.py` · `GET /api/radar` · `POST /api/radar/scan` · `POST /api/radar/decide` |
 | 后台配置 | 顶部四个选项卡管全部参数：**模型档位**（6 个模型档：生图 / 生视频主链路 / 写实参考生图 / 动漫参考生图 / **参考生视频（H3 turbo / Wan2.2 首尾帧 Q4 两档可选）** / 口型）、**LoRA 与加速**（LoRA 根目录、4 步蒸馏 LoRA 开关、注意力后端 PyTorch / SageAttention、WAN 采样步数）、**服务与路径**（ComfyUI / Ollama 地址与安装目录、extra_model_paths）、**音色源（本地）**（全局切 edge-tts / 本地 HTTP 服务、协议与超时、音色清单增删与逐条试听、连接探测，以及 **本地音色库：1248 款参考音频搜索/筛选/分页、原声试听、单条或整页批量加入清单**）。模型档即时生效；安装目录/extra_paths/注意力重启 ComfyUI（守护进程现读配置）；服务地址重启后端。保存时校验档位与 family，写错当场拒绝。**无任何云端出图 key 配置**——图片与语音链路全本地 | settings.py + voice_sources.py + voice_library.py + `/api/settings` + `/api/voice-sources` + `/api/voice-library` |
 
 ### 七、剪辑与成片（分镜=粗剪 → 时间线成片）
@@ -446,6 +446,16 @@ backend\.venv\Scripts\python.exe backend\tools\make_sfx_proxies.py --limit 500 -
 ![补完人体后：老陈只人物也有全部关节把手](docs/screenshots/122_previz_chen_joints_solo.png)
 
 ![切到老陈：他身上的关节可拖，林晚 0.22 虚化](docs/screenshots/123_previz_chen_joints_both.png)
+
+## 最新实测（#314：雷达先跟本程序比，再判可行性，按适配度排）
+
+> 用户这轮的原话：「研究雷达功能，扫到的内容先和本程序自己做个对比，分析哪些适用，哪些不适用，并增加技术可行性判定，优劣势说明，适配度越高的越靠前。」
+
+老雷达只跟"主题锚词"比、从不跟程序本体比，实测三个盲区：CoreML 版 iOS 插帧库拿 87 分排第一（运行面没命中词表就一条 check 都没写，被当"六关全过"）、与本机 RIFE 重合 75% 的仓库给 90 分、出不了图的 Wan2.2 相机档按"可立刻落"排。
+
+现在每条要过三层：**CAPS 对照**（14 个缺口各写明已有实现 + 实测数字 + 现有天花板 + 本机未解前置）→ **六关可行性**（运行面 / 显存 / 交付形态 / 许可 / 纯离线 / 前置依赖，逐关 ✓△✗ 带理由）→ **适配度**（缺口 34% + 可行性 30% + 增量 22% + 质量 14%），并给「适用 / 部分适用 / 不适用」结论。第三轮真实扫描 198 s、112 条原始 → 33 条入选，头部是 `mediapipe-hand-landmark-onnx` 82 适用（补 QC 缺的手部数值判据）、`audio-srt-aligner` 76 适用（我们没有独立 ASR），Wan2.2-Fun-5B 59 直指"缺 48ch VAE 出不了图"。细节 `docs/radar_self_compare_314.md`。
+
+![研究雷达：适配度徽章 + 六关可行性 + 优势劣势，三块判定都在展开区](docs/screenshots/352_radar_self_compare.png)
 
 ## 最新实测（#300：每日研究雷达，只推能本地落地的方案）
 

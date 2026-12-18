@@ -656,6 +656,7 @@ function SkillsPage() {
 
 /* ---------- #300 研究雷达：每日自动检索「能本地落地」的方案，按缺口优先级排序，用户拍板 ---------- */
 const RADAR_TIER = { A: '可立刻落', B: '值得排期', C: '备选', D: '仅存档' }
+const RADAR_APPLY = { apply: '适用', partial: '部分适用', no: '不适用' }
 const RADAR_STATUS = {
   new: { label: '未决', bg: 'rgba(255,255,255,.08)', fg: '#b9b9c6' },
   accepted: { label: '已采用', bg: 'rgba(90,200,140,.16)', fg: '#7fe0b0' },
@@ -668,6 +669,7 @@ function RadarPage() {
   const [tier, setTier] = useState('')
   const [topic, setTopic] = useState('')
   const [status, setStatus] = useState('')
+  const [apply, setApply] = useState('')
   const [open, setOpen] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -705,18 +707,26 @@ function RadarPage() {
   const cnt = s => items.filter(i => i.status === s).length
   const shown = items.filter(i =>
     (!tier || i.tier === tier) && (!topic || i.topic === topic) &&
+    (!apply || i.apply === apply) &&
     (!status || (status === 'new' ? i.status === 'new' : i.status === status)))
   const tierCount = t => items.filter(i => i.tier === t).length
+  const applyCount = a => items.filter(i => i.apply === a).length
   const topics = (data.topics || []).filter(t => items.some(i => i.topic === t.id))
 
   return (
     <div style={{ padding: '18px 22px', maxWidth: 1180 }}>
       <div className="page-title" style={{ marginBottom: 4 }}>研究雷达</div>
       <div className="page-sub" style={{ marginBottom: 12 }}>
-        每天从 GitHub / arXiv / hf-mirror 三处免费源头检索一遍，只留<b>能本地落地</b>的项，
-        按本程序当前缺口排优先级。程序不会自己改代码 —— 采不采用你拍板。
+        每天从 GitHub / arXiv / hf-mirror 三处免费源头检索一遍，每条先<b>跟本程序现有实现逐项对照</b>，
+        再判技术可行性、写出优劣势，最后按<b>适配度</b>从高到低排。程序不会自己改代码 —— 采不采用你拍板。
         {data.last_scan && <span> ｜ 上次检索 {data.last_scan}（{meta.kept || 0} 条入选，剔除 {meta.dropped || 0} 条）</span>}
       </div>
+
+      {meta.stale_items > 0 && (
+        <div style={{ fontSize: 12.5, color: '#ffd08a', marginBottom: 10 }}>
+          有 {meta.stale_items} 条是加适配度之前存的旧记录，没有对照/可行性判定 —— 点一次「立即检索一轮」就会补齐。
+        </div>
+      )}
 
       <div style={{ ...box, display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
         <button className="small accent" disabled={busy || data.running} onClick={startScan}>
@@ -746,6 +756,17 @@ function RadarPage() {
           onClick={() => setStatus(status === 'accepted' ? '' : 'accepted')}>已采用 {cnt('accepted')}</button>
       </div>
       <div className="skill-tools" style={{ marginTop: 4 }}>
+        <button className={'skill-chip' + (apply === '' ? ' on' : '')} onClick={() => setApply('')}>全部适用性</button>
+        {[['apply', '#7fe0b0'], ['partial', '#ffd08a'], ['no', '#b9b9c6']].map(([k, c]) => (
+          <button key={k} className={'skill-chip' + (apply === k ? ' on' : '')}
+            style={apply === k ? { color: c } : undefined}
+            onClick={() => setApply(apply === k ? '' : k)}>
+            {RADAR_APPLY[k]} {applyCount(k)}
+          </button>
+        ))}
+        <span style={{ fontSize: 11.5, opacity: .45, marginLeft: 4 }}>列表已按适配度从高到低排</span>
+      </div>
+      <div className="skill-tools" style={{ marginTop: 4 }}>
         <button className={'skill-chip' + (topic === '' ? ' on' : '')} onClick={() => setTopic('')}>全部缺口</button>
         {topics.map(t => (
           <button key={t.id} className={'skill-chip' + (topic === t.id ? ' on' : '')}
@@ -766,12 +787,13 @@ function RadarPage() {
         {shown.map(it => {
           const isOpen = open === it.id
           const st = RADAR_STATUS[it.status] || RADAR_STATUS.new
-          const tierColor = { A: '#7fe0b0', B: '#9db8ff', C: '#ffd08a', D: '#b9b9c6' }[it.tier]
+          const apc = { apply: '#7fe0b0', partial: '#ffd08a', no: '#b9b9c6' }[it.apply] || '#8a8a96'
           return (
             <div key={it.id} className={'skill-card' + (isOpen ? ' open' : '')}>
               <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-                <span className="skill-badge" style={{ background: 'rgba(255,255,255,.06)', color: tierColor }}>
-                  {it.tier} · {it.tier_cn} {it.score}
+                <span className="skill-badge" style={{ background: 'rgba(255,255,255,.06)', color: apc, fontWeight: 600 }}
+                  title="适配度：缺口痛感 + 技术可行性 + 相对本程序的增量 + 热度/新鲜">
+                  适配 {it.fit ?? '-'}
                 </span>
                 <b style={{ fontSize: 13, flex: 1, lineHeight: 1.45 }}>
                   <a href={it.url} target="_blank" rel="noreferrer" style={{ color: 'inherit' }}>{it.title}</a>
@@ -779,11 +801,16 @@ function RadarPage() {
                 <span className="skill-badge" style={{ background: st.bg, color: st.fg }}>{st.label}</span>
               </div>
               <div style={{ fontSize: 12, opacity: .5, marginTop: 5 }}>
-                {it.topic_name} ｜ {{ github: 'GitHub', 'hf-mirror': 'hf-mirror', arxiv: 'arXiv' }[it.source]}
+                <span style={{ color: apc, opacity: .95 }}>{it.apply_cn || '未判定'}</span>
+                {' · '}{it.tier} {it.tier_cn} {it.score} ｜ {it.topic_name} ｜
+                {{ github: 'GitHub', 'hf-mirror': 'hf-mirror', arxiv: 'arXiv' }[it.source]}
                 {it.source === 'github' && it.stars ? ` ★${it.stars}` : ''}
                 {it.updated ? ` ｜ ${it.updated.slice(0, 10)}` : ''}
               </div>
-              <div style={{ fontSize: 12.2, opacity: .78, marginTop: 7, lineHeight: 1.65 }}>{it.what}</div>
+              {it.verdict && (
+                <div style={{ fontSize: 12.2, marginTop: 6, lineHeight: 1.6, color: apc, opacity: .95 }}>{it.verdict}</div>
+              )}
+              <div style={{ fontSize: 12.2, opacity: .72, marginTop: 6, lineHeight: 1.65 }}>{it.what}</div>
               <div style={{ marginTop: 7 }}>
                 <span className="skill-tag" style={{ color: it.license_bucket === 'permissive' ? '#7fe0b0' : '#ffd08a' }}>
                   {it.license_cn}
@@ -796,6 +823,63 @@ function RadarPage() {
               </div>
               {isOpen && (
                 <div style={{ marginTop: 9, borderTop: '1px solid rgba(255,255,255,.07)', paddingTop: 9, fontSize: 12.3, lineHeight: 1.7 }}>
+                  {it.self_cmp && (
+                    <div style={{ background: 'rgba(255,255,255,.03)', borderRadius: 8, padding: '8px 10px', marginBottom: 8 }}>
+                      <div><b style={{ color: '#9db8ff' }}>跟本程序比</b>
+                        <span style={{ opacity: .6 }}>　重合度 {it.self_cmp.overlap ?? 0}%
+                          {it.self_cmp.have_total ? `（现有 ${it.self_cmp.have_total} 项实现）` : '（这块本程序是空白）'}</span>
+                      </div>
+                      <div style={{ opacity: .78, marginTop: 3 }}><b>本程序缺什么</b>　{it.self_cmp.gap}</div>
+                      {(it.self_cmp.matched || []).length > 0 && (
+                        <div style={{ marginTop: 3 }}>
+                          <b style={{ color: '#ffd08a' }}>它撞上了我们已有的</b>
+                          {it.self_cmp.matched.map((m, i) => (
+                            <div key={i} style={{ opacity: .75 }}>· {m}</div>
+                          ))}
+                        </div>
+                      )}
+                      {it.self_cmp.limit && (
+                        <div style={{ marginTop: 3, opacity: .7 }}><b>现有做法的天花板</b>　{it.self_cmp.limit}</div>
+                      )}
+                      {(it.self_cmp.blockers || []).length > 0 && (
+                        <div style={{ marginTop: 3, color: '#ff9d9d' }}>
+                          <b>本机前置未通</b>
+                          {it.self_cmp.blockers.map((b, i) => <div key={i}>· {b}</div>)}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {it.feas && (
+                    <div style={{ background: 'rgba(255,255,255,.03)', borderRadius: 8, padding: '8px 10px', marginBottom: 8 }}>
+                      <div><b style={{ color: '#9db8ff' }}>技术可行性</b>
+                        <span style={{ marginLeft: 6, color: { ok: '#7fe0b0', cond: '#ffd08a', no: '#ff9d9d' }[it.feas.level] }}>
+                          {it.feas.level_cn}
+                        </span>
+                        <span style={{ opacity: .45, marginLeft: 6 }}>（{it.feas.checks?.length || 0} 关，本机显存按 {it.feas.local_gb}G 判）</span>
+                      </div>
+                      {(it.feas.checks || []).map((c, i) => (
+                        <div key={i} style={{ marginTop: 2, display: 'flex', gap: 6 }}>
+                          <span style={{ color: { ok: '#7fe0b0', cond: '#ffd08a', no: '#ff9d9d' }[c.state], width: 14 }}>
+                            {{ ok: '✓', cond: '△', no: '✗' }[c.state]}
+                          </span>
+                          <span style={{ minWidth: 54, opacity: .85 }}>{c.k}</span>
+                          <span style={{ opacity: .7, flex: 1 }}>{c.note}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {((it.pros || []).length > 0 || (it.cons || []).length > 0) && (
+                    <div style={{ display: 'flex', gap: 12, marginBottom: 8, alignItems: 'flex-start' }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <b style={{ color: '#7fe0b0' }}>优势</b>
+                        {(it.pros || []).map((p, i) => <div key={i} style={{ opacity: .78 }}>· {p}</div>)}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <b style={{ color: '#ff9d9d' }}>劣势 / 代价</b>
+                        {(it.cons || []).map((c, i) => <div key={i} style={{ opacity: .78 }}>· {c}</div>)}
+                      </div>
+                    </div>
+                  )}
                   <div><b style={{ color: '#9db8ff' }}>改进点</b>　{it.improve}</div>
                   <div style={{ marginTop: 6 }}><b style={{ color: '#9db8ff' }}>解决什么问题</b>　{it.solves}</div>
                   <div style={{ marginTop: 6 }}><b style={{ color: '#9db8ff' }}>落地步骤</b>
@@ -807,6 +891,7 @@ function RadarPage() {
                   <div style={{ marginTop: 6, opacity: .6 }}>
                     <b>出处</b>　<a href={it.url} target="_blank" rel="noreferrer">{it.url}</a>
                     <div>许可 {it.license || '未标注'} ｜ 评分拆解：底 {it.score_parts?.base ?? '-'} + 缺口 {it.score_parts?.topic ?? '-'} + 热度 {it.score_parts?.pop ?? '-'} + 新鲜 {it.score_parts?.fresh ?? '-'} + 本地 {(it.score_parts?.local ?? 0)} − 扣分 {it.score_parts?.penalty ?? 0}</div>
+                    <div>适配度 {it.fit ?? '-'} = 缺口痛感 {it.fit_parts?.need ?? '-'}×34% + 可行性 {it.fit_parts?.feas ?? '-'}×30% + 增量 {it.fit_parts?.novelty ?? '-'}×22% + 质量 {it.fit_parts?.quality ?? '-'}×14%</div>
                     {it.decided_at && <div>拍板于 {it.decided_at}</div>}
                   </div>
                   <div style={{ display: 'flex', gap: 6, marginTop: 9, flexWrap: 'wrap' }}>
@@ -828,7 +913,10 @@ function RadarPage() {
       <div style={{ ...box, marginTop: 16, fontSize: 12.5, opacity: .82, lineHeight: 1.75 }}>
         <b>这个名单是怎么来的</b>
         <div>· 缺口表写死在 <code>backend/app/services/radar.py</code> 的 TOPICS 里（{meta.topics || 0} 项），每项带「现在缺什么 / 要改哪个文件 / 怎么改 / 三步验证」。</div>
-        <div>· 排序 = 缺口痛感 + 热度 + 新鲜度 + 本地证据 − 扣分。扣分项：云端疑点、许可证不清、整包 GUI、跨平台插件、两年不更新。</div>
+        <div>· 对照基准是同一个文件里的 CAPS：每个缺口写明本程序<b>已有实现、实测数字、已知天花板、未解前置</b>，扫到的条目先跟它比重合度。</div>
+        <div>· <b>适配度</b> = 缺口痛感 34% + 技术可行性 30% + 增量（1−重合度）22% + 质量（热度/新鲜）14%。不可行的封顶 25，重合 ≥90% 封顶 40，本机前置未通封顶 82。列表就按这个从高到低。</div>
+        <div>· <b>可行性 6 关</b>：运行面（Python/JS、宿主平台）／显存（本机 8G 是硬门槛）／交付形态（权重、代码还是纯论文）／许可（能不能改、能不能商用）／纯离线／前置依赖（本机自己还差什么）。</div>
+        <div>· 旧的总分（缺口 + 热度 + 新鲜 + 本地证据 − 扣分）仍然算，只作第二排序键和参考。</div>
         <div>· 结果落在 <code>backend/data/research/radar.json</code>，你的拍板记录跟着条目走，下一轮检索不会丢。</div>
         {(meta.dropped_sample || []).length > 0 && (
           <div style={{ marginTop: 8, opacity: .7 }}>
