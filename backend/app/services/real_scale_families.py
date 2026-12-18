@@ -1032,8 +1032,6 @@ def _extra() -> list[Row]:
         _o("mosquito_coil", ("蚊香", "蚊香盘"), ("mosquito coil",), 10.0, 14.0, 12.0,
            "palm-sized spiral", "常见 12cm"),
         # ── 包装物流 ──
-        _o("carton_1", ("1号纸箱", "大纸箱"), ("carton box",), 50.0, 55.0, 53.0,
-           "knee-high, two hands to lift", "530×290×370mm"),
         _o("bubble_wrap", ("气泡膜",), ("bubble wrap",), 50.0, 150.0, 100.0, "rolled bundle",
            "卷宽 0.5~1.5m"),
         _o("stretch_film", ("缠绕膜", "保鲜膜"), ("stretch film", "cling film"), 20.0, 50.0, 30.0,
@@ -1349,7 +1347,8 @@ def generate() -> list[Row]:
     }
     for no, dims in cartons.items():
         long_mm = max(dims)
-        rows.append(_o(f"carton_{no}", (f"{no}号纸箱", f"{no}号快递箱"), (f"carton box no.{no}",),
+        aliases = (f"{no}号纸箱", f"{no}号快递箱") + (("大纸箱",) if no == 1 else ())
+        rows.append(_o(f"carton_{no}", aliases, (f"carton box no.{no}",),
                        long_mm / 10 * 0.98, long_mm / 10, long_mm / 10,
                        "cardboard box, carried with two hands",
                        f"邮政 {no}号箱 内径 {'×'.join(str(x) for x in dims)}mm"))

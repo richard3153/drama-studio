@@ -4457,9 +4457,24 @@ function SettingsModal({ open, onClose }) {
     setData(d); setDraft(JSON.parse(JSON.stringify(d.config)))
   }).catch(e => setMsg('读取配置失败：' + e.message))
   const loadScale = (q = scaleQ, page = scalePage, kind = scaleOnly) =>
-    api(`/scale-anchors?q=${encodeURIComponent(q)}&kind=${kind}&page=${page}&size=50`)
+    api(`/scale-anchors?q=${encodeURIComponent(q)}&kind=${kind}&page=${page}&size=100`)
       .then(d => { setScale(d); setScalePage(d.page || 1) })
       .catch(e => setMsg('读取比例锚失败：' + e.message))
+  // 搜索防抖：100 条一页，连打三个字没必要发三次请求
+  const scaleTimer = useRef(null)
+  const searchScale = (q) => {
+    setScaleQ(q); setScalePage(1)
+    if (scaleTimer.current) clearTimeout(scaleTimer.current)
+    scaleTimer.current = setTimeout(() => loadScale(q, 1), 260)
+  }
+  // 分页条：每 10 页一组，组内 10 个页码 + 前进后退
+  const pageRange = (cur, total, span = 10) => {
+    const start = Math.floor((Math.max(1, cur) - 1) / span) * span + 1
+    const end = Math.min(start + span - 1, Math.max(1, total))
+    const out = []
+    for (let i = start; i <= end; i++) out.push(i)
+    return out
+  }
   const editScale = (id, k, v) => setScaleEdit(o => ({ ...o, [id]: { ...(o[id] || {}), [k]: v } }))
   const saveScaleRow = async (it) => {
     const e = scaleEdit[it.id] || {}
@@ -4856,7 +4871,7 @@ function SettingsModal({ open, onClose }) {
                 <div className="cfg-inline">
                   <input className="cfg-input" placeholder="搜索：怀表 / 保温杯 / 纸箱 / 仓库…"
                     value={scaleQ}
-                    onChange={e => { const v = e.target.value; setScaleQ(v); setScalePage(1); loadScale(v, 1) }} />
+                    onChange={e => searchScale(e.target.value)} />
                   <select className="cfg-select" value={scaleOnly}
                     onChange={e => { setScaleOnly(e.target.value); setScalePage(1); loadScale(scaleQ, 1, e.target.value) }}>
                     <option value="">全部类型</option>
@@ -4897,6 +4912,21 @@ function SettingsModal({ open, onClose }) {
                   头高约为身高的 1/{scale.person.heads_typical}，肩宽约 2 个头宽。
                   风格化预设（{scale.stylized_presets.join(' / ')}）不注入该约束。
                 </div>
+                <div className="cfg-inline cfg-pager" style={{ marginTop: 8, flexWrap: 'wrap', gap: 4 }}>
+                  <button className="cfg-mini" disabled={scalePage <= 1}
+                    onClick={() => loadScale(scaleQ, scalePage - 1, scaleOnly)}>‹ 上一页</button>
+                  {pageRange(scale.page || 1, scale.pages || 1).map(p => (
+                    <button key={p}
+                      className={'cfg-mini' + (p === (scale.page || 1) ? ' cfg-page-on' : '')}
+                      onClick={() => loadScale(scaleQ, p, scaleOnly)}>{p}</button>
+                  ))}
+                  <button className="cfg-mini" disabled={scalePage >= (scale.pages || 1)}
+                    onClick={() => loadScale(scaleQ, scalePage + 1, scaleOnly)}>下一页 ›</button>
+                  <span style={{ fontSize: 12, opacity: .8, marginLeft: 6 }}>
+                    第 {scale.page || 1} / {scale.pages || 1} 页 · 每页 100 条 · 共 {scale.total} 条
+                  </span>
+                </div>
+                <div className="cfg-scale-wrap">
                 <table className="cfg-scale-table">
                   <thead><tr><th>名称</th><th>类型</th><th>下限</th><th>上限</th><th>典型</th><th>尺度参照</th><th>来源</th><th /></tr></thead>
                   <tbody>
@@ -4930,14 +4960,6 @@ function SettingsModal({ open, onClose }) {
                     })}
                   </tbody>
                 </table>
-                <div className="cfg-inline" style={{ marginTop: 8 }}>
-                  <button className="cfg-mini" disabled={scalePage <= 1}
-                    onClick={() => loadScale(scaleQ, scalePage - 1, scaleOnly)}>‹ 上一页</button>
-                  <span style={{ fontSize: 12, opacity: .8 }}>
-                    第 {scale.page || 1} / {scale.pages || 1} 页 · 共 {scale.total} 条
-                  </span>
-                  <button className="cfg-mini" disabled={scalePage >= (scale.pages || 1)}
-                    onClick={() => loadScale(scaleQ, scalePage + 1, scaleOnly)}>下一页 ›</button>
                 </div>
               </>}
             </div>
