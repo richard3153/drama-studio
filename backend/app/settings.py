@@ -157,6 +157,13 @@ DEFAULTS: dict[str, Any] = {
         "flare_streak": 0.55,    # 横向拉丝强度（anamorphic，0=不拉丝）
         "flare_veil": 0.035,     # 整幅雾化提亮（镜头内散射）
     },
+    # 【#319】任务队列：轻量（纯 CPU）通道的并发上限。
+    # 抠图 / 音轨识别不占显卡，但都吃 CPU 核；并发太高会互相抢核反而变慢
+    # （实测 1 条 CPU 抠图约 0.5 s，3 条同时跑并没有更快，还让进度条疯狂抖）。
+    # 默认 1；机器核心多时可以调到 2–4，改完下一条任务派出即生效。
+    "queue": {
+        "light_concurrency": 1,
+    },
 }
 
 # 允许写入的键（白名单；避免前端误传把 yaml 写坏）
@@ -176,6 +183,7 @@ _ALLOWED = {
            "contact_enabled", "contact_sag", "contact_rebound", "contact_settle",
            "contact_grip_hold", "contact_push",
            "flare_enabled", "flare_gain", "flare_ghosts", "flare_streak", "flare_veil"},
+    "queue": {"light_concurrency"},
 }
 
 
@@ -241,6 +249,10 @@ def save(patch: dict) -> dict:
                 v = str(v)
             if grp == "accel" and k == "video_steps":
                 v = max(1, min(80, int(v)))          # 采样步数兜底夹到可用区间
+            if grp == "queue" and k == "light_concurrency":
+                # CPU 通道并发：夹到 1–4。上限不是性能限制而是"再高就抢核"，
+                # 8 核以下机器 1 条最快（实测 3 条并发没有更快）。
+                v = max(1, min(4, int(v)))
             if grp == "accel" and k == "attention":
                 v = str(v).strip().lower()
                 if v not in ("pytorch", "sage"):

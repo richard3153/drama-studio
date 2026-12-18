@@ -199,6 +199,11 @@ async def settings_get():
         "effective": {
             "models": S.model_overrides(),
             "comfyui_url": COMFYUI_URL,
+            # CPU 通道上限：配置里写的是"下次生效"，这里给运行时的真实值，方便面板对照
+            "queue": {
+                "light_concurrency": task_queue.light_limit(),
+                "light_running": task_queue.light_running(),
+            },
         },
         # 显存自适应建议（借鉴 Tela 的显存安全线思路，2026-12-10）。
         # 为什么值得做：h3_long_side 原先只能改 yaml，而它的取值直接决定"能不能跑完"——
@@ -216,6 +221,7 @@ async def settings_get():
             "server.extra_model_paths": "需重启 ComfyUI 生效（启动参数 --extra-model-paths-config 按它重算）",
             "server.comfyui_url": "需重启后端生效（服务地址在进程启动时写入环境变量）",
             "server.ollama_url": "需重启后端生效（服务地址在进程启动时写入环境变量）",
+            "queue.light_concurrency": "即时生效（下一条 CPU 任务派出时按新上限排队；已在跑的不受影响）",
         },
     }
 
@@ -268,6 +274,18 @@ def settings_put(body: dict):
             errs.append(f"accel.video_steps = {accel['video_steps']!r}：必须是整数")
     if "attention" in accel and str(accel["attention"]).strip().lower() not in ("pytorch", "sage"):
         errs.append(f"accel.attention = {accel['attention']!r}：只支持 pytorch / sage")
+
+    # 【#319】CPU 通道并发上限：只认 1–4 的整数。save() 会把越界值夹住，但那样
+    # 前端提示"已保存"、实际却是 4，等于骗人——这里直接报错说清范围。
+    qv = (patch.get("queue") or {}).get("light_concurrency")
+    if qv is not None:
+        try:
+            _n = int(str(qv).strip())
+            if not (1 <= _n <= 4):
+                raise ValueError
+        except Exception:
+            errs.append(f"queue.light_concurrency = {qv!r}：只能是 1–4 的整数"
+                        "（CPU 任务同时跑几条；核少时 1 条最快）")
 
     # ⑤ 档位校验：面板可写任意字符串，写错不该等到任务跑起来才炸。
     #    参考生图必须落 SDXL 族（首帧走 scene_ipadapter、九宫格走 grid_storyboard，

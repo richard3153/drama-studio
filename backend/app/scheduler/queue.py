@@ -32,9 +32,13 @@ _waiting: set[int] = set()
 _queued_ids: list[int] = []
 # 当前持 GPU 锁的任务 id：asyncio.Lock 不可重入，服务内部要再抢锁时必须先看这里
 _gpu_holder: int | None = None
-# 【#319】轻量（纯 CPU）通道并发上限 1：抠图/ASR 不占显卡，但都吃 CPU 核，
-# 三条 ONNX 抠图同时跑会互相抢核反而更慢，也让进度条抖动。这里串成一列。
-_light_sem = asyncio.Semaphore(1)
+# 【#319】轻量（纯 CPU）通道：抠图/ASR 不占显卡，但都吃 CPU 核，三条 ONNX 抠图
+# 同时跑会互相抢核反而更慢。上限默认 1，改成**运行时配置**（后台配置「任务队列」页，
+# settings.yaml: queue.light_concurrency，取值 1–4），改完下一条任务派出即生效——
+# 已在跑的不动，所以这里用"计数 + Condition"而不是 Semaphore（Semaphore 的容量
+# 不能热改，重建会让持旧的 release 打到新的上，计数直接错乱）。
+_light_running = 0
+_light_cond: asyncio.Condition | None = None
 
 # 环境类错误：ComfyUI 失联/超时/断连，重跑一次通常就好，不该在队列里留红色失败。
 # 这类标 interrupted（灰「已中断」+ 继续按钮）；提示词/参数/代码类真错仍走 failed。
@@ -106,6 +110,59 @@ def _set_holder(task_id: int | None):
     """登记/清空 GPU 锁持有者（run_task 持锁期间用，供 gpu_guard 判重入）。"""
     global _gpu_holder
     _gpu_holder = task_id
+
+
+# ---------- 轻量（CPU）通道闸门 ----------
+LIGHT_MIN, LIGHT_MAX = 1, 4
+
+
+def light_limit() -> int:
+    """CPU 通道并发上限（后台配置可改，1–4；读不到就用 1）。
+
+    每次派发读一次 settings（几 KB yaml，单次任务开销可忽略），所以改完不用重启。
+    """
+    try:
+        from .. import settings as S
+        n = int((S.load().get("queue") or {}).get("light_concurrency") or 1)
+    except Exception:
+        n = 1
+    return max(LIGHT_MIN, min(LIGHT_MAX, n))
+
+
+def light_running() -> int:
+    """当前真在跑的轻量任务数（面板展示用）。"""
+    return _light_running
+
+
+def _light_gate() -> asyncio.Condition:
+    global _light_cond
+    if _light_cond is None:
+        _light_cond = asyncio.Condition()
+    return _light_cond
+
+
+@contextlib.asynccontextmanager
+async def light_slot():
+    """占一个 CPU 通道位；满了就等。
+
+    上限是热改的（后台配置），而调高上限时没人会 notify 在等的协程——所以这里用
+    2 s 超时轮询复查，改完最多 2 s 就有空位被用上，不用重启后端。
+    """
+    global _light_running
+    cond = _light_gate()
+    async with cond:
+        while _light_running >= light_limit():
+            try:
+                await asyncio.wait_for(cond.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+        _light_running += 1
+    try:
+        yield
+    finally:
+        async with cond:
+            _light_running -= 1
+            cond.notify_all()
 
 
 @contextlib.asynccontextmanager
@@ -374,14 +431,15 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
                 if t.id in _queued_ids:
                     _queued_ids.remove(t.id)
         else:
-            # 【#319】轻量（纯 CPU）通道并发上限 1：已有 CPU 任务在跑就排一列，
-            # 状态同样用 pending + 说清"在用 CPU 通道"，避免三条 ONNX 抢同一批核。
-            light_wait = _light_sem.locked()
+            # 【#319】轻量（纯 CPU）通道：并发上限来自后台配置（默认 1）。满了就
+            # 排一列，状态用 pending + 说清"CPU 通道占满"，避免多枚 ONNX 抢同一批核。
+            light_cap = light_limit()
+            light_wait = _light_running >= light_cap
             if light_wait:
                 _set(db, t, status="pending",
-                     stage="排队中：CPU 通道占满（并发上限 1）")
+                     stage=f"排队中：CPU 通道占满（并发上限 {light_cap}）")
                 await publish("task_update", {"task": task_to_dict(t)})
-            async with _light_sem:
+            async with light_slot():
                 if t.status in ("paused", "cancelled"):
                     await publish("task_update", {"task": task_to_dict(t)})
                     return

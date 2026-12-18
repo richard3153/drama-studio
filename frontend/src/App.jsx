@@ -4630,7 +4630,7 @@ function SettingsModal({ open, onClose }) {
 
         {data && <>
           <div className="cfg-tabs">
-            {[['models', '模型档位'], ['lora', 'LoRA 与加速'], ['server', '服务与路径'], ['workflow', '工作流体检'], ['tts', '音色源（本地）']]
+            {[['models', '模型档位'], ['lora', 'LoRA 与加速'], ['queue', '任务队列'], ['server', '服务与路径'], ['workflow', '工作流体检'], ['tts', '音色源（本地）']]
               .map(([k, l]) => (
                 <button key={k} className={'cfg-tab' + (tab === k ? ' on' : '')}
                   onClick={() => setTab(k)}>{l}</button>
@@ -4759,6 +4759,28 @@ function SettingsModal({ open, onClose }) {
                 </CfgField>
               </div>
               <div className="cfg-tip">WAN 的 fp8 + blockswap 已写在工作流模板里，属于固定加速；面板这里管的是"要不要挂蒸馏 LoRA"和 ComfyUI 的注意力实现。</div>
+            </div>
+
+            <div className="cfg-group" data-tab="queue">
+              <div className="cfg-group-title">任务队列 <span className="cfg-badge">即时生效</span></div>
+              <div className="cfg-grid">
+                <CfgField label="CPU 通道并发上限"
+                  hint="纯 CPU 任务（CPU 抠图 / 音轨识别）同时跑几条，1–4。它们不占显卡，但都吃 CPU 核——实测 3 条并发并不比 1 条快，还抢核让进度乱跳；核多可调到 2">
+                  <div className="cfg-inline">
+                    <input className="cfg-input" type="number" min="1" max="4" step="1"
+                      value={cfg.queue?.light_concurrency ?? 1}
+                      onChange={e => set('queue', 'light_concurrency', Number(e.target.value))} />
+                    <button className="cfg-mini" onClick={() => set('queue', 'light_concurrency', 1)}>恢复 1</button>
+                  </div>
+                </CfgField>
+              </div>
+              <div className="cfg-tip">
+                显卡任务始终串行（同一时刻一条，其余按派出顺序排队）；CPU 通道是另一条队列，
+                上限按这里的值，<b>不用等显卡</b>。当前运行时：CPU 通道上限
+                <b> {data.effective?.queue?.light_concurrency ?? cfg.queue?.light_concurrency ?? 1} </b>
+                条、正在跑 <b>{data.effective?.queue?.light_running ?? 0}</b> 条。
+                改完下一条任务派出即生效，已在跑的不受影响。
+              </div>
             </div>
 
             <div className="cfg-group" data-tab="server">

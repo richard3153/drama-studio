@@ -1,5 +1,12 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#320 CPU 通道并发上限搬进后台配置（热改，2026-12-19）**：承接 #319 的「CPU 通道并发 1」——写死的 `asyncio.Semaphore(1)` 改成后台可配的运行时闸门。
+  - **为什么不用 Semaphore**：容量不能热改，重建对象会让持旧句柄的 `release()` 打到旧对象、`acquire()` 打到新对象，计数直接失真。改成 `_light_running` 计数 + `asyncio.Condition`，`light_limit()` 每次派发现读 `settings.yaml`。
+  - **热改双向生效**：调高时等着的协程睡在 `cond.wait()` 上，而 `PUT /settings` 是同步函数（线程池里，没有事件循环可 notify）→ 等待改 `asyncio.wait_for(cond.wait(), 2.0)` 超时轮询，**最多 2 s** 用上新上限；正常释放 `notify_all()` 立即唤醒。调低不动已在跑的，新派出的按新值判断。
+  - **配置与校验**：`settings.py` 新增 `queue.light_concurrency`（默认 1，`save()` 夹 1–4）；`GET /settings.effective.queue` 返回 `light_concurrency` + `light_running`；`PUT` 对越界/非整数**直接 400**（不静默夹紧，避免"提示已保存、实际是 4"）；`effect_hint` 标注即时生效。
+  - **前端**：配置面板新增第 3 个 tab「任务队列」（数字 1–4 + 恢复 1 + 说明 + 运行时真实值）。**踩坑**：`index.css` 的 tab 显隐是白名单规则，新 `data-tab="queue"` 不在名单里 → tab 可点、内容是 `display:none`（DOM 存在但 AX 不可见），补一行 CSS 才正常。
+  - **实测**：`9`/`0`/`"abc"` 均 **400**；设 2 → yaml 落盘且 `need_restart` 为空；上限 2 时同提两条 `align-srt` **都 running**（#1847/#1848，`light_running=2`）；热改回 1 后第 3 条 #1849 排队「并发上限 1」而前两条不受影响；前端保存提示正常、配置弹窗控制台 **0 warn / 0 error**。截图 `docs/screenshots/320_queue_concurrency_cfg.png`，说明 `docs/queue_concurrency_cfg_320.md`。
+
 - **#319 三条定档落地：auto 优选 BiRefNet / 烧录锁 TTS 时间戳 / CPU 通道并发 1（2026-12-19）**：承接 #318 结尾的三项待拍板。
   - **`engine=auto` 改语义**：以前是"有 CPU 权重就走 CPU"，等于质量更好的 BiRefNet 永不上场；现在按**显卡忙闲**二选一——空闲上 BiRefNet（边缘更细），忙则走 CPU 通道不等队列。实现：`queue.gpu_busy()` / `gpu_busy_for(task_id)`（后者排除"锁在我自己手里"，否则重任务本体会误判显卡忙）+ 派发期判一次 + `_pick_engine(params, task_id)` 执行期再判一次（派发到执行之间显卡可能刚空出来）。实测：显卡空闲提 auto → task 1823 走 BiRefNet（透明 55.4%，general）；`edit_render` 跑 conform 时提 auto → task 1838 **1.8 s** 走 CPU，不进 GPU 队。
   - **退回原因不再靠猜**：auto 从 CPU 退回 BiRefNet 时把异常写进 `meta_json.cpu_error` 与 `result.cpu_error`（现场 1836 曾静默退回，当时无埋点，无法回溯）。
