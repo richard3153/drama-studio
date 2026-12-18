@@ -183,6 +183,14 @@ def _launch_spec() -> tuple[Path, Path, list[str]]:
     args = ["-u", "-s", r"ComfyUI\main.py", "--enable-manager",
             "--extra-model-paths-config", extra,
             "--user-directory", str(comfy_dir / "ComfyUI" / "user")]
+    # 【#309 借鉴 tela 的 `--preview`】ComfyUI 默认 `--preview-method none`，一个预览帧
+    # 都不推；打开 auto（latent2rgb，纯数学近似、几乎不吃显存）后，采样途中会把
+    # 潜空间解码成 384px 小图经 /ws 推出来 → 后端落 data/_preview/last.png → 前端可看。
+    # 这是"看得见在画什么"的体验层，不影响出图质量，也不额外加载模型。
+    pm = str(srv.get("preview_method") or "auto").strip() or "auto"
+    if pm.lower() != "none":
+        args += ["--preview-method", pm.split(":")[0],
+                 "--preview-size", str(int(srv.get("preview_size") or 384))]
     if str(acc.get("attention") or "").lower() == "sage":
         args.append("--use-sage-attention")
     return comfy_dir, python, args

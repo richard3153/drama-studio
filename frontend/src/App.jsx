@@ -3893,6 +3893,56 @@ function elapsedLabel(s) {
   const m = Math.floor(ms / 60000)
   return m < 1 ? '刚开始' : `已跑 ${m} 分`
 }
+function LivePreview({ running }) {
+  // 生成中实时预览（#309，借鉴 tela 的 --preview）：ComfyUI 采样途中把潜空间近似
+  // 解码成小图推出来，这里每 2.5 秒取"最近一帧"。不是产物、不能当质检依据，
+  // 404 就静默隐藏（ComfyUI 没带 --preview-method 启动时拿不到）。
+  const [src, setSrc] = useState(null)
+  const [err, setErr] = useState(false)
+  useEffect(() => {
+    if (!running) { setSrc(null); setErr(false); return }
+    let alive = true
+    const tick = async () => {
+      const url = `/api/preview/latest?t=${Date.now()}`
+      try {
+        const r = await fetch(url, { cache: 'no-store' })
+        if (!alive) return
+        if (r.ok) {
+          const blob = await r.blob()
+          if (!alive) return
+          setSrc(URL.createObjectURL(blob))
+          setErr(false)
+        } else {
+          setErr(true)
+        }
+      } catch { if (alive) setErr(true) }
+    }
+    tick()
+    const id = setInterval(tick, 2500)
+    return () => { alive = false; clearInterval(id) }
+  }, [running])
+  if (!running) return null
+  return (
+    <div style={{
+      position: 'fixed', right: 16, bottom: 58, width: 208, zIndex: 60,
+      background: 'rgba(18,18,20,.92)', border: '1px solid rgba(255,255,255,.14)',
+      borderRadius: 10, padding: 8, boxShadow: '0 8px 24px rgba(0,0,0,.45)',
+    }}>
+      <div style={{ fontSize: 11, color: '#9aa', marginBottom: 6, display: 'flex', justifyContent: 'space-between' }}>
+        <span>生成中预览</span>
+        <span title="ComfyUI 采样途中的潜空间近似解码，只用于看进度，不是成片画质">i</span>
+      </div>
+      {src && !err ? (
+        <img src={src} alt="生成中预览" style={{ width: '100%', borderRadius: 6, display: 'block' }} />
+      ) : (
+        <div style={{ fontSize: 11, color: '#778', lineHeight: 1.5 }}>
+          暂无预览帧<br />（ComfyUI 需以 --preview-method 启动）
+        </div>
+      )}
+    </div>
+  )
+}
+
 function TaskBar({ tasks, vram, refreshTasks }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(null)
@@ -3990,6 +4040,7 @@ function TaskBar({ tasks, vram, refreshTasks }) {
           ))}
         </div>
       )}
+      <LivePreview running={nRun > 0} />
     </div>
   )
 }

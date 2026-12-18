@@ -17,12 +17,41 @@ OverrideSpec 语法（值 = None 表示删除该输入键）：
 import asyncio
 import json
 import random
+import time
 import uuid
 from pathlib import Path
 
 import httpx
 
 from ..config import COMFYUI_URL, WORKFLOW_DIR
+
+# ---------------------------------------------------------------- 生成中预览
+# 【#309 借鉴 tela 的 `--preview`（TAEH3 9.9MB INT8 在终端里出生成途中的画）】
+# ComfyUI 只有启动时带 `--preview-method auto|latent2rgb|taesd` 才会往 /ws 推二进制
+# 预览帧（默认 none，所以我们以前收到二进制直接 continue 丢掉了）。
+# 帧格式：4 字节小端事件类型（1=预览）+ 4 字节图片类型 + PNG/JPEG 字节。
+# 落盘只保留"最后一帧"，节流 1.2s/帧 —— 用途是给前端看"它正在画什么"，
+# 不做任何质检（预览是潜空间近似解码，细节不可信）。
+PREVIEW_DIR = Path(__file__).resolve().parents[2] / "data" / "_preview"
+_LAST_PREVIEW: dict = {"path": None, "ts": 0.0, "prompt_id": ""}
+
+
+def latest_preview(max_age: float = 900.0) -> Path | None:
+    """最近一帧预览图；超过 max_age 视为过期（不返回旧任务的残帧）。
+
+    年龄按**文件 mtime** 算，而不是只看进程内时间戳：后端重启后进程状态清空，
+    但 last.png 还在，用 mtime 判新旧不会把昨天跑完那单的残帧当成"正在画"。
+    """
+    p = _LAST_PREVIEW.get("path") or str(PREVIEW_DIR / "last.png")
+    try:
+        pp = Path(str(p))
+        if not pp.exists():
+            return None
+        if time.time() - pp.stat().st_mtime > max_age:
+            return None
+        return pp
+    except Exception:
+        return None
 
 # ComfyUI 常见节点角色映射（结构化定位用）
 SAMPLERS = {"KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced"}
@@ -428,6 +457,28 @@ class ComfyUIAdapter:
                     if cur and cur != _pick_lora and "lightx2v_I2V_14B_480p" in cur:
                         wf[nid]["inputs"]["lora_name"] = _pick_lora
 
+            _prog_task = None
+            _beat = {"t": asyncio.get_event_loop().time(), "ever": False}
+
+            def _beat_touch():
+                _beat["t"] = asyncio.get_event_loop().time()
+                _beat["ever"] = True
+
+            # 【#309】ws 订阅必须**在提交之前**建立，而且要**无条件挂**。
+            # 两个实测结论：
+            # ① 提交之后再连 /ws，一条 progress/预览帧都收不到（实测 txt=1、bin=0，
+            #    只有连上瞬间的 status），排队期间连也没用 —— 必须先连后交；
+            # ② 以前只在有 on_progress 时挂，于是"不要进度条"的调用一个预览帧也没有。
+            # 它现在同时承担三件事：步进回调、生成中预览帧、无进度看门狗的心跳。
+            _holder = {"pid": ""}
+            _ws_ready = asyncio.Event()
+            _prog_task = asyncio.create_task(
+                self._watch_progress(_holder, on_progress, beat=_beat_touch, ready=_ws_ready))
+            try:
+                await asyncio.wait_for(_ws_ready.wait(), 10)
+            except asyncio.TimeoutError:
+                pass                     # 连不上也照常提交，只是没有进度/预览
+
             payload = {"prompt": wf, "client_id": self.client_id}
             try:
                 r = await c.post(f"{self.base}/prompt", json=payload)
@@ -442,17 +493,10 @@ class ComfyUIAdapter:
             if r.status_code != 200:
                 raise ComfyUIError(f"提交被 ComfyUI 拒绝（{r.status_code}）：{_brief_prompt_error(r.text)}")
             prompt_id = r.json()["prompt_id"]
+            _holder["pid"] = prompt_id
 
             if on_stage:
                 on_stage(f"已提交 ComfyUI 任务 {prompt_id[:8]}，等待执行")
-            _prog_task = None
-            _beat = {"t": asyncio.get_event_loop().time(), "ever": False}
-            if on_progress:
-                def _beat_touch():
-                    _beat["t"] = asyncio.get_event_loop().time()
-                    _beat["ever"] = True
-                _prog_task = asyncio.create_task(
-                    self._watch_progress(prompt_id, on_progress, beat=_beat_touch))
 
             try:
                 # timeout<=0 表示不设总时长上限（8G 显存跑 14B 双帧镜，一条几百秒/步是常态，
@@ -477,7 +521,10 @@ class ComfyUIAdapter:
                     _never_min = max(120.0, _stall_min * 3)
                     if _stall_min > 0 and on_progress:
                         idle = asyncio.get_event_loop().time() - _beat["t"]
-                        alive = bool(getattr(self, "_ws_alive", {}).get(prompt_id))
+                        # 【#309】pid 在连上时可能还是 "__pending__"，心跳标记按"任意 key 存活"判：
+                        # 串行队列下一台机器只有一个 prompt 在跑，不会串台。
+                        _alive_map = getattr(self, "_ws_alive", {}) or {}
+                        alive = bool(_alive_map.get(prompt_id)) or bool(_alive_map.get("__pending__"))
                         if _stall_exceeded(alive, idle, _stall_min, ever=_beat["ever"]):
                             await self._abort_prompt(prompt_id)
                             raise ComfyUIError(
@@ -565,28 +612,34 @@ class ComfyUIAdapter:
                 if _prog_task is not None:
                     _prog_task.cancel()
 
-    async def _watch_progress(self, prompt_id: str, cb, beat=None):
-        """订阅 ComfyUI /ws 的 progress 事件，把采样步回调给上层。
+    async def _watch_progress(self, holder, cb=None, beat=None, ready=None):
+        """订阅 ComfyUI /ws：步进回调 + 生成中预览帧 + 心跳。
 
-        只在有 UI 进度需求时挂（单镜视频/批量），失败一律静默——进度显示是锦上添花，
-        绝不能因为它把生成任务本身搞挂（老版本 ComfyUI 没 ws 或端口被占都算正常）。
+        holder 是 {"pid": "<prompt_id>"}，**必须在提交 /prompt 之前建连**——
+        实测提交之后再连 /ws 收不到任何 progress/预览事件（只有连上瞬间的 status）。
+        连上之前 pid 为空，此时只收预览帧（预览帧本身不带 prompt_id）。
 
-        beat：每收到一条 ws 消息就调用一次（含非 progress 事件），
-        供 run() 的无进度看门狗判断"连接活着但执行不动"（2026-12-05）。
+        beat：每收到一条 ws 消息就调用一次（含非 progress 事件），供 run() 的
+        无进度看门狗判断"连接活着但执行不动"（2026-12-05）。
+        失败一律静默：进度/预览是体验层，绝不能因为它把生成任务搞挂。
         """
         try:
             import websockets
         except Exception:
             return
+        holder = holder if isinstance(holder, dict) else {"pid": str(holder)}
+        key = holder.get("pid") or "__pending__"
         url = self.base.replace("http://", "ws://").replace("https://", "wss://")
         url = f"{url.rstrip('/')}/ws?clientId={self.client_id}"
         if not hasattr(self, "_ws_alive"):
             self._ws_alive: dict[str, bool] = {}
-        self._ws_alive[prompt_id] = False
+        self._ws_alive[key] = False
         try:
             async with websockets.connect(url, open_timeout=8, close_timeout=2,
                                           max_size=None) as ws:
-                self._ws_alive[prompt_id] = True
+                self._ws_alive[key] = True
+                if ready is not None:
+                    ready.set()
                 while True:
                     raw = await ws.recv()
                     if beat:
@@ -595,6 +648,7 @@ class ComfyUIAdapter:
                         except Exception:
                             pass
                     if isinstance(raw, (bytes, bytearray)):
+                        self._save_preview(holder.get("pid") or "", bytes(raw))
                         continue                    # 预览帧（二进制），与步进无关
                     try:
                         msg = json.loads(raw)
@@ -603,18 +657,55 @@ class ComfyUIAdapter:
                     if msg.get("type") != "progress":
                         continue
                     d = msg.get("data") or {}
-                    if d.get("prompt_id") and d.get("prompt_id") != prompt_id:
+                    pid = holder.get("pid") or ""
+                    if pid and d.get("prompt_id") and d.get("prompt_id") != pid:
                         continue
-                    try:
-                        cb(int(d.get("value") or 0), int(d.get("max") or 0))
-                    except Exception:
-                        pass
+                    if cb:
+                        try:
+                            cb(int(d.get("value") or 0), int(d.get("max") or 0))
+                        except Exception:
+                            pass
         except asyncio.CancelledError:
             raise
         except Exception:
             return
         finally:
-            self._ws_alive[prompt_id] = False
+            self._ws_alive[key] = False
+            if ready is not None:
+                ready.set()          # 连不上也要放行提交，别让 run() 干等 10 秒
+
+    def _save_preview(self, prompt_id: str, raw: bytes) -> None:
+        """把一帧预览落到 data/_preview/last.png（节流 1.2 秒，原子替换）。
+
+        失败一律静默：预览只是显示层，绝不能因为它把生成任务搞挂。
+        """
+        try:
+            if len(raw) < 64:
+                return
+            if raw[:8] == b"\x89PNG\r\n\x1a\n":
+                payload = raw                                  # 老版本直接发 PNG
+            elif raw[:4] in (b"\x00\x00\x00\x01", b"\x01\x00\x00\x00"):
+                # 【坑】ComfyUI 的帧头是 `struct.pack(">I", event)`，**大端**：
+                # 预览事件 = b"\x00\x00\x00\x01"，后面再跟 4 字节图片类型（PNG=2）。
+                # 一开始按小端解析，条件永远不成立，预览帧全被丢掉。
+                payload = raw[8:]
+            else:
+                return
+            if len(payload) < 64 or (payload[:3] != b"\xff\xd8\xff"
+                                     and payload[:8] != b"\x89PNG\r\n\x1a\n"):
+                return
+            now = time.monotonic()
+            if now - float(self.__dict__.get("_preview_at") or 0.0) < 1.2:
+                return
+            self._preview_at = now
+            PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = PREVIEW_DIR / "last.tmp"
+            tmp.write_bytes(payload)
+            dst = PREVIEW_DIR / "last.png"
+            tmp.replace(dst)
+            _LAST_PREVIEW.update(path=str(dst), ts=time.time(), prompt_id=prompt_id)
+        except Exception:
+            return
 
     async def _download_outputs(self, client: httpx.AsyncClient,
                                 history_entry: dict) -> list[Path]:

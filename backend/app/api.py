@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select, func, or_
 
-from .adapters.comfyui_adapter import ComfyUIAdapter
+from .adapters.comfyui_adapter import ComfyUIAdapter, latest_preview
 from .adapters.ollama_adapter import OllamaAdapter
 from .config import COMFYUI_URL
 from .config import ASSETS_ROOT
@@ -387,6 +387,20 @@ async def settings_restart_comfy():
         raise HTTPException(409, "ComfyUI 队列非空（正在推理/排队），等跑完再重启")
     ok = await asyncio.to_thread(sv.restart)
     return {"ok": ok, "comfy": sv.snapshot()}
+
+
+@router.get("/preview/latest")
+def preview_latest():
+    """生成中实时预览（#309，借鉴 tela 的 `--preview`）。
+
+    ComfyUI 在采样途中会把潜空间近似解码成小图推送，本接口只转发"最近一帧"。
+    它不是产物、不能当质检依据（模糊/颜色偏），只是让 5-10 分钟的单镜渲染"看得见在画什么"。
+    404 的两种情况：ComfyUI 没带 `--preview-method` 启动（默认 none），或当前没有任务在跑。
+    """
+    p = latest_preview()
+    if not p:
+        raise HTTPException(404, "暂无生成中预览（需 ComfyUI 以 --preview-method 启动，且任务正在推理）")
+    return FileResponse(p, media_type="image/png", headers=_NO_STORE)
 
 
 @router.post("/workflows/inspect")
