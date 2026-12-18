@@ -1240,13 +1240,16 @@ def _text_strip(board, draw, box, text: str, note: str = ""):
 
 
 def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
-                       out_dir: Path, flat: bool = False):
+                       out_dir: Path, flat: bool = False, costume: bool = False):
     """拼道具设计板。返回 `(board_path, main_plain_path)`。
 
     `main_plain_path` 是主视角那格的**纯净单图**（无框线无标注、原尺寸不裁），
     专门给分镜当道具 IPA 参考：整张板是拼版（多格 + 中文信息栏 + 色卡），
     拿去当参考图只会把格线和文字一起喂进去，还会被 `_prop_main_crop` 的
     中心裁切切成半截道具 —— 这就是"资产库的道具图在分镜里用不上"的根因。
+
+    `costume=True` 只是换三格的标签（服装平铺 / 正背两面 / 面料与刺绣，2026-12-18
+    角色板上的服装格挪到道具域后的叫法），版式与其余逻辑一字不改。
     """
     from PIL import Image, ImageDraw
     out_dir = Path(out_dir)
@@ -1255,23 +1258,25 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     draw = ImageDraw.Draw(board)
     f_lab = _font(28)
 
+    _lab_hero = "服装平铺 · 整身" if costume else ("主视角 · 俯视平铺" if flat else "主视角 · 参考")
+    _lab_ortho = ("正 / 背 两面" if costume else
+                  ("正面 / 背面" if flat else "正 / 侧 / 顶 多视角"))
+    _lab_detail = ("面料与刺绣" if costume else ("纸纹与墨迹" if flat else "材质与纹样"))
+
     # 【#196 修复】`hero_src` 原本定义在被删除的"程序贴字"块里，贴字下线时被一起删掉，
     # 拼版直接 `NameError`（道具板 100% 失败）。主视角原图是拼版和 `main_plain` 的输入，
     # 与贴字无关，必须留在外面。
     hero_src = got.get("hero")
 
-    _paste_contain(board, draw, hero_src, P_BOX_HERO,
-                   "主视角 · 俯视平铺" if flat else "主视角 · 参考", f_lab)
+    _paste_contain(board, draw, hero_src, P_BOX_HERO, _lab_hero, f_lab)
 
     # 多视图：**整张显示，不切格**。
     # 【实测 2026-12-07】一开始按三等分切开贴，模型并不严格在三分线上排布，切出来是
     # 半支笔 / 单截笔尖（第一次实测第 1 格只剩笔的中段）。整图贴进框反而完整，
     # 格子标签交给程序写在下方。
-    _paste_contain(board, draw, got.get("ortho"), P_BOX_ORTHO,
-                   "正面 / 背面" if flat else "正 / 侧 / 顶 多视角", f_lab)
+    _paste_contain(board, draw, got.get("ortho"), P_BOX_ORTHO, _lab_ortho, f_lab)
 
-    _paste_contain(board, draw, got.get("detail"), P_BOX_DETAIL,
-                   "纸纹与墨迹" if flat else "材质与纹样", f_lab)
+    _paste_contain(board, draw, got.get("detail"), P_BOX_DETAIL, _lab_detail, f_lab)
 
     # 类别：优先查表（slots 里是 core/bond/ambient）；传进来的若是已翻好的中文就直接用
     raw_cat = str(slots.get("category") or "").strip()

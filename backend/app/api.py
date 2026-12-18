@@ -2594,7 +2594,9 @@ class RegenerateIn(BaseModel):
 
 ROLE_BY_ENTITY = {"character": "portrait", "scene": "scene", "prop": "prop"}
 
-# 角色生成方式（决策 1）：auto=按风格自动 / compose=程序合成A / board=角色板B / layout=版式模型C / sheet=单张多视图
+# 角色生成方式（决策 1）：auto=按风格自动 / compose=三视图+胸像（21:9，现默认） /
+# board=角色设计板（1480×1250，含服装/表情/材质/道具格，老版式保留）/ layout=版式模型C /
+# sheet=单张多视图
 CHAR_GEN_MODES = ("auto", "compose", "board", "layout", "sheet")
 
 
@@ -2606,15 +2608,14 @@ def _character_task_params(db, pid, entity, preset, lifelike, lifelike_full,
     slots = _json.loads(getattr(entity, "prompt_json", "{}") or "{}")
     gm = getattr(entity, "gen_mode", "auto") or "auto"
     if gm == "auto":
-        # 2026-12-06 用户二次拍板：**设计图的整体形态必须保留**。
-        # 上一轮把默认改成了 compose（三视图 + 特写），画面里确实没有字了，
-        # 但那是"三视图"不是"设计板"——服装分层、表情头、材质、道具全丢，
-        # 用户明确否决："从根本上回到了三视图+特写的原图上，这不是我想要的"。
-        # 现在的默认是 board：5 次单主题出图（主立绘/服装平铺/表情头/材质/道具）
-        # + PIL 拼成一张竖版设计板，框线标签色卡全部程序渲染。
-        # 关键在于提示词里**不再出现 design sheet / annotation 语汇**，
-        # 模型只被要求"画一件具体的事"，也就不再往里塞伪字。
-        gm = "board" if slots else "sheet"
+        # 【2026-12-18 用户拍板，第三次改版】角色资产回到「三视图 + 面部特写」，
+        # 版式 21:9 宽屏（2520×1080）。用户原话：设计图"比例压缩失衡，三视图和正脸
+        # 特写比例不一致"——根因在拼版：特写格比三视图格宽 3 倍、且特写是正面图直接
+        # 放大（头被放大 2.4 倍）。新版把特写做成"头高 = 整身 1.7 倍"的胸像、与三视图
+        # 同高，一格都不拉伸。服装挪到道具设计图，表情交回分镜提示词（分镜侧本来就有
+        # `facial state:` 注入），角色板上不再有服装格 / 表情条 / 材质格 / 随身道具格。
+        # 老版式保留：gen_mode="board" 仍走角色设计板（1480×1250，含所有格）。
+        gm = "compose" if slots else "sheet"
     base = {"project_id": pid, "role": "portrait", "entity_type": "character",
             "entity_id": entity.id, "entity_name": entity.name,
             "style_preset": preset,

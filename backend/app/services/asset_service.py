@@ -1041,89 +1041,305 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
                               save_root=save_root, timeout=600)
         files.extend(out)
 
-    update_progress(db, task, 0.85, "PIL 拼版：左面部特写 + 三视图 + 底部信息栏")
-    from PIL import Image, ImageDraw
-    panels = [Image.open(f).convert("RGB") for f in files[:3]]
-    # 定稿版式（与 CHAR_SHEET_SPEC 一致，程序保证不崩版）：
-    # 左半 = 面部特写放大；右半 = 正/侧/背三视图并排；底部 = 信息栏（角色名·国家形象 + 配色色块）
-    PH = 864                                   # 主体区高
-    pw = int(PH * 2 / 3)                       # 单视图面板宽（2:3 出图比例）
-    panels = [p.resize((pw, PH), Image.LANCZOS) for p in panels]
-    strip_h = 128                              # 2026-12-06 加高：名字一行 + 三视图标签一行
-    W, H = pw * 4, PH + strip_h
-    sheet = Image.new("RGB", (W, H), (255, 255, 255))
-    # 左半：正面图上部中央裁切 → cover 放大填满左区
-    front = panels[0]
-    fw, fh = front.size
-    face = front.crop((int(fw * 0.25), 0, int(fw * 0.75), int(fh * 0.42)))
-    scale = max(pw / face.width, PH / face.height)
-    face = face.resize((max(int(face.width * scale), pw) + 1,
-                        max(int(face.height * scale), PH) + 1), Image.LANCZOS)
-    fx, fy = (face.width - pw) // 2, (face.height - PH) // 2
-    sheet.paste(face.crop((fx, fy, fx + pw, fy + PH)), (0, 0))
-    # 右半：三视图从左到右（正/侧/背）
-    for i, p in enumerate(panels):
-        sheet.paste(p, (pw + i * pw, 0))
-    # 底部信息栏：角色名 · 国家形象（中文）+ 服装主色色块
-    draw = ImageDraw.Draw(sheet)
+    proj_id = params["project_id"]
+    eid = params.get("entity_id")
+    beauty = _beauty_of(db, params)
+
+    # ── 面部特写（胸像）：从正面整身图裁出来，再 img2img 补细节 ──────────────
+    # 【#316】旧版把正面图上部 0..0.42 直接放大贴进 660×380 的格子，出来是"糊脸占满
+    # 半张板"，三视图的人只有 318px 高 —— 头比人还大，用户说的"比例压缩失衡"就是它。
+    # 现在按"头高 = 整身格里的 1.7 倍"反算裁切高度（见 `_bust_crop`），特写格与三视图
+    # 格同高，两边的头就对得上了；640×960 里那颗 128px 的头必须重绘才不糊。
+    update_progress(db, task, 0.82, "面部特写：正面图裁胸像区并重绘")
+    face_bust = None
+    try:
+        face_bust = await _bust_closeup(comfy, files[0], save_root, seed, proj_id, slots,
+                                        preset, model, family, beauty=beauty)
+    except Exception as e:                       # 特写失败不毁整张三视图
+        print(f"[turn21] bust closeup failed: {e}")
+
+    update_progress(db, task, 0.90, "PIL 拼版：21:9 面部特写 + 三视图 + 信息栏")
     name = params.get("entity_name") or ""
     eth_label = ""
     eth_v = (slots.get("ethnicity") or "").strip().lower()
     if eth_v:
         from ..style_presets import ETHNICITY_PRESETS
         eth_label = ETHNICITY_PRESETS.get(eth_v, (eth_v, ""))[0]
-    label = " · ".join(x for x in (name, eth_label) if x)
-    draw.text((16, PH + 20), label, fill=(40, 40, 40), font=_cjk_font(38))
-    # 三视图各自的标签（真字，程序渲染）——贴在对应面板正下方
-    for _i, _cn in enumerate(("正面", "侧面", "背面")):
-        _f = _cjk_font(30)
-        _tw = draw.textlength(_cn, font=_f)
-        _cx = pw * (_i + 1) + (pw - _tw) / 2
-        draw.text((_cx, PH + 78), _cn, fill=(90, 90, 90), font=_f)
-    # 色块：从正面图下半（服装区）取平均色 + 明暗两个变体
-    base = front.crop((0, int(fh * 0.55), fw, fh)).resize((1, 1)).getpixel((0, 0))[:3]
-    lighter = tuple(min(255, c + 45) for c in base)
-    darker = tuple(max(0, c - 45) for c in base)
-    sx = W - 200
-    for c in (base, lighter, darker):
-        draw.rectangle((sx, PH + 24, sx + 48, PH + 72), fill=c, outline=(210, 210, 210))
-        sx += 56
-    # 实测坑：输出文件名曾是固定 sheet_composed.png/face_ref.png —— 多角色共用
-    # 同一物理文件互相覆盖（后生成的角色覆盖先前的，且旧 AssetImage 行指向的
-    # 内容悄然变化）。文件名必须带角色 id + seed 唯一化。
-    eid = params.get("entity_id")
-    sheet_path = (ASSETS_ROOT / str(params["project_id"]) / "assets"
-                  / f"p{params['project_id']}_portrait{eid}_sheet_{seed}.png")
-    sheet_path.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(sheet_path)
-
-    # 面部参考：从正面图裁上部中央区域
-    front = panels[0]
-    fw, fh = front.size
-    face = front.crop((int(fw * 0.28), 0, int(fw * 0.72), int(fh * 0.32)))
-    face_path = sheet_path.with_name(f"p{params['project_id']}_portrait{eid}_face_{seed}.png")
-    face.save(face_path)
+    sheet_path, face_path = _compose_turn21(files[:3], face_bust, proj_id, eid, seed,
+                                            name, eth_label)
 
     update_progress(db, task, 0.95, "写入资产库")
     await comfy.free_memory()
     saved = []
+    _meta = {"compose": "A", "layout": "turn21x9", "ratio": "21:9",
+             "views": ["front", "side", "back"], "face_from": "bust",
+             "entity_type": "character", "entity_id": eid,
+             "seed": seed, "model_key": model_key}
     for path, kind in ((sheet_path, "base_look"), (face_path, "face_ref")):
-        img = AssetImage(project_id=params["project_id"], kind=kind,
-                         character_id=eid, file_path=str(path),
+        img = AssetImage(project_id=proj_id, kind=kind, character_id=eid,
+                         file_path=str(path),
                          prompt=character_view_prompt(slots, preset, "front", lifelike, full),
-                         meta_json=json.dumps({"compose": "A", "views": ["front", "side", "back"],
-                                               "entity_type": "character", "entity_id": eid,
-                                               "seed": seed, "model_key": model_key},
-                                              ensure_ascii=False))
+                         meta_json=json.dumps(_meta, ensure_ascii=False))
         db.add(img)
         db.commit()
         db.refresh(img)
         saved.append({"asset_id": img.id, "file_path": img.file_path, "kind": kind})
 
-    if params.get("auto_polish"):
-        # 决策 3：三视图/角色板默认不自动微调（怕改坏版式与五官），仅保留手动「✨微调10%」
-        pass
-    return {"assets": saved, "model_key": model_key, "compose": "A"}
+    # 脸锁跟着新图走（与 board 通道同一套规则：只覆盖"自动生成的 face"）
+    try:
+        from ..db import Character as _Char
+        ch = db.get(_Char, int(eid)) if eid is not None else None
+        if ch is not None and face_path.exists():
+            cur = (getattr(ch, "face_lock_path", "") or "").strip()
+            auto_locked = (not cur) or (f"_portrait{int(eid)}_face_" in Path(cur).name)
+            if auto_locked:
+                ch.face_lock_path = str(face_path)
+                db.commit()
+                print(f"[turn21] 角色#{eid} 自动脸锁 -> {face_path.name}")
+    except Exception as e:
+        print(f"[turn21] auto face_lock failed: {e}")
+    return {"assets": saved, "model_key": model_key, "compose": "A", "layout": "turn21x9"}
+
+
+# ── 21:9 角色三视图（#316）──────────────────────────────────────────────────
+# 用户 2026-12-18：角色资产改回「三视图 + 特写」，版式改 21:9 宽屏；服装挪到道具设计图，
+# 表情交回分镜提示词（分镜那侧本来就有 `facial state:` 注入，见 shot_service）。
+# 版式：留白 28 / 间隙 16 / 顶部标题带 104 / 底部标签带 76，
+#       左起 面部特写（649 宽）+ 正面 + 侧面 + 背面（各 589×884，正好 2:3）。
+TURN21_W, TURN21_H = 2520, 1080
+_T21_M, _T21_GAP, _T21_TOP, _T21_FOOT = 28, 16, 104, 76
+
+
+def _turn21_geometry() -> tuple[dict, int]:
+    """算一次各格像素矩形。拼版和"白模裁哪一格"共用同一份几何，避免两处漂移。"""
+    body_h = TURN21_H - _T21_TOP - _T21_FOOT - 16          # 884
+    vw = int(round(body_h * 2 / 3))                        # 589 = 884 的 2:3
+    face_w = TURN21_W - 2 * _T21_M - 3 * vw - 3 * _T21_GAP  # 649
+    rects = {"face": (_T21_M, _T21_TOP, face_w, body_h)}
+    x = _T21_M + face_w + _T21_GAP
+    for k in ("front", "side", "back"):
+        rects[k] = (x, _T21_TOP, vw, body_h)
+        x += vw + _T21_GAP
+    return rects, body_h
+
+
+def _t21_front_band() -> tuple[float, float, float, float]:
+    """正面整身格在整张图里的归一化矩形（白模/素体重建从这里裁）。"""
+    rects, _ = _turn21_geometry()
+    x, y, w, h = rects["front"]
+    return (x / TURN21_W, y / TURN21_H, (x + w) / TURN21_W, (y + h) / TURN21_H)
+
+
+TURN21_FRONT_BAND = _t21_front_band()
+TURN21_FACE_ASPECT = (_turn21_geometry()[0]["face"][2]
+                      / _turn21_geometry()[0]["face"][3])
+
+
+def _subject_bbox(im, tol: int = 26):
+    """人物剪影外框。影棚浅灰底：与画面上下边中位色的通道差和超过 tol 的算人。"""
+    import numpy as np
+    a = np.asarray(im.convert("RGB"), dtype=np.int16)
+    edge = np.concatenate([a[:6].reshape(-1, 3), a[-6:].reshape(-1, 3)])
+    bg = np.median(edge, axis=0)
+    mask = np.abs(a - bg).sum(axis=2) > tol
+    ys, xs = np.where(mask)
+    if not len(xs) or len(xs) < 400:
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+BUST_HEAD_RATIO = 1.7      # 特写里的头高 = 三视图整身格头高的倍数
+BUST_DENOISE = 0.38        # 胸像重绘去噪：只补纹理，不改脸型/发型/领口
+
+
+def _bust_crop(im, aspect: float):
+    """从正面整身图裁胸像：裁切高度 = 整身格高 / 1.7。
+
+    为什么是 1.7：整身图里一颗头约占画面 1/7.5，特写格与整身格同高，
+    那么"头放大 1.7 倍"正好对应裁掉 58% 的画面高度 —— 出来是胸像（头+肩+上胸），
+    而不是"一张脸糊满整格"。用户说的"三视图和正脸特写比例不一致"就是这个倍数
+    失控（旧版 0.42 高的裁切 = 头放大 2.4 倍，且贴进比三视图宽 3 倍的格子）。
+    """
+    W, H = im.size
+    box = _subject_bbox(im)
+    x0, y0, x1, y1 = box if box else (int(W * 0.28), 0, int(W * 0.72), H)
+    crop_h = int(round(H / BUST_HEAD_RATIO))
+    crop_w = min(W, max(64, int(round(crop_h * aspect))))
+    cx = (x0 + x1) // 2
+    left = max(0, min(W - crop_w, cx - crop_w // 2))
+    top = max(0, min(H - crop_h, y0 - int(crop_h * 0.06)))
+    return im.crop((left, top, left + crop_w, top + crop_h))
+
+
+def _bust_prompt(slots: dict, preset: str, beauty: str = "") -> str:
+    """胸像特写的提示词：正脸、平静、无手持物，肩与上胸入画。"""
+    from ..style_presets import ethnicity_token, get_style, quality_suffix
+    s = get_style(preset)
+    eth = ethnicity_token(slots)
+
+    def clip(key: str, n: int) -> str:
+        return " ".join(str(slots.get(key) or "").split()[:n])
+
+    _bt = _beauty_block(beauty, slots)
+    return ", ".join(x for x in (
+        _bt, clip("identity", 10), clip("face", 14), clip("hair", 10), eth,
+        "chest-up portrait of exactly one adult person, head and shoulders and upper "
+        "chest in frame, head centered in the upper part of the frame",
+        "adult facial proportions, normal realistic eye size, looking straight into "
+        "the camera, neutral calm expression, relaxed mouth, no smiling",
+        clip("clothing", 10),
+        "plain light-gray studio backdrop, soft even studio light, clean head-and-shoulders "
+        "studio portrait",
+        s["style_lock"], quality_suffix(preset, human=True, beauty=beauty)) if x)
+
+
+_BUST_NEG = ("holding object, holding prop, props in hands, hands raised, "
+             "exaggerated expression, smiling, open mouth, teeth showing, laughing, "
+             "collage, multiple people, two people, inset, panel grid, "
+             "crop above the eyes, cut off top of head, extreme close-up of one eye, "
+             "child, kid, teenager, chibi, oversized head, bobblehead, "
+             "huge eyes, doll eyes, staring wide eyes, text, letters, watermark")
+
+
+async def _bust_closeup(comfy, front_path, save_root: Path, seed: int, pid, slots: dict,
+                        preset: str, model: dict, family: str, beauty: str = ""):
+    """正面整身 → 胸像裁切（649:884 比例）→ img2img 重绘成 656×896。
+
+    为什么必须重绘：640×960 的正面图里那颗头只有 ~128px，直接放大就是马赛克；
+    而这张胸像同时要当 face_ref（全片脸锁）。denoise 0.38 只在 init 结构上补纹理。
+    SDXL 家族没有 Qwen img2img 模板，退回 LANCZOS 放大（脸会软，但比例仍对）。
+    """
+    from PIL import Image
+    aspect = TURN21_FACE_ASPECT
+    with Image.open(front_path) as im0:
+        init = _bust_crop(im0.convert("RGB"), aspect)
+    tw, th = 656, 896
+    init = init.resize((tw, th), Image.LANCZOS)
+    init_path = Path(save_root) / f"p{pid}_bust_init_{seed}.png"
+    init_path.parent.mkdir(parents=True, exist_ok=True)
+    init.save(init_path)
+    if family == "sdxl":
+        return init_path
+    uploaded = await comfy.upload_image(str(init_path))
+    wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
+        "positive_text": _bust_prompt(slots, preset, beauty=beauty),
+        "negative_text": f"{NEGATIVE}, {_BUST_NEG}",
+        "LoadImage.image": uploaded,
+        "ImageScale.width": tw,
+        "ImageScale.height": th,
+        "KSampler.denoise": BUST_DENOISE,
+        "KSampler.seed": seed,
+        "UNETLoader.unet_name": model["weight"],
+    })
+    out = await comfy.run(wf, filename_prefix=f"drama_studio/p{pid}_bust",
+                          save_root=save_root, timeout=600)
+    return out[0] if out else init_path
+
+
+def _compose_turn21(views: list, face_im, pid, eid, seed: int, name: str, eth_label: str):
+    """把「胸像 + 正/侧/背」拼成 21:9 (2520×1080)。
+
+    一格都没被拉伸：三视图是 640×960 的 2:3，格子 589×884 也是 2:3；胸像按格子比例
+    裁好再 cover。旧版"比例压缩失衡"的根因有两个 —— 特写格比三视图格宽 3 倍，
+    且特写是从正面图直接放大（头被放大 2.4 倍），现在两处都收口了。
+    """
+    from PIL import Image, ImageDraw
+    rects, _ = _turn21_geometry()
+    # 胸像是「重绘落盘后的路径」，这里统一开成 PIL 图；打开失败就留空框，别毁整张板
+    if face_im is not None and not hasattr(face_im, "convert"):
+        try:
+            with Image.open(face_im) as _f:
+                face_im = _f.convert("RGB")
+        except Exception as e:
+            print(f"[turn21] open bust failed: {e}")
+            face_im = None
+    PARCH, LINE, INK = (243, 236, 221), (206, 194, 174), (58, 50, 42)
+    sheet = Image.new("RGB", (TURN21_W, TURN21_H), PARCH)
+    draw = ImageDraw.Draw(sheet)
+    f_t = _cjk_font(26)
+
+    def paste_cover(im, box):
+        x, y, w, h = box
+        draw.rectangle([x, y, x + w, y + h], outline=LINE, width=2)
+        if isinstance(im, (str, Path)):
+            with Image.open(im) as _im:
+                im = _im.convert("RGB")       # convert 出的是副本，句柄关掉不影响 paste
+        else:
+            im = im.convert("RGB")
+        sc = max(w / im.width, h / im.height)
+        im2 = im.resize((max(w, int(round(im.width * sc))),
+                         max(h, int(round(im.height * sc)))), Image.LANCZOS)
+        left, top = (im2.width - w) // 2, (im2.height - h) // 2
+        sheet.paste(im2.crop((left, top, left + w, top + h)), (x, y))
+
+    def label(box, text):
+        x, y, w, h = box
+        tw = draw.textlength(text, font=f_t)
+        draw.text((x + (w - tw) / 2, y + h + 8), text, font=f_t, fill=INK)
+
+    # 左起第一格：面部特写（胸像）
+    if face_im is not None:
+        paste_cover(face_im, rects["face"])
+    else:
+        x, y, w, h = rects["face"]
+        draw.rectangle([x, y, x + w, y + h], outline=LINE, width=2)
+    label(rects["face"], "面部特写")
+
+    for key, cn, im in zip(("front", "side", "back"), ("正面", "侧面", "背面"), views):
+        paste_cover(im, rects[key])
+        label(rects[key], cn)
+
+    # 标题带：角色名 + 版式说明；右上角国家形象 + 5 块主色（HEX）
+    f_name = _cjk_font(52)
+    draw.text((_T21_M, 18), name or "角色", font=f_name, fill=INK)
+    _nw = draw.textlength(name or "角色", font=f_name)
+    draw.text((_T21_M + _nw + 22, 38), "角色三视图 · 21:9", font=_cjk_font(26),
+              fill=(122, 108, 90))
+    if eth_label:
+        f_e = _cjk_font(26)
+        txt = f"国家形象 · {eth_label}"
+        tw = draw.textlength(txt, font=f_e)
+        draw.text((TURN21_W - _T21_M - tw, 16), txt, font=f_e, fill=(122, 108, 90))
+    try:
+        from app.services.design_board import _palette as _design_palette
+        cols = _design_palette(views[0], 5) or [(46, 44, 44)] * 5
+    except Exception:
+        cols = [(46, 44, 44)] * 5
+    _cw, _gap, _f_hex = 54, 6, _cjk_font(12)
+    _total = _cw * len(cols) + _gap * (len(cols) - 1)
+    sx = TURN21_W - _T21_M - _total
+    for c in cols:
+        draw.rectangle([sx, 58, sx + _cw, 100], fill=c, outline=(176, 164, 146))
+        _hexs = "#%02X%02X%02X" % tuple(c)
+        _hx = draw.textlength(_hexs, font=_f_hex)
+        draw.text((sx + (_cw - _hx) / 2, 66), _hexs, font=_f_hex, fill=(255, 255, 255))
+        sx += _cw + _gap
+
+    sheet_path = (ASSETS_ROOT / str(pid) / "assets"
+                  / f"p{pid}_portrait{eid}_sheet_{seed}.png")
+    sheet_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(sheet_path)
+
+    # 脸锁：从胸像里裁头（按 0.62 宽的正方形、顶部留 3%）——比旧的 160px 高三倍
+    face_path = sheet_path.with_name(f"p{pid}_portrait{eid}_face_{seed}.png")
+    try:
+        if face_im is not None:
+            fi = face_im.convert("RGB")
+            side = int(fi.width * 0.62)
+            left = (fi.width - side) // 2
+            top = int(fi.height * 0.03)
+            fi.crop((left, top, left + side, top + side)).resize(
+                (512, 512), Image.LANCZOS).save(face_path)
+        else:
+            with Image.open(sheet_path) as im:
+                x, y, w, h = rects["face"]
+                side = int(w * 0.62)
+                im.convert("RGB").crop((x + (w - side) // 2, y + int(h * 0.03),
+                                        x + (w - side) // 2 + side,
+                                        y + int(h * 0.03) + side)).save(face_path)
+    except Exception as e:
+        print(f"[turn21] face_ref failed: {e}")
+    return sheet_path, face_path
 
 
 def _board_view_prompt(slots: dict, preset: str, view: str, lifelike: bool = True,
@@ -1692,6 +1908,103 @@ def _outfit_neg_extra(slots: dict) -> str:
     return "duplicate garment, extra garment"
 
 
+# 【#316 实测事故】服饰三格的第一版直接复用 `_board_part_prompt(..., "outfit")`，
+# 那套函数取的是**角色槽位**的 `clothing` 字段，而道具实体根本没有 clothing 槽位
+# （只有 subject / material / details）→ 提示词退化成
+# `flat lay product shot of exactly 1 item of clothing: , laid out ...`（衣物名是空的），
+# 模型自由发挥，主视格出成"五六个小人站成一排贴在羊皮纸上"，
+# 面料格没有任何颜色锚，出成粉色蕾丝内衣特写，与本体的白紫羽毛完全无关。
+# 所以服饰格必须**自取文**：先认角色槽位（clothing），没有就拼道具槽位
+# （subject + material + details），并逐格给出"只有衣服、没有人"的硬约束。
+COSTUME_NEG = (
+    # 人一定要压死：服饰格里冒出人物就等于这格废了
+    "person, people, crowd, group of figures, model, woman, girl, child, doll, "
+    "mannequin head, hands, arms, legs, face, portrait, skin, cleavage, lingerie, "
+    "bra, corset, underwear, swimwear, bald head, bare head, skull, faceless head, "
+    "neck stump, neck, shoulders, "
+    # 场外元素
+    "hanger, hook, clip, stand, pole, wardrobe, closet, room interior, shop, shelf, "
+    "label, tag, text, letters, watermark, logo, "
+    # 面料格别出整件衣服
+    "full dress, whole outfit in frame, garment silhouette, "
+    # 重复与镜像
+    "duplicate outfit, several identical dresses, mirrored copy, two columns, grid"
+)
+
+
+def _trim_tail(text: str, n: int) -> str:
+    """截前 n 个词并去掉尾部虚词（"… embroidery at the" 这种残句会带歪模型）。"""
+    words = str(text or "").split()[:n]
+    while words and words[-1].lower().strip(",.") in (
+            "at", "the", "a", "an", "of", "and", "with", "in", "on", "to", "for",
+            "its", "his", "her", "their", "by", "from"):
+        words.pop()
+    return " ".join(words)
+
+
+def _costume_text(slots: dict) -> tuple[str, str]:
+    """服饰取文 → (主衣描述, 面料描述)。
+
+    两种来源都要吃：角色槽位（clothing）与道具槽位（subject / material / details）。
+    角色槽位按逗号切，只取第一件主衣 + 一双鞋（#308：清单式提示词会把裤子硬加进裙装）；
+    道具槽位本身就是"这一件衣服"的完整描述，整条使用。
+    """
+    import re as _re
+    out: list[str] = []
+    c = str(slots.get("clothing") or "").strip()
+    if c:
+        parts = [x.strip() for x in _re.split(r"\s+-\s+|\s*,\s*", c) if x.strip()]
+        foot = next((p for p in parts if _re.search(
+            r"heel|boot|shoe|sandal|slipper|footwear|flat", p, _re.I)), "")
+        if parts:
+            out.append(parts[0])
+        if foot and foot != (parts[0] if parts else ""):
+            out.append(foot)
+    for key, n in (("subject", 18), ("details", 14)):
+        v = _trim_tail(slots.get(key), n)
+        if v:
+            out.append(v)
+    garment = ", ".join(dict.fromkeys(out)) or "one traditionally styled outfit"
+    return garment, _trim_tail(slots.get("material"), 14)
+
+
+def _costume_part_prompt(slots: dict, preset: str, part: str) -> str:
+    """服饰三格提示词（#316）：服装从角色板挪到道具域后的写法。"""
+    from ..style_presets import get_style
+    s = get_style(preset)
+    garment, mat = _costume_text(slots)
+    mat_s = f", made of {mat}" if mat else ""
+    if part == "front":
+        return (f"flat lay product photo of exactly one outfit: {garment}{mat_s}, "
+                f"the whole outfit laid out flat and arranged neatly in a single row, "
+                f"top-down view from directly above, garment only on an empty warm beige "
+                f"parchment background, nothing else in frame, "
+                f"{s['style_lock']}, studio product lighting, consistent design")
+    if part == "both":
+        # 【第二版实测】"invisible body / ghost mannequin" 写法在背面格里长出**光头**——
+        # 隐形模特是电商术语，模型理解成"有身体没脸"。改成两张平铺（正/背各一），
+        # 与主视格同一套视觉语言，彻底没有人体可画。
+        return (f"two flat lay product shots side by side on an empty warm beige parchment "
+                f"background, viewed from directly above: the left one is the front of the "
+                f"outfit laid out flat with its sleeves and skirt spread open, the right one "
+                f"is the very same outfit turned over and laid out flat showing its back, "
+                f"{garment}{mat_s}, garment only in both, identical fabric, identical trims, "
+                f"identical colour, {s['style_lock']}, studio product lighting")
+    # 面料微距：颜色必须钉在衣服本身（material / subject 里的色与材），否则模型拿
+    # "刺绣 + 蕾丝"自己编一套粉色内衣（实测）。第二版实测仍有"整条裙子缩在画面里"，
+    # 所以正向必须明确"画面被布料填满、看不到整件衣服的轮廓"。
+    return ", ".join(x for x in (
+        garment,
+        mat_s.lstrip(", "),
+        "macro photograph filling the whole frame with the surface of this fabric, "
+        "extreme close-up of weave, feather barb, embroidery, stitching and edge finishing, "
+        "metal clasps and trims, the fabric surface runs past all four edges, "
+        "no full dress, no garment silhouette, no body, no skin, no chest, no person, "
+        "no hanger, no head",
+        s["style_lock"],
+        "macro product photography, soft even studio light, shallow depth of field") if x)
+
+
 EXPR_DENOISE = 0.82   # 表情格 img2img 去噪；见 _heads_from_face 的注释
 
 
@@ -2253,7 +2566,7 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     """
     from ..scheduler.queue import update_progress
     from .design_board import cn_gloss, cn_name, compose_prop_board, prop_part_prompt
-    from ..style_presets import is_flat_prop, is_card_prop
+    from ..style_presets import is_flat_prop, is_card_prop, is_costume_prop
 
     slots = params.get("slots") or {}
     preset = params.get("style_preset") or "anime_2d"
@@ -2265,6 +2578,10 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     flat = is_flat_prop(str(slots.get("subject") or ""), str(slots.get("details") or ""), name)
     # 【#285】工牌/证件/银行卡：平的但不是纸，走卡片版式（见 prop_part_prompt 的 card 分支）
     card = is_card_prop(name, str(slots.get("subject") or ""), str(slots.get("details") or ""))
+    # 【#316】服装/服饰：角色板上的服装格挪到道具域后走服饰版式（平铺 + 正背 + 面料）。
+    # 卡片/纸面优先——一张"纸质服装图样"仍按纸走；服饰与 flat 互斥。
+    costume = (not flat and not card) and is_costume_prop(
+        name, str(slots.get("subject") or ""), str(slots.get("details") or ""))
 
     model_key, model = await pick_model("prop", params.get("prefer_tier"),
                                         params.get("model_key"),
@@ -2284,13 +2601,26 @@ async def generate_prop_board(db, task, params: dict) -> dict:
 
     kw = {"flat": flat, "surface_text": surface, "name": name, "lifelike": lifelike,
           "card": card}
-    jobs = [
-        ("hero", prop_part_prompt(slots, preset, "hero", **kw), 1024, 1024, ""),
-        ("ortho", prop_part_prompt(slots, preset, "ortho", **kw), 1216, 832, ""),
-        ("detail", prop_part_prompt(slots, preset, "detail", **kw), 1216, 512, ""),
-    ]
-    jobs = [(k, p, w, h, _board_part_negative("prop", preset, n, k, flat=flat))
-            for k, p, w, h, n in jobs]
+    if costume:
+        # 服饰三格：整身平铺 / 正背两面 / 面料与刺绣。提示词自 `_costume_text` 取文
+        # （角色槽位 clothing 或道具槽位 subject+material 都吃），负向用 COSTUME_NEG
+        # 压死"人 / 内衣 / 重复套"，再叠加本体品类禁加词（裙装不加裤）。
+        jobs = [
+            ("hero", _costume_part_prompt(slots, preset, "front"), 1024, 1216, ""),
+            ("ortho", _costume_part_prompt(slots, preset, "both"), 1216, 832, ""),
+            ("detail", _costume_part_prompt(slots, preset, "detail"), 1216, 512, ""),
+        ]
+        _cneg = f"{COSTUME_NEG}, {_outfit_neg_extra(slots)}"
+        jobs = [(k, p, w, h, f"{_board_part_negative('prop', preset, _cneg, k, flat=False)}")
+                for k, p, w, h, _ in jobs]
+    else:
+        jobs = [
+            ("hero", prop_part_prompt(slots, preset, "hero", **kw), 1024, 1024, ""),
+            ("ortho", prop_part_prompt(slots, preset, "ortho", **kw), 1216, 832, ""),
+            ("detail", prop_part_prompt(slots, preset, "detail", **kw), 1216, 512, ""),
+        ]
+        jobs = [(k, p, w, h, _board_part_negative("prop", preset, n, k, flat=flat))
+                for k, p, w, h, n in jobs]
     got = await _run_board_parts(comfy, model, family, template_name, jobs,
                                  save_root / "_parts",
                                  pid, seed, db, task, "prop_board",
@@ -2305,7 +2635,7 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     disp = await cn_gloss(slots)
     disp_name = await cn_name(name, f"{slots.get('subject') or ''}；{slots.get('purpose') or ''}")
     board_path, main_plain = compose_prop_board(got, pid, eid, seed, disp_name, disp, save_root,
-                                                flat=flat)
+                                                flat=flat, costume=costume)
     await comfy.free_memory()
 
     saved = []
@@ -2313,6 +2643,7 @@ async def generate_prop_board(db, task, params: dict) -> dict:
                      prompt=params.get("base_prompt") or "",
                      meta_json=json.dumps({"design_sheet": True, "design_kind": "prop",
                                            "compose": "board", "flat": flat,
+                                           "costume": bool(costume),
                                            "parts": list(got.keys()), "seed": seed,
                                            "model_key": model_key,
                                            "entity_type": "prop", "entity_id": eid},

@@ -7595,13 +7595,16 @@ def _decimate_glb(path: Path, target_faces: int = 120000) -> dict:
 _DESIGN_TRI_BAND = (0.275, 0.045, 0.685, 0.395)
 
 
-def _design_front_fullbody(im, band=_DESIGN_TRI_BAND):
-    """从角色设计板裁出「三视图正面整身」，取不到返回 None。
+def _design_front_fullbody(im, band=_DESIGN_TRI_BAND, split_third=True):
+    """从角色设定图裁出「三视图正面整身」，取不到返回 None。
 
     在这之前这里固定裁中列（0.29..0.74 × 0.005..0.985）——那是给旧版「左面部特写 +
     右三视图」横幅写的坐标。版式改成人物设计板之后，整条中列从上到下依次是三视图侧面、
     面部特写、一个表情头，喂给 Hunyuan3D 自然只重建出一颗头肩：陈默那版「全身白模」
     实测就是半身，根因在这里。
+
+    【#316】21:9 版式（2520×1080）里正面整身是**独立的一格**，不再是从三格带里切第一格，
+    所以 `split_third=False` 时按整段裁（band 直接就是那一格）。
     """
     import numpy as np
 
@@ -7612,7 +7615,7 @@ def _design_front_fullbody(im, band=_DESIGN_TRI_BAND):
         return None
     region = im.crop((x0, y0, x1, y1))
     gray = np.array(region.convert("L"))
-    cw = region.width // 3                     # 三格等分，第一格是正面
+    cw = region.width // 3 if split_third else region.width   # 三格等分，第一格是正面
     cell = gray[:, 0:cw] < 170                 # 只认描边与深色服装；浅灰底/米色纸底不算
 
     rows = cell.sum(axis=1) >= 1
@@ -7653,10 +7656,21 @@ def _design_body_source(im, character):
     """白模 / 素体的重建输入：三视图正面整身优先，取不到退回旧中列裁切（不退化）。"""
     if (character.portrait_mode or "sheet") != "sheet":
         return im
+    w, h = im.size
+    # 【#316】21:9 三视图（2520×1080，宽高比 2.33）自成新版式：正面格是一整格，
+    # 按导出的 band 直接裁，不再做三格等分。判据用宽高比而不是 meta，是因为
+    # 老资产（1480×1250 / 1152×992）都远低于 2.0，不会被误判。
+    if h and (w / h) >= 2.0:
+        try:
+            from .asset_service import TURN21_FRONT_BAND as _b
+        except Exception:
+            _b = (0.275, 0.0963, 0.5087, 0.9148)
+        front = _design_front_fullbody(im, band=_b, split_third=False)
+        if front is not None and front.height >= 96 and front.width >= 48:
+            return front
     front = _design_front_fullbody(im)
     if front is not None and front.height >= 96 and front.width >= 48:
         return front
-    w, h = im.size
     return im.crop((int(w * 0.29), int(h * 0.005), int(w * 0.74), int(h * 0.985)))
 
 

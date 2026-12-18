@@ -614,6 +614,30 @@ def is_card_prop(name: str = "", subject: str = "", details: str = "") -> bool:
     return any(w in blob for w in CARD_PROP_WORDS)
 
 
+# —— 服装 / 服饰类（2026-12-18）——
+# 角色板上的「服装分层拆解」格挪到道具域后，服装作为一类道具出现（可以独立重渲、
+# 独立改字、被分镜按道具引用）。它不是"器物"也不是"纸面"，要走平铺 + 正背两面 +
+# 面料微距的服饰版式，否则会被器物语汇画成雕花摆件。
+COSTUME_PROP_WORDS = ("服装", "服饰", "戏服", "长袍", "礼袍", "法袍", "披风", "斗篷",
+                      "裙", "长裙", "礼服", "旗袍", "汉服", "制服", "西装", "套装",
+                      "外套", "大衣", "风衣", "衬衫", "铠甲", "甲胄", "战甲", "道袍",
+                      "头冠", "发冠", "靴", "绣鞋", "costume", "garment", "robe", "gown",
+                      "dress", "cloak", "cape", "hanfu", "uniform", "suit", "jacket",
+                      "coat", "armor", "armour", "veil", "headdress", "boots")
+# 反例：写着"裙/袍"但不是身上穿的（裙摆石阶、旗袍店招牌之类）
+COSTUME_PROP_EXCLUDE = ("纹", "pattern", "motif", "招牌", "sign", "图", "画")
+
+
+def is_costume_prop(name: str = "", subject: str = "", details: str = "") -> bool:
+    """道具是不是「服装/服饰」：走道具设计图的服饰版式（平铺 + 正背 + 面料）。"""
+    blob = " ".join(str(x or "") for x in (name, subject, details)).lower()
+    if not blob.strip():
+        return False
+    if any(w in blob for w in COSTUME_PROP_EXCLUDE):
+        return False
+    return any(w in blob for w in COSTUME_PROP_WORDS)
+
+
 def is_flat_prop(subject: str = "", details: str = "", name: str = "") -> bool:
     """道具是不是"扁平纸面类"（纸/卡/票/照/书页/地图）。
 
