@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#313 GFPGAN 人脸修复全链路落地：资产图 / 镜头首尾帧 / 成片视频（2026-12-18）**：`#311` 判定"Warlock-Studio 唯一值得抄的是人脸修复"，这轮把它接进程序。
+  - **不装包、只借结构**：`pip install gfpgan` 会拖 `basicsr`，而 basicsr 仍在 `from torchvision.transforms.functional_tensor import rgb_to_grayscale`（torchvision 0.17 就删了这个模块），在 torch 2.12 环境里 import 必炸；`comfy_mtb` 的 `MTB_RestoreFace` 同样依赖 gfpgan 包且模型路径找 `models/face_restore`（不存在）。所以新写 `tools/face_restore_cli.py`：**打桩 basicsr**（造 4 个假模块 + registry 装饰器透传）、**包伪装**（`types.ModuleType` 造 `gfpgan`/`gfpgan.archs`，`__path__` 指向 `comfy_mtb/extern/GFPGAN`），只加载 `GFPGANv1Clean` 网络结构与 `GFPGANv1.4.pth` 权重；人脸检测对齐用本机已有的 insightface SCRFD `det_10g.onnx`（640 输入，CPU provider 就够）+ arcface 112 五点模板仿射。
+  - **SCRFD 解码是真坑**：输出 9 个张量（3 stride × score/bbox/kps），bbox/kps 是**到锚点中心的距离**不是坐标，且每格有 2 个锚点要 replicate。第一版把距离当坐标 + 没处理锚点数 → 1344 高的首帧检出 **0 张脸**、布尔索引长度不匹配。另 `forward` 返回的是 `(image, out_rgbs)` 元组，不接元组会报 `can't multiply sequence by non-int`。
+  - **贴回**：512 人脸 → `rectangle(10,10)-(501,501)` 掩膜 → 高斯 31 羽化 → 逆仿射 warp 回全图 → `out = img*(1-m·w) + back*(m·w)`。阈值 0.45 + NMS 0.4 + 最多 8 张脸，**边长 <24px 的脸跳过**（GFPGAN 只会糊出塑料感）。
+  - **三个入口**：`services/face_restore_service.py`（`restore_image` / `restore_video` / `run_face_restore`）+ `POST /api/assets/{aid}/face-restore` + `POST /api/shots/{sid}/face-restore`（`which=first/end/video`）。帧走**新资产版本**并把镜头 `first_frame_path` 指过去；视频是 `edit_upscale` 同款范式（`_video_probe` 取 fps → 抽帧 → CLI `--dir` → `h264_nvenc -cq 20` 重编码 + 音轨 `-c:a copy`），产物 `<原名>_face.mp4` 接替 `shot.video_path`，原片保留可回退。**带 Alpha 的抠图资产会把 Alpha 原样搬回来**（GFPGAN 只改 RGB，不搬的话透明底会变黑底）。
+  - **实测**：`--selftest` 3.4 s 加载完；资产 2082（P14 角色板）1 张脸 2.9 s、输出仍 RGBA（alpha 0–255 保留）；镜头 164 首帧 0 张脸（空镜不报错，如实记 `faces=0`）；**视频 106 帧 / 106 张脸 / 19.1 s（0.18 s/帧）**，输出 416×704@24fps + AAC、`shot.video_path` 已指到 `p13_s1_video_00001__lc_face.mp4`。
+  - **效果要说实话**：416×704 的中远景帧脸只有 ~90px，weight 0.7/0.9/1.0 三档肉眼差别很小，主要是皮肤更匀、五官边缘更实（对比图 `docs/screenshots/351_face_restore_video.png`），**不是"换脸级"提升**；它的价值在**放大后的高分辨率近景/特写帧**（脸够大才有重建空间）。UI 默认 weight 0.7，可 0.3–1.0 调。
+  - 文档 `docs/face_restore_313.md`。
+
 - **#312 previz blocking 写实化：从"左/右二选一"到按文本算米数（2026-12-18）**：用户四个字"先把 blocking 写实"。旧 `_people()` 只认「左/右」，所有人一律 `x=±0.55`（相距 1.1m）、纵深只有"前景/背景"两档、朝向全由 `BODY_YAW` 决定（全部正对镜头）——贴着耳语的人隔一米、背身离去的人还看镜头，渲出来就是"塑料人偶合影"。
   - **五段流水**：① 方位档 `_SIDE_GRADES`（画面最左/最左/左侧/左前方/左中/偏左/居中/偏右/右中/右侧/右前方/最右，长词优先，否则「左侧」会先命中「侧身」）→ 屏幕归一化，没写方位的仍按人数均分；② **比例尺**：归一化跨度换成**真实米数**，"最左到最右"正好等于 blocking 写的那个距离（`_GAP_WORDS`：贴身 0.30 / 并肩 0.45 / 拉扯 0.50 / 一臂 0.60 / 隔挡 1.25 / 对峙 0.90 / 几步 1.90 / 远端 2.80），单句取不到就**回查整段**（「…两人距离极近」常写在无名词里），再不行按景别给默认社交距离（特写 0.75→远景 1.50）；③ 纵深按米推进 + `挡在某人前 +0.9` / `在其身后 −0.9`；④ 朝向 `_yaw_for`：背身 180 → 背影 165 → 面向某人（按两人连线 `atan2(-dx,dy)`）→ 正对镜头 0 → 只写"侧身"时由调用方给 ±65；⑤ **过肩镜单独收口**：两人镜含 `过肩/肩后/肩头/越肩` 时，"过肩"字样**前最近的那个名字扛肩**（`_ots_pair`，站位与机位共用同一判据），前景者 165°、对手 0°。
   - **两处顺手修的旧坑**：小句选取原来"取第一句含名字的"，会把「陈默与林晚并肩站在柜台前，林晚侧身面向陈默」选成宾语那句、丢掉"并肩 0.45"——改成先排除"名字处于宾语位"的句子再按信息量打分；`build_params()` 里前端 override 未给 `yaw` 时不再把自动推断的朝向清零。

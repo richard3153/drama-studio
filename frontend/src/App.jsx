@@ -1407,6 +1407,30 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
     } catch (e) { setGenMsg('超分提交失败：' + e.message) }
     finally { setBusy(b => { const n = { ...b }; delete n[s.id]; return n }) }
   }
+  // 人脸修复（#313）：首帧/成片逐帧 GFPGAN 修脸，构图与身份不变
+  const faceFix = async (s, which = 'first') => {
+    const has = which === 'video' ? s.video_path : s.first_frame_path
+    if (!has) { setGenMsg(`本镜还没有${which === 'video' ? '视频' : '首帧'}：先出${which === 'video' ? '视频' : '首帧'}再修脸`); return }
+    setBusy(b => ({ ...b, [s.id]: `face-${which}` }))
+    setGenMsg(`第 ${s.idx} 镜${which === 'video' ? '成片' : '首帧'}修脸入队：GFPGAN v1.4 重建五官（weight 0.7）`)
+    try {
+      const r = await post(`/shots/${s.id}/face-restore`, { which, weight: 0.7 })
+      for (let i = 0; i < 900; i++) {
+        await new Promise(res => setTimeout(res, 2000))
+        let t
+        try { t = await getTask(r.task_id) } catch (e) { continue }
+        if (t.stage) setGenMsg(`第 ${s.idx} 镜修脸：${t.stage}`)
+        if (t.status === 'done') {
+          const res = t.result || {}
+          setGenMsg(`第 ${s.idx} 镜修脸完成：${res.faces ?? '?'} 张脸 / ${res.frames ?? 1} 帧，已接替${which === 'video' ? '视频' : '首帧'}`)
+          load(); return
+        }
+        if (TASK_FINAL.includes(t.status)) { setGenMsg(`修脸失败：${t.error || t.status}`); load(); return }
+      }
+      setGenMsg('修脸等待超时：视频逐帧修脸较慢，稍后点「刷新」看结果')
+    } catch (e) { setGenMsg('修脸提交失败：' + e.message) }
+    finally { setBusy(b => { const n = { ...b }; delete n[s.id]; return n }) }
+  }
   // 整集体检：一次把本集所有已出首帧的镜头过一遍，回来后一次标红
   const qcAll = async () => {
     if (!confirm('整集体检：把本集所有已出首帧的镜头依次送视觉模型复查（每镜 10~40 秒，首次含模型加载 20 秒）。结果会写回镜头卡，不合格的标红。开始？')) return
@@ -1678,6 +1702,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                   onClick={() => gen(s.id, 'video', { duration: s.duration })}>
                   {busy[s.id] === 'video' ? '提交中…' : '🎥 视频'}
                 </button>
+                <button className="small ghost" disabled={!!busy[s.id] || !s.video_path}
+                  title={s.video_path ? '成片修脸：抽帧逐帧 GFPGAN（weight 0.7）再重编码，音轨原样 copy，产物接替本镜视频；镜头越长越慢（约 1.4s/帧/2 张脸）' : '本镜还没有视频'}
+                  onClick={() => faceFix(s, 'video')}>
+                  {busy[s.id] === 'face-video' ? '逐帧修脸…' : '🙂 修脸(视频)'}
+                </button>
                 <button className="small ghost" disabled={!!busy[s.id] || !s.first_frame_path || !(s.dialogue || '').trim()}
                   title={!(s.dialogue || '').trim() ? '需先在参数区填台词（角色名（语气）：台词）' : '台词配音驱动口型：重新生成本镜视频，口型/表情跟音频走'}
                   onClick={() => genTalk(s.id, s.idx)}>🗣 说话镜</button>
@@ -1692,6 +1721,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                   title={s.first_frame_path ? '一键超分：像素级自动放大（4x 装得进 4096 就 4x，否则 2x；ESRGAN，构图/身份/seed 全不变，秒级），产物接替本镜首帧' : '需先生成首帧'}
                   onClick={() => upscaleFrame(s, 0)}>
                   {busy[s.id] === 'upscale' ? '超分中…' : '⚡ 超分'}
+                </button>
+                <button className="small ghost" disabled={!!busy[s.id] || !s.first_frame_path}
+                  title={s.first_frame_path ? '人脸修复：SCRFD 找脸 + GFPGAN v1.4 重建五官（weight 0.7），构图/光线/身份不变，产物接替本镜首帧' : '需先生成首帧'}
+                  onClick={() => faceFix(s, 'first')}>
+                  {busy[s.id] === 'face-first' ? '修脸中…' : '🙂 修脸'}
                 </button>
                 {s.qc_status === 'fail' &&
                   <button className="small" disabled={!!busy[s.id] || !s.first_frame_path}
@@ -2705,6 +2739,9 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [busy, setBusy] = useState(false)
   const [cutBusy, setCutBusy] = useState(false)
   const [cutMsg, setCutMsg] = useState('')
+  const [faceBusy, setFaceBusy] = useState(false)
+  const [faceMsg, setFaceMsg] = useState('')
+  const [faceW, setFaceW] = useState(0.7)
   const img = id => `${API}/assets/${id}/file${asset.project_id ? `?p=${asset.project_id}` : ''}`
 
   // #311 抠图：拿最新一版图去跑本地 BiRefNet，产物是新的资产版本（带 Alpha）
@@ -2720,6 +2757,22 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
       setCutMsg(`失败：${e.message || e}`)
     } finally {
       setCutBusy(false)
+    }
+  }
+
+  // #313 人脸修复：拿最新一版图跑本地 GFPGAN v1.4，产物是新的资产版本（原图不动）
+  const doFaceRestore = async () => {
+    if (!versions.length) return
+    setFaceBusy(true); setFaceMsg('')
+    try {
+      const r = await post(`/assets/${versions[0]}/face-restore`,
+        { weight: faceW, only_center: false })
+      setFaceMsg(`已入队任务 #${r.task_id}（GFPGAN v1.4，weight ${faceW}），完成后这里会多一版`)
+      refreshTasks && refreshTasks()
+    } catch (e) {
+      setFaceMsg(`失败：${e.message || e}`)
+    } finally {
+      setFaceBusy(false)
     }
   }
 
@@ -2994,6 +3047,28 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
                   </button>
                   {!versions.length && <span style={{ fontSize: 11, color: 'var(--dim)' }}>先渲染一张，再来抠图</span>}
                   {cutMsg && <span style={{ fontSize: 11, color: 'var(--accent-strong)' }}>{cutMsg}</span>}
+                </div>
+              </div>
+            )}
+            {role === 'portrait' && (
+              <div className="card" style={{ borderColor: 'var(--line)', marginTop: 10 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent-strong)', marginBottom: 4 }}>
+                  🙂 人脸修复：GFPGAN v1.4，全本地
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--dim)', lineHeight: 1.65 }}>
+                  先用人脸检测（SCRFD）把人脸转正，再用 <b>GFPGAN v1.4</b> 在 512 分辨率上重建五官，羽化贴回原图——
+                  修的是<b>五官结构与皮肤质感</b>，构图、光线、身份造型全部不变，产出<b>新的资产版本</b>，原图不动。
+                  <b>weight</b> 是替换强度：0.5 只补细节，0.7 平衡，<b>拉到 1.0 皮肤会偏平</b>（写实风更明显）。
+                </div>
+                <div className="ops-row" style={{ marginTop: 6 }}>
+                  <span style={{ fontSize: 11, color: 'var(--dim)' }}>强度 {faceW.toFixed(2)}</span>
+                  <input type="range" min="0.3" max="1" step="0.05" value={faceW}
+                    onChange={e => setFaceW(parseFloat(e.target.value))} style={{ flex: 1, maxWidth: 180 }} />
+                  <button className="small" disabled={!versions.length || faceBusy} onClick={doFaceRestore}>
+                    {faceBusy ? '提交中…' : '🙂 修脸'}
+                  </button>
+                  {!versions.length && <span style={{ fontSize: 11, color: 'var(--dim)' }}>先渲染一张，再来修脸</span>}
+                  {faceMsg && <span style={{ fontSize: 11, color: 'var(--accent-strong)' }}>{faceMsg}</span>}
                 </div>
               </div>
             )}

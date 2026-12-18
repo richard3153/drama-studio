@@ -22,7 +22,7 @@ from .scheduler import queue as task_queue
 from .scheduler.vram import comfy_free_vram_gb, registry
 from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
-from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service
+from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service, face_restore_service
 from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
@@ -804,6 +804,38 @@ async def _run_bg(task_id: int):
     await _run_task(task_id)
 
 
+async def _run_face_restore_video(db, t, params):
+    """成片/单镜视频的逐帧人脸修复（#313）。抽帧→GFPGAN→重编码，音轨 copy。"""
+    from .scheduler.queue import update_progress
+
+    src = Path(params.get("source_path") or "")
+    dst = Path(params.get("out_path") or "")
+    if not src.is_file():
+        raise RuntimeError(f"源视频不存在：{src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    loop = asyncio.get_running_loop()
+
+    def _cb(frac: float, msg: str):
+        update_progress(db, t, frac, msg)
+
+    res = await loop.run_in_executor(
+        None,
+        lambda: face_restore_service.restore_video(
+            src, dst, weight=float(params.get("weight") or 0.7),
+            on_progress=lambda f, m: loop.call_soon_threadsafe(_cb, f, m),
+            resume=bool(params.get("resume")), only_center=bool(params.get("only_center"))))
+    update_progress(db, t, 1.0,
+                    f"视频修脸完成（{res.get('faces', 0)} 张脸 / {res.get('frames', 0)} 帧）")
+    # 接替本镜视频（原片留在磁盘，随时可回退）；成片渲染直接读 shot.video_path
+    sid = params.get("shot_id")
+    if sid and dst.is_file():
+        shot = db.get(Shot, int(sid))
+        if shot:
+            shot.video_path = str(dst)
+            db.commit()
+    return res
+
+
 async def _run_task(task_id: int):
     """通用任务执行器：按 type 分发到 service。"""
     with SessionLocal() as db:
@@ -827,6 +859,8 @@ async def _run_task(task_id: int):
             "polish": lambda: refine_asset(db, t, params),
             "text_edit": lambda: text_edit_service.run_text_edit(db, t, params),
             "cutout": lambda: cutout_service.run_cutout(db, t, params),
+            "face_restore": lambda: face_restore_service.run_face_restore(db, t, params),
+            "face_restore_video": lambda: _run_face_restore_video(db, t, params),
             "scene_anchor": lambda: asset_service.auto_scene_anchors(db, t, params),
             "outline": lambda: script_service.generate_outline(db, t, params),
             "continue_outline": lambda: script_service.continue_outline(db, t, params),
@@ -2125,6 +2159,85 @@ async def asset_cutout(aid: int, body: CutoutIn):
     return {"task_id": t.id, "task_type": "cutout",
             "birefnet": cutout_service.pick_model(kind_tag, body.model),
             "local_only": True}
+
+
+class FaceRestoreIn(BaseModel):
+    weight: float = 0.7             # 0-1：0.5 只修五官轮廓，1.0 全量重建（过 0.8 会塑料化）
+    only_center: bool = False       # 只修画面中心那张脸（群像远景提速）
+
+
+@router.post("/assets/{aid}/face-restore")
+async def asset_face_restore(aid: int, body: FaceRestoreIn):
+    """资产图人脸修复（#313，本地 GFPGAN v1.4）。
+
+    来源是研究雷达的 `Warlock-Studio`：它整套放大/插帧我们都有更省的 ONNX 方案，
+    唯一值得抄的就是人脸重建——成片/首帧放大后脸会"软"，补一层 512 人脸重建比
+    再放大一档更值。产物落**新的资产版本**，不覆盖原图；带 alpha 的抠图资产会把
+    Alpha 原样搬回来。
+    """
+    ok, why = face_restore_service.available()
+    if not ok:
+        raise HTTPException(400, f"人脸修复未就绪：{why}")
+    with SessionLocal() as db:
+        a = db.get(AssetImage, aid)
+        if not a:
+            raise HTTPException(404, "图片不存在")
+        if not Path(a.file_path).exists():
+            raise HTTPException(400, "源图文件已丢失")
+        meta = json.loads(a.meta_json or "{}")
+        params = {"asset_id": aid, "project_id": a.project_id,
+                  "source_path": str(a.file_path), "kind": a.kind,
+                  "character_id": a.character_id,
+                  "entity_type": meta.get("entity_type", ""),
+                  "entity_id": meta.get("entity_id"),
+                  "weight": max(0.0, min(1.0, float(body.weight))),
+                  "only_center": bool(body.only_center)}
+        t = task_queue.create_task(db, "face_restore", params)
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "task_type": "face_restore",
+            "model": "gfpgan_v14", "local_only": True}
+
+
+class ShotFaceRestoreIn(BaseModel):
+    which: str = "first"            # first / end / video
+    weight: float = 0.7
+    only_center: bool = False
+
+
+@router.post("/shots/{sid}/face-restore")
+async def shot_face_restore(sid: int, body: ShotFaceRestoreIn):
+    """镜头首帧/尾帧/成片视频的人脸修复。帧：新资产 + 指回镜头字段；视频：逐帧修再重编码。"""
+    ok, why = face_restore_service.available()
+    if not ok:
+        raise HTTPException(400, f"人脸修复未就绪：{why}")
+    which = str(body.which or "first")
+    weight = max(0.0, min(1.0, float(body.weight)))
+    with SessionLocal() as db:
+        shot = db.get(Shot, sid)
+        if not shot:
+            raise HTTPException(404, "镜头不存在")
+        if which == "video":
+            src = Path(shot.video_path or "")
+            if not src.is_file():
+                raise HTTPException(400, "该镜头还没有视频")
+            dst = src.with_name(f"{src.stem}_face.mp4")
+            params = {"project_id": shot.project_id, "shot_id": shot.id,
+                      "source_path": str(src), "out_path": str(dst),
+                      "weight": weight, "only_center": bool(body.only_center)}
+            t = task_queue.create_task(db, "face_restore_video", params)
+        else:
+            path = shot.end_frame_path if which == "end" else shot.first_frame_path
+            src = Path(path or "")
+            if not src.is_file():
+                raise HTTPException(400, f"该镜头还没有{'尾' if which == 'end' else '首'}帧")
+            params = {"project_id": shot.project_id, "shot_id": shot.id,
+                      "source_path": str(src), "kind": "frame",
+                      "which": "end" if which == "end" else "first",
+                      "weight": weight, "only_center": bool(body.only_center)}
+            t = task_queue.create_task(db, "face_restore", params)
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "task_type": "face_restore" if which != "video" else "face_restore_video",
+            "model": "gfpgan_v14", "local_only": True}
 
 
 @router.delete("/entities/{etype}/{eid}")
