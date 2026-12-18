@@ -4501,6 +4501,27 @@ async def voice_preview_file(voice: str, pid: int = 1):
     return FileResponse(f, media_type=voice_service.audio_media_type(f))
 
 
+@router.get("/tts/kitten/status")
+async def tts_kitten_status():
+    """Kitten-TTS-2 就绪状态 + 内置音色清单（含中文那几档）。
+
+    前端据此提示"中文本地配音已切到 Kitten"；不可用时给出缺哪几样。
+    """
+    from .services import kitten_service
+    ok, why = kitten_service.available()
+    out = {"ok": ok, "why": why, "device": kitten_service.DEVICE,
+           "model": kitten_service.MODEL, "voices": []}
+    if ok:
+        try:
+            info = await kitten_service.warmup()
+            out["load_secs"] = info.get("load_secs")
+            out["voices"] = await kitten_service.list_voices()
+        except Exception as e:
+            out["ok"] = False
+            out["why"] = f"{type(e).__name__}: {e}"
+    return out
+
+
 # ---------- 音色源（本地音色清单 + 本地 TTS 服务） ----------
 
 class VoiceSourceIn(BaseModel):

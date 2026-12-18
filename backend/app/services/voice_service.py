@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -217,12 +218,29 @@ async def _tts_one(text: str, voice: str, out_path: Path, rate: str = "+0%",
     """单条 TTS：按音色条目的 provider 分派（edge 在线 / local 自建 HTTP 服务）。
 
     rate/pitch 只有 edge-tts 认；本地服务不传（不同引擎参数不通用，强传会被拒）。
+    `kitten:内置音色名` 写法直接钉死走 Kitten-TTS 内置音色（不看 provider）。
     """
+    if (voice or "").lower().startswith("kitten:"):
+        from . import kitten_service
+        await kitten_service.synthesize(text, voice, out_path)
+        return
     if voice_sources.provider_for(voice) == "local":
         await _tts_local(text, voice, out_path)
         return
     c = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
     await c.save(str(out_path))
+
+
+def _kitten_on() -> bool:
+    """Kitten 是否接管中文本地档：默认**关**（实测中文塌成气音），KITTEN_TTS=1 打开。"""
+    if os.environ.get("KITTEN_TTS", "0") != "1":
+        return False
+    try:
+        from . import kitten_service
+    except Exception:
+        return False
+    ok, _ = kitten_service.available()
+    return ok
 
 
 def _tts_local_by_clone(voice: str) -> bool:
@@ -234,16 +252,31 @@ def _tts_local_by_clone(voice: str) -> bool:
 
 
 async def _tts_local(text: str, voice: str, out_path: Path):
-    """本地 TTS 出音频。三条通道按顺序试：
+    """本地 TTS 出音频。通道按顺序试：
 
-    1. **IndexTTS-2 克隆**（voice 是本机参考音频文件，音色库加入的条目就是这种）：
+    1. **Kitten-TTS-2**（`kitten:` 内置音色；或中文台词 + 参考音频克隆）：
+       CPU 跑、不占显存、24kHz，零样本克隆 5–30s 参考音。中文一律先试它。
+    2. **IndexTTS-2 克隆**（voice 是本机参考音频文件，且不是中文/或 Kitten 不可用）：
        常驻子进程 zero-shot，零训练、不联网，直接拿参考音的音色念台词。
-    2. gpt-sovits：POST {base}/tts，{text, text_lang, ref_audio_path=voice, media_type: mp3}
-    3. openai：POST {base}/v1/audio/speech，{model, input, voice, response_format: mp3}
+    3. gpt-sovits：POST {base}/tts，{text, text_lang, ref_audio_path=voice, media_type: mp3}
+    4. openai：POST {base}/v1/audio/speech，{model, input, voice, response_format: mp3}
 
     产物落地仍用上层给定的 .mp3 路径（文件名是成片混音的约定，不可变）。
     """
+    if (voice or "").lower().startswith("kitten:"):
+        from . import kitten_service
+        await kitten_service.synthesize(text, voice, out_path)
+        return
+
     if _tts_local_by_clone(voice):
+        cjk = bool(re.search(r"[\u4e00-\u9fff]", text or ""))
+        if cjk and _kitten_on():
+            from . import kitten_service
+            try:
+                await kitten_service.synthesize(text, voice, out_path)
+                return
+            except Exception as e:      # 崩了就退 IndexTTS-2，别让整集配音断掉
+                print(f"[kitten] 中文克隆失败，退回 IndexTTS-2：{type(e).__name__}: {e}")
         from . import indextts_service
         await indextts_service.synthesize(text, voice, out_path)
         return

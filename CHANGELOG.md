@@ -11,6 +11,21 @@
   - **效果要说实话**：416×704 的中远景帧脸只有 ~90px，weight 0.7/0.9/1.0 三档肉眼差别很小，主要是皮肤更匀、五官边缘更实（对比图 `docs/screenshots/351_face_restore_video.png`），**不是"换脸级"提升**；它的价值在**放大后的高分辨率近景/特写帧**（脸够大才有重建空间）。UI 默认 weight 0.7，可 0.3–1.0 调。
   - 文档 `docs/face_restore_313.md`。
 
+- **#313 ② Wan2.2-Fun-5B-Control-Camera 配置档：让 ComfyUI 认得出 `in_dim 100`（2026-12-18）**：权重 10.5 GB 早就下完了，但一加载就 `Could not detect model type`。
+  - **根因**：`model_detection.py` 见 `control_adapter.conv.weight` 就判 `camera_2.2`，而 `supported_models.py` 的 `WAN22_Camera` 档写死 `in_dim 36`，`matches()` 要求逐键相等 → `in_dim 100` 无档可中。**不是权重坏，是缺档**。
+  - **不改源码**：写自定义节点 `custom_nodes/wan_fun_camera_profile/`（仓库副本 `tools/comfy_plugins/`），运行时向 `comfy.supported_models.models` append 一档 `WAN22_FunControl_Camera_5B`（`in_dim 100`），`get_model` 直接调 `BaseModel.__init__` 指定 `FunCameraWanModel` 且 **`image_to_video=True`**——只有这个分支才把 96 通道 concat 裁到 48、把 4 通道 mask 插到 index 48，拼出 `48+48+4 = 100`。
+  - **相机入口是 96 不是 24**：官方 `config.json` 写 `in_dim_control_adapter: 24`，但权重 `control_adapter.conv.weight` 是 `[3072, 6144, 2, 2]`，ComfyUI 按 `in_dim × 64` 算入口 → `6144/64 = 96`。曾按 `downscale 16` 改 `PixelUnshuffle(16)`，实测 64×64 输入出 5×5（应 4×4）差一格，反证 96 才对；结构一行不改。
+  - **实测**：注册后 111 档；`load_diffusion_model` 2.5–4.4 s、**831 张量 strict 全对**；`concat_cond` 出 `(1,52,2,32,32)` ✓；相机适配器 `(1,3072,2,4,4)` ✓。自检 `tools/check_wan5b_profile.py`（退出码 0）。
+  - **出图还缺**：本机无 48 通道 Wan2.2 VAE（只有 16ch 的 2.1），`WanCameraEmbedding` 现产 24 通道需 96 通道桥，BF16 10.5 GB > 8 GB 要 offload。文档 `docs/wan5b_camera_profile_313.md`。
+
+- **#313 ③ Kitten-TTS-2 接入：链路通了，但中文在这台机器上不可用（2026-12-18）**：目标是替换 IndexTTS-2 的中文档。
+  - **装到位**：`.kitten_deps`（646 MB，`pip --target` 隔离）+ 954 MB 语言模型 + 1016 MB 声码器（`ResembleAI/chatterbox-turbo/s3gen_meanflow`，走 `_hfdl.py` Range 续传）；全部本地目录加载，运行期零联网（进程内把 `hf_hub_download` 打桩成本地路径）。
+  - **三个坑**：① `.kitten_deps` 里的 torch 2.16 会盖住 ComfyUI 的 2.12，而 torchvision 是给 2.12 编的 → `operator torchvision::nms does not exist`，把 torch/torchaudio/torchgen 移走后复用 ComfyUI 的 torch；② HF 缓存 243 个文件全下完但那条 1 GB blob 的 `.incomplete` 恒 0 MB，其实文件已完整（与 Content-Length 一致），改成拿快照目录当本地仓库；③ `available_voices` / `available_decoders` 是 **property 不是方法**，按方法调静默返回 0 条。
+  - **接入**：`services/kitten_service.py` + `_kitten_worker.py`（常驻子进程、JSON 行协议、单 asyncio 锁）+ `voice_service` 两条路由（`kitten:<音色名>` 直连；中文台词+参考音先试 Kitten、失败自动退 IndexTTS-2）+ `GET /api/tts/kitten/status`。115 个内置音色，中文四档：`Chinese` / `ChineseNewsCctv` / `ChineseLivestreamSeller` / `ChineseXianxiaMaster`。
+  - **实测（4070 Laptop 8 GB）**：加载 10.7–16.8 s；英文 `"The gate is open."` 1.14 s 音频 / 17.5 s 生成；**中文全部塌成 0.16–0.24 s 气音**（封顶 300 token）；CPU 路径 212 s/句不可用。
+  - **两个模型侧的坑**：`use_reference_prompt: true`（默认）会塞进近 300 token 参考上下文，模型先吐文本再进音频、40 来个 token 就收尾 —— 关掉它英文才正常，worker 已默认关；`max_new_tokens` 不封顶会一直采到 1000 token（300 s+），现在上限 300。
+  - **中文塌的归因**：中文文本 + 英文音色也塌（不是音色库问题），英文文本 + 中文音色正常（不是声码器/采样问题）→ 这颗 `packed` 权重对中文只吐 4–6 个音频 token 就 `<speech_end>`。**默认不接管中文档**（`KITTEN_TTS=0`），下一轮三条路：换 `lm_emb4` 打包 / 走官方 C++ GGUF（`model-tq2_1.gguf` + torchscript decoder）/ 等上游修。文档 `docs/kitten_tts_313.md`。
+
 - **#312 previz blocking 写实化：从"左/右二选一"到按文本算米数（2026-12-18）**：用户四个字"先把 blocking 写实"。旧 `_people()` 只认「左/右」，所有人一律 `x=±0.55`（相距 1.1m）、纵深只有"前景/背景"两档、朝向全由 `BODY_YAW` 决定（全部正对镜头）——贴着耳语的人隔一米、背身离去的人还看镜头，渲出来就是"塑料人偶合影"。
   - **五段流水**：① 方位档 `_SIDE_GRADES`（画面最左/最左/左侧/左前方/左中/偏左/居中/偏右/右中/右侧/右前方/最右，长词优先，否则「左侧」会先命中「侧身」）→ 屏幕归一化，没写方位的仍按人数均分；② **比例尺**：归一化跨度换成**真实米数**，"最左到最右"正好等于 blocking 写的那个距离（`_GAP_WORDS`：贴身 0.30 / 并肩 0.45 / 拉扯 0.50 / 一臂 0.60 / 隔挡 1.25 / 对峙 0.90 / 几步 1.90 / 远端 2.80），单句取不到就**回查整段**（「…两人距离极近」常写在无名词里），再不行按景别给默认社交距离（特写 0.75→远景 1.50）；③ 纵深按米推进 + `挡在某人前 +0.9` / `在其身后 −0.9`；④ 朝向 `_yaw_for`：背身 180 → 背影 165 → 面向某人（按两人连线 `atan2(-dx,dy)`）→ 正对镜头 0 → 只写"侧身"时由调用方给 ±65；⑤ **过肩镜单独收口**：两人镜含 `过肩/肩后/肩头/越肩` 时，"过肩"字样**前最近的那个名字扛肩**（`_ots_pair`，站位与机位共用同一判据），前景者 165°、对手 0°。
   - **两处顺手修的旧坑**：小句选取原来"取第一句含名字的"，会把「陈默与林晚并肩站在柜台前，林晚侧身面向陈默」选成宾语那句、丢掉"并肩 0.45"——改成先排除"名字处于宾语位"的句子再按信息量打分；`build_params()` 里前端 override 未给 `yaw` 时不再把自动推断的朝向清零。
