@@ -10,6 +10,13 @@
   · 走 ComfyUI 还有一个好处：8G 卡在跑生成任务时不会另开一个进程抢显存，
     任务队列天然串行。
 
+【#193 双通道】上面那条 GPU 通道有个硬伤：**必须等卡空**。8G 卡在跑 i2v 批出时，
+抠一张图要排在几十分钟队伍后面，而这活本身只是单帧前向。于是并了一条纯 CPU 通道
+（`cutout_cpu.py`，RMBG-1.4 ONNX + onnxruntime，约 1 s/张，不碰显存）：
+
+  · `engine=auto`（默认）：CPU 权重在位就走 CPU（可预期、不等队列），不在位退 GPU；
+  · `engine=cpu` / `engine=comfy`：强制指定，便于 A/B。
+
 产出与"改字"一致：落成一张**新的资产版本**（同 kind、meta 标 `op=cutout`），
 不覆盖原图，卡片版本历史里能一键回退。
 """
@@ -24,6 +31,7 @@ from sqlalchemy.orm import Session
 from ..adapters.comfyui_adapter import ComfyUIAdapter
 from ..db import AssetImage, TaskRecord
 from ..config import ASSETS_ROOT
+from . import cutout_cpu
 
 # 节点里的模型名（不是文件名）：BiRefNet-general 通用、BiRefNet-portrait 人像。
 # 实测 combo 里还有 512x512 / HR / matting 等变体，本机只下了 General、Portrait 两份权重。
@@ -50,16 +58,83 @@ def _alpha_ratio(path: Path) -> float:
         return sum(hist[:16]) / total
 
 
+def _pick_engine(params: dict) -> tuple[str, str]:
+    """auto → 权重在位就 CPU（快且不等显卡），否则 comfy；显式值照办。
+
+    返回 (engine, 原因)，原因写进任务进度里，省得以后排查"这次为什么走 CPU"。
+    """
+    want = (params.get("engine") or "auto").lower()
+    if want in ("cpu", "comfy"):
+        return want, "指定"
+    ok, why = cutout_cpu.available()
+    return ("cpu", "auto：CPU 权重在位") if ok else ("comfy", f"auto：{why}")
+
+
 async def run_cutout(db: Session, task: TaskRecord, params: dict) -> dict:
-    """任务入口：一张图 → BiRefNet → 透明底 PNG → 落一张新资产版本。"""
+    """任务入口：一张图 → 抠图 → 透明底 PNG → 落一张新资产版本。"""
     from ..scheduler.queue import update_progress
 
     src = Path(params.get("source_path") or "")
     if not src.is_file():
         raise RuntimeError(f"源图不存在：{src}")
     kind = params.get("kind") or "prop"
-    model = pick_model(params.get("kind_tag") or kind, params.get("model"))
     pid = int(params.get("project_id") or 0)
+    engine, why = _pick_engine(params)
+
+    if engine == "cpu":
+        update_progress(db, task, 0.2, f"CPU 抠图（RMBG-1.4 ONNX，{why}）…")
+        out = Path(ASSETS_ROOT) / str(pid) / "assets" / (
+            f"p{pid}_cut{params.get('asset_id') or ''}_{src.stem[-8:]}.png")
+        try:
+            res = cutout_cpu.cut(
+                src, out,
+                refine=bool(params.get("refine", True)),
+                blur=max(0.0, min(8.0, float(params.get("mask_blur") or 0.6))) or 0.0,
+                offset=int(params.get("mask_offset") or 0))
+        except Exception as e:
+            if (params.get("engine") or "auto").lower() == "cpu":
+                raise
+            # auto 下 CPU 翻车不至于让整单失败：退回 GPU 那条
+            update_progress(db, task, 0.25, f"CPU 抠图失败（{e}），退回 BiRefNet…")
+            engine = "comfy"
+        else:
+            ratio = float(res["alpha_ratio"])
+            if ratio <= 0.001:
+                raise RuntimeError("抠图没生效：产物没有任何透明像素")
+            if ratio > 0.995:
+                raise RuntimeError("抠图把整张都抠掉了：确认主体在画面中央、边缘完整")
+            img = AssetImage(
+                project_id=pid,
+                character_id=params.get("character_id"),
+                kind=kind,
+                file_path=res["file"],
+                prompt="",
+                meta_json=json.dumps({
+                    "model_key": "rmbg14_onnx",
+                    "workflow": "",
+                    "op": "cutout",
+                    "engine": "cpu",
+                    "parent_asset_id": params.get("asset_id"),
+                    "source_path": str(src),
+                    "entity_type": params.get("entity_type", ""),
+                    "entity_id": params.get("entity_id"),
+                    "alpha_ratio": ratio,
+                    "foreground_ratio": res["foreground_ratio"],
+                    "edge_ratio": res["edge_ratio"],
+                    "local_only": True,
+                }, ensure_ascii=False),
+            )
+            db.add(img)
+            db.commit()
+            db.refresh(img)
+            update_progress(db, task, 1.0,
+                            f"抠图完成（CPU，透明 {(1 - res['foreground_ratio']) * 100:.1f}%，"
+                            f"半透明边 {res['edge_ratio'] * 100:.1f}%）")
+            return {"assets": [{"asset_id": img.id, "file_path": img.file_path, "kind": kind}],
+                    "alpha_ratio": ratio, "engine": "cpu", "model": "rmbg14_onnx",
+                    "local_only": True}
+
+    model = pick_model(params.get("kind_tag") or kind, params.get("model"))
 
     update_progress(db, task, 0.1, f"上传源图（{src.name}）…")
     comfy = ComfyUIAdapter()

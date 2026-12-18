@@ -83,6 +83,11 @@ export default function EditPage({ project }) {
   const [tkBusy, setTkBusy] = useState(false)
   const [tkTick, setTkTick] = useState(0)
   const [tkVideo, setTkVideo] = useState(true)
+  /* #194 音轨 → 逐句字幕 */
+  const [asrRep, setAsrRep] = useState(null)
+  const [asrBusy, setAsrBusy] = useState(false)
+  const [asrOffset, setAsrOffset] = useState(0)
+  const [asrTick, setAsrTick] = useState(0)
 
   useEffect(() => {
     get('/sfx?track=bgm&size=60&dur=long').then(r => setBgmList(r?.items || []))
@@ -278,6 +283,29 @@ export default function EditPage({ project }) {
         ? `按分镜导出完成：${r.shots?.count || 0} 镜 × 4 条（共 ${r.total}s 成片口径）${clips}`
         : `整体分轨已导出：${r.total}s × 4 条${r.aligned_to_film ? '（长度对齐成片）' : ''}`)
     } catch (e) { setMsg('分轨导出失败：' + e.message) } finally { setTkBusy(false) }
+  }
+
+  // #194 音轨 → 逐句字幕：提交任务后按 2 s 轮询（whisper 一整条要几十秒）
+  const runAsr = async () => {
+    setAsrBusy(true); setMsg('')
+    try {
+      const r = await post(`/episodes/${eid}/align-srt`, {
+        language: 'zh', max_line: 18, offset: Number(asrOffset) || 0,
+      })
+      const tid = r.task_id
+      for (let i = 0; i < 300; i++) {
+        await new Promise(ok => setTimeout(ok, 2000))
+        const t = await get(`/tasks/${tid}`)
+        if (FINAL.includes(t?.status)) {
+          if (t.status !== 'done') throw new Error(t.error || t.status)
+          setAsrRep(t.result); setAsrTick(x => x + 1)
+          setMsg(`识别完成：${t.result.segments?.length} 句 / ${Math.round(t.result.duration)}s 音频，已写 ${t.result.srt.split(/[\\/]/).pop()}`)
+          return
+        }
+        if (t?.stage) setMsg(t.stage)
+      }
+      throw new Error('超时（10 分钟）')
+    } catch (e) { setMsg('音轨识别失败：' + e.message) } finally { setAsrBusy(false) }
   }
 
   // 一键选曲：按剧情从本地曲库挑一首并铺满整集（就是「02_BGM 整列为空」的解法）
@@ -824,6 +852,48 @@ export default function EditPage({ project }) {
               </div>
             )}
           </div>
+
+          {/* #194 已有音轨 → 逐句字幕：外录人声 / 换过配音 / 改过台词之后，
+              时间轴以前只能靠重合成拿，这里直接对音轨跑本地 whisper。 */}
+          <div className="edit-field" style={{ marginTop: 14, flexWrap: 'wrap', gap: 10 }}>
+            <span className="edit-label">音轨 → 字幕</span>
+            <button className="small" disabled={!!asrBusy} onClick={runAsr}
+              title="对这条音轨跑本地 whisper-large-v3（CPU，约 0.3 倍速）：先切掉静音，再把语音压成 20 秒块识别，最后按标点并成一句一行。结果落在音轨旁边（xxx_asr.srt），不动原字幕。">
+              {asrBusy ? '识别中…' : '🎧 对已有音轨逐句识别'}
+            </button>
+            <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center', margin: 0, fontSize: 12 }}
+              title="整体平移（秒）。旧 SRT 和这条音轨有恒定错位时（例如旧字幕早了 2.7 秒），填 -2.7 直接对上。">
+              整体平移
+              <input type="number" step="0.1" value={asrOffset} onChange={e => setAsrOffset(e.target.value)}
+                style={{ width: 64 }} />s
+            </label>
+            {!!asrRep && (
+              <>
+                <a href={`/api/episodes/${eid}/asr-srt-file?t=${asrTick}`}
+                  download={`ep${eid}_asr.srt`}>⬇ 下载识别字幕（{asrRep.segments?.length} 行）</a>
+                <span className="edit-hint">
+                  {asrRep.elapsed}s 跑完 {Math.round(asrRep.duration)}s 音频（RTF {asrRep.rtf}）·
+                  语音占比 {(asrRep.speech_ratio * 100).toFixed(0)}% · 打包 {asrRep.packs} 块
+                </span>
+              </>
+            )}
+          </div>
+
+          {!!asrRep?.segments?.length && (
+            <div className="edit-shots" style={{ maxHeight: 220, overflow: 'auto' }}>
+              <div className="edit-track-row head">
+                <span>#</span><span>起点</span><span>终点</span><span>文本</span>
+              </div>
+              {asrRep.segments.map((s, i) => (
+                <div className="edit-track-row" key={i}>
+                  <span className="nm">{i + 1}</span>
+                  <span>{s.t0.toFixed(2)}s</span>
+                  <span>{s.t1.toFixed(2)}s</span>
+                  <span style={{ gridColumn: 'span 3', textAlign: 'left' }}>{s.text}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </>
       )}
     </div>

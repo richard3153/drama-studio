@@ -110,6 +110,17 @@ async def _capture_main_loop():
         _q.spawn_bg(_purge_comfy_orphans())
 
 
+@app.on_event("shutdown")
+async def _stop_speech_workers():
+    """收掉常驻语音子进程（ASR / Kitten），别让 python.exe 留在后台吃内存。"""
+    from .services import asr_service, kitten_service
+    for svc in (asr_service, kitten_service):
+        try:
+            await svc.shutdown()
+        except Exception as e:                      # 关不掉不影响退出
+            print(f"[shutdown] {svc.__name__} 关闭失败：{e}")
+
+
 @app.get("/api/health")
 def health():
     from .adapters.comfy_supervisor import snapshot

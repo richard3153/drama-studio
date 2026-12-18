@@ -22,7 +22,7 @@ from .scheduler import queue as task_queue
 from .scheduler.vram import comfy_free_vram_gb, registry
 from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
-from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service, face_restore_service
+from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service, cutout_cpu, asr_service, face_restore_service
 from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
@@ -859,6 +859,7 @@ async def _run_task(task_id: int):
             "polish": lambda: refine_asset(db, t, params),
             "text_edit": lambda: text_edit_service.run_text_edit(db, t, params),
             "cutout": lambda: cutout_service.run_cutout(db, t, params),
+            "asr_align": lambda: asr_service.run_align(db, t, params),
             "face_restore": lambda: face_restore_service.run_face_restore(db, t, params),
             "face_restore_video": lambda: _run_face_restore_video(db, t, params),
             "scene_anchor": lambda: asset_service.auto_scene_anchors(db, t, params),
@@ -2128,6 +2129,7 @@ class CutoutIn(BaseModel):
     refine: bool = True             # 前景颜色估计，边缘更干净
     mask_blur: int = 0              # 0-64，>0 边缘羽化（贴纸/合成时用 2-4）
     mask_offset: int = 0            # -20..20，正=扩边（吃掉背景里的一圈脏边）
+    engine: str = "auto"            # auto / cpu / comfy（#193：auto 有 CPU 权重就走 CPU）
 
 
 @router.post("/assets/{aid}/cutout")
@@ -2152,12 +2154,15 @@ async def asset_cutout(aid: int, body: CutoutIn):
                   "entity_type": meta.get("entity_type", ""),
                   "entity_id": meta.get("entity_id"),
                   "model": body.model, "refine": body.refine,
+                  "engine": body.engine,
                   "mask_blur": max(0, min(64, body.mask_blur)),
                   "mask_offset": max(-20, min(20, body.mask_offset))}
         t = task_queue.create_task(db, "cutout", params)
     task_queue.spawn_bg(_run_bg(t.id))
+    cpu_ok, cpu_why = cutout_cpu.available()
     return {"task_id": t.id, "task_type": "cutout",
             "birefnet": cutout_service.pick_model(kind_tag, body.model),
+            "cpu_channel": {"ready": cpu_ok, "why": cpu_why},
             "local_only": True}
 
 
@@ -5526,6 +5531,69 @@ def episode_srt_file(eid: int):
     if f.exists():
         return FileResponse(f, media_type="text/plain", filename=f"ep{eid}.srt")
     raise HTTPException(404, "字幕尚未生成")
+
+
+# ---------- #194 已有音轨 → 逐句 SRT（本地 whisper + VAD） ----------
+
+class AlignSrtIn(BaseModel):
+    audio_path: str | None = None   # 不填：自动取剪辑分轨的 01_台词.wav → 否则成片音轨
+    language: str = "zh"
+    max_line: int = 18              # 一行最多几个字（超了在软标点处断）
+    offset: float = 0.0             # 整体平移（秒）：拿旧 SRT 比对算出的恒定差可以用它校正
+    out_name: str | None = None     # 不填：<音轨名>_asr.srt
+
+
+@router.get("/asr/status")
+def asr_status():
+    ok, why = asr_service.available()
+    return {"ready": ok, "why": why, "model": asr_service.MODEL,
+            "python": asr_service.PYTHON, "local_only": True}
+
+
+@router.post("/episodes/{eid}/align-srt")
+async def episode_align_srt(eid: int, body: AlignSrtIn):
+    """把一集**已有的音轨**对齐成逐句 SRT（不改原字幕，落 `_asr.srt`）。
+
+    补的是 #194 的缺口：以前字幕时间轴只能来自 TTS 合成时长，外录/换配音就没辙。
+    """
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        export = voice_service.ASSETS_ROOT / str(ep.project_id) / "export"
+        cands = [export / f"edit_ep{eid}" / "tracks" / "01_台词.wav",
+                 export / f"edit_ep{eid}" / "01_台词.wav",
+                 export / f"final_ep{eid}.mp4",
+                 export / f"final_ep{eid}_edit.mp4"]
+        src = Path(body.audio_path) if body.audio_path else next(
+            (c for c in cands if c.exists()), None)
+        if not src or not src.exists():
+            raise HTTPException(400, "没有可用音轨：先合成成片 / 导出分轨，或显式给 audio_path")
+        out = src.with_name(body.out_name or f"{src.stem}_asr.srt")
+        params = {"audio_path": str(src), "out_path": str(out),
+                  "language": body.language, "max_line": max(8, min(40, body.max_line)),
+                  "offset": body.offset, "episode_id": eid,
+                  "project_id": ep.project_id}
+        t = task_queue.create_task(db, "asr_align", params)
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "task_type": "asr_align", "audio": str(src),
+            "out": str(out), "local_only": True}
+
+
+@router.get("/episodes/{eid}/asr-srt-file")
+def episode_asr_srt_file(eid: int):
+    """#194 识别出来的字幕（`*_asr.srt`，与 TTS 时间戳那份 `final_ep{eid}.srt` 并存）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        export = voice_service.ASSETS_ROOT / str(ep.project_id) / "export"
+        cands = [export / f"edit_ep{eid}" / "tracks" / "01_台词_asr.srt",
+                 export / f"final_ep{eid}_asr.srt"]
+        f = next((c for c in cands if c.exists()), None)
+    if not f:
+        raise HTTPException(404, "还没有识别字幕（先点「对已有音轨逐句识别」）")
+    return FileResponse(f, media_type="text/plain", filename=f"ep{eid}_asr.srt")
 
 
 # ---------- 提示词模板（M2.6，Jellyfish 表同构） ----------
