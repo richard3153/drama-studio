@@ -205,9 +205,17 @@ def _start() -> bool:
     try:
         fout = open(_BOOT_LOG, "ab")
         ferr = open(_BOOT_ERR, "ab")
+        # 【#315】必须给子进程强制 UTF-8。Windows 中文环境下 python 的 stdout/stderr 走 GBK，
+        # 任何一个 custom node 在 import 期 print/log 一个 emoji（例如 `Comfyui-Index-TTS2`
+        # 的 🎙）都会抛 UnicodeEncodeError；更坑的是 ComfyUI 打这条警告时自己又写 GBK stderr，
+        # 二次抛错直接把进程打死——表现就是"点了重启，ComfyUI 再也起不来"，日志里看不到根因。
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         p = subprocess.Popen(
             [str(python), *args],
             cwd=str(comfy_dir), stdout=fout, stderr=ferr, stdin=subprocess.DEVNULL,
+            env=env,
             creationflags=_CREATE_NO_WINDOW | _CREATE_NEW_GROUP)
         _write_state(last_start=time.time(), pid=p.pid)
         # 记录拉起时间（进程崩溃后按"最近 15 分钟崩了几次"决定是 2 分钟重拉还是长冷却）

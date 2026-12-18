@@ -2,6 +2,19 @@
 
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#315 Wan2.2-Fun-5B 相机档补 48ch VAE 打通出图：相机控制是真的，但 8 GB 卡上只能当验证档（2026-12-18）**：用户原话「补 48 通道 VAE 把 ② 出图打通（约 1.3 GB，路径已清楚，出了图才能验相机控制到底值不值）」。
+  - **两个旧结论被推翻**（上一轮文档写错了，`docs/wan5b_camera_profile_313.md` 已整篇重写）：① 相机适配器入口是 **24 通道 + `PixelUnshuffle(16)`**，不是 96——`config.json` 的 `in_dim_control_adapter: 24` 本来就是对的，`6144 = 24×16²`；上一轮把 ComfyUI 硬编码的 `PixelUnshuffle(8)` 当成唯一解才反推出 96。② **不需要 24→96 的相机嵌入桥**：官方 pipeline 的 24 通道就是 6 条 plücker × 4 帧时域打包（`repeat_interleave`→`view(b,f//4,4,c,h,w)`→`permute`→`view(...,c*4,...)`），与 ComfyUI `WanCameraEmbedding` 的输出逐位一致，直连即可。
+  - **怎么核实的**：`raw.githubusercontent.com` 本机稳定 `WinError 10054` 连不上，改走 `https://cdn.jsdelivr.net/gh/aigc-apps/VideoX-Fun@main/<path>` 读官方源码（`videox_fun/models/wan_camera_adapter.py` 的 `SimpleAdapter`、`pipeline_wan2_2_fun_control.py` 的打包段、`comfyui/camera_utils.py` 只有预设表不含打包逻辑）；HF `config.json` 走 hf-mirror 直读。
+  - **48ch VAE**：`models/vae/wan2.2_vae.safetensors`，1,409,400,960 B（`Comfy-Org/Wan_2.2_ComfyUI_Repackaged`，2 MB/s 约 12 分钟）。补齐后 `Wan22FunControlToVideo` 走 `latent_channels==48` 分支：`Wan22().process_out` + `repeat(1,2,...)` → `48+48+4 = 100` 正好对上 `patch_embedding`。
+  - **几何自检两条都过**：480×832/33 帧 → latent `48×9×30×52`，`patch_embedding` 与 `control_adapter` 输出同为 `(1,3072,9,15,26)`；256²/9 帧同为 `(1,3072,3,8,8)`。
+  - **"卡死"的真因是 8 GB 显存被撑爆，不是代码死锁**：默认实例上 fp16 加载 10.67 GB、单次 forward **1150 s**；fp8 只占 5.2 GB 但贴着上限，forward 十分钟不返回。**另起 `--lowvram` 实例（8189）后同参数 231 s 出满 33 帧**。`--lowvram` 是硬前提。
+  - **fp8 的暗坑**：fp8 会把相机适配器一起降精度，而 **6144 通道卷积在 cuDNN 没有 fp8 内核**，单次 `control_adapter.forward` **>7 分钟**（bf16 首调 6.78 s）。插件在 `load_model_weights` 挂钩子把 adapter 转回 bf16 并打日志。
+  - **A/B 实测**（480×832 / 33 帧 / 20 步 / cfg 4.0 / seed 42 / euler+simple / fp8）：`Static` **231 s**，首尾帧构图几乎不动；`Zoom In` **271 s**，第 33 帧主体明显推近、剑出画、构图收紧 → **相机控制生效**。产物 `354_wan5b_static.png/.mp4`、`355_wan5b_zoomin.png/.mp4`、四格对比 `356_wan5b_cam_ab.png`。首轮 10 步 / cfg 1.0 的图灰雾只见轮廓，属欠拟合，**不能拿来评价运镜**。
+  - **又一个坑**：这版 ComfyUI 的 `Wan22FunControlToVideo` schema 输入是 **`ref_image`**（`start_image` 只在 execute 里作旧参数）。硬塞 `start_image` 不报错，但 `mask[:, :, :4] = 0` 把前四帧钉住，实测整片发黑、只剩一道蓝光——真要做 i2v 得用 `ref_image`。
+  - **附带修的真故障**：ComfyUI 重启后彻底起不来，`_comfy_manual.err.log` 里 `Comfyui-Index-TTS2/__init__.py` import 时打印 emoji，Windows GBK 抛 `UnicodeEncodeError`，ComfyUI 打这条 warning 时自己再写 GBK stderr 二次抛错 → 进程直接死。`backend/app/adapters/comfy_supervisor.py` 的 `_start()` 已给子进程加 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`。
+  - **结论（值不值）**：值，但**只当验证档与一次性运镜镜**。一镜 4–5 分钟 / 33 帧≈2 s，等价"一镜一跑"可以接受；常规对白镜走 i2v 更省，长镜（81 帧）在 8 GB 上时间线性涨，5B + fp8 的脸偏塑料、不适合特写。
+  - 新增 `tools/run_wan5b_camera.py`（含 `--comfy` 指端口、`--weight-dtype`、产物自动拷回 `docs/screenshots`）与 `tools/probe_wan5b_camera.py`（分段计时出硬数字）。
+
 - **#314 研究雷达：先跟本程序自己比，再判可行性，按适配度排序（2026-12-18）**：用户原话「扫到的内容先和本程序自己做个对比，分析哪些适用、哪些不适用，并增加技术可行性判定、优劣势说明，适配度越高的越靠前」。
   - **病灶**：老雷达只跟"主题锚词"比，从不跟程序本体比。三轮扫描实测出三个盲区——① iOS/CoreML 的 `sepconv-ios` 拿 **87 分排第一**（运行面只在命中词表时才写 check，没命中就一条都没有，被当"六关全过"）；② `Austat/ComfyUI-RIFE-ONNX` 与本机 RIFE 4.9 重合 75% 仍给 90 分（不知道我们已经有了）；③ Wan2.2-Fun-5B 相机档按"可立刻落"排，实际缺 48ch VAE 出不了图（不知道我们卡在哪）。
   - **CAPS 能力表**：`radar.py` 里给 14 个缺口主题各写一条对照基准——`have`（已有实现 + 实测数字，如 `Real-ESRGAN x4plus 逐帧 3533 帧约 2.7h`）、`limit`（现有天花板）、`keys`（专有实现名，用于判重合）、`blockers`（本机未解前置）。**keys 只放 `rife`/`esrgan`/`birefnet` 这类专有名词，不放 onnx/fp8 这种形态词**——第一版把 `fp8` 放进 vram 的 keys，SageAttention 3 立刻被判"重合 95%，本程序已经这么做"，纯属胡说。
