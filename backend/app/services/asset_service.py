@@ -2455,11 +2455,13 @@ async def generate_scene_board(db, task, params: dict) -> dict:
               f"共用 seed={seed}，外观锚 {len(canon)} 字")
 
     jobs = [
-        # 主/二角度/平面图统一 16:9 横画 —— 拼版的三个位置都接近这个比例
+        # 主/二角度/平面/材质统一 16:9 横画 —— 【#317】四格共用同一个比例，
+        # 拼版时格子高度按图算，四格的缩放比因此完全一致（此前材质格是 1024×768，
+        # 塞进 1.88 的框里左右各空 148px，是"场景图比例不协调"的主因）。
         ("main", scene_part_prompt(slots, preset, "main", lifelike), 1216, 688, ""),
         ("angle2", scene_part_prompt(slots, preset, "angle2", lifelike), 1216, 688, ""),
         ("plan", scene_part_prompt(slots, preset, "plan", lifelike), 1216, 688, ""),
-        ("detail", scene_part_prompt(slots, preset, "detail", lifelike), 1024, 768, ""),
+        ("detail", scene_part_prompt(slots, preset, "detail", lifelike), 1216, 688, ""),
     ]
     # 【#289】竖屏项目额外出一张**按项目画幅的竖版主视角**，当场景锚图入库。
     # 旧做法是拿 1216×688 横图当锚，分镜端 cover 裁到 9:16 只剩中间一条竖条，

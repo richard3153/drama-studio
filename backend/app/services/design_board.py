@@ -808,19 +808,59 @@ def _title(draw, cw: int, name: str, kind_cn: str, right: str = ""):
 # ---------------------------------------------------------------------------
 # 场景设计板
 # ---------------------------------------------------------------------------
-SCENE_BOARD_W, SCENE_BOARD_H = 1480, 1180
+SCENE_BOARD_W = 1480
+SCENE_BOARD_H = 1180          # 兜底高度；实际高度按内容算（见 _grid_scene_boxes）
 
-# 版式（2026-12-07 实测调整过一次：初版 plan 的标签压到"配色"标题、信息栏只塞下 3 行）
-#   主视角 900×506 独占左上（16:9，与出图比例一致，不留白）
-#   右列自上而下：第二视角 / 平面布局 / 材质与光影
-#   【间距规则】每格下方 12px 起写标签，标签高约 30px —— 到下一格至少要留 44px，
-#   否则下一格的框线和画面会把上一格的标签压掉（初版就是这样，"第二视角"被覆盖半截）。
-BOX_MAIN = (24, 112, 900, 506)
-BOX_ANGLE = (948, 112, 508, 270)
-BOX_PLAN = (948, 440, 508, 270)
-BOX_DETAIL = (948, 768, 508, 270)
-BOX_INFO = (24, 672, 900, 320)
-BOX_SWATCH = (24, 1016, 900, 150)
+# 【#317 比例一致性】版式改成"格子比例 = 原料图比例"，不再写死像素框。
+# 旧版框是手填的：主视角 900×506（16:9 勉强对）、右列三格 508×270（1.88）、
+# 材质格原料是 1024×768（1.33）却被塞进 1.88 的框 —— `_paste_contain` 按 min() 缩放，
+# 于是每格左右各留 148px 白条，四格的白边宽度、主体缩放比各不相同，
+# 读起来就是"各格比例不协调"。现在格子高度由 `_cell_h()` 按图算，
+# 同宽的格子缩放比相同，contain 即铺满，**永不留白条**。
+SCENE_COL_L, SCENE_COL_LW = 24, 900      # 左列：主视角 + 信息栏 + 色卡
+SCENE_COL_R, SCENE_COL_RW = 948, 508     # 右列：第二视角 / 平面布局 / 材质
+SCENE_TOP, SCENE_GAP = 112, 48           # 顶栏高度 / 格间距（label 写在本格下 12px，高约 34）
+SCENE_INFO_H, SCENE_SWATCH_H = 320, 142
+
+
+def _src_ratio(src, default: float = 16 / 9) -> float:
+    """取一张原料图的宽高比；取不到就用缺省（绝不抛错，别让拼版因为一张图挂掉）。"""
+    from PIL import Image
+    try:
+        with Image.open(src) as im:
+            return (im.width / im.height) if im.height else default
+    except Exception:
+        return default
+
+
+def _cell_h(box_w: int, src, default: float = 16 / 9) -> int:
+    """按原料图真实比例算格子高度。
+
+    格子比例 == 图比例时，`_paste_contain` 的 `min(bw/iw, bh/ih)` 两侧相等，
+    缩放到边即铺满 —— 没有白条、没有额外缩放，同宽格子的主体缩放比天然一致。
+    """
+    return max(40, int(round(box_w / _src_ratio(src, default))))
+
+
+def _grid_scene_boxes(got: dict):
+    """算场景板四格 + 信息栏 + 色卡的框，并给出画布高度。
+
+    右列三格的高度各按自己的原料图算（主/二角度/平面 1216×688=16:9，材质 16:9），
+    所以右列三格等高等宽；左列主视角 900 宽，缩放比 = 508/900 与右列一致。
+    """
+    main_h = _cell_h(SCENE_COL_LW, got.get("main"))
+    boxes, y = {}, SCENE_TOP
+    for key in ("angle2", "plan", "detail"):
+        h = _cell_h(SCENE_COL_RW, got.get(key))
+        boxes[key] = (SCENE_COL_R, y, SCENE_COL_RW, h)
+        y += h + SCENE_GAP
+    right_bottom = y - SCENE_GAP + 40          # 最后一格的标签
+    info_y = SCENE_TOP + main_h + SCENE_GAP
+    boxes["main"] = (SCENE_COL_L, SCENE_TOP, SCENE_COL_LW, main_h)
+    boxes["info"] = (SCENE_COL_L, info_y, SCENE_COL_LW, SCENE_INFO_H)
+    boxes["swatch"] = (SCENE_COL_L, info_y + SCENE_INFO_H + 34, SCENE_COL_LW, SCENE_SWATCH_H)
+    height = max(right_bottom, boxes["swatch"][1] + SCENE_SWATCH_H) + 26
+    return boxes, max(SCENE_BOARD_H, height)
 
 
 def compose_scene_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
@@ -837,23 +877,24 @@ def compose_scene_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     from PIL import Image, ImageDraw
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    board = Image.new("RGB", (SCENE_BOARD_W, SCENE_BOARD_H), PARCH)
+    boxes, board_h = _grid_scene_boxes(got)
+    board = Image.new("RGB", (SCENE_BOARD_W, board_h), PARCH)
     draw = ImageDraw.Draw(board)
     f_lab = _font(28)
 
-    _paste_contain(board, draw, got.get("main"), BOX_MAIN, "主视角 · 建立镜头", f_lab)
-    _paste_contain(board, draw, got.get("angle2"), BOX_ANGLE, "第二视角", f_lab)
-    _paste_contain(board, draw, got.get("plan"), BOX_PLAN, "平面布局（顶视）", f_lab)
-    _paste_contain(board, draw, got.get("detail"), BOX_DETAIL, "材质与光影", f_lab)
+    _paste_contain(board, draw, got.get("main"), boxes["main"], "主视角 · 建立镜头", f_lab)
+    _paste_contain(board, draw, got.get("angle2"), boxes["angle2"], "第二视角", f_lab)
+    _paste_contain(board, draw, got.get("plan"), boxes["plan"], "平面布局（顶视）", f_lab)
+    _paste_contain(board, draw, got.get("detail"), boxes["detail"], "材质与光影", f_lab)
 
-    _info_block(draw, BOX_INFO, "场景信息", [
+    _info_block(draw, boxes["info"], "场景信息", [
         ("空间", slots.get("space", "")),
         ("时代", slots.get("era", "")),
         ("要素", slots.get("elements", "")),
         ("光线", slots.get("light", "")),
         ("氛围", slots.get("mood", "")),
     ])
-    _swatch_block(board, draw, BOX_SWATCH, "配色", got.get("main"))
+    _swatch_block(board, draw, boxes["swatch"], "配色", got.get("main"))
 
     right = "  ".join(x for x in (str(slots.get("era") or "").strip(),
                                   str(slots.get("mood") or "").strip()) if x)
@@ -879,15 +920,39 @@ def compose_scene_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
 # ---------------------------------------------------------------------------
 # 道具设计板
 # ---------------------------------------------------------------------------
-PROP_BOARD_W, PROP_BOARD_H = 1480, 1200
+PROP_BOARD_W = 1480
+PROP_BOARD_H = 1200          # 兜底高度；实际高度按内容算（见 _grid_prop_boxes）
 
-P_BOX_HERO = (24, 112, 620, 600)
-P_BOX_ORTHO = (668, 112, 788, 400)
-P_BOX_DETAIL = (668, 556, 788, 300)
-P_BOX_INFO = (24, 760, 620, 400)
-P_BOX_SWATCH = (668, 916, 788, 244)
+# 【#317 比例一致性】和场景板同一套规矩：格子比例 = 原料图比例。
+# 旧框是手填的 620×600 / 788×400 / 788×300，而原料是 1024×1024 / 1216×832 / 1216×512，
+# `_paste_contain` 按 min() 缩放 → 多视图那格只画到 585 宽、左右各空 100px，
+# 三格的空边宽度与主体缩放比全不一样，"设计图"看着就是几块大小不一的贴纸。
+# 现在高度按图算：hero 620×620（1:1）、多视图 788×539（1.46）、材质 788×332（2.375），
+# 服饰版主视图 1024×1216 时自动变 620×736，不用再改版式。
+PROP_COL_L, PROP_COL_LW = 24, 620
+PROP_COL_R, PROP_COL_RW = 668, 788
+PROP_TOP, PROP_GAP = 112, 48
+PROP_INFO_H, PROP_SWATCH_H = 400, 200
 
 CATEGORY_CN = {"core": "核心叙事道具", "bond": "角色连接道具", "ambient": "环境氛围道具"}
+
+
+def _grid_prop_boxes(got: dict):
+    """算道具板四格 + 信息栏 + 色卡的框，并给出画布高度（宽固定 1480）。"""
+    hero_h = _cell_h(PROP_COL_LW, got.get("hero"), 1.0)
+    o_h = _cell_h(PROP_COL_RW, got.get("ortho"), 1216 / 832)
+    d_h = _cell_h(PROP_COL_RW, got.get("detail"), 1216 / 512)
+    y = PROP_TOP + o_h + PROP_GAP
+    boxes = {
+        "hero": (PROP_COL_L, PROP_TOP, PROP_COL_LW, hero_h),
+        "info": (PROP_COL_L, PROP_TOP + hero_h + PROP_GAP, PROP_COL_LW, PROP_INFO_H),
+        "ortho": (PROP_COL_R, PROP_TOP, PROP_COL_RW, o_h),
+        "detail": (PROP_COL_R, y, PROP_COL_RW, d_h),
+        "swatch": (PROP_COL_R, y + d_h + PROP_GAP, PROP_COL_RW, PROP_SWATCH_H),
+    }
+    height = max(boxes["info"][1] + PROP_INFO_H,
+                 boxes["swatch"][1] + PROP_SWATCH_H) + 30
+    return boxes, max(PROP_BOARD_H, height)
 
 
 
@@ -1254,7 +1319,8 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     from PIL import Image, ImageDraw
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    board = Image.new("RGB", (PROP_BOARD_W, PROP_BOARD_H), PARCH)
+    boxes, board_h = _grid_prop_boxes(got)
+    board = Image.new("RGB", (PROP_BOARD_W, board_h), PARCH)
     draw = ImageDraw.Draw(board)
     f_lab = _font(28)
 
@@ -1268,15 +1334,15 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     # 与贴字无关，必须留在外面。
     hero_src = got.get("hero")
 
-    _paste_contain(board, draw, hero_src, P_BOX_HERO, _lab_hero, f_lab)
+    _paste_contain(board, draw, hero_src, boxes["hero"], _lab_hero, f_lab)
 
     # 多视图：**整张显示，不切格**。
     # 【实测 2026-12-07】一开始按三等分切开贴，模型并不严格在三分线上排布，切出来是
     # 半支笔 / 单截笔尖（第一次实测第 1 格只剩笔的中段）。整图贴进框反而完整，
     # 格子标签交给程序写在下方。
-    _paste_contain(board, draw, got.get("ortho"), P_BOX_ORTHO, _lab_ortho, f_lab)
+    _paste_contain(board, draw, got.get("ortho"), boxes["ortho"], _lab_ortho, f_lab)
 
-    _paste_contain(board, draw, got.get("detail"), P_BOX_DETAIL, _lab_detail, f_lab)
+    _paste_contain(board, draw, got.get("detail"), boxes["detail"], _lab_detail, f_lab)
 
     # 类别：优先查表（slots 里是 core/bond/ambient）；传进来的若是已翻好的中文就直接用
     raw_cat = str(slots.get("category") or "").strip()
@@ -1285,8 +1351,8 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
             ("年代", slots.get("era", "")), ("细节", slots.get("details", "")),
             ("用途", slots.get("purpose", "")), ("互动", slots.get("interaction", ""))]
     surface = str(slots.get("text_content") or "").strip()
-    _info_block(draw, P_BOX_INFO, "道具信息", rows)
-    _swatch_block(board, draw, P_BOX_SWATCH, "配色", got.get("hero"))
+    _info_block(draw, boxes["info"], "道具信息", rows)
+    _swatch_block(board, draw, boxes["swatch"], "配色", got.get("hero"))
     _title(draw, PROP_BOARD_W, name, "道具设计图", cat_cn)
 
     # 纸面内容规格：只用于底部信息栏与背面样张，**不再贴到主视图上**（#196）。
@@ -1325,12 +1391,12 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
     if flat or (surface and _is_cjk(surface)):
         # 扁平纸类：正面样张 470 + 背面样张 480（背面样张是 2026-12-09 加的，见下）
         add_h = (470 + 480) if flat else 130
-        taller_h = PROP_BOARD_H + add_h
+        taller_h = board.height + add_h
         board2 = Image.new("RGB", (PROP_BOARD_W, taller_h), PARCH)
         board2.paste(board, (0, 0))
         draw2 = ImageDraw.Draw(board2)
         if flat and _spec:
-            box = (24, PROP_BOARD_H - 10, PROP_BOARD_W - 48, 430)
+            box = (24, board.height - 10, PROP_BOARD_W - 48, 430)
             _paper_content_panel(board2, draw2, box, _spec,
                                  caption="正面")
             # 【2026-12-09】正面之外再给背面样张，且**必须是另一份内容**：
@@ -1338,7 +1404,7 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
             # （paper_spec.back 为 None）就明写"背面留白"，避免下次又生成出一张
             # 印着正面字的背面（模型最常犯的错就是把两面画成同一面）。
             _back = paper_face(_spec, "back")
-            band = (24, PROP_BOARD_H + 430, PROP_BOARD_W - 48, 430)
+            band = (24, board.height + 430, PROP_BOARD_W - 48, 430)
             try:
                 if _back:
                     _paper_content_panel(board2, draw2, band, _back,
@@ -1353,7 +1419,7 @@ def compose_prop_board(got: dict, pid, eid, seed: int, name: str, slots: dict,
             except Exception as _e:
                 print(f"[prop board] 背面样张失败: {_e}")
         else:
-            strip = (24, PROP_BOARD_H - 10, PROP_BOARD_W - 48, 110)
+            strip = (24, board.height - 10, PROP_BOARD_W - 48, 110)
             _text_strip(board2, draw2, strip, surface,
                         "内容参照 · 模型按此原文自己书写（不再由程序贴字）")
         board_path = _uniq_path(out_dir / f"p{pid}_prop{eid}_board_{seed}.png")
