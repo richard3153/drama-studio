@@ -347,6 +347,14 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
         _scene_vocab(preset),
         quality_suffix(preset, human=False),
     ) if x)
+    # 【#318】场景实物比例：门高 2.1m / 层高 2.8~3.3m / 桌 0.75m 这类硬参照。
+    # 没有它，模型画"仓库"会给一个 1.2m 的门、或者把货架画成两层楼高；
+    # 首帧里人和门一站，比例立刻穿帮。
+    try:
+        from .real_scale import scene_clause as _scene_clause
+        _scale = _scene_clause(f"{space} {slots.get('space') or ''} {elems}")
+    except Exception:
+        _scale = ""
 
     if part == "main":
         # 建立镜头：全空间的"定妆照"，后面所有格都以它为视觉基准
@@ -360,7 +368,7 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
             "wide establishing shot of the whole space",
             "eye-level camera at the far end looking along the main axis",
             "clear foreground midground and background layers",
-            era, elems, light, (f"mood: {mood}" if mood else ""),
+            era, elems, _scale, light, (f"mood: {mood}" if mood else ""),
             "unoccupied interior space, empty set", tail) if x)
 
     if part == "angle2":
@@ -369,7 +377,7 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
             space, "the same location seen from the opposite camera angle",
             "medium-wide shot from the other end of the space looking back",
             "identical architecture, identical furniture layout, identical lighting",
-            era, light, "unoccupied empty space", lock, _medium_pos(preset), tail) if x)
+            era, _scale, light, "unoccupied empty space", lock, _medium_pos(preset), tail) if x)
 
     if part == "plan":
         # 顶视平面草图：这是工具图，故意不吃画风锁 —— 套上 anime/3D 词会变成插画版
@@ -414,6 +422,14 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
     tail = ", ".join(x for x in (
         lifelike_tokens(preset, human=False) if lifelike else "",
         quality_suffix(preset, human=False)) if x)
+    # 【#318】实物比例锚：查得到真实尺寸的常用物品（怀表/手机/身份证/A4…）直接把
+    # cm 边界写进提示词。此前"这东西多大"全靠模型先验，同一句 "pocket watch"
+    # 能画出 4cm 也能画出 25cm。
+    try:
+        from .real_scale import object_clause as _obj_clause
+        _scale = _obj_clause(f"{subject} {details}", name)
+    except Exception:
+        _scale = ""
     # 【#196 用户口径】"文字既然可以通过模型直接生成，之前的程序生成可以删除"。
     # 原来这里要求表面完全无字、由程序贴，结果是模型只能画伪字、程序再抹掉重贴，
     # 且贴出来的字不跟道具角度（用户否决过两轮）。现在改成把原文交给模型自己写：
@@ -555,7 +571,7 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
             _surface = blank_surface
         return ", ".join(x for x in (
             f"three-quarter view of the single {subject}, centered and dominant",
-            material, details, _surface, era,
+            material, details, _surface, era, (_scale if part == "hero" else ""),
             "warm beige parchment background, studio product lighting, soft contact shadow",
             lock, tail) if x)
     if part == "ortho":
@@ -570,7 +586,7 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
             "identical shape, identical material and color in all three",
             (f'where the cover is visible it shows the same Chinese characters "{_tc}"'
              if _tc else ""),
-            material, "thin grey outline, plain warm beige background", lock) if x)
+            material, _scale, "thin grey outline, plain warm beige background", lock) if x)
     return ", ".join(x for x in (
         f"extreme close-up of the surface of the {subject}",
         "the surface fills the entire frame", details, material, blank_surface,

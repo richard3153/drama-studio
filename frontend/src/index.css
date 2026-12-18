@@ -636,7 +636,20 @@ button.small.accent {
 .cfg-body[data-tab="queue"] .cfg-group[data-tab="queue"],
 .cfg-body[data-tab="server"] .cfg-group[data-tab="server"],
 .cfg-body[data-tab="workflow"] .cfg-group[data-tab="workflow"],
+.cfg-body[data-tab="scale"] .cfg-group[data-tab="scale"],
 .cfg-body[data-tab="tts"] .cfg-group[data-tab="tts"] { display: block; }
+
+/* 实物比例锚表（#318）：名 / 类型 / 尺寸区间 / 参照 / 来源 */
+.cfg-scale-table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 8px; }
+.cfg-scale-table th {
+  text-align: left; font-weight: 600; color: var(--dim);
+  border-bottom: 1px solid var(--border); padding: 6px 8px; white-space: nowrap;
+}
+.cfg-scale-table td {
+  padding: 5px 8px; border-bottom: 1px dashed var(--border);
+  color: var(--text-soft); vertical-align: top;
+}
+.cfg-scale-table tr:hover td { background: var(--panel3); }
 
 .vs-probe {
   margin-top: 10px; font-size: 11.5px; line-height: 1.55;

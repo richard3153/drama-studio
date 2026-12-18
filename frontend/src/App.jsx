@@ -2809,7 +2809,9 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [name, setName] = useState(asset.name)
   const [prompt, setPrompt] = useState(asset.base_prompt)
   const [slots, setSlots] = useState(asset.slots || {})
-  const [genMode, setGenMode] = useState(asset.gen_mode || 'auto')
+  const [genMode, setGenMode] = useState(
+    // 【#321 硬绑】角色资产只出「三视图 + 正面特写」，老库里存的 auto/sheet 一律按 compose
+    (asset.gen_mode === 'board' ? 'board' : 'compose'))
   const [modelKey, setModelKey] = useState('')
   const [tier, setTier] = useState('')
   const [versions, setVersions] = useState(asset.image_ids || [])
@@ -3046,22 +3048,18 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
                 <label>结构化提示词槽位（改后自动按公式重组提示词，风格锁保持不变）</label>
                 {role === 'portrait' && (
                   <>
-                    <label>角色生成方式（人物设计图怎么出）</label>
+                    <label>角色生成方式（三视图 + 特写正面 · 已硬绑）</label>
                     <div className="row" style={{ marginBottom: 6 }}>
-                      <select value={genMode} onChange={e => {
-                        const gm = e.target.value
-                        setGenMode(gm)
-                        if (gm === 'layout' || gm === 'compose') { setW(1344); setH(768) }
-                      }} style={{ flex: 1 }}>
-                        <option value="auto">自动（Qwen-Image 整张设计稿：中心立绘 + 服装分层 + 表情头 + 材质特写｜768×1024，约 40 秒）</option>
-                        <option value="layout">Qwen-Image 整张设计稿（同「自动」，指定走 Qwen 通道）</option>
-                        <option value="compose">SDXL 三视角拼版（旧版式，与设计图冲突·不推荐）</option>
+                      <select value="compose" disabled style={{ flex: 1 }}
+                        title="用户 2026-12-19 拍板：角色资产只出「三视图 + 正面胸像特写」拼版，不再出整张人物设计图">
+                        <option value="compose">三视图 + 正面胸像特写（21:9 · 2520×1080 · 不可更改）</option>
                       </select>
                     </div>
                     <div className="row" style={{ marginBottom: 6 }}>
                       <span style={{ color: 'var(--dim)', fontSize: 13 }}>版式：</span>
-                      <select value="sheet" disabled style={{ flex: 1 }} title="角色资产硬性要求：人物设计图（概念设定稿）">
-                        <option value="sheet">人物设计图 768×1024（概念设定稿 · 不可更改）</option>
+                      <select value="compose" disabled style={{ flex: 1 }}
+                        title="正面 / 侧面 / 背面 各 2:3 整身 + 左侧胸像特写，头部按整身 1.7 倍对齐，不再有服装格 / 表情条 / 材质格">
+                        <option value="compose">21:9 三视图拼版（左：面部特写 · 右：正/侧/背）</option>
                       </select>
                     </div>
                   </>
@@ -4445,9 +4443,14 @@ function SettingsModal({ open, onClose }) {
   const [sfxDur, setSfxDur] = useState('')
   const [sfxBusy, setSfxBusy] = useState('')
   const [sfxMsg, setSfxMsg] = useState('')
+  // 实物比例锚库（#318）：常用物品 / 场景 / 人物的真实尺寸边界，出图与质检共用
+  const [scale, setScale] = useState(null)
+  const [scaleQ, setScaleQ] = useState('')
   const load = () => api('/settings').then(d => {
     setData(d); setDraft(JSON.parse(JSON.stringify(d.config)))
   }).catch(e => setMsg('读取配置失败：' + e.message))
+  const loadScale = (q = '') => api(`/scale-anchors?q=${encodeURIComponent(q)}`)
+    .then(setScale).catch(e => setMsg('读取比例锚失败：' + e.message))
   const loadVs = () => api('/voice-sources').then(d => {
     setVs(d)
     setVsDraft({
@@ -4461,7 +4464,7 @@ function SettingsModal({ open, onClose }) {
     if (!open) return
     setMsg(''); setVsMsg(''); setProbe(null); setLib(null); setLibMsg('')
     setSfx(null); setSfxMsg('')
-    load(); loadVs(); loadLib(1); loadSfx(1)
+    load(); loadVs(); loadLib(1); loadSfx(1); loadScale()
   }, [open])
   const loadSfx = (page = 1, ov = {}) => {
     const s = { q: sfxQ, track: sfxTrack, cat: sfxCat, dur: sfxDur, ...ov }
@@ -4642,7 +4645,7 @@ function SettingsModal({ open, onClose }) {
 
         {data && <>
           <div className="cfg-tabs">
-            {[['models', '模型档位'], ['lora', 'LoRA 与加速'], ['queue', '任务队列'], ['server', '服务与路径'], ['workflow', '工作流体检'], ['tts', '音色源（本地）']]
+            {[['models', '模型档位'], ['lora', 'LoRA 与加速'], ['queue', '任务队列'], ['scale', '实物比例锚'], ['server', '服务与路径'], ['workflow', '工作流体检'], ['tts', '音色源（本地）']]
               .map(([k, l]) => (
                 <button key={k} className={'cfg-tab' + (tab === k ? ' on' : '')}
                   onClick={() => setTab(k)}>{l}</button>
@@ -4793,6 +4796,48 @@ function SettingsModal({ open, onClose }) {
                 条、正在跑 <b>{data.effective?.queue?.light_running ?? 0}</b> 条。
                 改完下一条任务派出即生效，已在跑的不受影响。
               </div>
+            </div>
+
+            <div className="cfg-group" data-tab="scale">
+              <div className="cfg-group-title">实物比例锚
+                <span className="cfg-badge">{scale?.total ?? 0} 条 · 出图与质检共用</span>
+              </div>
+              <div className="cfg-tip">
+                常用物品 / 建筑场景 / 人体比例的真实尺寸区间，取自公开标准与权威资料
+                （ISO 216、GA 458-2013、GB 50096、GB/T 3328、JGJ 367、故宫藏品实测、人体比例实测）。
+                生成道具板、场景板、角色三视图和全景首帧时，命中的条目会把 cm 边界直接写进提示词；
+                质检拿同一条边界判"道具是不是画大了"。
+              </div>
+              {scale && <>
+                <div className="cfg-inline">
+                  <input className="cfg-input" placeholder="搜索：怀表 / 手机 / 仓库 / street…"
+                    value={scaleQ}
+                    onChange={e => { const v = e.target.value; setScaleQ(v); loadScale(v) }} />
+                  <button className="cfg-mini" onClick={() => { setScaleQ(''); loadScale('') }}>清空</button>
+                </div>
+                <div className="cfg-tip">
+                  人体比例：成人约 <b>{scale.person.heads_typical}</b> 头身（正常区间
+                  {scale.person.heads_tall[0]}–{scale.person.heads_tall[1]} 头身），
+                  头高约为身高的 1/{scale.person.heads_typical}，肩宽约 2 个头宽。
+                  风格化预设（{scale.stylized_presets.join(' / ')}）不注入该约束。
+                </div>
+                <table className="cfg-scale-table">
+                  <thead><tr><th>名称</th><th>类型</th><th>正常区间</th><th>尺度参照</th><th>来源</th></tr></thead>
+                  <tbody>
+                    {(scale.items || []).map(it => (
+                      <tr key={it.id}>
+                        <td>{it.zh[0]}</td>
+                        <td>{it.kind === 'object' ? '物品' : '场景'}</td>
+                        <td>{it.kind === 'object'
+                          ? `${it.lo}–${it.hi} cm`
+                          : `${(it.lo / 100).toFixed(1)}–${(it.hi / 100).toFixed(1)} m`}</td>
+                        <td>{it.hint}</td>
+                        <td>{it.src}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </>}
             </div>
 
             <div className="cfg-group" data-tab="server">

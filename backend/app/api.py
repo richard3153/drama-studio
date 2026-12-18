@@ -797,13 +797,14 @@ async def create_character(pid: int, body: CharacterIn):
         db.commit()
         db.refresh(ch)
         project = db.get(Project, pid)
-        params = {"project_id": pid, "character_id": ch.id,
-                  "base_prompt": body.base_prompt,
-                  "prefer_tier": body.prefer_tier,
-                  "width": body.width, "height": body.height,
-                  "style_preset": project.style_preset,
-                  "auto_polish": bool(project.auto_polish)}
-        t = task_queue.create_task(db, "portrait", params)
+        # 【#321 硬绑】新角色也走「三视图 + 特写正面」拼版，不再派旧的
+        # portrait（整张人物设计图）任务；空槽位由 _character_task_params 兜底。
+        _atype, params = _character_task_params(
+            db, pid, ch, project.style_preset,
+            bool(project.lifelike), bool(project.lifelike_full),
+            bool(project.auto_polish), body.prefer_tier,
+            body.width, body.height, None)
+        t = task_queue.create_task(db, _atype, params)
         db.commit()
         task_id = t.id
         resp = {"character_id": ch.id, "task_id": task_id}
@@ -2637,60 +2638,59 @@ class RegenerateIn(BaseModel):
 
 ROLE_BY_ENTITY = {"character": "portrait", "scene": "scene", "prop": "prop"}
 
-# 角色生成方式（决策 1）：auto=按风格自动 / compose=三视图+胸像（21:9，现默认） /
-# board=角色设计板（1480×1250，含服装/表情/材质/道具格，老版式保留）/ layout=版式模型C /
-# sheet=单张多视图
-CHAR_GEN_MODES = ("auto", "compose", "board", "layout", "sheet")
+# 角色生成方式（决策 1）：compose=三视图+正面胸像特写（21:9 2520×1080，**唯一默认**）/
+# board=角色设计板（1480×1250，含服装/表情/材质/道具格，老版式，仅显式 gen_mode="board" 才走）
+# 【#321 硬绑】用户 2026-12-19 拍板：角色资产只出「三视图 + 特写正面」，不再出整张人物设计图。
+# 旧的 auto/sheet/layout 三个值一律按 compose 处理（老项目库里存的 gen_mode 不用迁移）。
+CHAR_GEN_MODES = ("compose", "board")
+
+
+def _character_fallback_slots(entity) -> dict:
+    """槽位还没重铸的角色：用名字/描述拼一份最小槽位，保证三视图通道能出图。
+
+    与场景/道具的 `_fallback_slots` 同一个思路——空槽位不是"不能出图"，而是
+    "提示词只有视角+风格锁、没有人物信息"，那出来的就是无名路人。
+    """
+    name = (getattr(entity, "name", "") or "").strip()
+    desc = (getattr(entity, "description", "") or "").strip()
+    base = (getattr(entity, "base_prompt", "") or "").strip()
+    ident = desc or base or name
+    slots = {"identity": ident} if ident else {}
+    if name:
+        slots["name"] = name
+    return slots
 
 
 def _character_task_params(db, pid, entity, preset, lifelike, lifelike_full,
                            auto_polish, tier, w, h, model_key=None):
-    """按角色 gen_mode 分派生成任务类型与参数（方案 A/B/C 与动漫单张多视图）。"""
+    """角色生成任务分派：默认且唯一走「三视图 + 胸像特写」拼版（21:9）。"""
     import json as _json
     from .style_presets import style_family
     slots = _json.loads(getattr(entity, "prompt_json", "{}") or "{}")
     gm = getattr(entity, "gen_mode", "auto") or "auto"
-    if gm == "auto":
-        # 【2026-12-18 用户拍板，第三次改版】角色资产回到「三视图 + 面部特写」，
-        # 版式 21:9 宽屏（2520×1080）。用户原话：设计图"比例压缩失衡，三视图和正脸
-        # 特写比例不一致"——根因在拼版：特写格比三视图格宽 3 倍、且特写是正面图直接
-        # 放大（头被放大 2.4 倍）。新版把特写做成"头高 = 整身 1.7 倍"的胸像、与三视图
-        # 同高，一格都不拉伸。服装挪到道具设计图，表情交回分镜提示词（分镜侧本来就有
-        # `facial state:` 注入），角色板上不再有服装格 / 表情条 / 材质格 / 随身道具格。
-        # 老版式保留：gen_mode="board" 仍走角色设计板（1480×1250，含所有格）。
-        gm = "compose" if slots else "sheet"
     base = {"project_id": pid, "role": "portrait", "entity_type": "character",
             "entity_id": entity.id, "entity_name": entity.name,
             "style_preset": preset,
             "lifelike": lifelike, "lifelike_full": lifelike_full,
             "auto_polish": auto_polish}
+    # 老版式：只有显式 gen_mode="board" 才走角色设计板（前端已不再提供该入口）
     if gm == "board" and slots:
         base.update({"task_type": "asset_board", "slots": slots,
                      "prefer_tier": tier, "model_key": model_key})
         return "asset_board", base
-    if gm == "compose" and slots:
-        base.update({"task_type": "asset_compose", "slots": slots,
-                     "prefer_tier": tier, "model_key": model_key})
-        return "asset_compose", base
-    if gm == "layout":
-        # 版式模型整张多视图：默认跟随 models.yaml 的 portrait 底模（2026-11-27 起
-        # = RealVisXL/SDXL：Qwen-Image 在本机 8G 卡上装不下，10-26 分钟不出图）。
-        # 需要 Qwen 版式时在上游显式传 model_key="img_qwen_image"。
-        # 中文名标签不再注入：SDXL 的 CLIP 对中文无表征，纯噪声 token 还会挤占
-        # 设计图提示词本就紧张的 77-token 预算；手写标注保持"伪文字"效果，
-        # 真实姓名后续用 PIL 后期叠加。
-        base.update({"task_type": "asset", "base_prompt": entity.base_prompt,
-                     "portrait_mode": "sheet", "prefer_tier": tier,
-                     "model_key": model_key,
-                     "entity_name": entity.name})
-        return "asset", base
-    # 【硬性要求】角色资产必须三视图：gm single/board 通道废弃，一律 sheet
-    mode = "sheet"
-    base.update({"task_type": "asset", "base_prompt": entity.base_prompt,
-                 "portrait_mode": mode, "prefer_tier": tier, "model_key": model_key,
-                 "entity_name": entity.name,
-                 "width": w, "height": h})
-    return "asset", base
+    # 【硬绑】其余一切情况（含老库里的 auto/sheet/layout/single、空槽位）→ 三视图拼版。
+    # 空槽位兜底成最小槽位，绝不再回落到"整张人物设计图"（那正是被用户否掉的版式）。
+    if not slots:
+        slots = _character_fallback_slots(entity)
+        if slots:
+            try:
+                entity.prompt_json = _json.dumps(slots, ensure_ascii=False)
+                db.commit()
+            except Exception:
+                db.rollback()
+    base.update({"task_type": "asset_compose", "slots": slots or {},
+                 "prefer_tier": tier, "model_key": model_key})
+    return "asset_compose", base
 
 
 @router.post("/entities/{etype}/{eid}/from-reference")
@@ -5883,6 +5883,33 @@ def list_director_skills():
         "impact_fx_whitelist": list(ds.IMPACT_FX_WHITELIST),
         "mcsla": ds.mcsla_order_note(),
     }
+
+
+# ── 实物比例锚库（#318）──────────────────────────────────────────────────
+@router.get("/scale-anchors")
+async def scale_anchors(q: str = "", kind: str = ""):
+    """常用物品/场景/人物的真实比例边界（cm）。
+
+    数据来自公开标准与权威资料（ISO 216 / GA 458-2013 / GB 50096 / GB/T 3328 /
+    JGJ 367 / 故宫藏品实测 / 人体比例实测），见 `docs/real_world_scale_anchors.md`。
+    这些边界同时用于三处：资产出图提示词注入、首帧道具尺度句、质检数值判据。
+    `kind` 取 `object` / `scene`；不传则全给。
+    """
+    from .services import real_scale as rs
+    items = rs.catalog(q, kind)
+    return {"total": len(items), "person": rs.human_ratio_bounds(),
+            "stylized_presets": sorted(rs.STYLIZED_PRESETS), "items": items}
+
+
+@router.get("/scale-anchors/match")
+async def scale_anchors_match(text: str = ""):
+    """调试用：看一段道具/场景描述会命中哪条锚，以及会写进提示词的那句话。"""
+    from .services import real_scale as rs
+    a = rs.lookup(text)
+    return {"matched": a.as_dict() if a else None,
+            "object_clause": rs.object_clause(text),
+            "scene_clause": rs.scene_clause(text),
+            "bounds_cm": rs.bounds_cm(text)}
 
 
 # 允许 uvicorn 启动时建表

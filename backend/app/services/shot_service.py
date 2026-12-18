@@ -4711,8 +4711,17 @@ def _prop_scale_tokens(db, shot: Shot, prompt: str) -> str:
                 continue
             # 只在本镜真的用得上这个道具时注入：名字出现在提示词里，或动作里在用它。
             # 否则会给"掐喉特写"这类镜头平白塞一句"这张纸多大"，把无关道具招回画面。
-            if (n.lower() in low_prompt) or _prop_in_action(subj, _act):
-                return cbible.prop_scale_clause(subj)
+            if (n.lower() in low_prompt) or (n and n in _act_raw) or _prop_in_action(subj, _act):
+                _clause = cbible.prop_scale_clause(subj)
+                # 【#318】槽位为空、只剩中文 description 时（rebuild-slots 没跑成功的项目
+                # 很常见），上面那句会抽不出英文主语 → 退回实物锚库的英文尺度句。
+                if not _clause:
+                    try:
+                        from .real_scale import object_clause as _obj_clause
+                        _clause = _obj_clause(f"{n} {subj}", n)
+                    except Exception:
+                        _clause = ""
+                return _clause
         return ""
     except Exception as e:
         print(f"[#242] 道具尺度句生成失败: {e}", flush=True)
@@ -5888,6 +5897,23 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
             prompt = ", ".join(_pparts[:2] + [_psc] + _pparts[2:])
         else:
             prompt = prompt + ", " + _psc
+    # 【#318】全景/远景补一句建筑尺度锚（门 2.1m / 层高 2.8~3.3m / 成人 1.7m）。
+    # 场景板里已经写了，但首帧是另一条提示词；不补的话空镜里门画成半人高、
+    # 仓库画成两层楼，跟人一站立刻穿帮。只在宽景注入，特写不占额度。
+    try:
+        _sz = (str(getattr(shot, "shot_size", "") or "")
+               + str(getattr(shot, "framing_start", "") or ""))
+        if any(k in _sz for k in ("全景", "远景", "wide", "establishing")):
+            from .real_scale import scene_clause as _scene_scale
+            _scl = _scene_scale(prompt)
+            if _scl and _scl[:24].lower() not in (prompt or "").lower():
+                _sparts = [p.strip() for p in prompt.split(",") if p.strip()]
+                if len(_sparts) >= 3:
+                    prompt = ", ".join(_sparts[:2] + [_scl] + _sparts[2:])
+                else:
+                    prompt = prompt + ", " + _scl
+    except Exception as e:
+        print(f"[#318] 场景尺度句注入失败: {e}", flush=True)
     # 【2026-12-07】多人镜的空间关系写成词。SDXL 那边已经有站位深度图当结构 hint，
     # 但 Qwen 通道没有任何 ControlNet，「谁在左谁在右、谁离机位近」只能靠提示词承；
     # 而且双方同时有词也不会打架——depth 管几何，词管语义，方向一致时互相加强。

@@ -1324,7 +1324,15 @@ def character_view_prompt(slots: dict, preset_key: str, view: str,
                           lifelike: bool = True, full_identity: bool = False) -> str:
     """方案 A 用：单视角（front/side/back）定妆图提示词。视角/构图规格放最前（权重最高）。"""
     s = get_style(preset_key)
-    parts = [VIEW_SPEC[view], s["style_lock"]]
+    # 【#318】人体比例锚放在视角规格之后（第 2 位，权重高）：三视图是后续所有
+    # 首帧的"标尺"，三视图里的人 6 头身，后面所有镜头就都跟着矮胖。
+    # 数据取自体比例实测（成人 7.5 头身、头高 ≈ 身高/7.5）；chibi 等风格化预设跳过。
+    try:
+        from .services.real_scale import person_clause as _person_clause
+        _prop_anchor = _person_clause(preset_key)
+    except Exception:
+        _prop_anchor = ""
+    parts = [VIEW_SPEC[view], _prop_anchor, s["style_lock"]]
     eth = ethnicity_token(slots)
     for key in ("identity", "appearance", "face", "hair", "clothing", "makeup",
                 "accessories", "expression", "pose"):

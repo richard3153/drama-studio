@@ -273,6 +273,16 @@ def prop_size_class(text: str) -> tuple[str, float]:
     """
     t = str(text or "").lower()
     dim = _max_dim_cm(t)
+    # 【#318】设定里没写尺寸时，查实物比例锚库（怀表/手机/身份证/警棍…）。
+    # 以前这类道具一律落到"类目先验"的 hand 档，实际尺寸差 5 倍也判不出来。
+    if not dim:
+        try:
+            from .real_scale import bounds_cm as _bounds_cm
+            _b = _bounds_cm(t)
+            if _b:
+                dim = float(_b[1])
+        except Exception:
+            pass
     is_rod = any(w in t for w in _ROD_WORDS)
     if dim:
         if dim >= 45:
@@ -300,20 +310,36 @@ def prop_scale_clause(subject: str) -> str:
     """
     txt = str(subject or "")
     cls, ratio = prop_size_class(txt)
+    # 【#318】真实尺寸句：查得到锚库就给 cm 区间，让模型把"多大"当数字而非形容词。
+    _dim_txt = ""
+    _anchor = None
+    try:
+        from .real_scale import lookup as _lookup
+        _anchor = _lookup(txt)
+        if _anchor is not None:
+            _lo = f"{_anchor.lo:.0f}" if abs(_anchor.lo - round(_anchor.lo)) < 0.05 else f"{_anchor.lo:.1f}"
+            _hi = f"{_anchor.hi:.0f}" if abs(_anchor.hi - round(_anchor.hi)) < 0.05 else f"{_anchor.hi:.1f}"
+            _dim_txt = f" (real size {_lo}-{_hi} cm)"
+    except Exception:
+        pass
     # 抽一个最短的英文名词短语做主语（取到第一个逗号）
     noun = (txt.split(",")[0] or "the object").strip()[:90]
+    # 【#318】槽位为空、只剩中文描述时（"黄铜外壳老式怀表…"），不能把中文原样塞进
+    # 英文提示词 —— 锚库命中就用它的英文名（a pocket watch）当主语。
+    if _anchor is not None and not re.search(r"[A-Za-z]{3,}", noun):
+        noun = _anchor.en[0]
     if not noun.lower().startswith(("a ", "an ", "the ")):
         noun = "the " + noun
     if cls == "hand":
-        return (f"{noun} is a small hand-held object, no larger than the palm of one hand, "
+        return (f"{noun} is a small hand-held object{_dim_txt}, no larger than the palm of one hand, "
                 f"it occupies at most about one sixth of the character's body height")
     if cls == "sheet":
-        return (f"{noun} is a sheet about the size of a hand-held form, it occupies at most "
+        return (f"{noun} is a sheet{_dim_txt} about the size of a hand-held form, it occupies at most "
                 f"about one third of the character's body height, held in two hands at chest "
                 "height, never covering the whole torso and never bigger than the character's "
                 "shoulders")
     if cls == "rod":
-        return (f"{noun} is a long slim object held by its grip in one hand, it extends "
+        return (f"{noun}{_dim_txt} is a long slim object held by its grip in one hand, it extends "
                 "along the arm and never stands as wide as a panel")
-    return (f"{noun} is a large flat panel, clearly wider than the character's shoulders, "
+    return (f"{noun}{_dim_txt} is a large flat panel, clearly wider than the character's shoulders, "
             "held with both arms")
