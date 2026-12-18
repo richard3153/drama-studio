@@ -73,7 +73,11 @@ def main():
         emit({"ready": False, "err": f"模型缺 config.json：{MODEL}"})
         return
     dev = os.environ.get("KITTEN_DEVICE", "cpu")
-    m = KittenTTS(MODEL, backend="torch", device=dev)
+    # 权重打包变体：packed（默认，ternary 910 MB）/ emb4（469 MB）/ full（3.3 GB）。
+    # 三套是"同模型的等价打包"，但 packed 对中文只吐 4–6 个音频 token 就收尾，
+    # 所以留了 KITTEN_WEIGHTS 让上层换包重试，不用改代码。
+    _w = (os.environ.get("KITTEN_WEIGHTS") or "").strip() or None
+    m = KittenTTS(MODEL, backend="torch", device=dev, weights=_w)
     names = []
     try:
         # available_voices 是 property，不是方法

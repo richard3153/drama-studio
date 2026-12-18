@@ -77,6 +77,60 @@ IndexTTS-2 的中文档，需要时用 `KITTEN_TTS=1` 手动打开。这一项�
    `cpp/default/voices.json` 97 MB），这是仓库给 CPU 部署准备的通路，可能才是中文对齐的那套；
 3. 等上游（Kitten-TTS-2 发布很新，中文在 issue 里可能会被修）。
 
+## 第二轮：换 emb4 打包 + 参考音频 in-context 两条路都试了，仍不可用（2026-12-18 收档）
+
+上一节列的"三条路"里，第 1 条（换权重变体）与一条当时没试的（把中文参考音频塞进上下文）
+本轮都跑完了。结论：**Kitten-TTS-2 在这台机器上没有中文能力，收档，不再投入。**
+
+### 试过什么
+
+| # | 权重 | 参考上下文 | 中文结果 | 英文对照 |
+|---|------|-----------|---------|---------|
+| ① | `lm_packed`（ternary 910 MB） | `use_reference_prompt=False` | 0.16–0.24 s 气音 | 1.14 s 正常 |
+| ② | `lm_emb4`（492,114,403 B） | `False` | 7724 B / 0.16 s；扫参最好一次 9644 B（0.20 s），生成耗时 308.6 s | `Bruno` 1.26 s 正常 |
+| ③ | `lm_emb4` | `True` + `voices/zh_chinese.wav` | 900 token 上限跑满 **27 分钟不返回**，无输出文件 | 英文开 ref_prompt 也坏（早前已实测） |
+| ④ | `lm_emb4` | `True` + `zh_chinese.wav`，上限压到 250 | 加载 34.3 s 后单条任务 **18.5 分钟不返回**，无输出文件 | — |
+
+②里那次 308.6 s 说明：中文不是"短"，是一直采到上限才被截断 —— 模型在每个 token 上都没有
+`<speech_end>` 的倾向，采样落在一个不收敛的区域。③④进一步说明：把中文音频放进上下文并不会
+把分布拉回来，只会让每步上下文更长、更慢，仍然不收敛。
+
+### 顺带定位到的中文文本前端缺陷（与模型无关，真实存在）
+
+读了 `.kitten_deps/kittenml/kittentts2/text.py` 的全文，这个前端是**纯英文视角**：
+
+1. `_SENT_END = re.compile(r'(?<=[.!?])["’”\')\]]*\s+')` —— **只认 ASCII 句末标点**。
+   中文的 `。！？` 不参与切句。一段 600 字中文会走进"超预算长句"分支，而那里的
+   `rfind(", ")` / `rfind("; ")` 也找不到中文 `，；` → 直接在 380 字处**硬切**，
+   切口既不在句读也不在从句边界。
+2. `_capitalize_and_terminate()` 不看中文标点：`_ALREADY_TERMINATED` 只有 `.!?"’")]`，
+   所以以 `。` 结尾的中文会被再补一个 `.`，变成 `……代价。。.`。
+3. `kitten_text_processing` 负责"书面语→口语"（数字、货币、日期、缩写），是英文文法；
+   中文数字（"三百年"）不会被读成数字，只按字面过。
+4. 表达标记（`[joyful]`、`<sigh>`、`(((emphasis)))`）只对英文有语义，中文台词里加这些
+   等于往 token 流里塞分布外内容。
+
+即：**就算模型侧哪天支持中文，这颗前端也得先改（切句、标点、数字）**，否则长中文台词
+一定被硬切。这三处是可以独立修的低风险改动，但当前模型侧不通，修了也没有收益，记在这里待用。
+
+### 现在的状态
+
+- `KITTEN_TTS` 仍默认 `0`：中文档继续走 IndexTTS-2，零回归风险。
+- 新增 `KITTEN_WEIGHTS`（`packed` / `emb4` / `full`）到 `_kitten_worker.py`，A/B 换权重
+  不用改代码；`docs` 与本表就是选型依据。
+- 英文档可用，但比 IndexTTS-2 更慢更重，暂不切换。
+
+### 复现
+
+```powershell
+cd D:\WFMJ\tools
+# 打包 A/B（packed vs emb4）
+& "D:\WFMJ\drama-studio\backend\.venv\Scripts\python.exe" -X utf8 _kitten_zh_test.py
+# 音色 × ref_prompt × preset 扫参
+& "D:\WFMJ\drama-studio\backend\.venv\Scripts\python.exe" -X utf8 _kitten_zh_sweep.py emb4
+# 中文 + 参考音频 in-context（有界版，250 token 上限）
+& "D:\WFMJ\drama-studio\backend\.venv\Scripts\python.exe" -X utf8 _kitten_zh_bounded.py
+```
 ## 怎么用（现在就能用的部分）
 
 ```powershell

@@ -1,5 +1,11 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#313 ③b Kitten-TTS-2 中文档收档：换 emb4 打包与参考音频 in-context 都不行（2026-12-18）**：上一轮列的"三条路"里第 1 条跑完了，结论明确——**这颗模型在本机没有中文能力，不再投入**。
+  - **换权重**：`lm/model-tl2-emb4.safetensors` 492,114,403 B（与 HF API 字节数一致）经 8 连接分段下完（hf-mirror 单流只有 0.06 MB/s，`_pdl.py` 0.4–0.6 MB/s，约 20 min）；`_kitten_worker.py` 新增 `KITTEN_WEIGHTS`（`packed`/`emb4`/`full`）。emb4 加载 42–53.9 s、115 音色，英文 `Bruno` 1.26 s / 27 s 正常，**中文三档音色仍塌成 7724 B（0.16 s）**；扫 `(音色 × ref_prompt × preset)` 最好一次 `Chinese + ref_prompt=0 + stable` 得 9644 B（0.20 s）但生成耗时 **308.6 s** —— 说明是采到上限才被截断，不是"话短"。
+  - **参考音频 in-context（唯一没试过的路）**：拿模型自带 `voices/zh_chinese.wav` / `192_news_cctv_zh.wav` 当参考、`use_reference_prompt=True`，900 token 上限**跑满 27 分钟不返回**、无输出文件；把上限压到 250 再跑，加载 34.3 s 后单条任务 **18.5 分钟仍不返回**。上下文里塞中文音频不会把分布拉回来，只让每步更慢。
+  - **顺带定位到中文文本前端的真实缺陷（与模型无关）**：`kittentts2/text.py` 的 `_SENT_END` 只认 ASCII `.!?`，中文 `。！？` 不参与切句；超预算长句的 `rfind(", ")` 也找不到中文 `，` → 一段 600 字中文会在 380 字处**硬切**；`_capitalize_and_terminate` 的 `_ALREADY_TERMINATED` 不含中文标点，以 `。` 结尾会被再补一个 `.`。就算将来模型侧支持中文，这三处也得先改。
+  - **现状**：`KITTEN_TTS=0` 不变（中文继续 IndexTTS-2，零回归）；英文档可用但比 IndexTTS-2 更慢更重，暂不切。文档 `docs/kitten_tts_313.md` 新增"第二轮"整节（含 4 组对照表与复现脚本 `_kitten_zh_test.py` / `_kitten_zh_sweep.py` / `_kitten_zh_bounded.py`）。
+
 - **#315 集成①：手部 21 点关键点数值判据进 QC 第 ⑬ 项（2026-12-18）**：落地雷达 #314 判「适用」的头号条目 `yakhyo/mediapipe-hand-landmark-onnx`（fit 82，Apache-2.0），补的是"手指畸形 / 六指 / 巨手只能靠人眼"这个缺口——VL 看不见指骨比例，也数不清手指。
   - **不装 torch、不占显存**：官方 `models/onnx_model.py` 原样内置成 `backend/app/services/vendor/hand_landmark_onnx.py`（LICENSE 一并拷入 vendor），自写 `services/hand_qc.py` 做判据层，只用后端 venv 现成的 onnxruntime 1.32 + cv2 5.1 + numpy 2.5，**CPU provider**，不跟 ComfyUI 抢显存、不排它的队列。权重 `tools/hand_landmark/palm_detection_full.onnx`（4,602,493 B）+ `hand_landmark_full.onnx`（10,914,166 B）。
   - **第一版判据全崩（教训）**：用"指骨总长 / 腕到指尖直线距离"+"2D 指骨交叉数"，官方四张**正常手**全被判死（victory 报"交叉 3 处"、thumb_up 报"交叉 4 处"）。根因：握拳时腕到指尖很短、比值天然飙高；2D 投影下拇指横穿食指是正常姿势。改成**与姿势无关**的量：`每指三关节骨长之和 / 3D 掌长（world[9]→world[0]）`，伸直度与交叉数降级为只报数。
