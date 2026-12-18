@@ -4443,14 +4443,56 @@ function SettingsModal({ open, onClose }) {
   const [sfxDur, setSfxDur] = useState('')
   const [sfxBusy, setSfxBusy] = useState('')
   const [sfxMsg, setSfxMsg] = useState('')
-  // 实物比例锚库（#318）：常用物品 / 场景 / 人物的真实尺寸边界，出图与质检共用
+  // 实物比例锚库（#318/#319）：真实尺寸边界，出图与质检共用；支持就地改值
   const [scale, setScale] = useState(null)
   const [scaleQ, setScaleQ] = useState('')
+  const [scalePage, setScalePage] = useState(1)
+  const [scaleOnly, setScaleOnly] = useState('')
+  const [scaleEdit, setScaleEdit] = useState({})
+  const [scaleMsg, setScaleMsg] = useState('')
+  const [scaleBusy, setScaleBusy] = useState('')
+  const [scaleIO, setScaleIO] = useState(false)
+  const [scaleImport, setScaleImport] = useState('')
   const load = () => api('/settings').then(d => {
     setData(d); setDraft(JSON.parse(JSON.stringify(d.config)))
   }).catch(e => setMsg('读取配置失败：' + e.message))
-  const loadScale = (q = '') => api(`/scale-anchors?q=${encodeURIComponent(q)}`)
-    .then(setScale).catch(e => setMsg('读取比例锚失败：' + e.message))
+  const loadScale = (q = scaleQ, page = scalePage, kind = scaleOnly) =>
+    api(`/scale-anchors?q=${encodeURIComponent(q)}&kind=${kind}&page=${page}&size=50`)
+      .then(d => { setScale(d); setScalePage(d.page || 1) })
+      .catch(e => setMsg('读取比例锚失败：' + e.message))
+  const editScale = (id, k, v) => setScaleEdit(o => ({ ...o, [id]: { ...(o[id] || {}), [k]: v } }))
+  const saveScaleRow = async (it) => {
+    const e = scaleEdit[it.id] || {}
+    setScaleBusy(it.id)
+    try {
+      await put(`/scale-anchors/${it.id}`, {
+        ...it,
+        zh: [e.zh ?? it.zh[0], ...it.zh.slice(1)],
+        lo: Number(e.lo ?? it.lo), hi: Number(e.hi ?? it.hi),
+        typ: Number(e.typ ?? it.typ), hint: e.hint ?? it.hint, src: e.src ?? it.src,
+      })
+      setScaleEdit(o => { const n = { ...o }; delete n[it.id]; return n })
+      setScaleMsg(`已保存「${e.zh ?? it.zh[0]}」`)
+      loadScale()
+    } catch (err) { setScaleMsg('保存失败：' + err.message) } finally { setScaleBusy('') }
+  }
+  const removeScaleRow = async (it) => {
+    if (!window.confirm(`删除「${it.zh[0]}」？内置条目只是隐藏，可在导出里找回。`)) return
+    setScaleBusy(it.id)
+    try {
+      await del(`/scale-anchors/${it.id}`)
+      setScaleMsg(`已删除「${it.zh[0]}」`)
+      loadScale()
+    } catch (err) { setScaleMsg('删除失败：' + err.message) } finally { setScaleBusy('') }
+  }
+  const addScaleRow = async () => {
+    setScaleBusy('new')
+    try {
+      await post('/scale-anchors', { zh: ['新条目'], en: ['new object'], lo: 10, hi: 20, typ: 15, hint: '', src: '手工新增' })
+      setScaleMsg('已新增一行，直接改名称/区间即可')
+      loadScale('', 1)
+    } catch (err) { setScaleMsg('新增失败：' + err.message) } finally { setScaleBusy('') }
+  }
   const loadVs = () => api('/voice-sources').then(d => {
     setVs(d)
     setVsDraft({
@@ -4800,21 +4842,55 @@ function SettingsModal({ open, onClose }) {
 
             <div className="cfg-group" data-tab="scale">
               <div className="cfg-group-title">实物比例锚
-                <span className="cfg-badge">{scale?.total ?? 0} 条 · 出图与质检共用</span>
+                <span className="cfg-badge">{(scale?.stats?.total ?? scale?.total) || 0} 条 · 出图与质检共用</span>
               </div>
               <div className="cfg-tip">
-                常用物品 / 建筑场景 / 人体比例的真实尺寸区间，取自公开标准与权威资料
-                （ISO 216、GA 458-2013、GB 50096、GB/T 3328、JGJ 367、故宫藏品实测、人体比例实测）。
+                常用物品 / 建筑场景 / 人体比例的真实尺寸区间，取自公开标准、商品标注与人体制式
+                （ISO 216、GA 458-2013、GB 50096、GB/T 3328、JGJ 367、邮政纸箱规格、人体比例实测）。
                 生成道具板、场景板、角色三视图和全景首帧时，命中的条目会把 cm 边界直接写进提示词；
                 质检拿同一条边界判"道具是不是画大了"。
+                <br />区间直接改，回车或点「保存」立即生效（写进 data/scale_anchors.json，重启不丢）。
+                内置条目改了会记成覆盖值，点「恢复」可还原出厂值。
               </div>
               {scale && <>
                 <div className="cfg-inline">
-                  <input className="cfg-input" placeholder="搜索：怀表 / 手机 / 仓库 / street…"
+                  <input className="cfg-input" placeholder="搜索：怀表 / 保温杯 / 纸箱 / 仓库…"
                     value={scaleQ}
-                    onChange={e => { const v = e.target.value; setScaleQ(v); loadScale(v) }} />
-                  <button className="cfg-mini" onClick={() => { setScaleQ(''); loadScale('') }}>清空</button>
+                    onChange={e => { const v = e.target.value; setScaleQ(v); setScalePage(1); loadScale(v, 1) }} />
+                  <select className="cfg-select" value={scaleOnly}
+                    onChange={e => { setScaleOnly(e.target.value); setScalePage(1); loadScale(scaleQ, 1, e.target.value) }}>
+                    <option value="">全部类型</option>
+                    <option value="object">只看物品</option>
+                    <option value="scene">只看场景</option>
+                  </select>
+                  <button className="cfg-mini" disabled={scaleBusy === 'new'} onClick={addScaleRow}>＋ 新增</button>
+                  <button className="cfg-mini" onClick={() => setScaleIO(v => !v)}>导入 / 导出</button>
+                  <button className="cfg-mini" onClick={() => { setScaleQ(''); setScalePage(1); loadScale('', 1, scaleOnly) }}>重置筛选</button>
                 </div>
+                {scaleIO && <div className="cfg-tip">
+                  <textarea className="cfg-input" rows={4} style={{ width: '100%' }}
+                    placeholder={'粘贴 CSV（表头：zh,en,lo,hi,typ,hint,src,kind）或 JSON 数组，一行一条。\n例：\nzh,en,lo,hi,typ,hint,src,kind\n怀表,pocket watch,4.0,5.6,4.7,coin-sized,商品标注,object'}
+                    value={scaleImport} onChange={e => setScaleImport(e.target.value)} />
+                  <div className="cfg-inline" style={{ marginTop: 6 }}>
+                    <button className="cfg-mini" disabled={!scaleImport.trim()}
+                      onClick={async () => {
+                        setScaleBusy('io')
+                        try {
+                          const t = scaleImport.trim()
+                          const body = t.startsWith('[') || t.startsWith('{')
+                            ? { rows: JSON.parse(t).items || JSON.parse(t) }
+                            : { csv: t }
+                          const r = await post('/scale-anchors/import', body)
+                          setScaleMsg(`导入完成：成功 ${r.imported} 条，失败 ${r.failed} 条`)
+                          setScaleImport(''); loadScale('', 1, scaleOnly)
+                        } catch (err) { setScaleMsg('导入失败：' + err.message) } finally { setScaleBusy('') }
+                      }}>导入</button>
+                    <a className="cfg-mini" href="/api/scale-anchors/export?fmt=csv" download>导出 CSV</a>
+                    <a className="cfg-mini" href="/api/scale-anchors/export" download="scale_anchors.json">导出 JSON</a>
+                    <span style={{ opacity: .7, fontSize: 12 }}>当前 {scale.stats?.custom || 0} 条自定义 · 已改 {scale.stats?.overridden || 0} 条 · 隐藏 {scale.stats?.deleted || 0} 条</span>
+                  </div>
+                </div>}
+                {scaleMsg && <div className="cfg-tip" style={{ color: '#4ade80' }}>{scaleMsg}</div>}
                 <div className="cfg-tip">
                   人体比例：成人约 <b>{scale.person.heads_typical}</b> 头身（正常区间
                   {scale.person.heads_tall[0]}–{scale.person.heads_tall[1]} 头身），
@@ -4822,21 +4898,47 @@ function SettingsModal({ open, onClose }) {
                   风格化预设（{scale.stylized_presets.join(' / ')}）不注入该约束。
                 </div>
                 <table className="cfg-scale-table">
-                  <thead><tr><th>名称</th><th>类型</th><th>正常区间</th><th>尺度参照</th><th>来源</th></tr></thead>
+                  <thead><tr><th>名称</th><th>类型</th><th>下限</th><th>上限</th><th>典型</th><th>尺度参照</th><th>来源</th><th /></tr></thead>
                   <tbody>
-                    {(scale.items || []).map(it => (
-                      <tr key={it.id}>
-                        <td>{it.zh[0]}</td>
-                        <td>{it.kind === 'object' ? '物品' : '场景'}</td>
-                        <td>{it.kind === 'object'
-                          ? `${it.lo}–${it.hi} cm`
-                          : `${(it.lo / 100).toFixed(1)}–${(it.hi / 100).toFixed(1)} m`}</td>
-                        <td>{it.hint}</td>
-                        <td>{it.src}</td>
-                      </tr>
-                    ))}
+                    {(scale.items || []).map(it => {
+                      const e = scaleEdit[it.id] || {}
+                      const dirty = Object.keys(e).length > 0
+                      const num = v => (ev) => editScale(it.id, v, ev.target.value)
+                      return (
+                        <tr key={it.id} style={dirty ? { background: 'rgba(74,222,128,.08)' } : undefined}>
+                          <td><input className="cfg-input" style={{ minWidth: 76 }}
+                            value={e.zh ?? it.zh[0]} onChange={num('zh')} /></td>
+                          <td style={{ whiteSpace: 'nowrap' }}>{it.kind === 'object' ? '物品' : '场景'}</td>
+                          <td><input className="cfg-input" style={{ width: 64 }} type="number" step="0.1"
+                            value={e.lo ?? it.lo} onChange={num('lo')} /></td>
+                          <td><input className="cfg-input" style={{ width: 64 }} type="number" step="0.1"
+                            value={e.hi ?? it.hi} onChange={num('hi')} /></td>
+                          <td><input className="cfg-input" style={{ width: 64 }} type="number" step="0.1"
+                            value={e.typ ?? it.typ} onChange={num('typ')} /></td>
+                          <td><input className="cfg-input" style={{ minWidth: 150 }}
+                            value={e.hint ?? it.hint} onChange={num('hint')} /></td>
+                          <td><input className="cfg-input" style={{ minWidth: 110 }}
+                            value={e.src ?? it.src} onChange={num('src')} /></td>
+                          <td style={{ whiteSpace: 'nowrap' }}>
+                            <button className="cfg-mini" disabled={!dirty || scaleBusy === it.id}
+                              onClick={() => saveScaleRow(it)}>保存</button>
+                            <button className="cfg-mini" disabled={scaleBusy === it.id}
+                              onClick={() => removeScaleRow(it)}>删除</button>
+                          </td>
+                        </tr>
+                      )
+                    })}
                   </tbody>
                 </table>
+                <div className="cfg-inline" style={{ marginTop: 8 }}>
+                  <button className="cfg-mini" disabled={scalePage <= 1}
+                    onClick={() => loadScale(scaleQ, scalePage - 1, scaleOnly)}>‹ 上一页</button>
+                  <span style={{ fontSize: 12, opacity: .8 }}>
+                    第 {scale.page || 1} / {scale.pages || 1} 页 · 共 {scale.total} 条
+                  </span>
+                  <button className="cfg-mini" disabled={scalePage >= (scale.pages || 1)}
+                    onClick={() => loadScale(scaleQ, scalePage + 1, scaleOnly)}>下一页 ›</button>
+                </div>
               </>}
             </div>
 

@@ -29,8 +29,11 @@
 
 from __future__ import annotations
 
+import json
 import re
+import time
 from dataclasses import dataclass, asdict
+from pathlib import Path
 
 
 # ── 人体比例（#318）────────────────────────────────────────────────────────
@@ -287,12 +290,138 @@ SCENES: tuple[Anchor, ...] = (
 )
 
 
-_ALL: tuple[Anchor, ...] = OBJECTS + SCENES
-_BY_ID = {a.id: a for a in _ALL}
+_ALL: tuple[Anchor, ...] = ()
+_BY_ID: dict[str, Anchor] = {}
+_ZH_IDX: dict[str, tuple[Anchor, ...]] = {}
+_EN_IDX: dict[str, tuple[Anchor, ...]] = {}
+
+# 用户改动落在 backend/data/scale_anchors.json（不入库、重启不丢）：
+#   deleted  —— 被删掉的内置 id
+#   overrides—— 内置 id 的改值（只存被改过的字段）
+#   custom   —— 用户新增的条目（完整 Anchor）
+STORE_PATH = Path(__file__).resolve().parents[2] / "data" / "scale_anchors.json"
+_STORE_MTIME: float = -1.0
+_STORE: dict = {"version": 1, "deleted": [], "overrides": {}, "custom": []}
 
 
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def _families() -> tuple[Anchor, ...]:
+    try:
+        from .real_scale_families import generate
+        return tuple(Anchor(*row) for row in generate())
+    except Exception as exc:          # 批量条目坏了也不能拖垮主库
+        print(f"[#319] 批量锚条目加载失败: {exc}")
+        return ()
+
+
+def _read_store() -> dict:
+    global _STORE, _STORE_MTIME
+    try:
+        st = STORE_PATH.stat()
+    except OSError:
+        return _STORE
+    if st.st_mtime == _STORE_MTIME:
+        return _STORE
+    try:
+        raw = json.loads(STORE_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[#319] 锚库覆盖文件读取失败: {exc}")
+        return _STORE
+    _STORE = {
+        "version": int(raw.get("version") or 1),
+        "deleted": list(raw.get("deleted") or []),
+        "overrides": dict(raw.get("overrides") or {}),
+        "custom": list(raw.get("custom") or []),
+    }
+    _STORE_MTIME = st.st_mtime
+    return _STORE
+
+
+def _write_store() -> None:
+    global _STORE_MTIME
+    STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STORE_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(_STORE, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(STORE_PATH)
+    _STORE_MTIME = STORE_PATH.stat().st_mtime
+
+
+def _anchor_of(d: dict) -> Anchor | None:
+    try:
+        zh = d.get("zh") or []
+        en = d.get("en") or []
+        if isinstance(zh, str):
+            zh = [x.strip() for x in zh.split("/") if x.strip()]
+        if isinstance(en, str):
+            en = [x.strip() for x in en.split("/") if x.strip()]
+        zh = tuple(str(x).strip() for x in zh if str(x).strip())
+        en = tuple(str(x).strip().lower() for x in en if str(x).strip())
+        if not zh or not en:
+            return None
+        lo = float(d["lo"])
+        hi = float(d["hi"])
+        if lo > hi:
+            lo, hi = hi, lo
+        typ = float(d.get("typ") or (lo + hi) / 2)
+        typ = min(max(typ, lo), hi)
+        return Anchor(str(d["id"]), str(d.get("kind") or "object"), zh, en, lo, hi, typ,
+                      str(d.get("hint") or "").strip(),
+                      str(d.get("src") or "用户自定义").strip())
+    except Exception:
+        return None
+
+
+def _rebuild() -> None:
+    global _ALL, _BY_ID, _ZH_IDX, _EN_IDX
+    base = OBJECTS + SCENES + _families()
+    store = _read_store()
+    deleted = set(store["deleted"])
+    over = store["overrides"]
+    items: list[Anchor] = []
+    for a in base:
+        if a.id in deleted:
+            continue
+        patch = over.get(a.id)
+        if patch:
+            merged = a.as_dict()
+            merged.update({k: v for k, v in patch.items() if k in
+                           ("zh", "en", "lo", "hi", "typ", "hint", "src", "kind")})
+            merged["id"] = a.id
+            a = _anchor_of(merged) or a
+        items.append(a)
+    seen = {a.id for a in items}
+    for d in store["custom"]:
+        a = _anchor_of({**d, "id": d.get("id") or ""})
+        if a is None or not a.id or a.id in seen:
+            continue
+        items.append(a)
+        seen.add(a.id)
+    _ALL = tuple(items)
+    _BY_ID = {a.id: a for a in items}
+    zh_idx: dict[str, list[Anchor]] = {}
+    en_idx: dict[str, list[Anchor]] = {}
+    for a in items:
+        for zh in a.zh:
+            if len(zh) >= 2:
+                zh_idx.setdefault(zh[:2], []).append(a)
+        for en in a.en:
+            head = en.split(" ")[0]
+            if len(head) >= 2:
+                en_idx.setdefault(head, []).append(a)
+    _ZH_IDX = {k: tuple(v) for k, v in zh_idx.items()}
+    _EN_IDX = {k: tuple(v) for k, v in en_idx.items()}
+
+
+def reload() -> dict:
+    """写入覆盖层后重建立索引；返回当前条数。"""
+    _rebuild()
+    return {"total": len(_ALL)}
+
+
+_rebuild()
 
 
 def lookup(text: str, kind: str | None = None) -> Anchor | None:
@@ -300,12 +429,29 @@ def lookup(text: str, kind: str | None = None) -> Anchor | None:
 
     取匹配到的**最长别名**那条 —— "pocket watch" 命中 pocket_watch，
     不会被更短的 "watch" 抢走；"笔记本电脑" 不会退化成 "笔"。
+
+    千条量级下不能逐条 in 扫描：先用「中文前 2 字 / 英文首词」建倒排桶，
+    只对桶里的候选做完整匹配。
     """
     t = _norm(text)
     if not t:
         return None
+    cands: dict[str, Anchor] = {}
+    if len(t) >= 2:
+        for i in range(len(t) - 1):
+            bucket = _ZH_IDX.get(t[i:i + 2])
+            if bucket:
+                for a in bucket:
+                    cands[a.id] = a
+    for w in set(re.findall(r"[a-z0-9]+", t)):
+        bucket = _EN_IDX.get(w)
+        if bucket:
+            for a in bucket:
+                cands[a.id] = a
+    if not cands:
+        return None
     best: tuple[int, Anchor] | None = None
-    for a in _ALL:
+    for a in cands.values():
         if kind and a.kind != kind:
             continue
         score = 0
@@ -377,10 +523,14 @@ def human_ratio_bounds() -> dict:
     return dict(PERSON)
 
 
-def catalog(keyword: str = "", kind: str = "") -> list[dict]:
-    """给 API/前端用：列锚库，可按关键字与类型筛。"""
+def catalog(keyword: str = "", kind: str = "", page: int = 1, size: int = 60) -> dict:
+    """给 API/前端用：分页列锚库，可按关键字与类型筛。
+
+    千条量级不能一次吐全量（前端表格会卡），默认一页 60 条；
+    `size<=0` 表示不分页（导出用）。
+    """
     kw = _norm(keyword)
-    out = []
+    rows = []
     for a in _ALL:
         if kind and a.kind != kind:
             continue
@@ -388,5 +538,145 @@ def catalog(keyword: str = "", kind: str = "") -> list[dict]:
             hay = _norm(" ".join(a.zh + a.en + (a.id, a.hint, a.src)))
             if kw not in hay:
                 continue
-        out.append(a.as_dict())
-    return out
+        rows.append(a)
+    rows.sort(key=lambda a: (a.kind != "object", a.zh[0] if a.zh else a.id))
+    total = len(rows)
+    if size <= 0:
+        items = rows
+        page = 1
+    else:
+        page = max(1, int(page or 1))
+        start = (page - 1) * size
+        items = rows[start:start + size]
+    return {"total": total, "page": page, "size": size,
+            "pages": max(1, (total + size - 1) // size) if size > 0 else 1,
+            "items": [a.as_dict() for a in items]}
+
+
+# ── 可编辑层（#319）───────────────────────────────────────────────────────
+def _builtin_ids() -> set[str]:
+    return {a.id for a in (OBJECTS + SCENES + _families())}
+
+
+def _validated(payload: dict, aid: str) -> Anchor:
+    d = dict(payload)
+    d["id"] = aid
+    d.setdefault("kind", "object")
+    if d["kind"] not in ("object", "scene"):
+        d["kind"] = "object"
+    a = _anchor_of(d)
+    if a is None:
+        raise ValueError("条目不合法：至少要有中文名、英文名和 lo/hi 两个数值")
+    if a.lo <= 0 or a.hi <= 0:
+        raise ValueError("尺寸必须大于 0")
+    if a.hi > 100000:
+        raise ValueError("尺寸过大（cm），场景请用 cm 表示层高：8m 写 800")
+    return a
+
+
+def _new_id(payload: dict) -> str:
+    base = payload.get("id") or ""
+    if base:
+        return str(base).strip()
+    en = payload.get("en") or ""
+    if isinstance(en, list):
+        en = en[0] if en else ""
+    slug = re.sub(r"[^a-z0-9]+", "_", str(en).lower()).strip("_")[:24]
+    aid = f"u_{slug}" if slug else f"u_{int(time.time() * 1000)}"
+    existing = {a.id for a in _ALL}
+    n = 1
+    while aid in existing:
+        n += 1
+        aid = f"u_{slug}_{n}" if slug else f"u_{int(time.time() * 1000)}_{n}"
+    return aid
+
+
+def upsert(payload: dict) -> dict:
+    """新增或改值。内置条目改动写覆盖层，新增写 custom；立即重建索引。"""
+    aid = _new_id(payload)
+    a = _validated(payload, aid)
+    store = _read_store()
+    if aid in _builtin_ids():
+        keep = {k: v for k, v in a.as_dict().items() if k not in ("id", "kind")}
+        store["overrides"][aid] = keep
+        if aid in store["deleted"]:
+            store["deleted"].remove(aid)
+    else:
+        custom = [c for c in store["custom"] if str(c.get("id")) != aid]
+        custom.append(a.as_dict())
+        store["custom"] = custom
+    _write_store()
+    _rebuild()
+    return a.as_dict()
+
+
+def remove(aid: str) -> dict:
+    aid = str(aid or "").strip()
+    store = _read_store()
+    if not aid:
+        raise ValueError("缺少 id")
+    if aid in _builtin_ids():
+        store["overrides"].pop(aid, None)
+        if aid not in store["deleted"]:
+            store["deleted"].append(aid)
+    else:
+        store["custom"] = [c for c in store["custom"] if str(c.get("id")) != aid]
+    _write_store()
+    _rebuild()
+    return {"id": aid, "total": len(_ALL)}
+
+
+def restore(aid: str) -> dict:
+    """把内置条目恢复成出厂值（清掉覆盖与删除标记）。"""
+    aid = str(aid or "").strip()
+    store = _read_store()
+    store["overrides"].pop(aid, None)
+    if aid in store["deleted"]:
+        store["deleted"].remove(aid)
+    _write_store()
+    _rebuild()
+    return {"id": aid, "total": len(_ALL)}
+
+
+def import_rows(rows: list[dict], replace: bool = False) -> dict:
+    """批量导入（CSV 转成的 dict 列表 / JSON 数组）。id 冲突时覆盖。"""
+    store = _read_store()
+    if replace:
+        store["custom"] = []
+    ok, bad = 0, []
+    custom = {str(c.get("id")): c for c in store["custom"]}
+    builtin = _builtin_ids()
+    for i, row in enumerate(rows or []):
+        try:
+            aid = _new_id({**row, "id": row.get("id") or ""})
+            a = _validated(row, aid)
+            if aid in builtin:
+                store["overrides"][aid] = {k: v for k, v in a.as_dict().items()
+                                           if k not in ("id", "kind")}
+            else:
+                custom[aid] = a.as_dict()
+            ok += 1
+        except Exception as exc:
+            bad.append({"row": i + 1, "error": str(exc)})
+    store["custom"] = list(custom.values())
+    _write_store()
+    _rebuild()
+    return {"imported": ok, "failed": len(bad), "errors": bad[:20], "total": len(_ALL)}
+
+
+def export_rows() -> list[dict]:
+    return [a.as_dict() for a in _ALL]
+
+
+def stats() -> dict:
+    store = _read_store()
+    return {
+        "total": len(_ALL),
+        "objects": sum(1 for a in _ALL if a.kind == "object"),
+        "scenes": sum(1 for a in _ALL if a.kind == "scene"),
+        "builtin": len(OBJECTS) + len(SCENES) + len(_families()),
+        "custom": len(store["custom"]),
+        "overridden": len(store["overrides"]),
+        "deleted": len(store["deleted"]),
+        "store": str(STORE_PATH),
+    }

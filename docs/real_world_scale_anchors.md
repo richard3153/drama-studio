@@ -66,3 +66,44 @@ cd D:\WFMJ\drama-studio\backend
 
 判定口径：首帧里道具的最大尺寸不应超过「掌长」（约 18–19 cm）的锚库上限，且近景中
 道具占画面面积不应与人物头部相当。人工复核即可，不纳入自动 QC 分数。
+
+## 可编辑层（#319）
+
+锚库分三层，查找时合成为一张表：
+
+| 层 | 位置 | 说明 |
+| --- | --- | --- |
+| 手工条目 | `backend/app/services/real_scale.py` 的 `OBJECTS` / `SCENES` | 78 条高频道具与城市/室内场景，逐条带来源 |
+| 批量条目 | `backend/app/services/real_scale_families.py` | 按真实规格系列生成（纸张 ISO 216、邮政纸箱、鞋码、屏幕尺寸、DN 管径、门窗洞、家具、车辆、家电、乐器、动物……） |
+| 用户层 | `backend/data/scale_anchors.json` | 前端改的值。`overrides` 存内置条目的改动、`custom` 存新增、`deleted` 存隐藏 |
+
+合计 **920 条**（872 物品 + 48 场景）。用户层改动立即重建倒排索引，不需要重启后端。
+
+接口：
+
+```text
+GET    /api/scale-anchors?q=&kind=&page=1&size=50   分页列表（size<=0 全量）
+GET    /api/scale-anchors/match?text=怀表           看命中哪条 + 即将注入的句子
+POST   /api/scale-anchors                           新增（id 可选，自动生成）
+PUT    /api/scale-anchors/{id}                      改值（zh/en/lo/hi/typ/hint/src/kind）
+DELETE /api/scale-anchors/{id}                      删除（内置=隐藏，可恢复）
+POST   /api/scale-anchors/{id}/restore              内置条目恢复出厂值
+POST   /api/scale-anchors/import                    {"csv": "..."} 或 {"rows": [...]}，replace 可选
+GET    /api/scale-anchors/export?fmt=csv            导出 CSV / JSON
+```
+
+前端：⚙️ 配置 →「实物比例锚」。表格里名称、下限、上限、典型、参照、来源都能就地改，
+改过的行会高亮；有「＋ 新增 / 保存 / 删除 / 导入导出 / 分页」。
+
+### 关于 10,000 条
+
+现库 920 条，是"每个都能核对来源"的量级。再往上加只有两条路：
+
+1. **导真实规格表**（推荐）：国标件尺寸表、电商 SKU 规格、道具库清单，做成
+   `zh,en,lo,hi,typ,hint,src,kind` 的 CSV，一次 `import` 即可灌到任意条数，
+   建议把 `src` 写成"来源+批次"，方便整批回滚。
+2. **按规格系列自动展开**（如 M2~M24 每种长度、6000 系列每个内径）：能迅速堆到万条，
+   但这类条目对画面帮助很小，且会稀释"最长别名命中"——除非明确要，不默认展开。
+
+匹配是"最长别名优先"，所以灌进来的条目别名要写具体（"18寸行李箱"而不是"箱"），
+否则会抢走更准确条目的命中。总条数与自定义条数在配置面板顶部实时显示。

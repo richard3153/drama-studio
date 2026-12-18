@@ -5887,18 +5887,19 @@ def list_director_skills():
 
 # ── 实物比例锚库（#318）──────────────────────────────────────────────────
 @router.get("/scale-anchors")
-async def scale_anchors(q: str = "", kind: str = ""):
-    """常用物品/场景/人物的真实比例边界（cm）。
+async def scale_anchors(q: str = "", kind: str = "", page: int = 1, size: int = 60):
+    """常用物品/场景/人物的真实比例边界（cm），可分页。
 
-    数据来自公开标准与权威资料（ISO 216 / GA 458-2013 / GB 50096 / GB/T 3328 /
-    JGJ 367 / 故宫藏品实测 / 人体比例实测），见 `docs/real_world_scale_anchors.md`。
-    这些边界同时用于三处：资产出图提示词注入、首帧道具尺度句、质检数值判据。
-    `kind` 取 `object` / `scene`；不传则全给。
+    数据来自公开标准、商品标注与人体制式（ISO 216 / GA 458-2013 / GB 50096 /
+    GB/T 3328 / JGJ 367 / 邮政纸箱规格 / 人体比例实测），见
+    `docs/real_world_scale_anchors.md`。这些边界同时用于三处：资产出图提示词注入、
+    首帧道具尺度句、质检数值判据。
+    `kind` 取 `object` / `scene`；`size<=0` 返回全量（导出用）。
     """
     from .services import real_scale as rs
-    items = rs.catalog(q, kind)
-    return {"total": len(items), "person": rs.human_ratio_bounds(),
-            "stylized_presets": sorted(rs.STYLIZED_PRESETS), "items": items}
+    data = rs.catalog(q, kind, page=page, size=size)
+    return {**data, "person": rs.human_ratio_bounds(),
+            "stylized_presets": sorted(rs.STYLIZED_PRESETS), "stats": rs.stats()}
 
 
 @router.get("/scale-anchors/match")
@@ -5910,6 +5911,89 @@ async def scale_anchors_match(text: str = ""):
             "object_clause": rs.object_clause(text),
             "scene_clause": rs.scene_clause(text),
             "bounds_cm": rs.bounds_cm(text)}
+
+
+@router.post("/scale-anchors")
+async def scale_anchor_create(body: dict):
+    """新增一条锚（id 不传则自动生成）。内置 id 传入即视为改值。"""
+    from .services import real_scale as rs
+    try:
+        item = rs.upsert(body or {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "item": item, "stats": rs.stats()}
+
+
+@router.put("/scale-anchors/{anchor_id}")
+async def scale_anchor_update(anchor_id: str, body: dict):
+    """改一条锚：lo / hi / typ / hint / src / zh / en / kind。内置条目写入覆盖层。"""
+    from .services import real_scale as rs
+    payload = dict(body or {})
+    payload["id"] = anchor_id
+    try:
+        item = rs.upsert(payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "item": item, "stats": rs.stats()}
+
+
+@router.delete("/scale-anchors/{anchor_id}")
+async def scale_anchor_delete(anchor_id: str):
+    """删一条锚：内置条目是隐藏（可 restore），自定义条目直接移除。"""
+    from .services import real_scale as rs
+    try:
+        out = rs.remove(anchor_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, **out, "stats": rs.stats()}
+
+
+@router.post("/scale-anchors/{anchor_id}/restore")
+async def scale_anchor_restore(anchor_id: str):
+    """把内置条目恢复出厂值（清掉改值与删除标记）。"""
+    from .services import real_scale as rs
+    out = rs.restore(anchor_id)
+    return {"ok": True, **out, "stats": rs.stats()}
+
+
+@router.post("/scale-anchors/import")
+async def scale_anchor_import(body: dict):
+    """批量导入：`{"rows":[{zh,en,lo,hi,typ,hint,src,kind}], "replace":false}`。
+
+    也接受 CSV 文本（`csv` 字段，首行表头：zh,en,lo,hi,typ,hint,src,kind）。
+    """
+    from .services import real_scale as rs
+    import csv
+    import io
+    rows = body.get("rows")
+    if rows is None and body.get("csv"):
+        rows = list(csv.DictReader(io.StringIO(body["csv"])))
+    if not isinstance(rows, list):
+        raise HTTPException(400, "rows 必须是数组，或提供 csv 文本")
+    out = rs.import_rows(rows, bool(body.get("replace")))
+    return {"ok": True, **out, "stats": rs.stats()}
+
+
+@router.get("/scale-anchors/export")
+async def scale_anchor_export(fmt: str = "json"):
+    """导出全量锚（json / csv），方便批量改完再导回来。"""
+    from .services import real_scale as rs
+    from fastapi.responses import PlainTextResponse
+    import csv
+    import io
+    items = rs.export_rows()
+    if fmt != "csv":
+        return {"total": len(items), "items": items}
+    buf = io.StringIO()
+    fields = ["id", "kind", "zh", "en", "lo", "hi", "typ", "hint", "src"]
+    w = csv.DictWriter(buf, fieldnames=fields)
+    w.writeheader()
+    for it in items:
+        w.writerow({**{k: it.get(k) for k in fields if k not in ("zh", "en")},
+                    "zh": "/".join(it.get("zh") or []),
+                    "en": "/".join(it.get("en") or [])})
+    return PlainTextResponse(buf.getvalue(), media_type="text/csv; charset=utf-8",
+                             headers={"Content-Disposition": 'attachment; filename="scale_anchors.csv"'})
 
 
 # 允许 uvicorn 启动时建表

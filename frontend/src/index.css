@@ -646,10 +646,18 @@ button.small.accent {
   border-bottom: 1px solid var(--border); padding: 6px 8px; white-space: nowrap;
 }
 .cfg-scale-table td {
-  padding: 5px 8px; border-bottom: 1px dashed var(--border);
-  color: var(--text-soft); vertical-align: top;
+  padding: 4px 6px; border-bottom: 1px dashed var(--border);
+  color: var(--text-soft); vertical-align: middle;
 }
 .cfg-scale-table tr:hover td { background: var(--panel3); }
+/* #319 表格内就地编辑：把通用输入框压扁，避免一行被撑成三行 */
+.cfg-scale-table .cfg-input {
+  padding: 3px 6px; font-size: 11.5px; height: 26px;
+  background: transparent; border-color: transparent;
+}
+.cfg-scale-table .cfg-input:hover { border-color: var(--border); }
+.cfg-scale-table .cfg-input:focus { background: var(--panel); border-color: var(--accent); }
+.cfg-scale-table .cfg-mini { padding: 2px 6px; font-size: 11px; }
 
 .vs-probe {
   margin-top: 10px; font-size: 11.5px; line-height: 1.55;
