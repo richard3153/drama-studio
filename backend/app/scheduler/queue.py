@@ -1,5 +1,6 @@
 """串行任务队列 + SSE 事件总线（低显存调度约束 1/2/6）。"""
 import asyncio
+import contextlib
 import json
 import time
 import traceback
@@ -29,6 +30,8 @@ _waiting: set[int] = set()
 # 上 GPU，其余都在这里等。之前这些任务也被标成 running，队列里于是同时出现十几条
 # "运行中"，看起来像并行跑；现在只有持锁那条是 running，排队的是 pending。
 _queued_ids: list[int] = []
+# 当前持 GPU 锁的任务 id：asyncio.Lock 不可重入，服务内部要再抢锁时必须先看这里
+_gpu_holder: int | None = None
 
 # 环境类错误：ComfyUI 失联/超时/断连，重跑一次通常就好，不该在队列里留红色失败。
 # 这类标 interrupted（灰「已中断」+ 继续按钮）；提示词/参数/代码类真错仍走 failed。
@@ -67,6 +70,39 @@ def cancel_running(task_id: int) -> bool:
 def is_waiting(task_id: int) -> bool:
     """任务是否在等 _heavy_lock（已派发但还没上 GPU）——排队态可暂停。"""
     return task_id in _waiting
+
+
+def gpu_guard(task_id: int | None = None):
+    """给"轻量任务里偶尔要用一下 GPU"的地方用（如 CPU 抠图失败退回 BiRefNet）。
+
+    轻量任务（asr_align / engine=cpu 的 cutout）不拿这把锁就开跑，是为了不排在
+    几十分钟的 i2v 后面；但真要用 GPU 时必须回来排队，否则 8G 卡会 OOM。
+
+    asyncio.Lock 不可重入：重任务本体已经在 run_task 里持锁，服务内部再抢一次会
+    永久自锁，所以传 task_id 时若发现锁就在该任务手里，直接放行（空守卫）。
+    """
+    return _gpu_guard_ctx(task_id)
+
+
+def _set_holder(task_id: int | None):
+    """登记/清空 GPU 锁持有者（run_task 持锁期间用，供 gpu_guard 判重入）。"""
+    global _gpu_holder
+    _gpu_holder = task_id
+
+
+@contextlib.asynccontextmanager
+async def _gpu_guard_ctx(task_id: int | None):
+    global _gpu_holder
+    if task_id is not None and _gpu_holder == task_id:
+        yield
+        return
+    async with _heavy_lock:
+        prev = _gpu_holder
+        _gpu_holder = task_id
+        try:
+            yield
+        finally:
+            _gpu_holder = prev
 
 
 async def publish(event: str, data: dict):
@@ -303,6 +339,7 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
             _waiting.add(t.id)
             try:
                 async with _heavy_lock:
+                    _set_holder(t.id)
                     if t.id in _queued_ids:
                         _queued_ids.remove(t.id)
                     if t.status == "paused":      # 排队期间被暂停：持锁即让位
@@ -315,6 +352,7 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
                     result = await fn()
             finally:
                 _waiting.discard(t.id)
+                _set_holder(None)
                 if t.id in _queued_ids:
                     _queued_ids.remove(t.id)
         else:

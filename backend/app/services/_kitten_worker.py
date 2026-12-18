@@ -20,6 +20,36 @@ import sys
 import time
 import traceback
 
+
+def watch_parent() -> None:
+    """父进程被硬杀（taskkill / Stop-Process）时自己退出。
+
+    父进程正常关闭会发 quit；但重启脚本是强杀，管道断开也不一定立刻感知（尤其正卡在
+    一次长合成里）。常驻模型一份 1.7B，留着就是白占几 GB 内存——每 5 秒看一眼父进程。
+    """
+    ppid = int(os.environ.get("DS_PARENT_PID") or 0)
+    if not ppid or os.name != "nt":
+        return
+    import ctypes
+    import threading
+
+    k32 = ctypes.windll.kernel32
+
+    def alive(pid: int) -> bool:
+        h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        k32.CloseHandle(h)
+        return True
+
+    def loop() -> None:
+        while True:
+            time.sleep(5)
+            if not alive(ppid):
+                os._exit(0)
+
+    threading.Thread(target=loop, daemon=True).start()
+
 DEPS = os.environ.get("KITTEN_DEPS", r"D:\WFMJ\drama-studio\.kitten_deps")
 MODEL = os.environ.get(
     "KITTEN_MODEL",
@@ -65,6 +95,7 @@ def _patch_decoder():
 def main():
     import soundfile as sf
 
+    watch_parent()
     _patch_decoder()
     from kittenml.get_model import KittenTTS
 

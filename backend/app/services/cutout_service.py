@@ -83,8 +83,10 @@ async def run_cutout(db: Session, task: TaskRecord, params: dict) -> dict:
 
     if engine == "cpu":
         update_progress(db, task, 0.2, f"CPU 抠图（RMBG-1.4 ONNX，{why}）…")
+        # 文件名要唯一：带上 task.id，否则同一张源图抠两次会**写到同一个文件**，
+        # 两条资产记录指向同一路径，版本历史（回退）就失真了（2113/2114 就是这样撞的）。
         out = Path(ASSETS_ROOT) / str(pid) / "assets" / (
-            f"p{pid}_cut{params.get('asset_id') or ''}_{src.stem[-8:]}.png")
+            f"p{pid}_cut{params.get('asset_id') or ''}_{src.stem[-8:]}_t{task.id}.png")
         try:
             res = cutout_cpu.cut(
                 src, out,
@@ -136,25 +138,30 @@ async def run_cutout(db: Session, task: TaskRecord, params: dict) -> dict:
 
     model = pick_model(params.get("kind_tag") or kind, params.get("model"))
 
-    update_progress(db, task, 0.1, f"上传源图（{src.name}）…")
-    comfy = ComfyUIAdapter()
-    name = await comfy.upload_image(src, subfolder="drama_studio_cut")
-    wf = comfy.load_template("cutout_birefnet.json")
-    wf = comfy.apply_overrides(wf, {
-        "LoadImage.image": name,
-        "BiRefNetRMBG.model": _MODELS.get(model, "BiRefNet-general"),
-        "BiRefNetRMBG.refine_foreground": bool(params.get("refine", True)),
-        "BiRefNetRMBG.mask_blur": int(params.get("mask_blur") or 0),
-        "BiRefNetRMBG.mask_offset": int(params.get("mask_offset") or 0),
-    })
-    update_progress(db, task, 0.35, f"BiRefNet 抠图（{model}）…")
-    files = await comfy.run(
-        wf,
-        filename_prefix=f"drama_studio/p{pid}_cut{params.get('asset_id') or ''}",
-        save_root=Path(ASSETS_ROOT) / str(pid) / "assets",
-        timeout=600,
-        on_stage=lambda m: print(f"[task {task.id}] {m}"),
-    )
+    # CPU 通道走轻量队列（不占 GPU 锁）时，这里的 BiRefNet 兜底就得自己抢一下 GPU 锁，
+    # 否则会跟正在跑的 i2v 抢显存（8G 卡直接 OOM）。
+    from ..scheduler import queue as task_queue
+
+    async with task_queue.gpu_guard(task.id):
+        update_progress(db, task, 0.1, f"上传源图（{src.name}）…")
+        comfy = ComfyUIAdapter()
+        name = await comfy.upload_image(src, subfolder="drama_studio_cut")
+        wf = comfy.load_template("cutout_birefnet.json")
+        wf = comfy.apply_overrides(wf, {
+            "LoadImage.image": name,
+            "BiRefNetRMBG.model": _MODELS.get(model, "BiRefNet-general"),
+            "BiRefNetRMBG.refine_foreground": bool(params.get("refine", True)),
+            "BiRefNetRMBG.mask_blur": int(params.get("mask_blur") or 0),
+            "BiRefNetRMBG.mask_offset": int(params.get("mask_offset") or 0),
+        })
+        update_progress(db, task, 0.35, f"BiRefNet 抠图（{model}）…")
+        files = await comfy.run(
+            wf,
+            filename_prefix=f"drama_studio/p{pid}_cut{params.get('asset_id') or ''}",
+            save_root=Path(ASSETS_ROOT) / str(pid) / "assets",
+            timeout=600,
+            on_stage=lambda m: print(f"[task {task.id}] {m}"),
+        )
     if not files:
         raise RuntimeError("ComfyUI 没有返回产物")
     out = Path(files[0])

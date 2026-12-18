@@ -44,7 +44,7 @@ MODEL = os.environ.get(
     r"\snapshots\c93cb7c271baa51d9ae8204d5277988906f235a2")
 DECODER = os.environ.get(
     "KITTEN_DECODER", r"D:\WFMJ\drama-studio\models\kitten\s3gen_meanflow.safetensors")
-DEVICE = os.environ.get("KITTEN_DEVICE", "cuda")
+DEVICE = os.environ.get("KITTEN_DEVICE", "cpu")
 # 参考上下文（in-context 参考音频）默认关：实测开着会把一句中文压到 0.2–1 s 且先吐文本；
 # 关掉后靠说话人嵌入定音色，时长正常。要试原汁原味就置 KITTEN_REF_PROMPT=1。
 REF_PROMPT = os.environ.get("KITTEN_REF_PROMPT", "0") == "1"
@@ -53,6 +53,7 @@ AUDIO_EXT = {".wav", ".mp3", ".m4a", ".flac", ".ogg"}
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
 _lock = asyncio.Lock()
+_spawn_lock = asyncio.Lock()   # 防止两个请求同时拉起两份 1.7B 模型（一份约 3 GB 内存）
 _proc: asyncio.subprocess.Process | None = None
 _ready_info: dict = {}
 
@@ -71,6 +72,16 @@ def available() -> tuple[bool, str]:
     if missing:
         return False, "缺：" + "；".join(missing)
     return True, "ok"
+
+
+def loaded() -> bool:
+    """子进程是否已经在跑（真加载过模型）。查询状态别为了这个去 warmup。"""
+    return _proc is not None and _proc.returncode is None
+
+
+def cached_voices() -> list[str]:
+    """已经问过 worker 拿到的音色名；没有就让调用方显示"未加载"而不是去建模。"""
+    return list(_voices)
 
 
 def is_reference_voice(voice: str) -> bool:
@@ -93,30 +104,41 @@ def _is_builtin(voice: str) -> bool:
 
 async def _spawn() -> asyncio.subprocess.Process:
     global _proc, _ready_info
-    ok, why = available()
-    if not ok:
-        raise RuntimeError("Kitten-TTS 不可用：" + why)
-    env = dict(os.environ)
-    env["KITTEN_DEPS"] = DEPS
-    env["KITTEN_MODEL"] = MODEL
-    env["KITTEN_DECODER"] = DECODER
-    env["KITTEN_DEVICE"] = DEVICE
-    env["PYTHONPATH"] = DEPS
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUNBUFFERED"] = "1"
-    env["HF_ENDPOINT"] = "https://hf-mirror.com"
-    env["HF_HUB_DISABLE_XET"] = "1"
-    proc = await asyncio.create_subprocess_exec(
-        PYTHON, str(WORKER),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, env=env, cwd=str(ROOT))
-    line = await asyncio.wait_for(proc.stdout.readline(), timeout=900)
-    info = json.loads(line.decode("utf-8", "ignore") or "{}")
-    if not info.get("ready"):
-        proc.kill()
-        raise RuntimeError("Kitten-TTS 起不来：" + str(info.get("err") or info)[:400])
-    _proc, _ready_info = proc, info
-    return proc
+    async with _spawn_lock:
+        if _proc is not None and _proc.returncode is None:
+            return _proc
+        ok, why = available()
+        if not ok:
+            raise RuntimeError("Kitten-TTS 不可用：" + why)
+        env = dict(os.environ)
+        env["KITTEN_DEPS"] = DEPS
+        env["KITTEN_MODEL"] = MODEL
+        env["KITTEN_DECODER"] = DECODER
+        env["KITTEN_DEVICE"] = DEVICE
+        env["PYTHONPATH"] = DEPS
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["HF_ENDPOINT"] = "https://hf-mirror.com"
+        env["HF_HUB_DISABLE_XET"] = "1"
+        env["DS_PARENT_PID"] = str(os.getpid())   # 父进程被硬杀时子进程自己退
+        proc = await asyncio.create_subprocess_exec(
+            PYTHON, str(WORKER),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env=env, cwd=str(ROOT))
+        try:
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout=900)
+        except BaseException:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise
+        info = json.loads(line.decode("utf-8", "ignore") or "{}")
+        if not info.get("ready"):
+            proc.kill()
+            raise RuntimeError("Kitten-TTS 起不来：" + str(info.get("err") or info)[:400])
+        _proc, _ready_info = proc, info
+        return proc
 
 
 async def _ensure() -> asyncio.subprocess.Process:

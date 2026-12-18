@@ -1,6 +1,9 @@
 """Drama Studio 后端入口：uvicorn app.main:app --port 8766"""
 import asyncio
 import json
+import os
+import socket
+import sys
 from pathlib import Path
 
 # 必须最先执行：把 data/settings.yaml 的服务地址/路径写进环境变量，
@@ -8,6 +11,46 @@ from pathlib import Path
 from . import settings as _app_settings  # noqa: E402
 
 _app_settings.bootstrap()
+
+
+# ---- #318 单实例闸门：同一个端口只允许一个后端 ----
+def _guard_single_instance() -> None:
+    """端口已被占用就直接退出。
+
+    实测（uvicorn 0.54，2026-12-19）：不做这道闸时，第二个实例会**完整导入本模块**
+    ——也就是先执行下面的僵尸任务收尸（把 running 全标 interrupted）、重写系统提示词
+    模板——直到 `bind` 那一步才报 WinError 10048 退出。一次"手滑重复启动"就能把正在
+    跑的长任务（H3 一条 15–30 分钟）全部打断。
+    """
+    if os.environ.get("DRAMA_ALLOW_MULTI") == "1":
+        return
+    argv = sys.argv[1:]
+    if "--reload" in argv:
+        return                      # reload 模式：父进程持有监听，子进程会再导入本模块
+    if "--workers" in argv or any(a.startswith("--workers=") for a in argv):
+        return                      # 多 worker：父进程先 bind 再 fork，子进程探测必然命中
+    if int(os.environ.get("WEB_CONCURRENCY") or 1) > 1:
+        return
+    port = int(os.environ.get("UVICORN_PORT") or 8766)
+    for i, a in enumerate(argv):
+        if a == "--port" and i + 1 < len(argv):
+            port = int(argv[i + 1])
+        elif a.startswith("--port="):
+            port = int(a.split("=", 1)[1])
+    s = socket.socket()
+    s.settimeout(0.4)
+    try:
+        s.connect(("127.0.0.1", port))
+    except OSError:
+        return
+    finally:
+        s.close()
+    print(f"[startup] 端口 {port} 已有实例在监听 → 拒绝启动第二个后端"
+          f"（并行跑请换端口，或用 DRAMA_ALLOW_MULTI=1 强制）", flush=True)
+    os._exit(2)
+
+
+_guard_single_instance()
 
 from fastapi import FastAPI  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402

@@ -28,6 +28,32 @@ import time
 import unicodedata
 from pathlib import Path
 
+
+def watch_parent() -> None:
+    """父进程被硬杀时自己退出（whisper-large-v3 常驻要占约 3 GB 内存）。"""
+    ppid = int(os.environ.get("DS_PARENT_PID") or 0)
+    if not ppid or os.name != "nt":
+        return
+    import ctypes
+    import threading
+
+    k32 = ctypes.windll.kernel32
+
+    def alive(pid: int) -> bool:
+        h = k32.OpenProcess(0x1000, False, pid)
+        if not h:
+            return False
+        k32.CloseHandle(h)
+        return True
+
+    def loop() -> None:
+        while True:
+            time.sleep(5)
+            if not alive(ppid):
+                os._exit(0)
+
+    threading.Thread(target=loop, daemon=True).start()
+
 import numpy as np
 
 SNAP = os.environ.get(
@@ -341,6 +367,7 @@ def transcribe(asr, path: str, language: str = "zh", max_line: int = 18) -> dict
 
 def main() -> None:
     t0 = time.time()
+    watch_parent()
     sys.path.insert(0, os.environ.get("TTS_DEPS", r"D:\WFMJ\drama-studio\.tts_deps"))
     import torch
     from transformers import pipeline

@@ -896,7 +896,23 @@ async def _run_task(task_id: int):
         }.get(t.type)
         if fn is None:
             raise RuntimeError(f"未知任务类型 {t.type}")
-        await task_queue.run_task(db, t, fn)
+        # 【#318】纯 CPU 任务不进 GPU 串行闸门：否则 asr_align / engine=cpu 的抠图
+        # 照样排在几十分钟的 i2v 后面，"不占显卡的通道"就白做了。判定用任务类型+
+        # 已解析的引擎（auto 时看 CPU 权重在不在）；真要用 GPU 的兜底路径自己抢锁。
+        light = False
+        if t.type == "asr_align":
+            light = True
+        elif t.type == "cutout":
+            eng = str(params.get("engine") or "auto").lower()
+            if eng == "cpu":
+                light = True
+            elif eng == "auto":
+                try:
+                    from .services import cutout_cpu
+                    light = cutout_cpu.available()[0]
+                except Exception:
+                    light = False
+        await task_queue.run_task(db, t, fn, heavy=not light)
 
 
 def _cover_image_id(items) -> int | None:
@@ -4508,20 +4524,24 @@ async def voice_preview_file(voice: str, pid: int = 1):
 
 
 @router.get("/tts/kitten/status")
-async def tts_kitten_status():
-    """Kitten-TTS-2 就绪状态 + 内置音色清单（含中文那几档）。
+async def tts_kitten_status(warm: int = 0):
+    """Kitten-TTS-2 就绪状态（**不再触发生成模型加载**）。
 
-    前端据此提示"中文本地配音已切到 Kitten"；不可用时给出缺哪几样。
+    旧实现在这里直接 `warmup()`：一个状态查询会把 1.7B 模型拉起来，实测请求 25 s 都没
+    返回（模型加载本身十几秒到几分钟），任何轮询都会叠上去。现在只读本地事实：四样依赖
+    在不在、子进程是否已加载、已缓存的音色。确实要预热（配音页第一次用）再加 `?warm=1`。
     """
     from .services import kitten_service
     ok, why = kitten_service.available()
     out = {"ok": ok, "why": why, "device": kitten_service.DEVICE,
-           "model": kitten_service.MODEL, "voices": []}
-    if ok:
+           "model": kitten_service.MODEL, "loaded": kitten_service.loaded(),
+           "voices": kitten_service.cached_voices(), "local_only": True}
+    if warm and ok:
         try:
-            info = await kitten_service.warmup()
+            info = await asyncio.wait_for(kitten_service.warmup(), timeout=180)
+            out["loaded"] = True
             out["load_secs"] = info.get("load_secs")
-            out["voices"] = await kitten_service.list_voices()
+            out["voices"] = await asyncio.wait_for(kitten_service.list_voices(), timeout=60)
         except Exception as e:
             out["ok"] = False
             out["why"] = f"{type(e).__name__}: {e}"
@@ -5550,6 +5570,9 @@ def asr_status():
             "python": asr_service.PYTHON, "local_only": True}
 
 
+AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".aac", ".ogg"}
+
+
 @router.post("/episodes/{eid}/align-srt")
 async def episode_align_srt(eid: int, body: AlignSrtIn):
     """把一集**已有的音轨**对齐成逐句 SRT（不改原字幕，落 `_asr.srt`）。
@@ -5567,9 +5590,18 @@ async def episode_align_srt(eid: int, body: AlignSrtIn):
                  export / f"final_ep{eid}_edit.mp4"]
         src = Path(body.audio_path) if body.audio_path else next(
             (c for c in cands if c.exists()), None)
+        if body.audio_path:
+            # 只接受音频文件：以前随便给个路径也进 whisper，传目录/二进制会让任务在后面才炸
+            if not src.is_file() or src.suffix.lower() not in AUDIO_EXTS:
+                raise HTTPException(400, "audio_path 必须是音频文件（wav/mp3/m4a/flac/aac/ogg）")
         if not src or not src.exists():
             raise HTTPException(400, "没有可用音轨：先合成成片 / 导出分轨，或显式给 audio_path")
-        out = src.with_name(body.out_name or f"{src.stem}_asr.srt")
+        # 只取文件名：out_name 带目录/`..`会让 Path.with_name 抛 ValueError（500），
+        # 也不该允许把字幕写到别处
+        name = Path(body.out_name or f"{src.stem}_asr.srt").name or f"{src.stem}_asr.srt"
+        if not name.lower().endswith(".srt"):
+            name += ".srt"
+        out = src.with_name(name)
         params = {"audio_path": str(src), "out_path": str(out),
                   "language": body.language, "max_line": max(8, min(40, body.max_line)),
                   "offset": body.offset, "episode_id": eid,

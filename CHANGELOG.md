@@ -1,5 +1,15 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#318 全程序体检 + 7 处修复（含队列按"吃不吃 GPU"分流，2026-12-19）**：用户要求"检查整个程序，修复漏洞和错误"。先证没坏（语法/导入/199 路由去重/31 条 GET 冒烟 5xx=0/10 个页面控制台 0 错/DB 631 资产·67 镜·12 角色零缺文件/静态可疑点 0），再定点修。
+  - **V1 状态查询反而拉起 1.7B 模型**：`/api/tts/kitten/status` 原实现直接 `await warmup()` + `list_voices()`，一个 GET **25 s 不返回**。改 `warm: int = 0` 只读本地事实（`available()`/`loaded()`/`cached_voices()`），`?warm=1` 才预热；实测 **0.02 s** 返回 `ok=True loaded=False device=cpu`。
+  - **V2 抠图产物同名**：`p{pid}_cut{asset_id}_{stem[-8:]}.png` 不含任务 id，同源图抠两次写同一文件，库里两条 asset 指向同一路径（2113/2114 现场）。追加 `_t{task.id}` 后连提 3 条，产物 `_t1813/_t1814/_t1815` 三份互不相同。
+  - **V3 `align-srt` 入参**：`out_name` 直接进 `Path.with_name()`（带目录抛 ValueError → 500）、`audio_path` 任意路径进 whisper。加音频扩展名白名单、只取文件名、缺 `.srt` 自动补；实测 `out_name="..\..\evil"` 安全落 `edit_ep12/tracks/evil.srt`，非音频 400。
+  - **V4 `KITTEN_DEVICE`**：代码默认 `cuda` 与文档"默认 cpu 不占显存"矛盾，改回 `cpu`。
+  - **V5 单实例闸门**：uvicorn 0.54 下第二个实例会**先跑完 startup**（把 running 全标 interrupted、重写模板）才在 bind 报 `WinError 10048`。`_guard_single_instance()` 放在 `settings.bootstrap()` 之后、`init_db()` 之前探 `--port`，命中 `os._exit(2)`；实测第二实例 exit=2。
+  - **V6 孤儿 worker**：父进程被强杀后 `_asr_worker`/`_kitten_worker` 仍存活占内存（现场 4 个）。两 worker 加 `watch_parent()`（读 `DS_PARENT_PID` + `OpenProcess` 5 s 探活），实测父 PID 不存在时 **5.2 s 退出**。
+  - **V7 CPU 任务仍被 GPU 闸门堵住（最重要）**：`_run_task()` 调 `run_task()` 不传 `heavy` → 默认 True，`engine=cpu` 抠图与 `asr_align` 照样"排队中：前面还有 N 条在等 GPU"，#193/#194 的"不等卡"被自身队列抵消。改：`asr_align` 恒轻、`cutout` 的 `cpu`/`auto`（有 CPU 权重）走轻量，其余仍重；新增 `queue.gpu_guard(task_id)` 供轻量任务在**真要 GPU 时**（CPU 抠图失败退回 BiRefNet）回来排队，并用 `_gpu_holder` 解决 `asyncio.Lock` 不可重入的自锁风险。**实测**：`edit_render` 占锁跑 `conform 10/36` 时插一条 CPU 抠图 **1.2 s 完成**、render 仍在 running；两条 `engine=comfy` 仍严格串行（1817 显示排队）且均成功，无死锁。
+  - 说明文档 `docs/healthcheck_318.md`。遗留：`auto` 是否"显卡空闲时优先 BiRefNet"、识别字幕与 TTS 字幕谁进烧录、轻量通道是否要并发上限，三项待拍板。
+
 - **#315 集成：CPU 独立抠图通道 + 已有音轨 → 逐句字幕（#193 / #194，2026-12-18）**：雷达上挂着的这两条 pending 的共同点是**不该占显卡**——抠图是 1024² 单帧前向，字幕对齐是语音识别，8G 卡在跑 i2v 批出时它们排队几十分钟，而它们的算力需求 CPU 就够。
   - **#193 选型**：雷达建议 u2net/ISNet ONNX。本机 `models/` 里没有任何 `.onnx`，但 backend venv（Py3.13）已自带 `onnxruntime 1.32.0` + `numpy 2.5.5`，于是能**零新增依赖**跑 ORT。取 `briaai/RMBG-1.4`（ISNet 架构）走 hf-mirror 下 `onnx/model.onnx`（168 MB）与 `onnx/model_quantized.onnx`（42.3 MB）。
   - **第一个坑**：首版 `cutout_cpu.py` 把 MODEL 硬编码成全量 `rmbg14.onnx`，而那时 curl 还在写这个文件 → ORT 报 `1: FAIL ... system error number 13`（写锁），task 1805 失败。修法：改成候选链 `model_choices()`（env `CUTOUT_ONNX` → `rmbg14.onnx` → `rmbg14_q.onnx` → 目录内其它 `.onnx`），`_session()` 逐个试加载、失败的记错误串继续下一个。

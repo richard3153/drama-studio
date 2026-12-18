@@ -76,6 +76,7 @@ async def _spawn() -> asyncio.subprocess.Process:
     env["PYTHONUNBUFFERED"] = "1"
     env["HF_ENDPOINT"] = "https://hf-mirror.com"
     env["HF_HUB_OFFLINE"] = "1"          # 全本地：连 hf-mirror 都不需要
+    env["DS_PARENT_PID"] = str(os.getpid())   # 父进程被硬杀时子进程自己退
     proc = await asyncio.create_subprocess_exec(
         PYTHON, str(WORKER),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
