@@ -22,7 +22,7 @@ from .scheduler import queue as task_queue
 from .scheduler.vram import comfy_free_vram_gb, registry
 from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
-from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service
+from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service
 from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
@@ -826,6 +826,7 @@ async def _run_task(task_id: int):
             "upscale_shots": lambda: asset_service.upscale_episode_frames(db, t, params),
             "polish": lambda: refine_asset(db, t, params),
             "text_edit": lambda: text_edit_service.run_text_edit(db, t, params),
+            "cutout": lambda: cutout_service.run_cutout(db, t, params),
             "scene_anchor": lambda: asset_service.auto_scene_anchors(db, t, params),
             "outline": lambda: script_service.generate_outline(db, t, params),
             "continue_outline": lambda: script_service.continue_outline(db, t, params),
@@ -2086,6 +2087,44 @@ async def asset_text_edit(aid: int, body: TextEditIn):
     return {"task_id": t.id, "task_type": "text_edit", "box": box,
             "surface_kind": kind_tag, "local_only": True,
             "auto_loop": body.auto_loop, "max_rounds": params["max_rounds"]}
+
+
+class CutoutIn(BaseModel):
+    model: str | None = None        # general / portrait；不填按资产类型自动（角色→portrait）
+    refine: bool = True             # 前景颜色估计，边缘更干净
+    mask_blur: int = 0              # 0-64，>0 边缘羽化（贴纸/合成时用 2-4）
+    mask_offset: int = 0            # -20..20，正=扩边（吃掉背景里的一圈脏边）
+
+
+@router.post("/assets/{aid}/cutout")
+async def asset_cutout(aid: int, body: CutoutIn):
+    """把一张资产图**抠成透明底 PNG**（#311，本地 BiRefNet）。
+
+    来源是研究雷达的 `imgly/background-removal-js`：同一能力，但那个是 AGPL-3.0
+    且默认从 CDN 拉模型，与本程序"全本地离线"冲突；本机 ComfyUI 已带 BiRefNet
+    权重（844MB×2），走节点更准也更省事。产物落成**新的资产版本**，不覆盖原图。
+    """
+    with SessionLocal() as db:
+        a = db.get(AssetImage, aid)
+        if not a:
+            raise HTTPException(404, "图片不存在")
+        if not Path(a.file_path).exists():
+            raise HTTPException(400, "源图文件已丢失，无法抠图")
+        meta = json.loads(a.meta_json or "{}")
+        kind_tag = "character" if a.kind in ("base_look", "portrait") else a.kind
+        params = {"asset_id": aid, "project_id": a.project_id,
+                  "source_path": str(a.file_path), "kind": a.kind,
+                  "kind_tag": kind_tag, "character_id": a.character_id,
+                  "entity_type": meta.get("entity_type", ""),
+                  "entity_id": meta.get("entity_id"),
+                  "model": body.model, "refine": body.refine,
+                  "mask_blur": max(0, min(64, body.mask_blur)),
+                  "mask_offset": max(-20, min(20, body.mask_offset))}
+        t = task_queue.create_task(db, "cutout", params)
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "task_type": "cutout",
+            "birefnet": cutout_service.pick_model(kind_tag, body.model),
+            "local_only": True}
 
 
 @router.delete("/entities/{etype}/{eid}")

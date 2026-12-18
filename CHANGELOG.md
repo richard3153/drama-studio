@@ -2,6 +2,15 @@
 
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#311 雷达七项落地点评 + 抠图（BiRefNet）落地（2026-12-18）**：用户点名七条要"结合程序落地"。逐条对照后四条已在程序里、两条判定不落地、一条权重下载中，**新落地的只有抠图**——但那正是最缺的一块。
+  - **抠图（nextgenUp 的 BiRefNet / imgly 的诉求）**：新增 `workflows/cutout_birefnet.json`（LoadImage→`BiRefNetRMBG`→SaveImage）+ `services/cutout_service.py` + `POST /api/assets/{aid}/cutout` + 资产卡「✂️ 抠成透明底」。**不引入 imgly**：AGPL-3.0 且默认从 CDN 拉 ONNX，与"全本地离线"冲突；本机已有 BiRefNet General/Portrait（844MB×2），同族权重、边缘更准，走任务队列还不另开进程抢 8G 显存。按资产类型自动选档（角色→portrait）、`mask_blur`/`mask_offset` 可调、产物落成**新资产版本**（`op=cutout`，原图不动）。**两道自检**：透明像素占比 0（没抠到）或 >99.5%（抠光）直接报错，不交废图。实测 asset 2049 → `alpha_ratio 0.8434`，人脸/发髻/肩线保留、背景干净，task 1788 done。
+  - **Warlock-Studio：已有且更省**。`edit_upscale.upscale_video()`（抽帧→RRDBNet→重编码→音轨 copy，带断点续跑）与 `edit_motion.model_interp()`（**独立 ONNX RIFE 4.9，20MB，onnxruntime 1.32，不占 ComfyUI 不抢显存**）分别覆盖它的放大与插帧；它唯一值得我们抄的是 **GFPGAN 人脸修复**，列为下一轮。顺手把 `sisniha/frame_interpolation` 的权重下到位（rife 4.25/4.26 + FILM，加 Fannovel16 认的 `rife47/49.pth`，全走 hf-mirror），ComfyUI 侧长片批量插帧的备用通路打通。
+  - **Kolors-IP-Adapter-FaceID-Plus：判定不落地**。Kolors UNet（fp16≈5.2GB）+ ChatGLM3-6B（fp16≈12GB）叠起来 17GB 起，8G 卡必须整段 offload，收益只是"更像本人"，而角色圣经六层 + 双路 IPAdapter + `face_ref` 已经把相似度做到够用。`ip-adapter-faceid-plusv2_sdxl_lora`（355MB）本机已有，换 24G 卡时是现成的。
+  - **Wan2.2-Fun-5B-Control-Camera：权重下载中（10.5GB，hf-mirror 断点续传）**。价值是把导演台 13 条运镜从"写进提示词"升级成"相机位姿几何约束"。节点侧不用装新东西：`Wan22FunControlToVideo` 是 ComfyUI 原生（`comfy_extras.nodes_wan`），位姿走 WanVideoWrapper 的 `WanVideoFunCameraEmbeds`；`umt5_xxl fp8` + `wan_2.1_vae` 本机都在，**只差这一个 5B 主权重**。风险写明：5B fp16=10.5GB > 8GB，得靠 block-swap/fp8，单镜耗时未实测。
+  - **kitten-tts-nano：不落地，理由是硬的**。`pip install kittentts` 后卡在 `espeak not installed`（phonemizer 依赖 espeak-ng 系统库），且 espeak-ng 1.52.0 release 没有 Windows 资产；更关键是**只有英文**，仙侠中文台词用不上。更好的替代是同门 `kittenml`（Kitten-TTS-2，20 语种含中文、115 音色、可克隆，954MB），单排一轮验证。
+  - **踩的坑（值得记）**：重启后端会连带 `comfy_supervisor` 重启 ComfyUI，5976 个节点加载约 **2 分钟**；这期间发往 8188 的任务全部 `All connection attempts failed` → 队列判 `interrupted`。不是新功能的问题，但让"改完就试"变成一次假失败，验证前要先等 8188 起来。
+  - 文档 `docs/radar_landings_311.md`（七项判定表 + 实测 + 复现口径）。
+
 - **#310 previz → H3 Fun-ControlNet Depth：把白模从"参考图"变成"几何硬条件"（2026-12-18）**：`#309` 对照里排第一的 tela 能力（ControlNet-Union Depth）落地。核心是**不用估深器**：白模本来就是实心体块，`DepthAnything` 会把相邻物体糊成一片，而 Blender 的 `Camera Data > View Distance` 是逐像素精确距离、零推理成本。
   - **深度源**：CYCLES **CPU**（EEVEE 里 View Distance 恒 0，整张纯白）、纯 emission 材质 + `MapRange` 归一、`max_bounces=0`、4 采样，544×960 每帧 <0.1 s，124 帧整条 **3.7–7.3 秒**（三轮实测）。序列按几何指纹（人/道具/场景/机位/焦段/blocking/画幅 sha1[:10]）命名缓存，改站位自动换新文件。
   - **挂链**：新 workflow `video_h3_funcontrol.json` = turbo 图 + `ModelPatchLoader`（v1 int8, 2.14 GB）→ `MiniMaxH3FunControlNetApply`（strength 0.7 / start 0 / end 0.75）→ `BasicGuider.model`，控制片走 `VHS_LoadVideoPath`（**`format` 必须 `None`**，默认 `AnimateDiff` 会重采样成 8 fps 加黑边）。`shot_service` 在 H3 分支按开关挂链，异常一律 `warning` 后退回纯 i2v；`.meta.json` 新增 `seed` / `control_depth`（复现靠 `seed`）。

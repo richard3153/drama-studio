@@ -2703,7 +2703,25 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [w, setW] = useState(defaultDims()[0])
   const [h, setH] = useState(defaultDims()[1])
   const [busy, setBusy] = useState(false)
+  const [cutBusy, setCutBusy] = useState(false)
+  const [cutMsg, setCutMsg] = useState('')
   const img = id => `${API}/assets/${id}/file${asset.project_id ? `?p=${asset.project_id}` : ''}`
+
+  // #311 抠图：拿最新一版图去跑本地 BiRefNet，产物是新的资产版本（带 Alpha）
+  const doCutout = async () => {
+    if (!versions.length) return
+    setCutBusy(true); setCutMsg('')
+    try {
+      const r = await post(`/assets/${versions[0]}/cutout`,
+        { model: role === 'portrait' ? 'portrait' : 'general', refine: true, mask_blur: 2 })
+      setCutMsg(`已入队任务 #${r.task_id}（${r.birefnet}），完成后这里会多一版透明底`)
+      refreshTasks && refreshTasks()
+    } catch (e) {
+      setCutMsg(`失败：${e.message || e}`)
+    } finally {
+      setCutBusy(false)
+    }
+  }
 
   const save = async () => {
     await put(`/entities/${asset._etype}/${asset.id}`,
@@ -2957,6 +2975,25 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
                   <button className="small" disabled={!versions.length}
                     onClick={() => onTextEdit && onTextEdit(asset)}>📝 改字（框选局部重绘）</button>
                   {!versions.length && <span style={{ fontSize: 11, color: 'var(--dim)' }}>先渲染一张，再来改字</span>}
+                </div>
+              </div>
+            )}
+            {(role === 'prop' || role === 'scene' || role === 'portrait') && (
+              <div className="card" style={{ borderColor: 'var(--line)', marginTop: 10 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent-strong)', marginBottom: 4 }}>
+                  ✂️ 抠图：透明底 PNG，全本地
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--dim)', lineHeight: 1.65 }}>
+                  按本机 <b>BiRefNet</b>（General / Portrait，844MB×2）把主体抠出来，产出<b>带 Alpha 的 PNG 新版本</b>，原图不动——
+                  可拿去贴纸、合成、换背景。角色/定妆照默认走 <b>Portrait</b>（发丝边缘更细），道具与场景走 General。
+                  边缘不够干净时靠 <b>mask_blur</b> 羽化、<b>mask_offset</b> 扩/缩边微调。
+                </div>
+                <div className="ops-row" style={{ marginTop: 6 }}>
+                  <button className="small" disabled={!versions.length || cutBusy} onClick={doCutout}>
+                    {cutBusy ? '提交中…' : '✂️ 抠成透明底'}
+                  </button>
+                  {!versions.length && <span style={{ fontSize: 11, color: 'var(--dim)' }}>先渲染一张，再来抠图</span>}
+                  {cutMsg && <span style={{ fontSize: 11, color: 'var(--accent-strong)' }}>{cutMsg}</span>}
                 </div>
               </div>
             )}
