@@ -907,9 +907,13 @@ async def _run_task(task_id: int):
             if eng == "cpu":
                 light = True
             elif eng == "auto":
+                # #319：auto = 显卡空闲优先 BiRefNet（重任务、拿锁），显卡忙才走 CPU 轻通道。
+                # 判据取"此刻"的显卡占用：空闲 → 重任务排队（通常排不上，锁空即拿）；
+                # 忙 → 不进 GPU 队，直接 CPU，避免出现"auto 也排在 i2v 后面几十分钟"。
                 try:
                     from .services import cutout_cpu
-                    light = cutout_cpu.available()[0]
+                    ok, _ = cutout_cpu.available()
+                    light = bool(ok and task_queue.gpu_busy())
                 except Exception:
                     light = False
         await task_queue.run_task(db, t, fn, heavy=not light)
@@ -5601,6 +5605,11 @@ async def episode_align_srt(eid: int, body: AlignSrtIn):
         name = Path(body.out_name or f"{src.stem}_asr.srt").name or f"{src.stem}_asr.srt"
         if not name.lower().endswith(".srt"):
             name += ".srt"
+        # #319 定档：烧录字幕固定用 TTS 时间戳那份（final_ep{eid}.srt / final_ep{eid}_edit.srt），
+        # 识别结果只作校对参考。这里直接占位保护，别让一次改名把烧录源覆盖掉。
+        if name in (f"final_ep{eid}.srt", f"final_ep{eid}_edit.srt"):
+            raise HTTPException(
+                400, f"{name} 是烧录用字幕（TTS 时间戳），识别结果请换个名字（如 xxx_asr.srt）")
         out = src.with_name(name)
         params = {"audio_path": str(src), "out_path": str(out),
                   "language": body.language, "max_line": max(8, min(40, body.max_line)),

@@ -1,5 +1,12 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#319 三条定档落地：auto 优选 BiRefNet / 烧录锁 TTS 时间戳 / CPU 通道并发 1（2026-12-19）**：承接 #318 结尾的三项待拍板。
+  - **`engine=auto` 改语义**：以前是"有 CPU 权重就走 CPU"，等于质量更好的 BiRefNet 永不上场；现在按**显卡忙闲**二选一——空闲上 BiRefNet（边缘更细），忙则走 CPU 通道不等队列。实现：`queue.gpu_busy()` / `gpu_busy_for(task_id)`（后者排除"锁在我自己手里"，否则重任务本体会误判显卡忙）+ 派发期判一次 + `_pick_engine(params, task_id)` 执行期再判一次（派发到执行之间显卡可能刚空出来）。实测：显卡空闲提 auto → task 1823 走 BiRefNet（透明 55.4%，general）；`edit_render` 跑 conform 时提 auto → task 1838 **1.8 s** 走 CPU，不进 GPU 队。
+  - **退回原因不再靠猜**：auto 从 CPU 退回 BiRefNet 时把异常写进 `meta_json.cpu_error` 与 `result.cpu_error`（现场 1836 曾静默退回，当时无埋点，无法回溯）。
+  - **烧录字幕锁死 TTS 时间戳**：两条烧录路径本来就按台词轨算 SRT、不读 `*_asr.srt`，本轮把关系钉死——两处加定档注释；`align-srt` 的 `out_name` 若为 `final_ep{eid}.srt` / `final_ep{eid}_edit.srt` 直接 400（实测拦截文案正常），防止改名把烧录源覆盖；剪辑页文案改为「仅校对用，烧录仍用 TTS 时间戳」。
+  - **CPU 通道并发上限 1**：`_light_sem = asyncio.Semaphore(1)`，轻量任务（`asr_align` / `engine=cpu` 抠图 / 显卡忙时 auto 落的 CPU 抠图）串成一列，排队态显示「排队中：CPU 通道占满（并发上限 1）」。实测（`docs/screenshots/319_cpu_channel_sem1.png`）：ASR #1844 载模型时提的 #1845/#1846 均显示该文案，ASR 结束后两条依次 1 s 内完成。任务栏 tooltip 同步改口径（显卡串行 + CPU 另一条通道并发 1）。
+  - 资产卡抠图说明重写（auto 择优顺序 + CPU 通道只跑 1 条，截图 `docs/screenshots/319_engine_auto.png`）；前端重建 1,088 kB / gzip 313 kB，资产页控制台 0 错。说明 `docs/engine_auto_sem_319.md`。
+
 - **#318 全程序体检 + 7 处修复（含队列按"吃不吃 GPU"分流，2026-12-19）**：用户要求"检查整个程序，修复漏洞和错误"。先证没坏（语法/导入/199 路由去重/31 条 GET 冒烟 5xx=0/10 个页面控制台 0 错/DB 631 资产·67 镜·12 角色零缺文件/静态可疑点 0），再定点修。
   - **V1 状态查询反而拉起 1.7B 模型**：`/api/tts/kitten/status` 原实现直接 `await warmup()` + `list_voices()`，一个 GET **25 s 不返回**。改 `warm: int = 0` 只读本地事实（`available()`/`loaded()`/`cached_voices()`），`?warm=1` 才预热；实测 **0.02 s** 返回 `ok=True loaded=False device=cpu`。
   - **V2 抠图产物同名**：`p{pid}_cut{asset_id}_{stem[-8:]}.png` 不含任务 id，同源图抠两次写同一文件，库里两条 asset 指向同一路径（2113/2114 现场）。追加 `_t{task.id}` 后连提 3 条，产物 `_t1813/_t1814/_t1815` 三份互不相同。

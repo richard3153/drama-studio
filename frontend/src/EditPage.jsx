@@ -858,7 +858,7 @@ export default function EditPage({ project }) {
           <div className="edit-field" style={{ marginTop: 14, flexWrap: 'wrap', gap: 10 }}>
             <span className="edit-label">音轨 → 字幕</span>
             <button className="small" disabled={!!asrBusy} onClick={runAsr}
-              title="对这条音轨跑本地 whisper-large-v3（CPU，约 0.3 倍速）：先切掉静音，再把语音压成 20 秒块识别，最后按标点并成一句一行。结果落在音轨旁边（xxx_asr.srt），不动原字幕。">
+              title="对这条音轨跑本地 whisper-large-v3（CPU，约 0.3 倍速）：先切掉静音，再把语音压成 20 秒块识别，最后按标点并成一句一行。结果落在音轨旁边（xxx_asr.srt），不动原字幕。烧录固定用 TTS 时间戳那份（final_ep{eid}.srt），这份只作校对/外录参考。">
               {asrBusy ? '识别中…' : '🎧 对已有音轨逐句识别'}
             </button>
             <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center', margin: 0, fontSize: 12 }}
@@ -873,7 +873,8 @@ export default function EditPage({ project }) {
                   download={`ep${eid}_asr.srt`}>⬇ 下载识别字幕（{asrRep.segments?.length} 行）</a>
                 <span className="edit-hint">
                   {asrRep.elapsed}s 跑完 {Math.round(asrRep.duration)}s 音频（RTF {asrRep.rtf}）·
-                  语音占比 {(asrRep.speech_ratio * 100).toFixed(0)}% · 打包 {asrRep.packs} 块
+                  语音占比 {(asrRep.speech_ratio * 100).toFixed(0)}% · 打包 {asrRep.packs} 块 ·
+                  <b> 仅校对用，烧录仍用 TTS 时间戳</b>
                 </span>
               </>
             )}

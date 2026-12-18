@@ -32,6 +32,9 @@ _waiting: set[int] = set()
 _queued_ids: list[int] = []
 # 当前持 GPU 锁的任务 id：asyncio.Lock 不可重入，服务内部要再抢锁时必须先看这里
 _gpu_holder: int | None = None
+# 【#319】轻量（纯 CPU）通道并发上限 1：抠图/ASR 不占显卡，但都吃 CPU 核，
+# 三条 ONNX 抠图同时跑会互相抢核反而更慢，也让进度条抖动。这里串成一列。
+_light_sem = asyncio.Semaphore(1)
 
 # 环境类错误：ComfyUI 失联/超时/断连，重跑一次通常就好，不该在队列里留红色失败。
 # 这类标 interrupted（灰「已中断」+ 继续按钮）；提示词/参数/代码类真错仍走 failed。
@@ -82,6 +85,21 @@ def gpu_guard(task_id: int | None = None):
     永久自锁，所以传 task_id 时若发现锁就在该任务手里，直接放行（空守卫）。
     """
     return _gpu_guard_ctx(task_id)
+
+
+def gpu_busy() -> bool:
+    """显卡现在是否被别人占着（锁被持或已有重任务在排队）。
+
+    `engine=auto` 的抠图靠它二选一：空闲就上 BiRefNet（边缘更细），忙就走 CPU 通道。
+    """
+    return _heavy_lock.locked() or bool(_queued_ids)
+
+
+def gpu_busy_for(task_id: int | None) -> bool:
+    """同 gpu_busy，但"锁在我自己手里"不算忙（重任务本体要判该不该用 GPU）。"""
+    if task_id is not None and _gpu_holder == task_id:
+        return False
+    return gpu_busy()
 
 
 def _set_holder(task_id: int | None):
@@ -356,7 +374,21 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
                 if t.id in _queued_ids:
                     _queued_ids.remove(t.id)
         else:
-            result = await fn()
+            # 【#319】轻量（纯 CPU）通道并发上限 1：已有 CPU 任务在跑就排一列，
+            # 状态同样用 pending + 说清"在用 CPU 通道"，避免三条 ONNX 抢同一批核。
+            light_wait = _light_sem.locked()
+            if light_wait:
+                _set(db, t, status="pending",
+                     stage="排队中：CPU 通道占满（并发上限 1）")
+                await publish("task_update", {"task": task_to_dict(t)})
+            async with _light_sem:
+                if t.status in ("paused", "cancelled"):
+                    await publish("task_update", {"task": task_to_dict(t)})
+                    return
+                if light_wait:
+                    _set(db, t, status="running", started_at=now())
+                    update_progress(db, t, t.progress or 0.0, "开始执行（CPU 通道）")
+                result = await fn()
         _set(db, t, status="done", progress=1.0,
              result_json=json.dumps(result, ensure_ascii=False),
              finished_at=now())

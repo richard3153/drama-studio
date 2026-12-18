@@ -14,7 +14,8 @@
 抠一张图要排在几十分钟队伍后面，而这活本身只是单帧前向。于是并了一条纯 CPU 通道
 （`cutout_cpu.py`，RMBG-1.4 ONNX + onnxruntime，约 1 s/张，不碰显存）：
 
-  · `engine=auto`（默认）：CPU 权重在位就走 CPU（可预期、不等队列），不在位退 GPU；
+  · `engine=auto`（默认）：**显卡空闲就上 BiRefNet（边缘更细）**，显卡在忙才走 CPU 通道
+    （不等队列）——#319 定档，两种都是本地算，只是挑哪个；
   · `engine=cpu` / `engine=comfy`：强制指定，便于 A/B。
 
 产出与"改字"一致：落成一张**新的资产版本**（同 kind、meta 标 `op=cutout`），
@@ -58,16 +59,23 @@ def _alpha_ratio(path: Path) -> float:
         return sum(hist[:16]) / total
 
 
-def _pick_engine(params: dict) -> tuple[str, str]:
-    """auto → 权重在位就 CPU（快且不等显卡），否则 comfy；显式值照办。
+def _pick_engine(params: dict, task_id: int | None = None) -> tuple[str, str]:
+    """auto → **显卡空闲优先 BiRefNet（边缘更细）**，显卡在忙才走 CPU 通道。
 
+    #319 用户定档：以前 auto 是"有 CPU 权重就走 CPU"，等于让最好质量的档永远不上场；
+    现在按显卡忙闲二选一，两种通道都还是本地算，只是挑哪个。
     返回 (engine, 原因)，原因写进任务进度里，省得以后排查"这次为什么走 CPU"。
     """
     want = (params.get("engine") or "auto").lower()
     if want in ("cpu", "comfy"):
         return want, "指定"
     ok, why = cutout_cpu.available()
-    return ("cpu", "auto：CPU 权重在位") if ok else ("comfy", f"auto：{why}")
+    if not ok:                              # 没有 CPU 权重：只剩 GPU 一条路
+        return "comfy", f"auto：{why}"
+    from ..scheduler.queue import gpu_busy_for
+    if gpu_busy_for(task_id):
+        return "cpu", "auto：显卡在忙，走 CPU 通道（不排队）"
+    return "comfy", "auto：显卡空闲，优先 BiRefNet（边缘更细）"
 
 
 async def run_cutout(db: Session, task: TaskRecord, params: dict) -> dict:
@@ -79,7 +87,8 @@ async def run_cutout(db: Session, task: TaskRecord, params: dict) -> dict:
         raise RuntimeError(f"源图不存在：{src}")
     kind = params.get("kind") or "prop"
     pid = int(params.get("project_id") or 0)
-    engine, why = _pick_engine(params)
+    engine, why = _pick_engine(params, task.id)
+    cpu_error = ""      # CPU 通道翻车原因（auto 退回 BiRefNet 时留档，便于以后排查）
 
     if engine == "cpu":
         update_progress(db, task, 0.2, f"CPU 抠图（RMBG-1.4 ONNX，{why}）…")
@@ -97,6 +106,7 @@ async def run_cutout(db: Session, task: TaskRecord, params: dict) -> dict:
             if (params.get("engine") or "auto").lower() == "cpu":
                 raise
             # auto 下 CPU 翻车不至于让整单失败：退回 GPU 那条
+            cpu_error = f"{type(e).__name__}: {e}"
             update_progress(db, task, 0.25, f"CPU 抠图失败（{e}），退回 BiRefNet…")
             engine = "comfy"
         else:
@@ -187,6 +197,8 @@ async def run_cutout(db: Session, task: TaskRecord, params: dict) -> dict:
             "entity_id": params.get("entity_id"),
             "birefnet": model,
             "alpha_ratio": round(ratio, 4),
+            # auto 从 CPU 退回 GPU 的原因：不记下来就只能靠猜"这次为什么没用 CPU"
+            "cpu_error": cpu_error,
             "local_only": True,
         }, ensure_ascii=False),
     )
@@ -197,4 +209,4 @@ async def run_cutout(db: Session, task: TaskRecord, params: dict) -> dict:
                     f"抠图完成（透明像素 {ratio * 100:.1f}%，{model}）")
     return {"assets": [{"asset_id": img.id, "file_path": img.file_path, "kind": kind}],
             "alpha_ratio": round(ratio, 4), "birefnet": model,
-            "local_only": True}
+            "cpu_error": cpu_error, "engine": "comfy", "local_only": True}

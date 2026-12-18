@@ -760,6 +760,9 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
     novoice = export_dir / f"final_ep{eid}_mute.mp4"
     final = export_dir / f"final_ep{eid}.mp4"
     srt_path = export_dir / f"final_ep{eid}.srt"
+    # 【#319 定档】烧录字幕的唯一来源是 TTS 合成时间戳（本函数按台词轨算出这些行列），
+    # 识别字幕 `*_asr.srt` 只作"外录音轨 / 校对"用，任何情况下都不参与烧录——
+    # 两边混用会让同一集出现"字幕比声音早 2.7 秒"这种整体错位。
 
     # 1) 拼接：先探测各段参数。wan 旧片(480x832@16fps)与 H3 新片(768x1344@24fps)混拼时
     #    concat demuxer（copy 或重编码）都会因流参数不一致坏掉——走 concat filter

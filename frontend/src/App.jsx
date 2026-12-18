@@ -3127,6 +3127,7 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
                 <div style={{ fontSize: 12, color: 'var(--dim)', lineHeight: 1.65 }}>
                   按本机 <b>BiRefNet</b>（General / Portrait，844MB×2）把主体抠出来，产出<b>带 Alpha 的 PNG 新版本</b>，原图不动——
                   可拿去贴纸、合成、换背景。角色/定妆照默认走 <b>Portrait</b>（发丝边缘更细），道具与场景走 General。
+                  引擎 <b>auto</b>：显卡空闲就上 BiRefNet（边缘更细），显卡在跑别的任务时自动切到 <b>CPU 通道</b>（RMBG-1.4 ONNX，不排队不等卡，CPU 通道同时只跑 1 条）。
                   边缘不够干净时靠 <b>mask_blur</b> 羽化、<b>mask_offset</b> 扩/缩边微调。
                 </div>
                 <div className="ops-row" style={{ marginTop: 6 }}>
@@ -4195,7 +4196,7 @@ function TaskBar({ tasks, vram, refreshTasks }) {
       <span style={{ color: 'var(--dim)' }}>任务队列：</span>
       {active.length > 0 && (
         <span style={{ color: 'var(--dim)', fontSize: 12 }}
-              title="串行执行：同一时刻只跑一条，其余按派出顺序排队">
+              title="显卡任务串行：同一时刻只跑一条，其余按派出顺序排队；纯 CPU 任务（CPU 抠图 / 音轨识别）走另一条通道，同时只跑 1 条，且不用等显卡">
           {nRun ? `执行 ${nRun}` : '等待'}{nWait ? ` · 排队 ${nWait}` : ''}
         </span>
       )}

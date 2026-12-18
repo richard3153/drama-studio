@@ -835,6 +835,8 @@ def render(db, t: TaskRecord, params: dict) -> dict:
         export_dir / f"final_ep{eid}_edit_mix.mp4", offset=offset)
 
     srt = export_dir / f"final_ep{eid}_edit.srt"
+    # 【#319 定档】剪辑工程版同样只烧 TTS 时间戳（`srt_rows` 由台词轨排出来），
+    # 识别字幕 `*_asr.srt` 不参与烧录，避免两种时间轴混用后整片错位。
     srt.write_text("".join(
         f"{i + 1}\n{vs._srt_ts(a)} --> {vs._srt_ts(b)}\n{t}\n\n"
         for i, (a, b, t) in enumerate(srt_rows)), encoding="utf-8")
