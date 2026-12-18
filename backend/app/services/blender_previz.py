@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import tempfile
@@ -93,6 +94,147 @@ BUS_SEAT_X = 0.86
 BUS_SEAT_YS = [-2.6 + i * 1.05 for i in range(6)]
 
 
+# ── blocking 空间语义（写实化，#312） ───────────────────────────────────────
+# 原先只认「左/右」两个字，所有人一律摆到 ±0.55（相距 1.1 m）、朝向一律正对镜头。
+# 渲出来是"塑料人偶合影"：贴着说话的人隔着一米、背身离去的人还笑着看镜头。
+# 这一层把 blocking 里导演真正写了的四件事读出来——**站在画面多偏、彼此多远、
+# 朝哪边、谁挡谁**——再换算成米，落到 Blender 世界坐标。
+#
+# 方位档（屏幕归一化 0=左边缘 … 1=右边缘）。相机在 +Y 朝 -Y 看，屏幕右 = 世界 -X，
+# 所以下面换算时统一取反；档位按"取最长匹配"用，避免「右侧」被「右」抢走。
+_SIDE_GRADES = (
+    ("画面最左", 0.08), ("最左侧", 0.10), ("最左边", 0.10), ("最左", 0.10),
+    ("左侧", 0.24), ("左边", 0.24), ("左前方", 0.26), ("左后方", 0.22),
+    ("左中", 0.34), ("偏左", 0.34), ("靠左", 0.30),
+    ("画面中央", 0.5), ("画面正中", 0.5), ("正中", 0.5), ("居中", 0.5),
+    ("中央", 0.5), ("中间", 0.5), ("中心", 0.5),
+    ("右中", 0.66), ("偏右", 0.66), ("靠右", 0.70),
+    ("右侧", 0.76), ("右边", 0.76), ("右前方", 0.74), ("右后方", 0.78),
+    ("画面最右", 0.92), ("最右侧", 0.90), ("最右边", 0.90), ("最右", 0.90),
+)
+
+# 人与人之间的**真实间距**（米）。这是"写实"的核心：导演写"并肩/贴身"不是修辞，
+# 是物理距离。按短语匹配，命中即用（先长后短）。
+_GAP_WORDS = (
+    (("贴在他", "贴在她", "贴在身", "紧贴", "贴着", "耳语", "相拥", "抱住", "搂",
+      "搀扶", "搀着", "扶着", "扶住", "吻", "靠在怀", "极近", "几乎贴上", "鼻尖"), 0.30),
+    (("并肩", "并排", "并坐", "挨着", "靠着", "身边", "身旁", "凑近", "贴近"), 0.45),
+    # 有肢体接触的争抢/拉扯：手臂够得着，必须比"对峙"近
+    (("伸手", "拽", "抓住", "抢", "夺", "扯", "拉住", "抓向"), 0.50),
+    (("一臂", "半步", "抬手可及"), 0.60),
+    # 有实体隔挡（柜台/桌子）比"对峙"更硬，排在它前面
+    (("隔着", "一桌", "桌前", "柜台", "吧台", "隔开", "隔着一"), 1.25),
+    (("对峙", "对视", "相对", "对面", "面对面", "交谈", "对话", "说话", "低声"), 0.90),
+    (("几步", "数步", "两三步", "三五步"), 1.90),
+    (("远处", "远端", "另一头", "对角", "尽头"), 2.80),
+)
+_GAP_DEFAULT = 1.00        # 没写关系时的默认社交距离（约一步）
+_GAP_MAX = 3.20
+
+# 纵深：m 为**相对基准线 2.0 m 的米数**（+ 靠机位近 / - 靠后）
+_DEPTH_M = (
+    (("最前景", "极前景"), 1.80),
+    (("前景", "近处", "靠近镜头", "镜前"), 1.20),
+    (("中景", "中部"), 0.0),
+    (("后景", "背景", "远处背景", "最远处"), -1.60),
+)
+
+# 朝向（度，绕竖轴；0 = 正对镜头，180 = 背对，+90 = 转向画面右）。
+# 分三组：背身给死角、正对镜头给 0、侧身只给"是侧身"，正负等坐标定下来再算。
+_BACK_WORDS = ("背对镜头", "背对画面", "背身", "背朝", "背向", "背过身",
+               "转身离开", "转身离去", "走出画面")
+_FACE_CAM = ("面对镜头", "面向镜头", "直视镜头", "正视镜头", "望向镜头", "看着镜头", "盯住镜头")
+_SIDE_BODY = ("侧身", "侧对", "侧面", "半侧", "斜对")
+# 「看向/转向/面向某人」：朝向由"另一个人相对自己在哪边"算，不猜。
+_FACE_PERSON = ("面向", "转向", "看向", "望向", "盯着", "注视着", "对着")
+# 「挡在某人前面 / 站在某人身后」
+_BLOCK_WORDS = ("挡在", "拦在", "身挡", "遮住")
+_BEHIND_WORDS = ("身后", "背后", "后面")
+# 过肩：一个人背对镜头在前景边角，另一个在画心面向镜头
+_OTS_WORDS = ("过肩", "肩后", "肩头", "越肩")
+
+_WORLD_BASE_Y = 2.0       # 站位基准线（与相机距离 dist 相加得到真实米数）
+
+
+def _side_grade(seg: str) -> float | None:
+    """这一小句里写的方位 → 屏幕归一化横向值；没写返回 None。"""
+    low = (seg or "").lower()
+    for word, cx in _SIDE_GRADES:      # 已按长度从长到短排在字面上
+        if word in low:
+            return cx
+    return None
+
+
+def _gap_m(seg: str) -> float | None:
+    low = (seg or "").lower()
+    for words, g in _GAP_WORDS:
+        if any(w in low for w in words):
+            return g
+    return None
+
+
+def _depth_m(seg: str) -> float | None:
+    low = (seg or "").lower()
+    for words, d in _DEPTH_M:
+        if any(w in low for w in words):
+            return d
+    return None
+
+
+def _yaw_for(seg: str, me: str, others: list[str], pos: dict[str, tuple[float, float]]) -> float | None:
+    """朝向：背身 > 面向某人 > 正对镜头 > 侧身（侧身的正负交给调用方按对方方位定）。
+
+    返回 None 表示"这一镜没写朝向"——调用方保持正对镜头（旧行为）。
+    """
+    low = (seg or "").lower()
+    if any(w in low for w in _BACK_WORDS):
+        return 180.0
+    if "背影" in low:
+        return 165.0
+    # 面向某个人：先看这句里有没有点名，再退回"这一镜唯一的另一个人"
+    if any(w in low for w in _FACE_PERSON):
+        target = next((n for n in others if n and n in low), None)
+        if target is None and len(others) == 1:
+            target = others[0]
+        if target and target in pos and me in pos:
+            mx, my = pos[me]
+            tx, ty = pos[target]
+            dx, dy = tx - mx, ty - my
+            if abs(dx) > 1e-6 or abs(dy) > 1e-6:
+                # 面向方向 (-sin yaw, cos yaw) = (dx, dy) 归一化后解 yaw
+                return math.degrees(math.atan2(-dx, dy))
+    if any(w in low for w in _FACE_CAM):
+        return 0.0
+    if any(w in low for w in _SIDE_BODY):
+        return None       # 侧身：朝向正负由调用方按"对方在哪一侧"定
+    return None
+
+
+def _is_side(seg: str) -> bool:
+    """这一小句写了侧身/侧面（朝向的**正负**要等坐标定下来才知道）。"""
+    low = (seg or "").lower()
+    return any(w in low for w in _SIDE_BODY)
+
+
+def _ots_pair(blk: str, names: list[str]) -> tuple[str, str] | None:
+    """过肩镜里"谁扛肩（前景/背身）、谁是被拍的人"。
+
+    规则：**"过肩"字样前最近出现的那个名字**扛肩——「右侧苏芮、左侧周城（过肩视角）」
+    里周城离"过肩"更近，扛肩的是他；再往后那位才是被拍的（正对镜头说话）。
+    站位与机位两处都要用这个判据，写两份必然漂，所以收在这里。
+    """
+    if len(names) != 2 or not any(w in blk for w in _OTS_WORDS):
+        return None
+    near, far = names[0], names[1]
+    tok = min((blk.find(w) for w in _OTS_WORDS if w in blk), default=-1)
+    if tok > 0:
+        before = [(blk.rfind(o, 0, tok), o) for o in names if o in blk[:tok]]
+        if before:
+            near = max(before)[1]
+            far = next(o for o in names if o != near)
+    return near, far
+
+
 def _pose_for(name: str, posture: dict, seg: str) -> str:
     """这个人这一镜该用哪一档姿势。
 
@@ -113,10 +255,20 @@ def _pose_for(name: str, posture: dict, seg: str) -> str:
 
 
 def _people(shot) -> list[dict]:
-    """从 characters_json + posture_json + blocking 推每个人的站位（x, y）与姿势档。
+    """从 characters_json + posture_json + blocking 推每个人的站位（x, y）、朝向与姿势档。
 
-    站位解析只认几个最硬的中文方位词，判不出来就按"人数均匀铺开"——
-    previz 的用途是检机位，不是还原表演，站位错半米不影响判断。
+    【#312 写实化】不再"左/右二选一 + 一律 ±0.55"。现在的口径是：
+
+    1. **横向**：读 `_SIDE_GRADES` 里的方位档（最左/左/左中/居中/右中/右/最右），
+       换算成屏幕归一化位置；再用这一镜里**导演写的真实间距**（`_GAP_WORDS`：
+       并肩 0.45 m、对峙 0.90 m、隔桌 1.25 m…）作为比例尺落到世界 X。
+       这样"并肩耳语"的两个人是真的贴着，"隔着柜台"是真的隔开一桌。
+    2. **纵深**：前景/中景/背景按米推进（`_DEPTH_M`），不再是凭空的 ±1.2/1.6。
+    3. **朝向**：背对 = 180°、背影 = 165°、侧身 = 65°、面向某人 = 按两人连线解算，
+       没写才正对镜头。人不再全是"笑着看镜头"的塑料人偶。
+    4. **遮挡**：「挡在/拦在某人前」「在某人身后」把前后关系落到 0.9 m。
+
+    判不出来的一律退回旧行为（均分铺开、面对镜头），保证任何镜都能渲。
     """
     try:
         names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")
@@ -131,37 +283,148 @@ def _people(shot) -> list[dict]:
         posture = {}
     blk = str(getattr(shot, "blocking", "") or "")
     kind = _scene_kind(str(getattr(shot, "scene_name", "") or ""))
-    out: list[dict] = []
+    size = str(getattr(shot, "shot_size", "") or "")
     n = len(names)
+    # 按"这个名字所在的那一小句"判方位，而不是按出场序号硬分：
+    # s9「陈默位于右侧前景，林晚位于左侧背景」按序号分会把两人摆反；
+    # 也不能用"名字后 12 字"窗口 —— s3「左侧林晚（右肩入画），右侧老陈」会跨进下一个人的"右"。
+    clauses = [c for c in re.split(r"[，,；;。、]", blk) if c.strip()]
+
+    def _seg_score(c: str) -> int:
+        """这一小句带了多少"导演真的写了"的空间语义，用来在多个小句里挑最有信息的那句。"""
+        s = 0
+        if _side_grade(c) is not None:
+            s += 2
+        if _gap_m(c):
+            s += 2
+        if _depth_m(c) is not None:
+            s += 2
+        if _is_side(c):
+            s += 3
+        if any(w in c for w in _FACE_PERSON):
+            s += 3
+        if any(w in c for w in _BACK_WORDS):
+            s += 3
+        if any(w in c for w in _BLOCK_WORDS) or any(w in c for w in _BEHIND_WORDS):
+            s += 2
+        return s
+
+    segs: dict[str, str] = {}
+    for nm in names:
+        mine = [c for c in clauses if nm and nm in c]
+        if not mine:
+            segs[nm] = blk          # 整段都没点名：退到全文（旧行为）
+            continue
+        # 【#312】原先取"第一句含名字的"，会漏掉真正写了站位的那句：
+        # 「陈默与林晚并肩站在柜台前，林晚侧身面向陈默」——林晚的有效信息在第二句。
+        # 但也不能只看关键词密度：第二句里"陈默"是**宾语**（林晚面向陈默），
+        # 把他判成主语就会把"并肩 0.45 m"丢掉、退回默认一米。所以先把
+        # "名字前面还出现了别人"的句子排除（那是别人在做动作），再按信息量挑。
+        subject = [c for c in mine
+                   if not any(o != nm and o and o in c and c.find(o) < c.find(nm)
+                              for o in names)]
+        pick = subject or mine
+        segs[nm] = max(pick, key=lambda c: (_seg_score(c), -pick.index(c)))
+
+    # ── ① 横向：方位档 → 屏幕归一化；没写方位的人按人数均分（旧行为） ──────
+    grades: dict[str, float] = {}
+    for nm in names:
+        g = _side_grade(segs[nm])
+        grades[nm] = 0.5 if (g is None and n == 1) else g
     for i, nm in enumerate(names):
-        x, y = 0.0, 2.0
-        # 按"这个名字所在的那一小句"判左右，而不是按出场序号硬分 ±0.75：
-        # s9 的 blocking 是「陈默位于右侧前景，林晚位于左侧背景」，按序号分会把两个人
-        # 摆成反的，渲出来前景那个人贴在左边、和镜头卡写的画面完全对不上。
-        # 也不能用"名字后 12 个字"的窗口：s3 写「左侧林晚（右肩入画），右侧老陈」，
-        # 窗口会跨进下一个人的"右"，把林晚摆到右边（实测就是这么错的）。
-        clauses = [c for c in re.split(r"[，,；;。、]", blk) if c.strip()]
-        seg = next((c for c in clauses if nm and nm in c), blk)
-        # ±0.55 是走道两侧：座椅块占 |x| 0.68~1.18，站到 0.75 会被座椅靠背整块挡住。
-        # 左右按"先出现哪个字"判：句首通常就是方位（「左侧林晚（右肩入画）」→ 左）。
-        # 左右与世界 X 是反的：相机架在 +Y 朝 -Y 看（cam.y 5.2 → aim.y 1.8），屏幕右 = -X，
-        # 所以 blocking 的"左"要摆到 +X。原先按"左→-0.55"写，两人同框时整条 180 度轴线是镜像的
-        # （P10 s3 实测：卡上写"左林晚/右老陈"，previz 渲成林晚在右、老陈在左）。
-        li, ri = seg.find("左"), seg.find("右")
-        if li >= 0 or ri >= 0:
-            x = -0.55 if (ri >= 0 and (li < 0 or ri < li)) else 0.55
-        elif n > 1:
-            x = 0.55 if i == 0 else -0.55
-        if "前景" in seg and n > 1:
-            y += 1.2
-        elif "背景" in seg:
-            y -= 1.6
+        if grades[nm] is None:
+            grades[nm] = 0.5 + (i - (n - 1) / 2) * (0.52 / max(1, n - 1))
+
+    # ── ② 比例尺：这一镜的"真实间距"决定世界坐标跨度 ───────────────────────
+    # 间距可能写在"另一句"里（「画面左侧周城、右侧苏芮，两人距离极近」）——
+    # 那种句子不含任何角色名，只看每人那一小句会漏掉，所以还要回查整段。
+    gap = next((g for g in (_gap_m(segs[nm]) for nm in names) if g), None) or _gap_m(blk)
+    if gap is None:
+        # 全篇没写距离：按景别给"社交距离"——特写不会隔一米，全景也不会贴着站
+        gap = (0.75 if "特写" in size else 0.80 if "近景" in size else
+               1.00 if "中景" in size else 1.20 if "全景" in size else
+               1.50 if "远景" in size else _GAP_DEFAULT)
+    if n > 1:
+        lo, hi = min(grades.values()), max(grades.values())
+        if hi - lo < 0.2:
+            # 全场都只写了"居中"（或全没写方位）：退回均分铺开，别让所有人叠在一个点上
+            for i, nm in enumerate(names):
+                grades[nm] = 0.5 + (i - (n - 1) / 2) * (0.52 / max(1, n - 1))
+            lo, hi = min(grades.values()), max(grades.values())
+        spread = max(hi - lo, 1e-6)
+        # 关键：**跨度归一化到真实间距**。两个人在画面里离得越开，世界坐标也拉得越开，
+        # 但"最左到最右"这一段永远正好等于导演写的米数（并肩 0.45 / 对峙 0.90 / 隔桌 1.25）。
+        metres = min(_GAP_MAX, gap) / spread
+    else:
+        metres = 0.0
+
+    def _wx(cx: float) -> float:
+        # 屏幕右 = 世界 -X（相机在 +Y 朝 -Y 看）
+        return round(-(cx - 0.5) * metres, 3) if n > 1 else 0.0
+
+    xs = {nm: _wx(grades[nm]) for nm in names}
+
+    # ── ③ 纵深 & 遮挡 ─────────────────────────────────────────────────────
+    ys: dict[str, float] = {}
+    for nm in names:
+        d = _depth_m(segs[nm])
+        ys[nm] = _WORLD_BASE_Y + (d if d is not None else 0.0)
+    for nm in names:
+        low = segs[nm]
+        # 名词点名优先，其次"他/她/其"（"陈默站在她身后"里的"她"就是另一个角色）
+        other = next((o for o in names if o != nm and o and o in low), None)
+        if not other and len(names) == 2:
+            if any(p in low for p in ("他", "她", "其")):
+                other = next(o for o in names if o != nm)
+        if not other:
+            continue
+        if any(w in low for w in _BLOCK_WORDS):
+            ys[nm] = ys[other] + 0.9            # 挡在前面 = 更靠机位
+        elif any(w in low for w in _BEHIND_WORDS):
+            ys[nm] = ys[other] - 0.9            # 在其身后 = 更靠后
+    ys = {k: round(v, 3) for k, v in ys.items()}
+
+    # ── ④ 朝向（依赖最终 xy，放最后算） ────────────────────────────────────
+    pos = {nm: (xs[nm], ys[nm]) for nm in names}
+    yaws: dict[str, float] = {}
+    for nm in names:
+        others = [o for o in names if o != nm]
+        y = _yaw_for(segs[nm], nm, others, pos)
+        if y is None:
+            # 只写了"侧身"没写朝哪边：跟着对方在哪一侧倒（+90 = 转向画面右）
+            if _is_side(segs[nm]) and others:
+                o = others[0]
+                y = 65.0 if pos[o][0] < pos[nm][0] else -65.0
+            else:
+                y = 0.0
+        y = ((y + 180.0) % 360.0) - 180.0
+        yaws[nm] = round(y, 1)
+
+    # ── ⑤ 过肩镜（OTS）：这一档位姿与别处完全不同，单独收口 ────────────────
+    # 拆解里写的「右侧苏芮、左侧周城（过肩视角）」不是两个人并排站着，
+    # 而是**一个人背对镜头占前景边角、另一个人面向镜头在画心**。
+    # 原先两人都正对镜头同深度，渲出来像合影，首帧继承这套构图后对话感全无。
+    if n == 2 and any(w in blk for w in _OTS_WORDS):
+        near, far = _ots_pair(blk, names)
+        # 前景那位占画幅一侧（按其方位档保号），背身 165°；对手退到后方 1.2 m
+        sx = -1.0 if grades[near] >= 0.5 else 1.0
+        xs[near] = round(sx * 0.38, 3)
+        xs[far] = round(-sx * 0.10, 3)
+        ys[near] = _WORLD_BASE_Y + 0.90
+        ys[far] = _WORLD_BASE_Y - 0.30
+        yaws[near] = 165.0
+        yaws[far] = 0.0
+
+    out: list[dict] = []
+    for nm in names:
+        x, y = xs[nm], ys[nm]
+        seg = segs[nm]
+        pose = _pose_for(nm, posture, seg)
         # "站在驾驶位"这类词要覆盖方位推断：驾驶位在车头（-Y），不盖住就会被摆到车厢中央，
-        # 渲染出来像站在过道中间，和 blocking 描述对不上。
+        # 渲出来像站在过道中间，和 blocking 描述对不上。
         if "驾驶" in blk:
             y = -3.0
-            x = 0.55 if ("左" in blk) else (-0.55 if ("右" in blk) else 0.0)
-        pose = _pose_for(nm, posture, seg)
+            x = 0.55 if ("左" in blk) else (-0.55 if "右" in blk else 0.0)
         # 坐姿要真的"落到座位上"：座面中心 x=±0.86，y 吸附到最近一排座位。
         # 不这么做，坐姿的人会悬在过道里屈膝，看着像蹲着——正是用户说的"违背人体常态"。
         if pose == "sit":
@@ -170,9 +433,10 @@ def _people(shot) -> list[dict]:
                 y = min(BUS_SEAT_YS, key=lambda sy: abs(sy - y))
             else:
                 y = min(y, 1.2)
-        out.append({"name": nm, "x": x, "y": y, "pose": pose})
+        out.append({"name": nm, "x": round(x, 3), "y": round(y, 3),
+                    "pose": pose, "yaw": yaws[nm]})
     if not out:
-        out = [{"name": "", "x": 0.0, "y": 2.0, "pose": "rest"}]
+        out = [{"name": "", "x": 0.0, "y": _WORLD_BASE_Y, "pose": "rest", "yaw": 0.0}]
     return out
 
 
@@ -417,9 +681,9 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
         if not ov:
             continue
         try:
-            yaw = float(ov.get("yaw") or 0.0)
+            yaw = float(ov.get("yaw") if ov.get("yaw") is not None else p.get("yaw") or 0.0)
         except Exception:
-            yaw = 0.0
+            yaw = float(p.get("yaw") or 0.0)
         # yaw 只取 ±360 内，防止前端传进来一个荒谬值把人转成麻花
         yaw = max(-360.0, min(360.0, yaw))
         p["yaw"] = round(yaw, 2)
@@ -458,6 +722,34 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
     prop_focus = bool(props) and (any(k in size for k in ("特写", "微距"))
                                   or "画面中央" in blk)
     aim_xy = None
+    # 【#312】过肩镜的机位不能按"两人均值"架：那正好落在前景者的脊背上。
+    # P13 s8 实测渲出来是两根粗柱子——前景者 2.3m 外就把画幅吃满了。
+    # 真正的过肩是：相机贴在前景者**肩后 0.9m**，横向朝对手那侧让 28%（前景者只吃
+    # 画幅一条边），瞄对手的脸。视距和焦距都按这个关系重算。
+    ots = None
+    _pair = _ots_pair(blk, [p["name"] for p in people])
+    if _pair and not prop_focus:
+        _by = {p["name"]: p for p in people}
+        if _pair[0] in _by and _pair[1] in _by:
+            _near, _far = _by[_pair[0]], _by[_pair[1]]
+            # 机位退到前景区身后 **2.0m**，横向朝对手那侧让 0.24m：前景区在画幅里
+            # 只占一侧约四成（0.34m 宽的身体在 2m 处约 9.8° 角宽，画幅 19°）；
+            # 要是贴到 0.9m 拍，人体角宽 22° 就把整个画幅吃满（实测过，满屏一根柱子）。
+            _cy = float(_near["y"]) + 2.00
+            _sgn = 1.0 if float(_near["x"]) < float(_far["x"]) else -1.0
+            _cx = float(_near["x"]) + _sgn * 0.24
+            _d = max(0.8, _cy - float(_far["y"]))
+            # 取景以对手为准：特写 1.25m 高、近景 1.80、中景 2.60。瞄两人 x 的中点，
+            # 让对手稍微偏中线一点，前景区才挤得进画幅一侧（全瞄对手会让前景整块出框）。
+            _cov = (1.25 if "特写" in size else 1.80 if "近景" in size else
+                    2.60 if "中景" in size else 2.20)
+            aim_z = 1.52 if "特写" in size else 1.48
+            dist = _d
+            lens = round(max(18.0, min(85.0, 2.0 * _d * 12.0 / _cov)), 1)
+            aim_xy = [round((float(_near["x"]) + float(_far["x"])) / 2.0, 3),
+                      round(float(_far["y"]), 3)]
+            ots = {"near": _pair[0], "far": _pair[1],
+                   "cam_dx": round(_cx - aim_xy[0], 3)}
     if prop_focus:
         # 有纸就瞄纸（"带字纸"是本项目最容易糊的主体），否则瞄第一个道具
         prim = next((p for p in props if p["kind"] == "paper"), props[0])
@@ -477,7 +769,8 @@ def build_params(shot, out_png: str, w: int, h: int, glb: str = "",
         "people": people, "aim_z": aim_z,
         "props": props, "prop_focus": prop_focus, "aim_xy": aim_xy,
         "poses": POSE_PRESETS,
-        "dist": dist, "lens": lens, "cam_dz": dz, "pitch": pitch,
+        "dist": dist, "lens": lens, "cam_dz": dz, "pitch": pitch, "ots": ots,
+        "cam_dx": (ots or {}).get("cam_dx") or 0.0,
         "wide": any(k in size for k in ("全景", "远景")),
     }
 
@@ -843,7 +1136,7 @@ sc.collection.objects.link(cam)
 _n = max(1, len(P["people"]))
 dist = P["dist"] * (1.0 + 0.5 * (_n - 1))
 # 道具特写镜不按人数往外拉：那套补偿是为了"装下两个人"，而这里人要退成背景
-if P.get("prop_focus"):
+if P.get("prop_focus") or P.get("ots"):
     dist = P["dist"]
 cz = (P.get("aim_z") or 1.05) + P["cam_dz"] + P["pitch"] * dist
 # 相机永远站在人物的 +Y 侧朝 -Y 看（车厢里就是"从车尾看向车头"）。
@@ -874,11 +1167,13 @@ if P.get("prop_focus") and P.get("props"):
                   for pr in P["props"]) + 0.06
 else:
     _half_w = max([abs(p["x"] - tx) for p in P["people"]] + [0.0]) + 0.32
-if _half_w > 0.05 and _actual > 0.05 and not P.get("prop_focus"):
+if _half_w > 0.05 and _actual > 0.05 and not P.get("prop_focus") and not P.get("ots"):
     _lens_fit = _sw * 0.5 * _actual / _half_w
     if _lens_fit < camp.lens:
         camp.lens = round(max(10.0, _lens_fit), 1)
-cam.location = (tx, cy, cz)
+# 【#312】过肩镜横向只装"对手"一个人：还按"把两个人都塞进画幅"算，焦距会被压成
+# 广角，前景者的肩膀就退回成中景里的一根柱子。cam_dx 由 build_params 按肩后机位给。
+cam.location = (tx + float(P.get("cam_dx") or 0.0), cy, cz)
 con = cam.constraints.new('TRACK_TO')
 con.target = tgt
 con.track_axis = 'TRACK_NEGATIVE_Z'
