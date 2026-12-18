@@ -2,6 +2,12 @@
 
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#308 仙侠设定卡对齐验收：服装平铺格的"裤子"根因 + 「气质靠槽位」实证（2026-12-18）**：`#307` 只在写实赛道验证过，用户要求另开一个仙侠项目照 6 张设定卡（昭雪/沈璃月/琉璃/宋玉/星魔/玄翎）逐张对一遍（P15，`guofeng_3d` + `xuanhuan_xianxia` + `glow` + 9:16，无剧本，13 槽手写）。
+  - **服装平铺格四轮才干净**：第一轮 6 张板的「服装（分层拆解）」格统统多出一条米色长裤 + 平底鞋，而这 6 个角色的 `clothing` 槽位根本没有裤子。根因是 `_board_part_prompt(part="outfit")` 正向里写死了 `one shirt, one pair of trousers, one pair of shoes` —— **裤子是提示词点名要的**。① 按 ` - ` 切 clothing 取件：仙侠槽位用逗号分隔，切完只剩 1 件，生成"exactly 1 item + 一串逗号描述"的矛盾串；② 改「主衣 = 首段 / 鞋 = 命中 heel|boot|shoe|sandal 的那段」+ 件数写死 2：5/6 干净，玄翎仍出米色长裤 + 牛仔短裤 + 两双鞋；③ 再把整段 clothing 原文从正向摘掉只留枚举：玄翎照旧有裤子 —— 定位为**否定词写在正向等于反向招引**；④ 最终把正向改成纯肯定描述，裤类禁加词移到负向 `_outfit_neg_extra(slots)`（**只在 `clothing` 含 skirt/gown/dress/robe/hanfu 且不含 trouser|pants|jeans 时生效**，否则会误伤写实角色的衬衫长裤），玄翎重出（task 1782）服装格只剩「羽衣 + 羽披 + 水晶高跟」，**6/6 干净**。
+  - **星魔"甜妹脸"实证**：第一版 6 人脸部通透度/眼神光都达标（比 P14 好一个档），但 `glow` 的正向美型词（`delicate refined facial features`）默认把脸往幼态推，浓颜冷艳的星魔、琉璃掉味。**不动模型、不动风格、不动档位**，只改 `face`/`face_visual`/`makeup` 三个槽位补骨相词（`refined bony facial structure` / `sharp jawline, high defined cheekbones` / `cool detached gaze` / 冷调唇色），重出（task 1783）后脸型由圆变长、下颌线出来、眼神转冷、8 张表情格不再是同一个甜妹 —— **`glow` 给的是底子，气质由槽位决定**。
+  - **产物**：`docs/xianxia_settingcard_alignment.md`（配置表 + 四轮修复表 + 6 人对齐逐项 + 星魔实验 + 复现命令 + 遗留）；对照图 `docs/screenshots/345_xianxia_cards_vs_boards.png`（3×2 左设定卡右生成板）、`346_xuanling_outfit_before_after.png`、`347_xingmo_face_before_after.png`。
+  - **已知边界**：未跑 `xianxia` / `guoman` / `game_cg` 风格对照（每种 6 张 ≈ 1 小时）；`glow` 提亮使设定卡的深底冷调变浅一档；星魔最终版服装格变成 5 件同款裙并排（读作"分层"也通，但与其它 5 人不一致），未再追。
+
 - **#307 角色颜值层：把「美 / 帅」做成一层可回退的开关 + 特写镜两道守卫（2026-12-18）**：用户拿着 6 张仙侠设定卡（昭雪/宋玉/琉璃/沈璃月/星魔/玄翎）指出「新冒烟生成的人物太阴暗，会降低观众期待」，要求提示词往「美」「帅」靠。排查发现这**不是模型不行**，而是三处写死的压暗机制叠在一起：
   - **根因三层**：① `ANTI_OVER_RENDER_NEG`（photo 族）负向里写着 `beauty filter / flawless doll face / poreless glass skin / airbrushed / dead glassy eyes`——本意防塑料感，实际等于明文禁止"好看的脸"；② `IMPERFECTION["photo"]` 每镜正向撒 `subtle pores and fine blemishes / slight uneven makeup / stray hairs`；③ `PHYSICAL_LIGHT["photo"]` 写死 `no studio rim light`，而"人好看"靠的就是轮廓光 + 眼神光；再叠角色槽位的 `tattered / grimy` 与夜雨冷蓝，人就被压成灰的。
   - **做法（不做孤立赞美词）**：新建 `beauty.py`，三档 `glow`（仙气美型，玄幻/古偶/甜宠默认）/ `fresh`（清透自然，都市默认）/ `raw`（粗粝写实，犯罪/战争/废土默认，**与 #306 前逐字一致**，不动负向/瑕疵/`no rim light`）。一整层同时管四件事：正向美型词块、皮肤质感、主光是否给亮面与眼神光、负向是否保留反美词。`level_for(style, genre, explicit)` 按题材自动选档，也可在项目上显式指定。

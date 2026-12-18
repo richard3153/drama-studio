@@ -1237,11 +1237,27 @@ def _board_part_prompt(slots: dict, preset: str, part: str, beauty: str = "") ->
         # 两条裤子和三双鞋。衣物必须完全由 clothing 槽位决定，不列固定清单。
         # 【第二个坑】只写 "each item appearing exactly once" 无效，模型仍会左右各摆一套
         # （同一件衬衫长袖短袖各一、两双鞋）。必须正向点名件数 + 负面压重复。
-        return (f"flat lay product shot of exactly three items of clothing, nothing else: "
-                f"one shirt, one pair of trousers, one pair of shoes, laid out in a single "
-                f"row on warm beige parchment, top-down view, the garments are: {cloth}, "
-                f"no duplicate, no second shirt, no extra shoes, no person, no mannequin, "
-                f"no body parts, empty parchment background, "
+        # 【#308 实测】上面两条只解决了一半：`one shirt, one pair of trousers, one pair
+        # of shoes` 这半句本身还是清单。六个仙侠角色的 clothing 槽位全是 "…gown, …cape,
+        # …heels"，出来六张板子的服装格统统是"裙子旁边摆一条米色长裤 + 平底鞋/运动鞋"
+        # —— 裤子是提示词里点名要的，不是模型乱加。
+        # 改法：从 clothing 槽位里**只取一件主衣 + 一件鞋**（品类由槽位里的词决定，
+        # 裙装就不会再冒出裤子），其余描述性短语（垂坠感/开叉/刺绣）留给 the garments are。
+        import re as _re
+        _c = str(slots.get("clothing") or "")
+        _parts = [x.strip() for x in _re.split(r"\s+-\s+|\s*,\s*", _c) if x.strip()]
+        _garment = _parts[0] if _parts else _c
+        _foot = next((p for p in _parts if _re.search(
+            r"heel|boot|shoe|sandal|slipper|footwear|flat", p, _re.I)), "")
+        _two = bool(_foot)
+        _enumerated = f"{_garment}, {_foot}" if _two else _garment
+        _cnt, _word = (2, "items") if _two else (1, "item")
+        # 【#308 补 2】"no trousers" 这类词写在正向里等于把 trousers 也塞进编码器
+        # （玄翎那版照样摆出一条米色长裤 + 一条牛仔短裤，而且它本来就是裙装）。
+        # 现在正向只描述"这两件是什么"，禁止项统一交给 `_outfit_neg_extra()` 拼进负向。
+        return (f"flat lay product shot of exactly {_cnt} {_word} of clothing: "
+                f"{_enumerated}, laid out in a single row on warm beige parchment, top-down "
+                f"view, only these pieces, empty parchment background, "
                 f"{style}, studio product lighting, consistent design")
     if part == "heads":
         # 8 个常用表情，4 列 × 2 行一次出图：同一张画布内的脸天然是同一个人。
@@ -1661,6 +1677,21 @@ CLEAN_NEG, OBJ_NEG, HEAD_NEG, OUTFIT_NEG = (BOARD_CLEAN_NEG, BOARD_OBJ_NEG,
                                             BOARD_HEAD_NEG, BOARD_OUTFIT_NEG)
 
 
+def _outfit_neg_extra(slots: dict) -> str:
+    """服装平铺格的"品类禁加词"（#308）。
+
+    只有裙装/长袍类角色才禁裤子与衬衫：写实/现代角色本来就是衬衫长裤，禁了等于反向。
+    这几个词必须进负向——写进正向等于把 `trousers` 也塞进编码器（实测玄翎照样出牛仔裤）。
+    """
+    c = str((slots or {}).get("clothing") or "").lower()
+    skirtish = any(k in c for k in ("skirt", "gown", "dress", "robe", "hanfu", "chiffon"))
+    has_pants = any(k in c for k in ("trouser", "pants", "jeans"))
+    if skirtish and not has_pants:
+        return ("trousers, pants, shorts, jeans, shirt, blazer, hoodie, sneakers, "
+                "extra garment, duplicate garment")
+    return "duplicate garment, extra garment"
+
+
 EXPR_DENOISE = 0.82   # 表情格 img2img 去噪；见 _heads_from_face 的注释
 
 
@@ -1780,7 +1811,8 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     jobs = [
         # 三视图：一次出图（画布上三个人），下面按格裁开 —— 保证同脸 + 真转身
         ("turn", _board_turnaround_prompt(slots, preset, beauty=beauty), 1216, 832, CLEAN_NEG),
-        ("outfit", _board_part_prompt(slots, preset, "outfit"), 960, 640, OUTFIT_NEG),
+        ("outfit", _board_part_prompt(slots, preset, "outfit"),
+         960, 640, f"{OUTFIT_NEG}, {_outfit_neg_extra(slots)}"),
         ("detail", _board_part_prompt(slots, preset, "detail"), 768, 768, OBJ_NEG),
         ("props", _board_part_prompt(slots, preset, "props"), 768, 768, OBJ_NEG),
         # heads 不在这里：它必须等三视图裁出面部特写后再走 img2img（见下）
