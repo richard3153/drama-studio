@@ -20,11 +20,11 @@ Row = tuple
 
 
 def _o(i, zh, en, lo, hi, typ, hint, src):
-    return (i, "object", tuple(zh), tuple(en), lo, hi, typ, hint, src)
+    return (i, "object", tuple(zh), tuple(en), round(lo, 1), round(hi, 1), round(typ, 1), hint, src)
 
 
 def _s(i, zh, en, lo, hi, typ, hint, src):
-    return (i, "scene", tuple(zh), tuple(en), lo, hi, typ, hint, src)
+    return (i, "scene", tuple(zh), tuple(en), round(lo, 1), round(hi, 1), round(typ, 1), hint, src)
 
 
 def _r(v: float) -> float:
