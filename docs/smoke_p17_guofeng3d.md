@@ -87,6 +87,54 @@
 
 → 修 QC 软判 + 风格锁双保险（第 7/8 条），重启后端，批次从 s4 续跑，s1–s3 待定点重出。
 
+### 6.1 18 镜首帧结果（重启后端、QC 单问复核生效后）
+
+批次 1904 中途重启后端 → 任务自动续跑（1905，从 s9 起 10 镜），18 镜全部出图：
+
+| 判定 | 镜号 | 说明 |
+|---|---|---|
+| pass | s8 / s9 / s10 / s12 | 100 分。**s8–s10 是修完风格锁与复核探针之后出的**，画风判 3D 通过，说明修复有效 |
+| fail（真缺陷） | s5 / s11 | 前景巨型糊手 + 两个同款小满（s5）；s11 空镜却有人 + 巨手 |
+| fail（空镜带人） | s16 / s17 / s18 | 镜卡 `characters_json=[]`（更鼓特写 / 摇长街 / 俯瞰长街），画面却长出一个人 |
+| fail（角色/道具） | s1 / s2 / s4 / s6 / s7 | s1/s2 是修复前的历史图（写实、手绘插画）；s6 上衣要黄画成白袍；s4/s7 动作与镜卡不符 |
+
+**空镜带人的根因**（本轮新发现，已修代码、未重出图）：场景 5「长街尽头·城楼前」的
+**主视图自带一个比例参照小人**（`p17_scene5_main_*.png` 街心站着一个背影），空镜首帧以它
+当 `init=场景弱锚 denoise 0.93` 重绘，模型把那个小人放大成主角。修法写进
+`design_board.scene_part_prompt`：主视图/第二角度前置写死
+`an empty unpopulated location, absolutely nobody in the frame` +
+`no people, no human figure, no silhouette, no standing crowd`，从底图上断掉人形先验。
+
+**QC 单问复核实测**（`Q1B_PEOPLE` / `Q1B_STYLE`，本轮新增）：s5 这类多人 3D 画面，旧的
+三合一提问会读成「0 人 / 手绘插画」；改成数人、判画风各问一句后，s8/s9/s10/s12 全部判
+pass 且分数 100，画风不再误报手绘。
+
+### 6.2 配音（TTS）
+
+阿昭 → `zh-CN-YunxiNeural`、小满 → `zh-CN-XiaoyiNeural`、旁白 → `zh-CN-YunyangNeural`（新建项目时自动锁）。
+`POST /episodes/3/tts` → task **1907**：**4 条台词全部出声**（s4 小满、s7 阿昭、s14 小满+阿昭）。
+
+### 6.3 视频 / 成片 / 导出
+
+| 环节 | 接口 | 结果 |
+|---|---|---|
+| 视频（含尾帧） | `POST /episodes/3/batch-videos`（task 1908） | 8GB 单条约 **13 分钟**（H3 Turbo 4 步，长边 960）；本轮出口 4 镜（s1–s4），其余续跑中 |
+| 成片 | `POST /episodes/3/export-final`（task 1909） | `final_ep3.mp4` **86.7s**（14 镜无视频 → 静图运镜兜底）＋ `final_ep3_mix.mp4`（带轨混音） |
+| 剪辑工程版 | `POST /episodes/3/edl/render`（task 1914） | `final_ep3_edit.mp4` 86.7s，逐镜 seg001–seg018 |
+| 字幕 | `POST /episodes/3/align-srt`（task 1910） | `final_ep3_asr.srt` 6 行；TTS 侧的 `final_ep3.srt` / `final_ep3_edit.srt` 同时存在 |
+| FCPXML | `POST /episodes/3/export-fcpxml`（task 1912） | `export/ep3.fcpxml` |
+| 剪映草稿 | `POST /episodes/3/export-jianying`（task 1911） | `export/jianying_ep3/draft_content.json` |
+| BGM 自动选曲 | `POST /episodes/3/bgm/pick` | 从 249 条里挑中 `Cinematic Piano`（119 BPM，按小节对齐到 4s 后总长被成片拉长） |
+| 4 轨分轨 | `POST /episodes/3/tracks/export` | 台词 / BGM / 音效 / 环境音各一条 + `track_report.json`、`tracks_shots/` 按镜切片 |
+
+实测发现的两个链路口径问题（未改代码，登记如下）：
+
+1. **剪辑页 EDL 不会跟着视频自动重建。** 视频只出了 1 镜时建的 EDL 是「1 段 4.0s」，
+   之后 4 镜视频 + 成片 86.7s，剪辑页仍显示 4s、分轨导出也按 4s 算（且这次直接 500）。
+   `POST /episodes/3/edl/reset` 重建后变成 18 段、86.7s，分轨导出恢复 200。→ 成片后应先重建时间轴。
+2. **分轨导出在"时间轴与成片不一致"时会 500 而不是给可读报错。** 端点里已经 `try/except` 包了
+   `HTTPException(400, "分轨导出失败：…")`，实际返回的却是裸 500，错误信息没落到响应里。
+
 ## 7. 本轮修掉的 bug（逐条附根因）
 
 | # | 现象 | 根因 | 修法 |
@@ -101,6 +149,10 @@
 | 8 | 3D 国风首帧出成真人剧照 | 负面只有 `photorealistic photograph`，Qwen 编辑通道照抄 init 材质 | 正向写 `not a photograph`，负面补实拍一族 |
 | 9 | 首帧提示词 `warm skin, warm skin` | 正向词从不去重 | 选模板前过 `dedupe_prompt()` |
 | 10 | 比例锚显示 `24.383999999999997` | 浮点直出 | 落盘与展示各取一位小数 |
+| 11 | 3 人 3D 画面被 QC 判成「0 人 / 手绘插画」四项齐 fail | 一条提问同时问人数/景别/画风/一致性，2b 答不准 | 可疑时各补一个单选题（`Q1B_PEOPLE` / `Q1B_STYLE`）；修后 s8–s10/s12 判 pass 100 分 |
+| 12 | 多人镜把同一角色画两份 | 负面块没有"复制人"词 | 补 `duplicate character / cloned face / identical twins / extra person with the same look` |
+| 13 | 空镜首帧里长出主角（s16/s17/s18） | 场景 5 主视图自带比例参照小人，空镜拿它当 init | 场景板提示词前置「绝对没人」+ `no people / no human figure / no silhouette` |
+| 14 | 排队文案「前面还有 N 条」不刷新 | 创建时快照 | 拿到 GPU 时重算并推送（`_refresh_queue_stages`） |
 
 ## 8. 界面截图
 
@@ -109,7 +161,12 @@ README「界面一览」「后台配置」两节按页签逐张引用。
 
 ## 9. 结论与遗留
 
-- 3D 国风这条链能跑通：大纲→剧本→拆解→候选→资产→首帧→质检，每步都可重跑。
+- 3D 国风这条链**端到端跑通**：大纲→剧本→拆解→候选→资产→首帧→质检→配音→视频→成片→剪辑工程→字幕→FCPXML/剪映→分轨，每一步都有产物落盘。
 - 风格漂移是这条链最脆的一环：**风格锁必须在正向与负向两侧同时写死**，只靠正向词会被 init 图带跑。
-- QC 对"远景小物 / 画风"的判定偏严，已软判道具；画风仍硬判（这是对的，画风不一致剪进成片会露馅）。
-- 遗留：小满侧脸走形与三视鞋子不一致（角色板层面，需在拼版提示词里锁"同一双鞋"）；场景 2 历史图未重出（生成逻辑已修）。
+- 空镜最脆的是**底图**：只要场景图里有一个比例小人，空镜就一定长出活人 —— 场景设计图必须是"绝对没人"的空场。
+- 8GB 显存下真正的瓶颈是 H3 视频（13 分钟/条），首帧 1–2 分钟、多人合成 10–15 分钟都还能接受；
+  18 镜视频 ≈ 4 小时，冒烟时按"先出口 4 镜验证链路，其余后台续跑"处理。
+- 遗留：① 小满侧脸走形与三视鞋子不一致（角色板层面，需在拼版提示词里锁"同一双鞋"）；
+  ② 场景 2 历史图未重出（生成逻辑已修）；③ s11 巨手、s5 复制人属模型缺陷，需重掷或多候选择优；
+  ④ 剪辑 EDL 不随视频自动重建（见 6.3），成片后应先 `edl/reset`；
+  ⑤ 剩余 14 镜视频仍在后台批量（task 1908，已恢复运行）。

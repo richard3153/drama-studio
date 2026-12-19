@@ -221,8 +221,24 @@ real human skin texture / visible pores / documentary footage` 一族。
 
 **10. 比例锚数值浮点噪声。** 配置页出现 `24.383999999999997–25.4 cm`。修：落盘与展示各做一次一位小数取整。
 
-> P17 状态：资产 10 个实体、20 张图已出；18 镜首帧批量在跑（s1 因画风判 fail，已随风格锁修复重出）。
-> 视频 / TTS / 成片 / 导出随后按同一项目跑，结论写进 `docs/smoke_p17_guofeng3d.md`。
+**11. QC 三合一提问把 3 人 3D 画面读成「0 人 / 手绘插画」。** 一条问题里同时问人数、景别、画风、角色一致性，
+2B 模型答不准，s5 明明 3 人 3D 渲染却四项全判 fail。修：可疑时**各补一个单选题**（`Q1B_PEOPLE` 只问人数、
+`Q1B_STYLE` 只回 photo/cg3d/drawing 三个布尔），成本极低。修后 s8/s9/s10/s12 判 pass（100 分），画风不再误报手绘。
+
+**12. 多人镜把同一个角色复制两份。** 负面块补 `duplicate character, two copies of the same person, cloned face,
+identical twins, repeated person, extra person with the same look`。
+
+**13. 空镜首帧里长出主角。** 场景 5「长街尽头」的主视图自带一个比例参照小人，空镜镜卡（`characters_json=[]`）
+拿它当 `init` 重绘，模型把那个小人放大成主角，s16/s17/s18 三镜全部中招。
+修：场景板主视图 / 第二角度提示词前置写死 `an empty unpopulated location, absolutely nobody in the frame` +
+`no people, no human figure, no silhouette, no standing crowd`，从底图上断掉人形先验。
+
+**14. 排队文案一入队就定格。** 「前面还有 N 条」是创建时快照，队首让位后不再刷新。修：拿到 GPU 时重算并推送（`_refresh_queue_stages`）。
+
+> P17 实测记录（2026-12-19 收盘）：资产 10 实体 / 20 图、18 镜首帧全部出图（4 镜 pass、其余 fail 各有明确原因）、
+> 配音 4 条台词全部出声、视频按 8GB 单条约 13 分钟续跑中（已出 4 镜，其余排队）、
+> 成片 `final_ep3.mp4` 86.7s（缺视频的镜用静图运镜兜底）、SRT / FCPXML / 剪映草稿 / 4 轨分轨 / EDL 渲染全部跑通。
+> 逐镜结果与根因写在 `docs/smoke_p17_guofeng3d.md`。
 
 ---
 
@@ -232,7 +248,7 @@ real human skin texture / visible pores / documentary footage` 一族。
 |---|---|---|
 | 单镜首帧（单人） | qwen_image | 约 1–2 分钟 |
 | 单镜首帧（多人合成 4 参考） | qwen_image | 约 10–15 分钟 |
-| 视频（5s 上下） | H3 Turbo 20G | 热态 2–4 分钟/条 |
+| 视频（5s 上下） | H3 Turbo 20G | 热态 2–4 分钟/条；冷态换页时实测 **13 分钟/条**（P17 s1–s4） |
 | 视频（5s 上下） | WAN2.1 480P | 约 108 秒/条 |
 | 视频（短镜） | LTX-2.3 768 | 约 2 分钟/条 |
 | 资产设计图 | Qwen / SDXL | 20–60 秒/张（含拼版） |

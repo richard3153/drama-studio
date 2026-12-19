@@ -404,11 +404,18 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
         # "雨夜街道 / 湿地反光 / 高对比阴影"的写实先验带走（P14 场景板复现）。
         return ", ".join(x for x in (
             lock, _medium_pos(preset), space,
+            # 【#321】空场句必须紧跟主体词出现，且要写死"一个人都没有"：
+            # P17 场景 5 主图只写了句尾 "unoccupied interior space, empty set"，
+            # Qwen 在长街里塞了一个小人（"给比例做参照"的先验），结果 3 个空镜首帧
+            # 全拿它当底图，长出了大活人。空镜的底图不能自带人。
+            "an empty unpopulated location, absolutely nobody in the frame",
             "wide establishing shot of the whole space",
             "eye-level camera at the far end looking along the main axis",
             "clear foreground midground and background layers",
             era_anchor, elems, _scale, light, (f"mood: {mood}" if mood else ""),
-            "unoccupied interior space, empty set", tail) if x)
+            "unoccupied interior space, empty set",
+            "no people, no human figure, no silhouette, no standing person, no crowd",
+            tail) if x)
 
     if part == "angle2":
         # 第二角度：给美术和首帧一个"反向机位"参考，必须同空间同光
@@ -416,7 +423,9 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
             space, "the same location seen from the opposite camera angle",
             "medium-wide shot from the other end of the space looking back",
             "identical architecture, identical furniture layout, identical lighting",
-            era_anchor, _scale, light, "unoccupied empty space", lock, _medium_pos(preset), tail) if x)
+            era_anchor, _scale, light, "unoccupied empty space",
+            "no people, no human figure, no silhouette, no crowd",
+            lock, _medium_pos(preset), tail) if x)
 
     if part == "plan":
         # 顶视平面草图：这是工具图，故意不吃画风锁 —— 套上 anime/3D 词会变成插画版
