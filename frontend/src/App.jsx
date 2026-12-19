@@ -212,6 +212,11 @@ function ProjectsPage({ projects, reload, selectProject }) {
 /* ---------- P1 剧本工作台 ---------- */
 /* ---------- 镜头卡（故事板数据层，决策 C） ---------- */
 const CAMERA_MOVES = ['固定', '推', '拉', '横摇', '竖摇', '移', '跟', '升降', '环绕', '手持']
+// #323 承接条用的转场中文名（后端 TRANSITIONS + hard_cut 的展示映射）
+const TRANS_LABEL = {
+  match_cut: '匹配剪辑', insert_cut: '插入镜', whip_pan: '甩镜',
+  object_pass: '遮挡转场', light_flash: '光闪过场', hard_cut: '直切',
+}
 const CAMERA_SPEEDS = [['slow', '慢'], ['normal', '正常'], ['fast', '快'], ['whip', '甩镜']]
 
 /* 批量生成操作条（M4/M5）：批量首帧 / 批量视频 / 一键全流程，幂等可重跑 */
@@ -1652,7 +1657,9 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
         </div>)}
     </div>
 
-      {shots.map(s => { const st = s.video_path ? 'done' : s.first_frame_path ? 'half' : 'none'; return (
+      {shots.map((s, si) => { const st = s.video_path ? 'done' : s.first_frame_path ? 'half' : 'none';
+        const prev = si > 0 ? shots[si - 1] : null;
+        const next = si < shots.length - 1 ? shots[si + 1] : null; return (
         <div key={s.id} id={`shot-card-${s.idx}`} className="shot-card"
           style={s.qc_status === 'fail' ? { borderLeft: '3px solid var(--err)' } : undefined}>
           {/* 卡片头 */}
@@ -1684,6 +1691,25 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
               style={{ marginLeft: s.qc_status ? 6 : 'auto' }}
               title={`内部状态 ${s.status || 'planned'}`}>
               {st === 'done' ? '已出片' : st === 'half' ? '仅首帧' : '待生成'}
+            </span>
+          </div>
+          {/* #323 承接条：把"前后关联"摊在卡片上——上一镜是什么、怎么接进来、下一镜要接什么。
+              分镜原来是 18 张互不相干的卡，只看单卡永远看不出连贯性。 */}
+          <div className="shot-bridge" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center',
+            gap: 6, fontSize: 11, color: 'var(--dim)', margin: '4px 0 2px', lineHeight: '16px' }}>
+            <span title="上一镜（景别/主体/动作）">
+              ↑ {prev ? `#${prev.idx} ${prev.shot_size} · ${(prev.characters || []).length ? (prev.characters || []).join('/') : '空镜'} — ${(prev.subject_action || '').slice(0, 16)}`
+                : '开场镜（无上镜可承接）'}
+            </span>
+            <span style={{ color: 'var(--accent-strong)' }} title="本镜的接法（转场方式，由导演执法层判定）">
+              ⇢ {TRANS_LABEL[s.transition_in] || '直切'}
+            </span>
+            <span style={{ color: 'var(--accent-strong)' }} title="下一镜怎么接上">
+              ⇢ {next ? (TRANS_LABEL[next.transition_in] || '直切') : '—'}
+            </span>
+            <span title="下一镜（景别/主体）">
+              {next ? `#${next.idx} ${next.shot_size} · ${(next.characters || []).length ? (next.characters || []).join('/') : '空镜'}`
+                : '收场镜（片尾）'}
             </span>
           </div>
           {s.qc_status === 'fail' &&

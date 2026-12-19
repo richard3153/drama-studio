@@ -1,0 +1,432 @@
+"""#323 导演思维执法（Director Pass）：运镜弧线 / 手性 / 落地 / 转场 / 光影。
+
+为什么要有这一层：拆镜是"逐镜独立生成"，模型每镜各写一套运镜与光位，
+合起来看就是"18 段互不相干的素材"——推镜推到更宽的景别（推近人脸又弹回正常）、
+手在这一镜是左手下一镜是右手、人在画面里原地踏步、人物特写直接切到道具特写
+没有任何桥接、一镜一个光位。这些都是**剪辑层**的问题，单镜提示词再准也治不了，
+必须在镜与镜之间做一次结构性执法。
+
+规则来源（公开的分镜/剪辑通行做法，归档见 docs/director_rules_323.md）：
+1. 推镜只能越推越紧，落幅不得比起幅更宽；已在特写则改为"原地微推"（不写落幅）。
+2. 拉镜只能越拉越开，落幅不得比起幅更紧。
+3. 固定镜没有落幅景别（写了会输出 "framed as 近景" 的空运镜）。
+4. 相邻景别跨两级以上、或主体从人切到物 → 必须有转场语（match_cut / insert_cut）。
+5. 插入镜（人 → 道具细节）由上一镜的视线或动作带出，镜头本身不再运动。
+6. 站定的人物不许有位移动作；行走的人物必须"每一跨步真的走过地面"。
+7. 同一时空的镜头共用一条光位基线；只有画面内的光源（灯芯/火/掌心）能做局部加重。
+8. 运镜动机必须是画面内的由头，英文进提示词（中文动机在英文模板里是噪音）。
+"""
+
+from __future__ import annotations
+
+import re
+
+# 景别由远到近。特写之后不再有"更紧"的可选值（大特写只在极少镜头用，且不可由
+# 推镜自动生成——自动生成会把人脸推到只剩一只眼睛）。
+SIZE_ORDER = ["远景", "全景", "中景", "近景", "特写"]
+
+# 中文动作句里藏着的运镜指令：拆镜模型常把"快摇/升起/俯瞰"写进 subject_action，
+# 而 camera_move 仍是固定 → 视频里既有固定机位又有摇镜描述，两条指令互相打架。
+# 【#323】只认"整句就是运镜"的分句：早期版本按正则全局搜，结果雪粒"落下"被判成
+# 镜头下摇（P17 s1 定场镜变成 crane down，观众看到镜头莫名其妙往下沉）。
+_CAMERA_CLAUSE_PATTERNS = [
+    (re.compile(r"^(快摇|甩镜|摇镜|横摇|摇至|摇向)"), "横摇", ""),
+    (re.compile(r"^(缓缓?推|推近|推进|推向|镜头推)"), "推", "in"),
+    (re.compile(r"^(缓缓?拉远|拉远|拉开|后拉|镜头拉)"), "拉", "out"),
+    (re.compile(r"^(缓缓?升起|缓缓?上升|升镜|升到高处)"), "升降", "up"),
+    (re.compile(r"^(下降|俯冲|下摇|镜头下沉)"), "升降", "down"),
+    (re.compile(r"^(俯瞰|俯拍)"), "升降", "up"),
+]
+
+
+def _camera_from_action(act: str):
+    """动作句里有没有真正的运镜指令。只认分句开头，不认句子中间的动词。"""
+    for clause in re.split(r"[，,。；;、]", act or ""):
+        c = clause.strip()
+        if not c:
+            continue
+        for pat, move, direction in _CAMERA_CLAUSE_PATTERNS:
+            if pat.search(c):
+                return move, direction
+    return "", ""
+
+_MOVE_EN_MOTIVE = {
+    "推": "the subject's attention locks onto what it is looking at, and the camera leans in with it",
+    "拉": "the beat lands and the camera opens the space back up around the subject",
+    "跟": "the camera keeps pace with the walking figure, matching its speed",
+    "横摇": "the camera follows the direction of the look across the space",
+    "竖摇": "the camera follows the vertical line of the subject's gaze",
+    "升降": "the camera rises with the reveal of the street below",
+    "环绕": "the camera circles the subject as the beat turns",
+    "手持": "handheld camera keeps close to the moving subject",
+}
+
+# 画面内光源：只有这些能作为本镜的局部光，其余一律回到基线。
+_INFRAME_LIGHT = re.compile(r"灯芯|火苗|火焰|烛|灯焰|灯笼|掌心|窗|月|雪光|更鼓|炉")
+
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+# 站定 / 位移 / 视线 三类动作词
+_STAND = re.compile(r"站|立|停|伫|蹲|跪|坐|凝望|仰望|抬头|低头|看着|盯")
+_WALK = re.compile(r"走|跑|奔|穿行|追|赶|迈步|跑动|行走|掠过")
+_GAZE = re.compile(r"看|望|盯|凝视|视线|目光|注视")
+
+
+def size_idx(size: str) -> int:
+    s = (size or "").replace("大", "").strip()
+    for i, name in enumerate(SIZE_ORDER):
+        if name == s:
+            return i
+    # "中近景/中全景"这类合成词取靠后（更紧）的那个
+    for i in range(len(SIZE_ORDER) - 1, -1, -1):
+        if SIZE_ORDER[i] in s:
+            return i
+    return -1
+
+
+def _tighter(size: str) -> str:
+    i = size_idx(size)
+    if i < 0:
+        return ""
+    return SIZE_ORDER[min(i + 1, len(SIZE_ORDER) - 1)]
+
+
+def _wider(size: str) -> str:
+    i = size_idx(size)
+    if i <= 0:
+        return SIZE_ORDER[0]
+    return SIZE_ORDER[max(i - 1, 0)]
+
+
+def _act(s: dict) -> str:
+    return (s.get("subject_action") or s.get("action") or "").strip()
+
+
+def _chars(s: dict) -> list:
+    c = s.get("characters") or []
+    if not isinstance(c, list):
+        c = [c]
+    # 拆镜偶发写出 characters=[""]（道具被挪走后留的空位），空串不算人
+    return [x for x in c if str(x).strip()]
+
+
+# ---------------------------------------------------------------- 1. 运镜弧线
+# 中文动机 → 英文"由头"：拆镜给的理由是"揭出关键信息/收尾把人物留在环境里"这类
+# 中文短语，翻译缓存里又常常串成别的项目的人名（现场出现过 Chen Mo）。
+# 这里按"由头类型"归一，保证同一类运镜在任何一集里说同一句话。
+_MOTIVE_BY_CAUSE = [
+    (re.compile(r"开场|交代|建立|定场"), "the shot opens on the space and sets the geography before anything moves"),
+    (re.compile(r"揭出|关键|细节|信息|注意|看清"), "the detail is the point of the shot, so the lens leans in until the eye has nowhere else to go"),
+    (re.compile(r"收尾|收场|拉远|留下|环境|退"), "the beat lands and the camera opens the space back up, leaving the figures inside it"),
+    (re.compile(r"跟随|跟着|跟上|追"), "the camera keeps pace with the moving figure instead of letting it walk through the frame"),
+    (re.compile(r"压|紧|逼|情绪|心跳|呼吸"), "the pressure of the beat builds and the lens tightens with it"),
+]
+
+_CJK_ANY = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _motive_en(mot: str, move: str, idx: int) -> str:
+    """中文动机归一成英文由头；已经是英文且不含中文就原样返回。"""
+    mot = (mot or "").strip()
+    if not mot:
+        return ""
+    for pat, en in _MOTIVE_BY_CAUSE:
+        if pat.search(mot):
+            # "开场先交代空间"出现在第 2 镜之后＝张冠李戴，一律换成该运镜的通用由头
+            if pat.pattern.startswith("开场") and idx and int(idx) > 1:
+                return _MOVE_EN_MOTIVE.get(move, en)
+            return en
+    if _CJK_ANY.search(mot):
+        return _MOVE_EN_MOTIVE.get(move, "")
+    return mot
+
+
+def _fix_camera_arc(shots: list[dict], stats: dict) -> None:
+    for s in shots:
+        act = _act(s)
+        mv = (s.get("camera_move") or "固定").strip()
+        # 动作句里藏着运镜，但机位写的是固定 → 认动作句（观众最终看的是画面）
+        if mv == "固定" and act:
+            move, direction = _camera_from_action(act)
+            if move:
+                s["camera_move"] = move
+                s["camera_dir"] = direction or s.get("camera_dir") or ""
+                s["camera_speed"] = s.get("camera_speed") or "slow"
+                mv = move
+                stats["camera_from_action"] += 1
+        if mv == "固定":
+            if (s.get("framing_end") or "").strip():
+                s["framing_end"] = ""
+                stats["end_cleared"] += 1
+            # 固定机位没有运镜，就不能留着"缓推/开场交代空间"这类运镜动机：
+            # 前端会把它当运镜理由展示，重渲时也会被翻译层带进提示词（P17 s11/s16 现场）。
+            if (s.get("camera_motivation") or "").strip():
+                s["camera_motivation"] = ""
+                stats["motive_cleared"] = stats.get("motive_cleared", 0) + 1
+            continue
+
+        fs = (s.get("framing_start") or s.get("shot_size") or "").strip()
+        fe = (s.get("framing_end") or s.get("shot_size") or "").strip()
+        s["framing_start"] = fs
+        if mv == "推":
+            if size_idx(fe) <= size_idx(fs):
+                if size_idx(fs) >= size_idx("特写"):
+                    # 已经是特写：再"推"只能是原地微推。写落幅就会输出
+                    # "from close-up to medium close-up"——推近却落到更宽的景别，
+                    # 观众看到的就是"推上去又弹回来"（P17 s13/s16 现场）。
+                    s["framing_end"] = ""
+                    stats["push_hold"] += 1
+                else:
+                    s["framing_end"] = _tighter(fs)
+                    stats["arc_fixed"] += 1
+        elif mv == "拉":
+            if size_idx(fe) >= size_idx(fs):
+                s["framing_end"] = _wider(fs)
+                stats["arc_fixed"] += 1
+
+        # 动机：中段镜头不许复用"开场"文案；中文动机按"由头类型"换成固定英文句。
+        mot = (s.get("camera_motivation") or "").strip()
+        idx = s.get("idx") or s.get("shot_no") or 0
+        if isinstance(idx, str):
+            idx = int(idx) if idx.isdigit() else 0
+        en_mot = _motive_en(mot, mv, idx)
+        if not en_mot and mv and mv != "固定":
+            # 会动的镜头必须说清"为什么动"，否则模型按模板惯性乱走（s15/s18 曾无由头升降）
+            en_mot = _MOVE_EN_MOTIVE.get(mv, "")
+        if en_mot and en_mot != mot:
+            s["camera_motivation"] = en_mot
+            stats["motive_fixed"] += 1
+
+
+# ---------------------------------------------------------------- 2. 落地（防原地踏步）
+def _ground_clause(act: str, chars: list) -> str:
+    if not chars:
+        return ""
+    walk = bool(_WALK.search(act))
+    stand = bool(_STAND.search(act))
+    if walk and not stand:
+        return ("each stride covers real ground, the body travels across the frame from "
+                "one mark to another, the ground slides beneath the feet, no treadmill stepping")
+    if stand:
+        return ("feet planted on the ground, weight settled on both feet, the body stays on "
+                "its mark and does not drift, only the upper body and head move")
+    return ""
+
+
+def _attach_ground(shots: list[dict], stats: dict) -> None:
+    for s in shots:
+        act = _act(s)
+        g = _ground_clause(act, _chars(s))
+        if g:
+            s["motion_ground"] = g
+            stats["ground"] += 1
+        # 动作里已经"停住/站定"，姿态却还留着 walking → 首帧必然画出半走半停，
+        # 视频接着就原地蹭（P17 s1："one standing, one walking" + 人群穿行）。
+        if _STAND.search(act) and not _WALK.search(act):
+            post = s.get("posture") or {}
+            if isinstance(post, dict):
+                fixed = {k: ("stand" if str(v).strip().lower() in ("walk", "run", "行走", "走", "跑")
+                             else v) for k, v in post.items()}
+                if fixed != post:
+                    s["posture"] = fixed
+                    stats["posture_fix"] = stats.get("posture_fix", 0) + 1
+
+
+# ---------------------------------------------------------------- 3. 转场
+def _fill_transitions(shots: list[dict], stats: dict) -> None:
+    for i, s in enumerate(shots):
+        prev = shots[i - 1] if i else None
+        if not prev:
+            s["transition_in"] = ""
+            continue
+        cur_t = (s.get("transition_in") or "").strip()
+        p_chars, c_chars = _chars(prev), _chars(s)
+        # 同一时间段 = 同一时空的连续镜头。旧版拿 scene_name 比，同一个长街被拆成
+        # 四个场名（长街/灯架下/灯芯特写/城楼前），于是场内连镜被塞了 object_pass /
+        # whip_pan 这种"换场地"转场——用户看到的正是"镜头莫名甩一下"（P17 s5/s9/s13）。
+        same_place = (s.get("tod") or "夜") == (prev.get("tod") or "夜")
+        jump = abs(size_idx(s.get("shot_size") or "") - size_idx(prev.get("shot_size") or ""))
+
+        # ① 人 → 物件细节：必须走插入镜。这一条不看拆镜写了什么，因为 LLM 在这里
+        #    默认写 hard_cut（"从人直接切到手"就是它写出来的）。
+        if p_chars and not c_chars and size_idx(s.get("shot_size") or "") >= size_idx("特写"):
+            if cur_t != "insert_cut":
+                s["transition_in"] = "insert_cut"
+                s["_insert_of_prev"] = True
+                stats["trans_insert"] += 1
+            continue
+
+        if same_place:
+            # ② 场内连镜不许用"换场地"转场（遮挡/甩镜/光闪过场）
+            if cur_t in ("object_pass", "whip_pan", "light_flash"):
+                s["transition_in"] = "match_cut" if jump >= 2 else "hard_cut"
+                stats["trans_match"] += 1
+            # ③ 景别跨两级以上必须给匹配剪辑（否则观众看到的是位置乱跳）
+            elif jump >= 2 and cur_t in ("", "hard_cut"):
+                s["transition_in"] = "match_cut"
+                stats["trans_match"] += 1
+            elif not cur_t:
+                s["transition_in"] = "hard_cut"
+                stats["trans_filled"] += 1
+        elif not cur_t:
+            s["transition_in"] = ("light_flash" if (s.get("tod") or "") != (prev.get("tod") or "")
+                                  else "object_pass")
+            stats["trans_filled"] += 1
+
+
+def _insert_guidance(shots: list[dict]) -> None:
+    """插入镜的运镜：镜头已经在细节上，不再推拉（推 = 观众看到画面在爬）。"""
+    for s in shots:
+        if s.get("transition_in") == "insert_cut":
+            if (s.get("camera_move") or "") in ("推", "拉", "跟"):
+                s["camera_move"] = "固定"
+                s["camera_dir"] = ""
+                s["framing_start"] = s.get("shot_size") or s.get("framing_start") or ""
+                s["framing_end"] = ""
+                s["camera_motivation"] = ""
+
+
+# ---------------------------------------------------------------- 4. 光影基线
+def _light_dir_key(text: str) -> str:
+    t = text or ""
+    if re.search(r"逆光|背光|轮廓光", t):
+        return "back"
+    if re.search(r"顶光|上方", t):
+        return "top"
+    if re.search(r"侧光|侧逆|左前|右前|左上方|右上方", t):
+        return "side"
+    if re.search(r"正面光|平光", t):
+        return "front"
+    return ""
+
+
+def _unify_light(shots: list[dict], stats: dict) -> None:
+    """同一时空一条基线：取本段最宽镜头的光位当基线，其余镜头服从。
+
+    拆镜给每镜写的"掌心暖白主光"这类局部光，只有画面里真的有那盏灯/那团火
+    才留作加重，否则它就是上一镜的残留（P17 s10-s12 整条街都在"掌心暖白"）。
+    """
+    if not shots:
+        return
+    # 按 (场次时间段) 分组：同 tod 视为同一段连续时间
+    groups: dict = {}
+    for s in shots:
+        groups.setdefault((s.get("tod") or "夜"), []).append(s)
+    for _key, group in groups.items():
+        base = ""
+        widest = min(group, key=lambda x: size_idx(x.get("shot_size") or "中景") if size_idx(x.get("shot_size") or "") >= 0 else 9)
+        cand = (widest.get("light") or widest.get("light_baseline") or "").strip()
+        for s in group:
+            if (s.get("light_baseline") or "").strip():
+                base = s["light_baseline"].strip()
+                break
+        base = base or cand
+        if not base:
+            continue
+        base_key = _light_dir_key(base)
+        for s in group:
+            cur = (s.get("light") or "").strip()
+            act = _act(s)
+            # 画面内光源只能"加重"，不能替代基线；而且必须三样都对得上：
+            # ① 本镜是近景/特写（光斑才看得见）② 光描述里的光源词在本镜动作里真出现
+            # ③ 本镜不是全景（全景里写"掌心暖白主光"=上一镜的残留，P17 s12 现场）。
+            accent_ok = (bool(_INFRAME_LIGHT.search(cur))
+                         and size_idx(s.get("shot_size") or "") >= size_idx("近景")
+                         and any(w in act for w in _INFRAME_LIGHT.findall(cur)))
+            if not cur:
+                s["light"] = base
+                stats["light_inherited"] += 1
+            elif accent_ok and base not in cur:
+                s["light"] = f"{base}，{cur}"
+                stats["light_accent"] += 1
+            elif cur != base:
+                s["light"] = base
+                stats["light_reset"] += 1
+            s["light_baseline"] = base
+
+
+# ---------------------------------------------------------------- 5. 空景词清理
+_EMPTY_PHRASE = re.compile(
+    r"unoccupied interior space|empty set|environment concept art|wide establishing shot")
+
+
+def strip_empty_set(text: str) -> str:
+    """含人物的镜头不许带"空场/无人"词：这类词与人物互相抵消，
+    实测是本项目"人物锁不住"的一个稳定来源。"""
+    t = _EMPTY_PHRASE.sub("", text or "")
+    return ", ".join(x.strip() for x in t.split(",") if x.strip())
+
+
+# 人物专用词：空镜/道具特写里出现这些，等于让模型往空景里塞一张脸。
+# P17 s11（灯芯特写）实测视频提示词里带着 "jaw clenched, brow furrowed,
+# raw emotion breaking through / face fills the frame / eyes locked on the trigger
+# object"——一整串人脸词，而这一镜一个人都没有。
+_HUMAN_TOKENS = (
+    "body caught mid-motion", "eyes locked on the trigger object", "jaw clenched",
+    "brow furrowed", "raw emotion breaking through", "expressive facial performance",
+    "natural body movement", "camera movement motivated by subject action",
+    "face fills the frame", "subtle micro-expression visible",
+    "chest and face fill most of the frame", "facial expression prominent",
+    "body language readable", "mouth shapes", "mid-action body mechanics readable",
+    "follow-through visible", "shoulders and head taking the strain",
+    "full body visible with breathing room", "full body from head to feet",
+)
+
+
+def strip_human_tokens(text: str) -> str:
+    """空镜/道具镜去人物词（视频层用）。"""
+    t = text or ""
+    out = []
+    for seg in t.split(","):
+        s = seg.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if any(tok in low for tok in _HUMAN_TOKENS):
+            continue
+        out.append(s)
+    return ", ".join(out)
+
+
+# 物件景别：SHOT_SIZE_EN 里的特写/近景写的是人脸（face fills the frame），
+# 空镜用它就会把道具镜写成"一张脸"。物件镜用这套。
+OBJECT_SIZE_EN = {
+    "远景": "extreme wide shot, the location dominates the frame",
+    "全景": "wide shot of the empty location, spatial layout readable",
+    "中景": "medium shot of the object within its setting",
+    "近景": "detail shot, the object occupies most of the frame",
+    "特写": "tight detail shot, the object fills the frame, material and edges sharp",
+    "大特写": "extreme macro detail, surface texture and wear visible",
+}
+
+
+def en_size_obj(size: str) -> str:
+    s = (size or "").strip()
+    return OBJECT_SIZE_EN.get(s, "")
+
+
+# ---------------------------------------------------------------- 入口
+def apply(shots: list[dict]) -> dict:
+    """对整集镜头做一次结构性执法（就地修改）。
+
+    调用点：拆解组装与 rebuild-prompts 两条链路，都要在**提示词渲染之前**跑，
+    且要在 _enforce_light 之后（基线统一优先于单镜自己的光位）。
+    """
+    stats = {"camera_from_action": 0, "end_cleared": 0, "push_hold": 0, "arc_fixed": 0,
+             "motive_fixed": 0, "ground": 0, "trans_insert": 0, "trans_match": 0,
+             "trans_filled": 0, "light_inherited": 0, "light_reset": 0, "light_accent": 0,
+             "empty_stripped": 0}
+    _fix_camera_arc(shots, stats)
+    _fill_transitions(shots, stats)
+    _insert_guidance(shots)
+    _unify_light(shots, stats)
+    _attach_ground(shots, stats)
+    for s in shots:
+        if not _chars(s):
+            continue
+        for key in ("image_prompt", "video_prompt", "key_frame_prompt", "end_frame_prompt"):
+            v = s.get(key)
+            if isinstance(v, str) and _EMPTY_PHRASE.search(v):
+                s[key] = strip_empty_set(v)
+                stats["empty_stripped"] += 1
+    return stats

@@ -302,6 +302,35 @@ identical twins, repeated person, extra person with the same look`。
 
 ---
 
+## 本轮（#323，2026-12-19）导演执法层：运镜弧线 / 手性 / 落地 / 转场 / 光影
+
+用户逐镜验收 P17 ep3 的 18 镜，指出九类"不像导演拍的"问题。新增 `backend/app/services/director_pass.py`
+做统一执法，拆解与 rebuild 两条链路都在**翻译之前**跑一次，18 镜一起改，不靠逐镜手调。
+
+| 现象（用户原话） | 根因 | 修法 |
+|---|---|---|
+| 分镜 3/6 手的左右正反反了，大拇指位置不对 | `_part_shot_vars` 把"双手握纱灯"压成 `a single clenched fist`，且无任何手性约束 | 双手分支 + `_hand_seg()` 写死手背朝镜头、左右手各在哪一侧、拇指朝哪条边、五指、腕部裁切 |
+| 分镜 1 人物原地踏步 | 首帧人物站定，但 beats 是"人群提灯穿行"，且 i2v 无落地约束；姿态还留着 `one walking` | `_attach_ground`：站定→双脚落地不移位；行走→每跨步真走过地面；`_posture_by_name()` 逐人按动作句改体位 |
+| 人物角色没锁住 | 含人物的提示词里混着 `unoccupied interior space / empty set / environment concept art` | `strip_empty_set()` 只对含人物的镜头剥离；无人镜改剥人脸词（`strip_human_tokens`） |
+| 分镜之间像独立存在、没连贯性 | 转场清一色 `hard_cut`，卡片上也看不到前后镜关系 | `_fill_transitions()` 按"人→物 / 同时空 / 景别跳级"分派 insert_cut / match_cut；分镜卡新增**承接条** |
+| 分镜 11 从人直接切到手，运镜逻辑不对 | 人→物特写硬切且无桥接句 | 强制 `insert_cut`（`the subject's eyes drop to the detail…` / 起幅已在细节上、不运镜） |
+| 分镜 13/16 拉近人脸又弹回正常 | `framing_end` 被硬编码"近景"，特写推镜写成 `from close-up to medium close-up` | 推必须更紧、拉必须更宽；**特写起手的推只做原地微推、不写落幅** |
+| 光影没控制好 | 同一段夜戏三套光，"掌心暖白主光"铺满整条街 | `_unify_light()` 同 tod 一条基线，局部光只在近景/特写且光源真出现在动作里才作加重 |
+| 要"导演思维 Skill" | — | `docs/director_rules_323.md`：14 条可执行规则 + 5 条网络来源，与 `golden_structure` / `_enforce_axis` / `_enforce_light` / `continuity` 的分层关系表 |
+| 分镜拆分排版与前后关联 | 分镜卡只有本镜信息 | 卡片头下加承接条：上一镜景别·主体 → 本镜转场 → 下一镜转场 → 下一镜，配 `TRANS_LABEL` 中英对照 |
+
+顺带修掉一处静默 bug：`reassemble_episode_prompts` 重建镜头字典时没带 `camera_move / framing_start /
+framing_end / shot_size`，于是 rebuild 出的视频提示词里 `camera:` 整段消失（"写了推、视频里没有运镜"），
+执法层也拿不到景别、所有跳级判断都退化成 0。补齐后 18 镜里 11 镜恢复运镜段。
+
+> 验收：`backend/tools/_test_director.py` 离线跑 18 镜（camera_from_action 3 / end_cleared 5 / push_hold 6 /
+> motive_fixed 3 / ground 5 / trans_insert 2 / trans_match 3 / light_reset 13 / light_accent 1）；
+> rebuild 三轮后库内运镜表 S1 固定、S2/S5/S6/S9/S13 推、S4/S8 拉、S15/S18 升降、S17 横摇，`framing_end` 全清为 hold；
+> s6 提示词含手性四句，s11/s16 无人像词，s1 首帧 `both standing` + 视频 `feet planted`。
+> **尚未重出这 6 镜的画面**（GPU 单镜约 13 分钟），代码与提示词侧已就绪。
+
+---
+
 ## 实测数据（RTX 4070 Laptop 8GB）
 
 | 任务 | 档位 | 实测 |
@@ -358,6 +387,7 @@ drama-studio/
 | `docs/face_restore_313.md` | GFPGAN 接入 |
 | `docs/wan5b_camera_profile_313.md` | Wan 5B 相机档与 48ch VAE |
 | `docs/kitten_tts_313.md` | kitten 多语 TTS 替换中文档 |
+| `docs/director_rules_323.md` | 导演执法 14 条规则 + 5 条网络来源 + 分层关系表 |
 | `docs/queue_concurrency_cfg_320.md` | 轻量通道并发与后台配置 |
 | `docs/healthcheck_318.md` | 全程序自查清单 |
 | `CHANGELOG.md` | 逐条变更流水（体量大，按需检索） |

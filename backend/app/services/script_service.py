@@ -28,6 +28,7 @@ from .action_vocab import detect_action, action_tokens   # 打斗词库（动作
 from .vfx_vocab import detect_vfx, vfx_tokens   # 特效词库（特效镜自动识别+编排词）
 from .prompt_clean import clean_video_prompt, clean_image_prompt   # 提示词去重（2026-12-05）
 from . import golden_structure as golden   # 爆款结构库（单集节拍表/题材五幕/镜头任务/状态账本）
+from . import director_pass   # #323 导演执法层（运镜弧线/手性/落地/转场/光影）
 
 LLM_TEMP = 0.3
 
@@ -305,14 +306,20 @@ def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
         from . import camera_rig as _cr
         seg = _cr.prompt_en(rig, framing_start=_en_size(framing_start) if framing_start else "",
                             framing_end=_en_size(framing_end) if framing_end else "")
-        if motivation:
-            seg += f", the move is triggered by {motivation}"
-        return seg
+        if seg:
+            if motivation:
+                seg += f", the move is triggered by {motivation}"
+            return seg
+        # 【#323】线控 rig 存在但渲染不出可用段（空 rig / 只有默认值）时，
+        # 旧版直接把整段运镜吞掉 —— 现场 s6/s13 都是"写了推、视频提示词里没有 camera"。
+        # 这里退回向量版，宁可给一句常规推镜，也不要让镜头语言凭空消失。
     if not move or move == "固定":
         return ""
     d = {"推": "dolly in / push in", "拉": "dolly out / pull back",
          "横摇": "pan", "竖摇": "tilt", "移": "truck / track sideways",
-         "跟": "follow the subject", "升降": "crane up-down",
+         "跟": "follow the subject",
+         # 升降不带方向时旧写法是 "crane up-down"——模型读到"上下都动"就两头晃（s15/s18 现场）
+         "升降": ("crane down" if direction == "down" else "crane up"),
          "环绕": "orbit around the subject (under 45 degrees)",
          "手持": "handheld follow with subtle drift"}.get(move, move)
     dr = {"left": "to the left", "right": "to the right", "up": "upward",
@@ -320,6 +327,10 @@ def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
     sp = {"slow": "slow and steady", "normal": "normal pace",
           "fast": "fast", "whip": "whip-fast"}.get(speed, "")
     seg = f"{d} {dr} {sp}".strip()
+    # #323：中文动机在英文模板里是噪音（实测 s13 输出 "triggered by 开场先交代空间"），
+    # 而且"开场"这套动机被中段镜头复用时解释不了任何事——有 CJK 就换成本镜真由头。
+    if motivation and re.search(r"[\u4e00-\u9fff]", motivation):
+        motivation = director_pass._MOVE_EN_MOTIVE.get(move, "")
     # 2026-12-05：起止景别相同时还写 "from X to X"，等于把同一段景别描述写两遍
     # （现场 s10："from medium shot, framed from the waist up, body language readable
     #   to medium shot, framed from the waist up, body language readable"）。
@@ -1109,6 +1120,38 @@ def _norm_posture(raw, names: list[str], *fallback_texts: str) -> dict[str, str]
     # 【不要默认 stand】未识别时留空。硬塞 "standing" 会把本来就该坐着的镜头
     # （项目 7 s1：坐在座位上捧纸，但 blocking 只写 "at frame center"）改坏，
     # 而 wide 镜需要的正是"别站"——宁可不写，也不能写错。
+    # 【#323】多人镜逐人补体位：动作句里"阿昭站在灯架下…，小满停在灯架前…"，
+    # 旧逻辑只给主角一个体位，其余人留空 → `_posture_phrase` 输出
+    # "one standing, one walking"（"walking" 是从上一镜状态抄来的），
+    # 首帧于是画出一个人半走半停，视频跟着原地蹭（P17 s1 现场）。
+    if names and len(names) > 1:
+        for n, v in (_posture_by_name(list(fallback_texts), names) or {}).items():
+            if v:
+                out[n] = v
+    return out
+
+
+_NAME_POSTURE = [
+    (re.compile(r"^[^，。；,;]{0,10}(站|立|停|伫|定住)"), "stand"),
+    (re.compile(r"^[^，。；,;]{0,10}(坐|蹲|跪|趴|躺)"), ""),
+    (re.compile(r"^[^，。；,;]{0,10}(走|穿行|行过|迈步|跑|奔)"), "walk"),
+]
+
+
+def _posture_by_name(texts: list[str], names: list[str]) -> dict[str, str]:
+    """按"名字 + 紧随其后的体位动词"逐人判体位；判不出就不填。"""
+    blob = "，".join(t for t in texts if t)
+    out: dict[str, str] = {}
+    for n in names:
+        pos = blob.find(n)
+        if pos < 0:
+            continue
+        tail = blob[pos + len(n): pos + len(n) + 14]
+        for pat, val in _NAME_POSTURE:
+            if pat.match(tail):
+                if val:
+                    out[n] = val
+                break
     return out
 
 
@@ -1172,7 +1215,8 @@ _PART_FACE_ZH = re.compile(r"脸|面部|眼|目光|眼神|表情|嘴|嘴角|眉|
 # 物件/别处为主的近景：喉结、手机屏、屏幕这些虽然带"手"字，画面主体不是手
 _PART_OFF_ZH = re.compile(r"喉|脖|颈|手机|屏幕|键盘")
 # 动作里点名的道具：这类"手+物"特写要把物件留在画内，不能拍成空拳
-_PART_PROP_ZH = re.compile(r"工牌|文件|芯片|手机|信封|钥匙|书|册|票|卡|药|刀|绳")
+_PART_PROP_ZH = re.compile(r"工牌|文件|芯片|手机|信封|钥匙|书|册|票|卡|药|刀|绳|"
+                           r"灯|灯笼|纱灯|兔子灯|剪纸|红纸|纸|鼓|伞|扇|簪|符|镜|碗|盏|杯|卷轴")
 
 
 def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | None:
@@ -1214,6 +1258,24 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
             "suffix": ("both hands only, faces and heads out of frame, cropped at both forearms, "
                        "no extra fingers"),
         }
+    # 【#323】双手（握/捧/托/掐）：手性必须写死。旧版把"双手握住 X"压成
+    # "a single clenched fist"，于是 s3 与 s6 各猜一只手，左右手与正反面互相翻转——
+    # 观众看到的是"这只手上一镜是右手这一镜成了左手、大拇指还跑到另一边"。
+    # 解剖学固定写法：右手手背朝镜头时拇指在画面左缘，左手手背朝镜头时拇指在右缘。
+    _both = bool(re.search(r"双手|两手|两只手|双手合|合拢", z))
+    if _both:
+        _obj = "the object" if not _hasprop else "the prop"
+        return {
+            "char_short": "",
+            "framing_short": "close-up on both hands holding the prop",
+            "prefix": ("close-up detail shot of both hands gripping the prop in front of the "
+                       "body, the backs of both hands turned toward the camera, exactly five "
+                       "fingers on each hand with normal proportions, the two hands mirror each "
+                       "other and stay attached at the same wrist line, the prop held level"),
+            "suffix": ("left hand on the left of frame with its thumb along the upper right edge, "
+                       "right hand on the right of frame with its thumb along the upper left edge, "
+                       "wrists aligned, faces and heads out of frame, cropped at both wrists"),
+        }
     if _foot:
         return {
             "char_short": "",
@@ -1224,13 +1286,17 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
     if _grip and not _hasprop:
         # 抓握类动作：拍「攥紧的拳头」，指头收进掌心——开口手掌必然被数手指，
         # Qwen 在 768 竖幅上几乎每次都多数一根（s32 两版 6 指）。
+        # 【#323】手性写死：固定用"右手手背朝镜头"，右手手背朝镜头时拇指在画面左缘。
+        # 不写这一句，模型每镜自己挑手，跨镜就会出现左右手/正反面翻转。
         return {
             "char_short": "",
-            "framing_short": "extreme close-up on a clenched hand",
+            "framing_short": "extreme close-up on a clenched right hand",
             "prefix": ("extreme close-up detail shot of a single clenched fist, the fingers "
                        "curl tightly into the palm, fingertips hidden inside the palm, "
-                       "knuckles and the back of the hand fill most of the frame"),
-            "suffix": "one hand only, face and head out of frame, cropped at the wrist",
+                       "knuckles and the back of the right hand fill most of the frame"),
+            "suffix": ("one hand only, the back of the hand faces the camera, the thumb sits "
+                       "along the left edge of the frame, face and head out of frame, "
+                       "cropped at the wrist"),
         }
     if _hasprop:
         # 手+道具（攥着工牌/拿着文件/捏着芯片）：物件必须留在画内，才是这一幕的信息。
@@ -1240,7 +1306,8 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
         # 并把解剖学正向锚写进 prefix（五指分明、指节比例正常、手的尺寸与物件匹配）。
         _suf = ("hand and object only, face and head out of frame, cropped at the wrist, "
                 "the fingers are partly hidden behind the object, the visible knuckles "
-                "read as a normal human hand")
+                "read as a normal human hand, the right hand holds it, the back of the hand "
+                "faces the camera and the thumb sits along the left edge of the frame")
         if _back_side:
             _suf += (", the object is turned so its back side faces the camera, "
                      "no logo or title printed on this side")
@@ -2136,6 +2203,32 @@ class _SceneStub:
         self.base_prompt = ""
 
 
+def _scene_concept_cjk_fallback(scene_name: str, scenes_rows: dict) -> str:
+    """本场景槽位是中文时，借同母场景的英文概念（#323）。
+
+    「青铜灯·灯芯特写」是「灯架下·青铜灯旁」的细节变体，母场景的英文概念
+    比"特写镜头/青铜灯本体与灯芯"这种中文拆镜术语有用得多。
+    """
+    name = re.sub(r"[·・\-\s]", "", scene_name or "")
+    best = ""
+    for other_name, row in (scenes_rows or {}).items():
+        if not other_name or other_name == scene_name:
+            continue
+        on = re.sub(r"[·・\-\s]", "", other_name)
+        shared = 0
+        for n in range(min(len(name), len(on)), 2, -1):
+            if any(name[i:i + n] in on for i in range(0, len(name) - n + 1)):
+                shared = n
+                break
+        if shared < 3:
+            continue
+        slots = json.loads(getattr(row, "prompt_json", "{}") or "{}")
+        concept = _slots_concept(slots) or strip_design_spec(getattr(row, "base_prompt", "") or "")
+        if concept and not _CJK_RE.search(concept) and shared > len(best):
+            best = concept
+    return best
+
+
 def _scene_concept_for(scene_name: str, scenes_rows: dict) -> str:
     """场景概念解析：精确名 > 包含关系 > base_prompt > 原场景名。
     老资产 slots 为空时直接用已生成的英文 base_prompt，避免中文场景名进提示词。"""
@@ -2151,6 +2244,14 @@ def _scene_concept_for(scene_name: str, scenes_rows: dict) -> str:
         return "" if not re.search(r"[A-Za-z]", scene_name or "") else scene_name
     slots = json.loads(getattr(row, "prompt_json", "{}") or "{}")
     concept = _slots_concept(slots)
+    if concept and _CJK_RE.search(concept):
+        # 【#323】槽位还是中文 = 这个场景资产的槽位翻译没跑到（P17 「青铜灯·灯芯特写」
+        # 就是这样：space="特写镜头/青铜灯本体与灯芯"）。中文 token 进英文提示词是纯噪声，
+        # 而且会把"特写镜头/"这种拆镜术语直接糊进画面。两步兜底：
+        # ① 找一个同名的母场景（共享 ≥3 字前缀）用它的英文概念；
+        # ② 都不行就丢掉含中文的逗号段。
+        concept = _scene_concept_cjk_fallback(scene_name, scenes_rows) or \
+            ", ".join(x.strip() for x in concept.split(",") if x.strip() and not _CJK_RE.search(x.strip()))
     if concept:
         return concept
     base = getattr(row, "base_prompt", "") or ""
@@ -2554,6 +2655,13 @@ TRANSITIONS: dict[str, dict[str, str]] = {
     "light_flash": {
         "tail": "the frame brightens into a blooming burst of light",
         "head": "the new scene emerges from a receding bloom of light, exposure settling to normal",
+    },
+    # #323 插入镜：人物 → 物件细节。上一镜的视线把观众带进这处细节，
+    # 本镜从第一个画格就已经贴在物件上，镜头本身不移动（不写"从人切到手"的硬跳）。
+    "insert_cut": {
+        "tail": "the subject's eyes drop to the detail, focus narrowing onto it",
+        "head": "insert detail cutaway, the frame already tight on the object at the start, "
+                "no camera travel, the cut is motivated by the look in the previous shot",
     },
 }
 TRANSITION_SET = set(TRANSITIONS) | {"hard_cut", "dissolve", ""}
@@ -3088,19 +3196,38 @@ def _diversify_cameras(shots: list[dict]) -> None:
             s.update(camera_move="推", camera_dir="in", camera_speed="slow",
                      camera_motivation="开场先交代空间，再从空间缓推进入人物")
             s["framing_start"] = s.get("framing_start") or s.get("shot_size", "")
-            s["framing_end"] = "近景"
+            # #323：落幅必须**更紧**才有"推"可言。旧版一律写死"近景"，
+            # 于是特写开场的镜头被写成 "from close-up to medium close-up"——
+            # 推近却落到更宽景别，观众看到"推上去又弹回来"（P17 s13/s16）。
+            s["framing_end"] = _hook_end(s["framing_start"], "推")
             continue
         if i == n - 1 and n >= 3:
             s.update(camera_move="拉", camera_dir="out", camera_speed="slow",
                      camera_motivation="收尾把人物留在环境里，镜头拉远收场")
             s["framing_start"] = s.get("framing_start") or s.get("shot_size", "")
-            s["framing_end"] = "全景"
+            s["framing_end"] = _hook_end(s["framing_start"], "拉")
             continue
         if (s.get("task") or "") == "reveal" or (s.get("beat") or "") in ("turn", "peak"):
             s.update(camera_move="推", camera_dir="in", camera_speed="slow",
                      camera_motivation="揭出关键信息的瞬间缓推，把注意力压到这处细节")
             s["framing_start"] = s.get("framing_start") or s.get("shot_size", "")
-            s["framing_end"] = "近景"
+            s["framing_end"] = _hook_end(s["framing_start"], "推")
+
+
+def _hook_end(start_size: str, move: str) -> str:
+    """给兜底运镜一个"物理上成立"的落幅景别（#323）。
+
+    推：往紧走一档，已在特写就留空（原地微推，不写落幅）。
+    拉：往宽走一档，已在远景就留空。
+    """
+    fs = (start_size or "中景").strip()
+    if move == "推":
+        nxt = director_pass._tighter(fs)
+        return "" if nxt == fs or director_pass.size_idx(fs) >= director_pass.size_idx("特写") else nxt
+    if move == "拉":
+        nxt = director_pass._wider(fs)
+        return "" if nxt == fs else nxt
+    return ""
 
 
 def _validate_scene_result(data: dict, assets: dict) -> list[str]:
@@ -3487,6 +3614,27 @@ def _contact_seg(shot: dict, en_of) -> str:
 
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+# 【#323】手性锚（非特写镜）：近景/中景里手也是画面的一部分（s3 双手攥着兔子灯），
+# 不写清哪只手、哪面朝镜头，模型每镜自己猜，跨镜就会出现"左右手与正反面翻转"。
+_GRIP_ZH = re.compile(r"双手|两手|单手|手(握|攥|捧|托|拿|提|捏|抓|递|举|按|扶|合拢)")
+
+
+def _hand_seg(shot: dict) -> str:
+    """返回手性锚（无手部动作返回空）。特写交给 _part_shot_vars，不在这里重复。"""
+    act = (shot.get("subject_action") or shot.get("action") or "").strip()
+    if not act or not _GRIP_ZH.search(act):
+        return ""
+    if not (shot.get("characters") or []):
+        return ""
+    if "特写" in (shot.get("shot_size") or shot.get("framing_start") or ""):
+        return ""     # 特写镜由部位特写分支独占手部描述，两处都写会互相打架
+    if re.search(r"双手|两手", act):
+        return ("handedness: both hands on the prop, the backs of both hands toward the "
+                "camera, the left hand on the left of frame and the right hand on the "
+                "right, thumbs on the outer edges, both wrists at the same height")
+    return ("handedness: one hand only, the right hand, the back of the hand toward the "
+            "camera, the thumb along the left edge of the frame")
 
 
 async def _localize_prop_names(all_shots: list[dict], new_props: list[dict],
@@ -5033,6 +5181,15 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                         f"光影执法：{_lt['fixed']} 镜主光跑偏已拉回本场基线 / "
                         f"{_lt['inherited']} 镜继承基线")
 
+    # #323 导演执法：运镜弧线 / 转场 / 光位统一 / 落地。必须排在光影之后
+    # （基线统一优先于单镜自己写的光），且在翻译与提示词组装之前。
+    _dp = director_pass.apply(all_shots)
+    update_progress(db, task, 0.946,
+                    f"导演执法：推镜弧线修正 {_dp['arc_fixed']} 镜 / 特写原地微推 "
+                    f"{_dp['push_hold']} 镜 / 转场补齐 {_dp['trans_filled']} 镜 / "
+                    f"光位统一 {_dp['light_reset'] + _dp['light_inherited']} 镜 / "
+                    f"落地约束 {_dp['ground']} 镜")
+
     # 【2026-12-10 #193】实体类型纠偏：镜头把道具写进 characters 时挪回 props。
     # 必须在 one-beat 之前——one-beat 按 props 判定"道具是否真在动作里"，
     # 先纠偏才能让这条道具参与判定而不是被当成演员留在画面外。
@@ -5548,7 +5705,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
             "style_lock": s["style_lock"] if char_looks else style_lock_for("scene", preset),
-            "scene": _clean(scene_concept),
+            # #323：含人物的镜头不许带"空场/无人"词（unoccupied interior space / empty set）。
+    # 这类词与人形互相抵消，是"人物锁不住"的稳定来源之一。
+    "scene": (director_pass.strip_empty_set(_clean(scene_concept))
+              if char_looks else _clean(scene_concept)),
             "characters": (", ".join(_clean(x) for x in char_looks)
                            + _multi_layout_hint(shot.get("characters"), char_looks)),
             # props 互动句常写成"抓着票 before 跌倒掉落"双时刻 → 首帧只保留前一刻，
@@ -5757,6 +5917,9 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         _ct = _contact_seg(shot, _en_of)
         if _ct:
             shot["image_prompt"] = f"{shot['image_prompt']}, {_ct}"
+            _hd = _hand_seg(shot)      # #323 手性锚：双手镜写死左右手与拇指侧
+            if _hd:
+                shot["image_prompt"] = f"{shot['image_prompt']}, {_hd}"
 
         # 【#286b 特写镜的取景守卫】特写/近景一旦提示词里没写"脸上/眼里"，模型会顺着
         # 承接锚（上一镜同角色同景别图，denoise 0.6）把画幅里最显眼的东西放大——
@@ -5816,10 +5979,13 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
 
         # 4) 视频：三拍时间轴 + 运镜向量 + 站位 + 连续性（I2V 公式：图定实体，文只管运动）
         cam_seg = _camera_motion_seg(shot.get("camera_move", ""), shot.get("camera_dir", ""),
-                                     shot.get("camera_speed", ""), shot.get("framing_start", ""),
-                                     shot.get("framing_end", ""),
-                                     _en_of(shot, "camera_motivation",
-                                            shot.get("camera_motivation", "")),
+                                     shot.get("camera_speed", ""),
+                                     # #323：空镜/道具镜用物件景别词，别把道具特写写成"一张脸"
+                                     (shot.get("framing_start", "") if shot.get("characters")
+                                      else (director_pass.en_size_obj(shot.get("framing_start", "") or shot.get("shot_size", "")) or "")),
+                                     (shot.get("framing_end", "") if shot.get("characters")
+                                      else (director_pass.en_size_obj(shot.get("framing_end", "")) if shot.get("framing_end") else "")),
+                                     (shot.get("camera_motivation") or ""),   # #323 原样传中文，由 _camera_motion_seg 换成英文由头
                                      rig=shot.get("camera_rig") or None)
         vars_vd = dict(common)
         vfamily = predict_video_family()
@@ -5842,7 +6008,9 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 (MOTION_STABILITY if vfamily != "minimax_h3" else ""),
                 model_tokens(vfamily, "video"),
                 action_tokens(_act_level(shot), "video"),
+                (shot.get("motion_ground") or ""),
                 _vfx_tokens(shot, "video")) if x),
+            # #323 落地约束：站定的人物不许原地踏步，行走的人物必须真的走过地面
             "blocking": _clean(_en_of(shot, "blocking", shot.get("blocking", ""))),
             # 【#202】人物轨迹也会被拆解层写成运镜（s19："镜头从人物面部向外拉远"）。
             # 视频模板里它是 "character movement"，与 camera 段撞车且语义相反——人物没动，
@@ -5886,8 +6054,14 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         _ct_v = _contact_seg(shot, _en_of)
         if _ct_v:
             _tail_segs.append(_ct_v)
+            _hd_v = _hand_seg(shot)
+            if _hd_v:
+                _tail_segs.append(_hd_v)
         if _tail_segs:
             shot["video_prompt"] = f"{shot['video_prompt']}, {', '.join(_tail_segs)}"
+        if not (shot.get("characters") or []):
+            # #323 空镜去人物词（视频层）：空景里带着 "face fills the frame" 就会长出人脸
+            shot["video_prompt"] = director_pass.strip_human_tokens(shot["video_prompt"])
         shot["video_template_id"] = tid_vd
 
 
@@ -6054,6 +6228,18 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "vfx_type": getattr(r, "vfx_type", "") or "",
             "vfx_note": getattr(r, "vfx_note", "") or "",
             "focal_length": getattr(r, "focal_length", "") or "",
+            # 【#323】镜头语言字段也要带进来：旧版这里只给了 action/blocking/light，
+            # 于是 rebuild 渲染时 `d.get("camera_move")` 全空 → 视频提示词里
+            # "camera:" 整段消失（S6/S13 现场："写了推，视频里没有运镜"），
+            # 而导演执法层拿不到 shot_size 也就无法判断推镜落幅是否变宽。
+            "shot_size": (r.shot_size or "").strip(),
+            "camera_angle": (getattr(r, "camera_angle", "") or "").strip(),
+            "camera_move": (getattr(r, "camera_move", "") or "").strip(),
+            "camera_dir": (getattr(r, "camera_dir", "") or "").strip(),
+            "camera_speed": (getattr(r, "camera_speed", "") or "").strip(),
+            "framing_start": (getattr(r, "framing_start", "") or "").strip(),
+            "framing_end": (getattr(r, "framing_end", "") or "").strip(),
+            "tod": (getattr(r, "tod", "") or "").strip(),
             "image_slots": {"subject_action": r.subject_action, "light": r.light,
                             "composition": r.composition, "shot_size": r.shot_size,
                             "framing_end": r.framing_end},
@@ -6064,6 +6250,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
     golden.inherit_states(dicts)   # 跨镜持久状态账本
     _enforce_axis(dicts)           # #174 轴线执法（rebuild 路径）
     _enforce_light(dicts)          # #175 光影执法（同一位置、同一理由：要赶在翻译之前）
+    director_pass.apply(dicts)     # #323 导演执法：运镜弧线/转场/光位/落地（同一位置）
     _translate_shot_slots_sync(dicts)
     for d in dicts:
         d["action_beats"] = split_beats(_en_of(d, "action", d["action"]))
@@ -6143,7 +6330,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
             "style_lock": s["style_lock"] if char_looks else style_lock_for("scene", preset),
-            "scene": _clean(scene_concept),
+            # #323：含人物的镜头不许带"空场/无人"词（unoccupied interior space / empty set）。
+    # 这类词与人形互相抵消，是"人物锁不住"的稳定来源之一。
+    "scene": (director_pass.strip_empty_set(_clean(scene_concept))
+              if char_looks else _clean(scene_concept)),
             "characters": (", ".join(_clean(x) for x in char_looks)
                            + _multi_layout_hint(d.get("characters"), char_looks)),
             "props": _props,
@@ -6263,6 +6453,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _ct_r = _contact_seg(d, _en_of)
         if _ct_r:
             r.image_prompt = f"{r.image_prompt}, {_ct_r}"
+            _hd_r = _hand_seg(d)
+            if _hd_r:
+                r.image_prompt = f"{r.image_prompt}, {_hd_r}"
         r.prompt_template_id = tid_x
         # 重组装同样回写每人外观短句（顺序同 characters_json）
         r.char_looks_json = json.dumps(char_looks or [], ensure_ascii=False)
@@ -6314,11 +6507,17 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         })
         r.key_frame_prompt = render(tpl_ff, v3)
 
-        cam_seg = _camera_motion_seg(r.camera_move or "", r.camera_dir or "",
-                                     r.camera_speed or "", r.framing_start or "",
-                                     r.framing_end or "",
-                                     _en_of(d, "camera_motivation",
-                                            r.camera_motivation or ""),
+        cam_seg = _camera_motion_seg(d.get("camera_move") or "", d.get("camera_dir") or "",
+                                     d.get("camera_speed") or "",
+                                     # #323：① 用执法后的 d 值（r 是旧值，直接读 r 会把
+                                     # 刚修好的落幅又写成 "to medium close-up"）
+                                     # ② 空镜/道具镜用物件景别词，不写"face fills the frame"
+                                     ((d.get("framing_start") or d.get("shot_size") or "")
+                                      if d.get("characters")
+                                      else (director_pass.en_size_obj(d.get("framing_start") or d.get("shot_size") or "") or "")),
+                                     ((d.get("framing_end") or "") if d.get("characters")
+                                      else (director_pass.en_size_obj(d.get("framing_end") or "") if d.get("framing_end") else "")),
+                                     (d.get("camera_motivation") or ""),   # #323 同上：不吃翻译缓存（历史上翻成过 Chen Mo）
                                      rig=_rig_of_row(r))
         v4 = dict(common)
         vfamily = predict_video_family()
@@ -6332,6 +6531,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 (MOTION_STABILITY if vfamily != "minimax_h3" else ""),
                 model_tokens(vfamily, "video"),
                 action_tokens(_act_level(d), "video"),
+                (d.get("motion_ground") or ""),
                 _vfx_tokens(d, "video")) if x),
             "blocking": _clean(_en_of(d, "blocking", r.blocking or "")),
             "character_path": _strip_camera_cue(
@@ -6361,6 +6561,11 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _ct_v2 = _contact_seg(d, _en_of)
         if _ct_v2:
             r.video_prompt = f"{r.video_prompt}, {_ct_v2}"
+        if not (d.get("characters") or []):
+            r.video_prompt = director_pass.strip_human_tokens(r.video_prompt)
+        _hd_v2 = _hand_seg(d)
+        if _hd_v2:
+            r.video_prompt = f"{r.video_prompt}, {_hd_v2}"
 
         r.action_beats_json = json.dumps(d["action_beats"], ensure_ascii=False)
         r.screen_direction = d.get("screen_direction", "")
@@ -6373,6 +6578,18 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         # 重组装又从库里读回跑偏的光位，再改一遍、再翻译一遍
         r.light = d.get("light") or r.light
         r.light_baseline = d.get("light_baseline", "")
+        # #323：导演执法改写了运镜弧线与转场（推镜落幅变宽、人→物硬切），
+        # 不回写的话前端看到的还是旧运镜，下次重组装又读回旧值再改一遍。
+        r.camera_move = d.get("camera_move") or r.camera_move
+        r.camera_dir = d.get("camera_dir", "") or ""
+        r.camera_speed = d.get("camera_speed") or r.camera_speed
+        r.framing_start = d.get("framing_start") or r.framing_start
+        r.framing_end = d.get("framing_end", "") or ""
+        r.camera_motivation = d.get("camera_motivation", "") or ""
+        r.transition_in = d.get("transition_in", "") or ""
+        # #323：落地修正会把"走"的姿态改回"站"（动作里已经写明停住），不回写就白改
+        if d.get("posture") is not None:
+            r.posture_json = json.dumps(d.get("posture") or {}, ensure_ascii=False)
         # #176 接触动力学同理：写回，否则重组装读回空白，等于每跑一次就丢一次接触
         r.contact_kind = d.get("contact_kind", "") or ""
         r.contact = d.get("contact", "") or ""
