@@ -302,6 +302,31 @@ identical twins, repeated person, extra person with the same look`。
 
 ---
 
+## 本轮（#325，2026-12-19）电影写实·盗墓冒烟：9 处缺陷
+
+新建 **P18「冒烟P18-电影写实-盗墓」**（`style_preset=cinematic_film`、`genre=xuanyi`、16:9），
+大纲→剧本→拆解→资产→首帧整条链路跑下来，抓到的问题与修法：
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | 20 镜英文视频提示词里混着 5–36 个汉字，图像提示词出现 `night, 冷蓝主光 + 低反差` | `_translate_shot_slots_sync` 用 `asyncio.get_running_loop()` 探测，在 async 路由里探测成功就 `return` 跳过翻译（静默） | 有事件循环就另起线程 `asyncio.run` 跑完再返回；失败打 `[#325] 重组装翻译失败` |
+| 2 | 特写镜里写着 `wide establishing view` | `style_lock_for("scene")` 尾巴对空镜写死宽景词 | `director_pass.fit_framing(text, size)`：中景以内摘宽景词，全景/远近不动；5 个收口处各调一次 |
+| 3 | 20 个人物镜被当空镜组装（`empty set`、`environment concept art` 全进来了） | 用"角色外观槽非空"判有没有人，拆解时资产未确认 → 槽全空 | 两条路径改用 `_has_cast = bool(characters)` |
+| 4 | 汉代墓道里挂日光灯（`flickering fluorescent lamp`） | `genre=xuanyi` 的 hooks 按都市刑侦写 | 新增 `_era_guard()`：命中前现代线索（墓/汉/墓道/油灯…）就摘掉现代电气/办公/刑侦词（故意不含"民国"） |
+| 5 | 12 岁小满出图变 20–25 岁成年女性 | 槽位 `female, 12s, apprentice`，底模把 `12s` 当成年复数 | ①`sanitize_asset_slots` 把 <18 的 `Ns` 归一成 `12-year-old child` 并补比例锚；②`style_presets.character_view_prompt` 尾部加 `_minor_clause()` |
+| 6 | 空墓道镜头被要求"上半身留在画内" | "腰以上"只判景别和有没有道具，不判有没有人 | 两条路径都加 `_has_cast` 条件 |
+| 7 | 双人特写写 `the subject fills the frame edge to edge`（自相矛盾） | 单人锚套到双人镜 | `fit_framing(..., n_cast=N)`：≥2 人时换成"两张脸都在画内、可读" |
+| 8 | 汉代墓道双人特写合成出"雨夜城市街道 + 路灯 + 湿沥青" | 合成指令里夜景先验写死成城市街道 | 按场景年代分档：前现代/封闭室内 → 只给火把+油灯、明写 no street lamps；特写分支先收画幅（heads/shoulders/chests only），负向补 `full body shot, feet, legs, wide shot` |
+| 9 | 角色外观三件套（脸/发/衣）缺失 | 候选补全只回 `identity + appearance` | `_fill_char_look()` 缺字段单独再问，去表情词、去随身物（守"定妆照双手空着"） |
+
+> 验收：三次 `rebuild-prompts` 后 20 镜 `video_prompt`/`image_prompt` 汉字数全 0、`fluorescent` 0 处；
+> 全景 S2/S5/S10 保留宽景词、其余紧景别已清；S6 无"腰以上"；小满角色板重出为 12 岁汉代麻布短褐；
+> S1 首帧从"雨夜街道"变成"汉代墓道 + 火把 + 油灯"。
+> 另：QC 不合格重掷上限从 3 降到 1——S1 因 `content` 类判红（VL 把 12 岁读成"成年女性"）连跑 4 轮、
+> 白烧 20 分钟仍 fail，这类措辞差异换种子修不好，留给人看更快。
+
+---
+
 ## 本轮（#324，2026-12-19）逐秒叙事 / 施法编排 / 动作分层 / 运动模糊 / 自发光分层
 
 新模块 `backend/app/services/shot_language.py`，两条链路在视频提示词组装处调用：

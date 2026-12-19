@@ -5650,35 +5650,62 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
         _desc = ", ".join([x for x in ("" if _has_age else _age, _gd, _lk or _idb) if x])
         _side = f"frame {_sA}" if _i == 0 else f"frame {_sB}"
         _who += f"; the figure on {_side} is {_nm} ({_desc}), face from its own reference"
+    _szc = str(getattr(shot, "shot_size", "") or "")
+    _close_merge = any(k in _szc for k in ("特写", "近景", "close", "detail"))
     _merge_tail = (", two distinctly different people with different faces, different "
                    "hairstyles and different clothing" + _who +
-                   ", both characters standing in the same single scene, one seamless frame, "
-                   # 【#280a】P13 s23 实测：合成指令只写了"两人"，模型把第二个人画成一个
-                   # 小人站在第一个人胸口上（比例完全错）；s21/s22 又都落成"两人并排立正
-                   # 面向镜头"的立绘感。这两条先验必须显式否定：同地平线/同眼高/成年同比例，
-                   # 且两人在纵深上错开、身体朝向彼此，而不是排队照相。
-                   ", both figures stand on the same floor line at the same eye level and "
-                   "the same adult body scale, one figure slightly nearer the camera and the "
-                   "other a step behind, bodies angled toward each other with weight on one "
-                   "leg, caught in the middle of the action rather than posing, "
-                   "no collage, no split screen, no panel layout, no duplicated body, "
-                   "do not copy one face onto both figures")
+                   ", both characters standing in the same single scene, one seamless frame")
+    if _close_merge:
+        # 【#294b/#325】特写/近景的双人合成必须**从第一句就收画幅**：旧写法先要求
+        # "same floor line / same eye level / weight on one leg"（全是全身站姿语言），
+        # 末尾才补一句 close-up——两句权重差不多，模型按先出现的全身先验落笔。
+        # P18 S1（师徒特写）实测就是一张"两个全身人站在雨夜街道"的中全景。
+        _merge_tail += (", both figures framed tight: heads, shoulders and chests only, "
+                        "both faces large in the frame and clearly readable, the nearer "
+                        "figure slightly larger in frame, shoulders overlapping in depth, "
+                        "caught mid-action rather than posing")
+    else:
+        # 【#280a】P13 s23 实测：合成指令只写了"两人"，模型把第二个人画成一个
+        # 小人站在第一个人胸口上（比例完全错）；s21/s22 又都落成"两人并排立正
+        # 面向镜头"的立绘感。这两条先验必须显式否定：同地平线/同眼高/成年同比例，
+        # 且两人在纵深上错开、身体朝向彼此，而不是排队照相。
+        _merge_tail += (", both figures stand on the same floor line at the same eye level "
+                        "and the same adult body scale, one figure slightly nearer the "
+                        "camera and the other a step behind, bodies angled toward each "
+                        "other with weight on one leg, caught in the middle of the action "
+                        "rather than posing")
+    _merge_tail += (", no collage, no split screen, no panel layout, no duplicated body, "
+                    "do not copy one face onto both figures")
     _papers_all = _paper_texts(db, shot)
     # 【#294b】双人特写/近景走合成时，合并指令默认把两人摆成"同地平线全身站立"——
     # s7（镜头卡写的是特写）合成出来是一张双人全身照，景别与镜头卡不符。
     # 特写/近景的合并指令必须显式收画幅：上半身进画、胸线以下切掉。
-    _szc = str(getattr(shot, "shot_size", "") or "")
-    if any(k in _szc for k in ("特写", "近景", "close", "detail")):
-        _merge_tail += (", close-up framing, upper bodies only, cropped at the chest, "
-                        "both faces large in the frame, no full body, no feet, no legs")
+    # 【#325】收画幅已并入上面的 `_close_merge` 分支（先入为主），这里只补负向词，
+    # 避免同一句 "close-up framing" 在提示词里出现两次互相稀释。
     # 【#295 四修】合成通道会把两张单人图的夜景"中和"成灰白天光：s7 的合成结果地面灰白、
     # 天空发灰，跟同场其他镜的冷蓝夜雨完全不是一场戏（用户第 11 条）。合成指令里
     # 「consistent lighting」管不住这件事，必须把夜景的先验正面写进合并句。
+    # 【#325 P18 现场】旧句写死了"street-lamp / 湿沥青反光"这套**城市夜景**先验：
+    # 汉代墓室里的一场特写被合成成"雨夜城市街道 + 路灯 + 电线杆"（S1 实测）。
+    # 夜景先验必须按场景年代分档：古代/室内 → 火把 + 油灯；现代都市 → 路灯霓虹。
     _lit = f"{getattr(shot, 'image_prompt', '') or ''} {getattr(shot, 'light', '') or ''}".lower()
+    _sc_hint = (f"{_scene_env_tokens(db, shot)} "
+                f"{getattr(shot, 'scene_name', '') or ''} "
+                f"{getattr(shot, 'image_prompt', '') or ''}").lower()
+    _premodern = any(k in _sc_hint for k in (
+        "tomb", "ancient", "dynasty", "han ", "tang ", "palace", "temple", "tunnel",
+        "cave", "catacomb", "sarcophagus", "torch", "oil lamp", "hanfu",
+        "古墓", "墓", "汉代", "古代", "宫殿", "客栈", "油灯"))
     if "night" in _lit or "night" in (getattr(shot, "scene_name", "") or ""):
-        _merge_tail += (", the whole scene is at night, cool blue street-lamp key light and "
-                        "warm sodium accents, dark night sky, wet pavement mirroring the lamps, "
-                        "deep shadows, no daylight, no overcast grey, no flat white ambient")
+        if _premodern:
+            _merge_tail += (", the scene is a dark enclosed ancient interior lit only by "
+                            "warm torch flame and a dim oil lamp, heavy darkness beyond "
+                            "the firelight, smoke haze in the air, no electric light, "
+                            "no street lamps, no daylight, no wet asphalt, no modern city")
+        else:
+            _merge_tail += (", the whole scene is at night, cool blue street-lamp key light and "
+                            "warm sodium accents, dark night sky, wet pavement mirroring the lamps, "
+                            "deep shadows, no daylight, no overcast grey, no flat white ambient")
     out = []
     _mp = _compose_prompt(names, shot, looks, _post, _props_all,
                           _genders, _papers_all, db=db) + _merge_tail
@@ -5708,6 +5735,9 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
         "action figure, chibi, child-sized adult, two adults in a lineup, both facing the camera "
         "squarely like a photo pose, character sheet pose, mannequin pose, stiff symmetric pose, "
         "pasted-on second figure")
+    if _close_merge:
+        _cneg += (", full body shot, feet, legs, wide shot, distant figures, tiny heads, "
+                  "crowded environment")
     shot._sent_prompt = _mp
     try:
         out = [await _qwen_t2i(comfy, model, _mp,
@@ -5920,7 +5950,13 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
                + str(getattr(shot, "framing_start", "") or ""))
         if any(k in _sz for k in ("全景", "远景", "wide", "establishing")):
             from .real_scale import scene_clause as _scene_scale
-            _scl = _scene_scale(prompt)
+            # 【#325】空镜不给"成人 1.7m"锚：写了人模型就画人（S5 实测出一个
+            # 穿军绿衬衫蓝牛仔的现代人站在汉代墓道里）
+            _has_body = bool(getattr(shot, "characters", None)) or bool(
+                json.loads(shot.characters_json or "[]")
+                if isinstance(getattr(shot, "characters_json", None), str)
+                else getattr(shot, "characters_json", None))
+            _scl = _scene_scale(prompt, with_person=_has_body)
             if _scl and _scl[:24].lower() not in (prompt or "").lower():
                 _sparts = [p.strip() for p in prompt.split(",") if p.strip()]
                 if len(_sparts) >= 3:
@@ -5996,9 +6032,22 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # · neg_boost：多手/多人/悬浮物 → 负面加结构类硬排除
     # · framing_boost：景别偏了 → 构图句再插一次（模型对尾部服从度最低，重复前段仍有收益）
     if params.get("identity_boost"):
-        _ib = ("the person's face is copied from the reference image and must stay identical "
-               "to it, do not change the facial features, do not beautify, ")
-        prompt = _ib + prompt
+        # 【#325 P18 实测】空镜也会被 QC 判"角色一致性不符"（画面里本来就不该有人），
+        # 修复请求就带着 identity_boost 回来：身份句 + 小满的脸一起进提示词，
+        # 于是"墓道深处的空镜"被画成一个穿冲锋衣的现代男人（S5 00002/00004 两版都是）。
+        # 无人镜不认这条修复：不许出现"照参考图复制这张脸"。
+        try:
+            _ib_cast = json.loads(shot.characters_json or "[]") \
+                if isinstance(shot.characters_json, str) else (shot.characters_json or [])
+            _ib_has = bool([str(c).strip() for c in _ib_cast if str(c).strip()])
+        except Exception:
+            _ib_has = True
+        if not _ib_has:
+            print(f"[#325] s{getattr(shot, 'idx', '?')} 空镜忽略 identity_boost（无人物参考）", flush=True)
+        else:
+            _ib = ("the person's face is copied from the reference image and must stay identical "
+                   "to it, do not change the facial features, do not beautify, ")
+            prompt = _ib + prompt
     # 【#247】道具没入画 / 缺人：这两类换种子基本掷不出来，必须在提示词里**点名**。
     # · prop_boost：把道具写成"拿在手里、完整在画面内、不被身体挡"
     # · people_boost：把人数和"一个都不能少"写成硬约束
@@ -6079,7 +6128,32 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 地上的小身体（头身比彻底崩）。正向摘掉裙/鞋（_head_shot_clothes）之后，
     # 负向再挡一遍"头身分离 / 头大于身"，两头一起收。
     _fs_h = str(getattr(shot, "framing_start", "") or getattr(shot, "shot_size", "") or "")
-    if any(k in _fs_h for k in ("特写", "近景", "close-up", "close up", "closeup")):
+    # 【#325 P18 实测】空镜（characters=[]）也被套上了人像特写句：
+    # S9「青铜灯亮起照亮鬼影」的提示词里同时有 "head and shoulders framing only,
+    # the face occupies most of the frame" 和 "object only, no person in frame"
+    # 两句互斥的话，结果是灯画成了现代提灯、鬼影根本没出现。无人镜改器物特写句。
+    try:
+        _cast_h = json.loads(shot.characters_json or "[]") \
+            if isinstance(shot.characters_json, str) else (shot.characters_json or [])
+        _has_ppl = bool([str(c).strip() for c in _cast_h if str(c).strip()])
+    except Exception:
+        _has_ppl = True
+    if not _has_ppl:
+        # 【#325 P18】空镜里"全身从头到脚留在画内"同样是下单"画一个人"，
+        # 全景空镜改成"整个空间从地到顶都可见"；顺手摘掉"角色外观一致"这句。
+        prompt = prompt.replace(
+            "full body from head to feet with headroom above",
+            "the whole empty space visible from floor to ceiling, walls and floor readable, "
+            "nothing cropped")
+        prompt = prompt.replace(", consistent lighting and character appearance", "")
+    if any(k in _fs_h for k in ("特写", "近景", "close-up", "close up", "closeup")) and not _has_ppl:
+        prompt = _insert_comp(
+            prompt,
+            "tight detail framing on the object itself, the object fills most of the frame, "
+            "surface texture and edges clearly readable, no face, no standing figure")
+        _ext_neg.append("person, people, human figure, face, standing figure, "
+                        "someone standing in the background, wide shot")
+    elif any(k in _fs_h for k in ("特写", "近景", "close-up", "close up", "closeup")):
         _ext_neg.append("detached head, floating head, head separated from torso, "
                         "oversized head, tiny body, head larger than body, "
                         "two bodies, mismatched head and body scale")
@@ -6111,6 +6185,24 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     aneg = _action_tokens(shot, "negative")
     if aneg:
         neg += f", {aneg}"
+    # 【#325 P18 实测】前现代场景（墓道/古代/汉）里模型会自己装现代照明：
+    # S5 空墓道首帧画出一排**带电线的小射灯**，S9 的青铜灯被画成现代提灯。
+    # 提示词里没有任何现代词，这是底模的"黑暗场景默认用灯"先验，只能靠负面压。
+    try:
+        from .script_service import _PREMODERN_CUES as _PM_CUES
+        _pm_blob = " ".join(str(x or "") for x in (
+            prompt, getattr(shot, "scene_name", ""), getattr(shot, "int_ext", ""),
+            getattr(shot, "tod", "")))
+        if _PM_CUES.search(_pm_blob):
+            neg += (", electric lamp, ceiling light, light bulb, wall-mounted spotlight, "
+                    "light fixture with cable, power cable, fluorescent tube, LED strip, "
+                    "modern lantern, gas lamp, plastic, concrete wall, asphalt")
+            _pm_pos = ("the only light sources are open torch flame and a small oil lamp, "
+                       "no electric light anywhere")
+            if _pm_pos[:24].lower() not in (prompt or "").lower():
+                prompt = prompt + ", " + _pm_pos
+    except Exception as _e:
+        print(f"[#325] 年代负面注入失败：{_e}", flush=True)
     # 【#242】道具尺度/结构防线（用户点名的三类画面病：物品像海报、多一双手、杯子悬空）
     # 正向已经写死了物理尺寸，负向再挡一遍"尺度失控 + 结构断裂"：
     # 悬浮物、没人拿的物体、多出来的手臂/手、物体与手分离。
@@ -7130,7 +7222,11 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
             from .frame_qc import qc_frame, qc_summary
             tries = params.get("qc_retry", 1)
             try:
-                tries = max(0, min(3, int(tries)))
+                # 【#325 P18 现场】上限从 3 降到 1。8G 卡上双人镜一次合成 ≈5 分钟，
+                # content 类不合格（"VL 把 12 岁看成成年女性""拽住≈拉住"这种措辞差）
+                # 换种子重掷**根本修不好**：S1 实测连跑 4 轮、白烧 20 分钟仍 fail。
+                # 重掷只对偶发构图崩坏有意义，content 类判红留给人看更快。
+                tries = max(0, min(1, int(tries)))
             except Exception:
                 tries = 1
             for attempt in range(tries + 1):

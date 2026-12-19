@@ -1323,6 +1323,25 @@ def lifelike_tokens(preset_key: str, *, human: bool = True, pose: bool = False,
     return out
 
 
+def _minor_clause(slots: dict) -> str:
+    """【#325 P18 现场】未成年角色的比例压条。
+
+    剧本写「12 岁哑巴徒弟」，槽位被补成 `female, 12s, apprentice` + `150cm, slim frame,
+    childlike proportions`，三视图仍出成 20+ 岁成年女性——成人模板把"150cm / childlike"
+    两句话直接盖掉了。三视图是全片标尺，这里错了后面首帧/视频全线年龄错位。
+    命中未成年（<18）时返回一段强描述，附在提示词尾部再压一次。
+    """
+    import re as _re
+    blob = " ".join(str((slots or {}).get(k) or "")
+                    for k in ("identity", "appearance", "face"))
+    ages = [int(m.group(1)) for m in _re.finditer(
+        r"\b(\d{1,2})[-\s]*(?:s\b|岁|years?[- ]old\b)", blob)]
+    if not any(3 <= a <= 17 for a in ages):
+        return ""
+    return ("clearly a child, young adolescent build, narrow shoulders, small hands, "
+            "roughly six heads tall, not an adult, no adult physique")
+
+
 def character_view_prompt(slots: dict, preset_key: str, view: str,
                           lifelike: bool = True, full_identity: bool = False) -> str:
     """方案 A 用：单视角（front/side/back）定妆图提示词。视角/构图规格放最前（权重最高）。"""
@@ -1350,6 +1369,9 @@ def character_view_prompt(slots: dict, preset_key: str, view: str,
     if lifelike:
         parts.append(lifelike_tokens(preset_key, human=True, pose=False,
                                      consistent=not full_identity))
+    _minor = _minor_clause(slots)
+    if _minor:
+        parts.append(_minor)
     parts.append(quality_suffix(preset_key, human=True))
     return ", ".join(p for p in parts if p)
 

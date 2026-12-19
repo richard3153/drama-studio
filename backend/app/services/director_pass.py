@@ -357,6 +357,47 @@ def strip_empty_set(text: str) -> str:
     return ", ".join(x.strip() for x in t.split(",") if x.strip())
 
 
+# ---------------------------------------------------------------- 5b. 景别 ↔ 取景词对齐
+# 【#325 P18 现场】5 个 3-4s 的**空镜特写/近景**（青铜灯、骨头、滴血、灯芯）提示词里
+# 同时写着 "wide establishing view, spatial layout fully readable"——来源是
+# `style_lock_for("scene", preset)`：场景资产锁的尾巴按"环境摄影"写死了一句
+# "environmental photography, wide establishing view, natural location lighting"。
+# 于是同一句提示词既要求贴近拍细节、又要求交代整个空间，模型只能折中：
+# 出来的是"远远一张脸/远远一盏灯"，细节全糊。
+# 规则：中景及更紧的镜头不许出现宽景词；全景/远景不动（定场镜正需要它们）。
+_WIDE_ONLY = re.compile(
+    r"\b(?:wide establishing (?:view|shot)|establishing wide shot|"
+    r"wide establishing composition|spatial layout fully readable|"
+    r"full spatial layout readable)\b", re.I)
+
+# 单人特写的"占满画幅"锚（#306 为保证特写不被画成中景而加）。两人同框时它不成立。
+_SOLO_CLOSE = re.compile(
+    r"(?:the subject fills the frame edge to edge, no empty room around it|"
+    r"face fills the frame|chest and face fill most of the frame)", re.I)
+
+
+def fit_framing(text: str, size: str, n_cast: int = 1) -> str:
+    """按景别摘掉与取景矛盾的宽景词（中景/近景/特写 → 去掉；全景/远景 → 保留）。
+
+    `n_cast`（#325 P18 现场）：两人以上还写特写的「画幅占满 / 四周不留空」，
+    等于让模型把两个人塞进一个人大小的框——P18 S1「师徒特写」实测出来的提示词是
+    `close-up two-shot, the subject fills the frame edge to edge`，两句直接打架。
+    双人特写要的是「两张脸同框」而不是「一个人占满画幅」，这里换成可执行的写法。
+    """
+    t = text or ""
+    if not t:
+        return t
+    if n_cast >= 2:
+        t = _SOLO_CLOSE.sub("heads and shoulders of both figures share the frame, "
+                            "both faces readable", t)
+    idx = size_idx(size)
+    # idx<0 说明景别不明（旧数据），不擅自动；idx>=2 即中景/近景/特写
+    if idx < size_idx("中景"):
+        return t
+    out = _WIDE_ONLY.sub("", t)
+    return ", ".join(x.strip() for x in out.split(",") if x.strip())
+
+
 # 人物专用词：空镜/道具特写里出现这些，等于让模型往空景里塞一张脸。
 # P17 s11（灯芯特写）实测视频提示词里带着 "jaw clenched, brow furrowed,
 # raw emotion breaking through / face fills the frame / eyes locked on the trigger

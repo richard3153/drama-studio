@@ -2568,6 +2568,36 @@ def _shot_has_vfx(shot: dict) -> bool:
     return vtype not in ("", "none", "无")
 
 
+# ---------------------------------------------------------------- 年代守卫（#325）
+# 现场（P18 盗墓·汉墓）：20 镜视频提示词里都带着 "flickering fluorescent lamp"。
+# 它来自**题材词库** xuanyi（悬疑）的 hooks——那套词是按都市刑侦写的
+# （荧光灯管/证物袋/警戒线），套进汉代墓道就变成"汉墓里挂着日光灯"，
+# 光影基线也跟着跑偏。规则：场景概念里出现古代/墓葬/宫殿一类词时，
+# 把现代电气/办公/刑侦类 token 整条摘掉（只摘命中词的那一段，不牵连整组）。
+_MODERN_TOKENS = re.compile(
+    r"fluorescent|neon|led\b|monitor|screens?\b|cctv|elevator|subway|office|smartphone|"
+    r"\bphones?\b|laptop|air conditioner|streetlight|headlight|police tape|evidence bag|"
+    r"\bbadge\b|computer|wi-?fi|airport", re.I)
+_PREMODERN_CUES = re.compile(
+    r"ancient|tomb|dynasty|\bhan\b|\btang\b|\bsong\b|\bming\b|\bqing\b|palace|temple|"
+    r"\binn\b|hanfu|yamen|古代|汉|唐|宋|明|清|墓|宫|殿|客栈|衙门|寺院")
+
+
+def _era_guard(text: str, *scene_texts: str) -> str:
+    """前现代场景里摘掉现代电气/办公/刑侦词（题材词库的都市 hooks）。"""
+    if not text:
+        return text
+    blob = " ".join(str(x or "") for x in scene_texts)
+    if not _PREMODERN_CUES.search(blob):
+        return text
+    segs = [s for s in str(text).split(",") if s.strip()]
+    kept = [s for s in segs if not _MODERN_TOKENS.search(s)]
+    if len(kept) != len(segs):
+        print(f"[#325] 年代守卫摘掉现代词：{[s.strip() for s in segs if s not in kept]}",
+              flush=True)
+    return ", ".join(x.strip() for x in kept)
+
+
 def _preset_kinds_for(shot: dict) -> tuple:
     """按镜头上下文决定风格词库取哪几类（2026-11-27）。
 
@@ -5517,7 +5547,16 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
 
 
 def _translate_shot_slots_sync(shots: list[dict]) -> None:
-    """同步包装（供 rebuild-prompts 这类同步路由用；缓存命中时不产生 LLM 调用）。"""
+    """同步包装（供 rebuild-prompts 这类同步路由用；缓存命中时不产生 LLM 调用）。
+
+    【#325 P18 现场】原实现只在"没有事件循环"时才 `asyncio.run`，有循环就直接返回。
+    `confirm-candidates` 是 async 路由，它内部会调 `reassemble_episode_prompts`
+    重组装 20 镜提示词——于是翻译整步被静默跳过，英文提示词里漏进了中文：
+      视频层 `action beats: [0s-1s] 陈九斤满脸血污死死拽住惊恐徒弟`
+      图像层 `night, 冷蓝主光 + 低反差`
+    H3/Qwen-Image 对混语提示词的理解会明显变差（同一镜其它英文词被稀释）。
+    现在：已有事件循环时，另开线程跑一个独立 loop，等它跑完再继续。
+    """
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -5525,6 +5564,21 @@ def _translate_shot_slots_sync(shots: list[dict]) -> None:
             asyncio.run(_translate_shot_slots(shots))
         except Exception:
             pass
+        return
+    import threading
+    box: dict = {}
+
+    def _work() -> None:
+        try:
+            asyncio.run(_translate_shot_slots(shots))
+        except Exception as e:      # 翻译失败要让调用方回退中文，而不是炸掉重组装
+            box["err"] = e
+
+    th = threading.Thread(target=_work, name="zh2en", daemon=False)
+    th.start()
+    th.join()
+    if box.get("err"):
+        print(f"[#325] 重组装翻译失败（提示词保留中文原值）：{box['err']}", flush=True)
 
 
 def _en_of(shot: dict, field: str, fallback: str = "") -> str:
@@ -5632,6 +5686,14 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         shot["characters"] = _uniq_names(shot.get("characters"))
         char_looks = [_look_of(chars.get(n, {}), base_looks.get(n, '')) for n in shot["characters"]]
         char_looks = [x for x in char_looks if x]
+        # 【#325 P18 现场】"这一镜有没有人"必须看 characters，不能看 char_looks。
+        # 拆解刚跑完时资产行还没确认（`confirm-candidates` 在后），char_looks 全空，
+        # 20 个有人物的镜头被整段当成**空镜**：
+        #   · 风格锁换成场景锁 → 特写镜里塞进 "wide establishing view"
+        #   · `strip_empty_set` 不生效 → "unoccupied interior space" 与人物互相抵消
+        #   · 提示词里一个角色外观词都没有（只剩 "warm skin, warm skin"）
+        # 资产缺失只影响"写成什么样子"，不影响"有没有人"这个事实。
+        _has_cast = bool(shot["characters"])
         beats = shot["action_beats"]
 
         slots_en = dict(shot["image_slots"])
@@ -5646,9 +5708,9 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
 
         # 活人感词 + 画质尾互相去重：同一句画质词在两边各出现一次等于加了双倍权重
         _lf, _q = _dedupe_pair(
-            lifelike_tokens(preset, human=bool(char_looks), pose=False,
+            lifelike_tokens(preset, human=_has_cast, pose=False,
                             consistent=not lifelike_full, beauty=_beauty) if lifelike else "",
-            _dedupe_tokens([quality_suffix(preset, human=bool(char_looks), compact=True,
+            _dedupe_tokens([quality_suffix(preset, human=_has_cast, compact=True,
                                            beauty=_beauty),
                             model_tokens("sdxl", "image")]))
         _props = single_moment(_prop_tokens_for(
@@ -5705,11 +5767,11 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
 
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
-            "style_lock": s["style_lock"] if char_looks else style_lock_for("scene", preset),
+            "style_lock": s["style_lock"] if _has_cast else style_lock_for("scene", preset),
             # #323：含人物的镜头不许带"空场/无人"词（unoccupied interior space / empty set）。
     # 这类词与人形互相抵消，是"人物锁不住"的稳定来源之一。
     "scene": (director_pass.strip_empty_set(_clean(scene_concept))
-              if char_looks else _clean(scene_concept)),
+              if _has_cast else _clean(scene_concept)),
             "characters": (", ".join(_clean(x) for x in char_looks)
                            + _multi_layout_hint(shot.get("characters"), char_looks)),
             # props 互动句常写成"抓着票 before 跌倒掉落"双时刻 → 首帧只保留前一刻，
@@ -5728,7 +5790,7 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 _light_short_grade(_en_of(shot, "light", slots_en.get("light", "")),
                                    (shot.get("light_grade") or "") or _proj_grade,
                                    shot.get("tod", "")),
-                _beauty, bool(char_looks)),
+                _beauty, _has_cast),
             "framing_short": _apply_hand_safe(
                 _two_shot_framing(
                     _framing_angle_short(
@@ -5747,7 +5809,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             # 动作镜识别（打斗词库）：命中打击/追逐词 → 注入动态姿态词
             # 特效镜识别（特效词库 #81）：金光/慢镜/雨夜等 → 注入特效编排词
             # 风格词库按镜头上下文取类（内景特写不塞仙山云海/灵光/花瓣，2026-11-27）
-            "vocab": ", ".join(x for x in (combined_shot_vocab(
+            # #325 年代守卫：古代/墓葬场景摘掉题材词库里的都市电气词（荧光灯/证物袋）
+            "vocab": _era_guard(", ".join(x for x in (combined_shot_vocab(
                 preset, _genre, preset_kinds=_preset_kinds_for(shot),
                 genre_kinds=(("mood", "hooks") if _hp(shot)[0] else ()),
                 rotate=int(shot.get("idx") or 0),
@@ -5756,6 +5819,7 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 golden.task_tokens(shot.get("task"), "video"),   # 镜头叙事任务（视频完整句）
                 action_tokens(_act_level(shot), "image"),
                 _vfx_tokens(shot, "image")) if x),
+                scene_concept, shot.get("scene_name"), shot.get("action")),
             # 叙事任务的短词（首帧/尾帧模板末尾用；action/reaction 返回空，不注水）
             # 【2026-12-08】任务词里自带景别（establish → "wide view, full spatial
             # layout readable"），和 framing_short 的 "wide shot" 撞车。短版模板里
@@ -5834,6 +5898,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 # 【#306】远景/全景更不能写"腰以上"：S1 提示词里同时有
                 # "extreme wide shot" 与 "framed from the waist up"，模型只认后者，
                 # 于是远景被画成中景（QC 判 fail）。景别锚与裁剪锚只能留一个。
+                # 【#325】空镜（无角色入镜）也不能写"腰以上"：P18 S6 是"空墓道上
+                # 铲子挖土"的中景，被灌了一句"the whole upper body and face stay inside
+                # the frame"，画面里根本没人的上半身——模型只好硬塞半个人进去。
+                and _has_cast
                 and (shot.get("contact_kind") or shot.get("props"))):
             vars_ff["action"] = ", ".join(x for x in (
                 vars_ff.get("action") or "",
@@ -5938,6 +6006,13 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                    "the frame, eyes and expression are the subject")
             shot["image_prompt"] = f"{_p_ff}, {_fm}"
 
+        # #325 景别对齐：中景及更紧的镜头不许留"wide establishing view / spatial layout
+        # fully readable"（空镜用场景锁时必然带进来），否则提示词自相矛盾。
+        shot["image_prompt"] = director_pass.fit_framing(
+            shot.get("image_prompt", ""),
+            slots_en.get("framing_start") or shot.get("shot_size", ""),
+            n_cast=len(shot.get("characters") or []))
+
         # 2) 尾帧：动作收束（aftermath）
         if shot.get("needs_end_frame"):
             _fr_end = _en_size(slots_en.get("framing_end", "")) or _fr
@@ -5960,6 +6035,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 {**slots_en, "light": apply_grade(_en_of(shot, "light", slots_en.get("light", "")),
                                                   (shot.get("light_grade") or "") or _proj_grade)},
                 preset, scene_concept, char_looks, lifelike, lifelike_full)
+            # #325 同上：尾帧按落幅景别对齐取景词
+            shot["end_frame_prompt"] = director_pass.fit_framing(
+                shot["end_frame_prompt"], _fr_end or shot.get("shot_size", ""),
+                n_cast=len(shot.get("characters") or []))
         else:
             shot["end_frame_prompt"] = ""
 
@@ -6069,6 +6148,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         if not (shot.get("characters") or []):
             # #323 空镜去人物词（视频层）：空景里带着 "face fills the frame" 就会长出人脸
             shot["video_prompt"] = director_pass.strip_human_tokens(shot["video_prompt"])
+        # #325 景别对齐（放在最后：站位/光影尾段之外，避免被后续追加绕过）
+        shot["video_prompt"] = director_pass.fit_framing(
+            shot["video_prompt"], shot.get("shot_size", ""),
+            n_cast=len(shot.get("characters") or []))
         shot["video_template_id"] = tid_vd
 
 
@@ -6295,10 +6378,11 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         d["characters"] = _uniq_names(d.get("characters"))
         char_looks = [_look_of(chars.get(n, {}), base_looks.get(n, '')) for n in d["characters"]]
         char_looks = [x for x in char_looks if x]
+        _has_cast = bool(d["characters"])   # #325 有人与否看 characters，不看外观槽
         _lf, _q = _dedupe_pair(
-            lifelike_tokens(preset, human=bool(char_looks), pose=False,
+            lifelike_tokens(preset, human=_has_cast, pose=False,
                             consistent=not lifelike_full, beauty=_beauty) if lifelike else "",
-            _dedupe_tokens([quality_suffix(preset, human=bool(char_looks), compact=True,
+            _dedupe_tokens([quality_suffix(preset, human=_has_cast, compact=True,
                                            beauty=_beauty),
                             model_tokens("sdxl", "image")]))
         _props = single_moment(_prop_tokens_for(
@@ -6336,11 +6420,11 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _pn = _pronoun_en(chars, d.get("characters"))
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
-            "style_lock": s["style_lock"] if char_looks else style_lock_for("scene", preset),
+            "style_lock": s["style_lock"] if _has_cast else style_lock_for("scene", preset),
             # #323：含人物的镜头不许带"空场/无人"词（unoccupied interior space / empty set）。
     # 这类词与人形互相抵消，是"人物锁不住"的稳定来源之一。
     "scene": (director_pass.strip_empty_set(_clean(scene_concept))
-              if char_looks else _clean(scene_concept)),
+              if _has_cast else _clean(scene_concept)),
             "characters": (", ".join(_clean(x) for x in char_looks)
                            + _multi_layout_hint(d.get("characters"), char_looks)),
             "props": _props,
@@ -6355,7 +6439,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 _light_short_grade(_en_of(d, "light", r.light or ""),
                                    (r.light_grade or "") or _proj_grade,
                                    getattr(r, "tod", "") or ""),
-                _beauty, bool(char_looks)),
+                _beauty, _has_cast),
             # 【#202】同上：首帧景别取起幅 framing_start，理由见拆解组装处
             "framing_short": _apply_hand_safe(
                 _two_shot_framing(
@@ -6372,7 +6456,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 动作镜识别（打斗词库）：命中打击/追逐词 → 注入动态姿态词（与拆解组装一致）
             # 特效镜识别（特效词库 #81）：与拆解组装一致
             # 风格词库按镜头上下文取类（2026-11-27，与拆解组装同一规则）
-            "vocab": ", ".join(x for x in (combined_shot_vocab(
+            # #325 年代守卫（同上）
+            "vocab": _era_guard(", ".join(x for x in (combined_shot_vocab(
                 preset, _genre, preset_kinds=_preset_kinds_for(d),
                 genre_kinds=(("mood", "hooks") if _hp(d)[0] else ()),
                 rotate=int(d.get("idx") or 0),
@@ -6381,6 +6466,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 golden.task_tokens(d.get("task"), "video"),
                 action_tokens(_act_level(d), "image"),
                 _vfx_tokens(d, "image")) if x),
+                scene_concept, d.get("scene_name"), d.get("action")),
             # 同上：任务词的景别与 framing_short 撞车时让位（短版模板没有 composition 槽）
             "task": _strip_dup_size(
                 golden.task_tokens(d.get("task")),
@@ -6431,6 +6517,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         if (not any(k in (r.shot_size or "") for k in ("特写", "大特写", "远景", "全景"))
                 and not _prop_out2
                 and not _handish2   # 已退回中全景时不能再写"腰以上"
+                # 【#325】空镜别写"腰以上"（同拆解路径，P18 S6 现场）
+                and bool(d.get("characters"))
                 and (d.get("contact_kind") or d.get("contact") or (d.get("props") or []))):
             v["action"] = ", ".join(x for x in (
                 v.get("action") or "",
@@ -6463,6 +6551,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             _hd_r = _hand_seg(d)
             if _hd_r:
                 r.image_prompt = f"{r.image_prompt}, {_hd_r}"
+        # #325 景别对齐（重组装路径与拆解路径同一处收口）：中景及更紧不许宽景词
+        r.image_prompt = director_pass.fit_framing(
+            r.image_prompt, r.framing_start or r.shot_size or "",
+            n_cast=len(d.get("characters") or []))
         r.prompt_template_id = tid_x
         # 重组装同样回写每人外观短句（顺序同 characters_json）
         r.char_looks_json = json.dumps(char_looks or [], ensure_ascii=False)
@@ -6576,6 +6668,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _hd_v2 = _hand_seg(d)
         if _hd_v2:
             r.video_prompt = f"{r.video_prompt}, {_hd_v2}"
+        # #325 景别对齐（最后一道收口，站位/光影/手性尾段也不许带回宽景词）
+        r.video_prompt = director_pass.fit_framing(
+            r.video_prompt, r.shot_size or "",
+            n_cast=len(d.get("characters") or []))
 
         r.action_beats_json = json.dumps(d["action_beats"], ensure_ascii=False)
         r.screen_direction = d.get("screen_direction", "")
@@ -6694,6 +6790,28 @@ def sanitize_asset_slots(etype: str, slots: dict) -> dict:
         return slots or {}
     out = dict(slots)
     if etype == "character":
+        # 【#325 P18 现场】年龄写法归一：剧本写「12 岁哑巴徒弟」，补全模型照 40s 的模子
+        # 写成 `female, 12s, apprentice`——底模把 `12s` 当成年复数，三视图出成 20+ 岁
+        # 成年女性（150cm / childlike proportions 完全被无视），后面首帧、视频全线年龄错位。
+        # 这里只改"未成年"的写法：`12s` → `12-year-old child`，并补一条比例锚；
+        # 成年人的 `40s` 保持原样（它本来就是"四十来岁"的正确写法）。
+        _ident = str(out.get("identity") or "")
+
+        def _age_rep(m):
+            n = int(m.group(1))
+            return f"{n}-year-old child" if n < 18 else m.group(0)
+
+        if _ident:
+            out["identity"] = re.sub(r"\b(\d{1,2})\s*s\b", _age_rep, _ident)
+        _blob = " ".join(str(out.get(k) or "") for k in ("identity", "appearance", "face"))
+        _ages = [int(m.group(1)) for m in re.finditer(r"\b(\d{1,2})[-\s]*(?:s\b|岁|years?[- ]old\b)", _blob)]
+        _ages = [a for a in _ages if 3 <= a <= 99]
+        _age = min(_ages) if _ages else 0
+        if _age and _age < 18:
+            _app = str(out.get("appearance") or "")
+            if "child" not in _app.lower():
+                out["appearance"] = ", ".join(x for x in (
+                    _app, "child body proportions, narrow shoulders, roughly six heads tall") if x)
         emo = ("terror", "terrified", "panic", "shock", "screaming", "scream", "cry",
                "tear", "rage", "furious", "angry", "fear", "shaking", "trembl",
                "wide-eyed", "eyes wide", "horror", "grief", "despair")
@@ -7115,6 +7233,64 @@ def _harmonize_ethnicity(items: list[dict], out: dict) -> None:
         slots["ethnicity"] = best
 
 
+async def _fill_char_look(need: list[tuple], genre: str = "", style_hint: str = "",
+                          idea: str = "") -> dict[str, dict]:
+    """【#325】给缺 face / hair / clothing 的角色单独补一次外观（一次 LLM 调用）。
+
+    need: [(name, slots, missing_keys, description)]
+    return: {name: {field: value}}；失败返回 {}（调用方保留原槽位）。
+    """
+    blocks = []
+    for i, (name, slots, missing, desc) in enumerate(need[:6]):
+        have = ", ".join(f"{k}={slots.get(k)}" for k in ("identity", "appearance")
+                         if str(slots.get(k) or "").strip())
+        schema = "".join(f'      "{f}": "",\n' for f in missing)
+        blocks.append(f"{i + 1}. 角色：{name}\n   已知：{have or '（无）'}\n"
+                      f"   剧情描述：{(desc or '（无）')[:100]}\n"
+                      f"   只填这些字段（英文短语，具体可画）：\n  {{\n{schema}  }}")
+    prompt = (f"题材：{genre or '通用'}｜设定：{(idea or '')[:160] or '（无）'}"
+              f"｜画面风格：{style_hint or '不限'}\n"
+              "以下是短剧角色外观的缺失项，请按身份/年代/题材合理设计，"
+              "**只输出给定字段**，不要复述剧情，不要写表情或动作。\n\n"
+              + "\n".join(blocks)
+              + '\n\n输出 JSON：{"items":[{"name":"","slots":{}}]}')
+    system = "你是影视造型指导，只输出 JSON。"
+    try:
+        data = await _chat_json(prompt, system)
+    except Exception as e:
+        print(f"[#325] 角色外观补全失败：{e}")
+        return {}
+    out: dict[str, dict] = {}
+    _emo = ("terror", "terrified", "fear", "fearful", "panic", "shock", "scream",
+            "cry", "tear", "wide-eyed", "eyes wide", "horror", "rage", "angry",
+            "nervous", "anxious", "worried", "trembl")
+    _handy = ("carrying", "holding", "in hand", "clutching", "gripping", "satchel",
+              "backpack", "bag slung")
+    for it in (data.get("items") or []):
+        nm = (it.get("name") or "").strip()
+        raw = it.get("slots") or {}
+        vals = {k: _clean(v) for k, v in raw.items()
+                if k in ("face", "hair", "clothing") and isinstance(v, str) and v.strip()}
+        if vals.get("face"):
+            # 定妆照的 face 只准写骨相/肤色/五官，写进来的"惊恐睁大眼"会一路带进三视图
+            segs = [s.strip() for s in vals["face"].split(",")
+                    if s.strip() and not any(w in s.lower() for w in _emo)]
+            vals["face"] = ", ".join(segs)
+            if not vals["face"]:
+                vals.pop("face")
+        if vals.get("clothing"):
+            # 三视图/定妆照"双手空着"是这个项目的硬规矩（#280b：随身道具会画进立绘），
+            # 服装槽里"carrying a satchel of tools"这类句子必须就地摘掉。
+            segs = [s.strip() for s in vals["clothing"].split(",")
+                    if s.strip() and not any(w in s.lower() for w in _handy)]
+            vals["clothing"] = ", ".join(segs)
+            if not vals["clothing"]:
+                vals.pop("clothing")
+        if nm and vals:
+            out[nm] = vals
+    return out
+
+
 async def prefill_candidates_batch(db, project_id: int, items: list[dict],
                                    genre: str = "", style_hint: str = "",
                                    max_items: int = 8, max_lines: int = 8) -> dict:
@@ -7206,6 +7382,28 @@ async def prefill_candidates_batch(db, project_id: int, items: list[dict],
     # 同一场戏两张脸一半像中国人一半像日本人）。按多数票统一，剧本明写外国人（韩国财阀/
     # 印度程序员）的保留原值。
     _harmonize_ethnicity(items, out)
+    # 【#325】角色外观必修字段补全：P18 小满（12 岁哑巴徒弟）补全只回了 identity +
+    # appearance，没有 face / hair / clothing —— 于是三视图里的衣服是模型现编的，
+    # 分镜里这个角色只剩「female, warm skin」两个词，跨镜根本锁不住人。
+    # 面部/发型/服装是"角色能不能被认出来"的最低三件套，缺一件就单独再问一次。
+    _cast_need = []
+    for etype, name in keys:
+        if etype != "character":
+            continue
+        cur = out.get((etype, name)) or {}
+        missing = [k for k in ("face", "hair", "clothing") if not str(cur.get(k) or "").strip()]
+        if missing:
+            desc = next((it.get("description") or "" for it in items
+                         if (it.get("name") or "").strip() == name), "")
+            _cast_need.append((name, cur, missing, desc))
+    if _cast_need:
+        _filled = await _fill_char_look(_cast_need, genre=genre, style_hint=style_hint, idea=idea)
+        for (name, cur, missing, _d) in _cast_need:
+            add = _filled.get(name) or {}
+            if add:
+                merged = dict(cur)
+                merged.update({k: v for k, v in add.items() if k in missing and v})
+                out[("character", name)] = sanitize_asset_slots("character", merged)
     # 道具主体词兜底：本地小模型对中文名词经常只回一个 category（实测「传票」→ 青铜钟），
     # 主体词站不住就单独再问一次「这件东西长什么样」，再落库组装提示词。
     for etype, name in keys:

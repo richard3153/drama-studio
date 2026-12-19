@@ -99,8 +99,21 @@ def _compat_chain(a: Shot, b: Shot) -> bool:
     但 batch chain 不看景别，一律拿上一镜末帧做 img2img denoise 0.35，
     结果 s2 被画成了**同一张手部特写**——景别、机位、内容全被上一镜锁死。
     景别一换，接力就是毒药：同族才接力（保空间连续），换族必须独立生成。
+    【#325 P18 实测续】还要看**画面里是同一批人**：s4 是小满特写、s5 是"墓道深处的空镜"，
+    两者都算"近族"，接力后 img2img 把 s4 的小满和场景灯一起抄进 s5，出成一个穿现代
+    冲锋衣的男人站在有 LED 顶灯的隧道里。cast 集合不同（含 空 vs 有人）就独立生成。
     """
-    return _size_family(a.shot_size) == _size_family(b.shot_size)
+    return (_size_family(a.shot_size) == _size_family(b.shot_size)
+            and _cast_set(a) == _cast_set(b))
+
+
+def _cast_set(s: Shot) -> set[str]:
+    try:
+        arr = json.loads(s.characters_json or "[]") \
+            if isinstance(getattr(s, "characters_json", None), str) else (s.characters_json or [])
+    except Exception:
+        return set()
+    return {str(c).strip() for c in arr if str(c).strip()}
 
 
 async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
