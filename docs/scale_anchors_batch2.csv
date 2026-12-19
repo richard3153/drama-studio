@@ -1,0 +1,113 @@
+id,kind,zh,en,lo,hi,typ,hint,src
+std_stair_tread,object,楼梯踏步宽度/踏步宽,"stair tread depth, stair tread",25.5,30.5,26,"one shoe length, a single step you stand on",GB 50096-2011 6.3.2 踏步宽≥260mm；住宅常用 260~300mm
+std_stair_riser,object,楼梯踏步高度/踏步高,"stair riser height, riser",15.0,17.5,16,"about a hand span tall, one step up",GB 50096-2011 6.3.2 踏步高≤175mm；2.8m 层高正好 16 步
+std_handrail,object,楼梯扶手/扶手高度,"stair handrail, banister",90.0,105.0,95,"hip-high, an adult rests a hand on it",GB 50096-2011 6.3.2 扶手≥0.90m，水平段栏杆≥1.05m
+std_balcony_rail,object,阳台栏杆/阳台护栏,"balcony railing, balcony guardrail",100.0,115.0,105,chest-high on an adult,GB 50096-2011 5.6.3 六层及以下≥1.05m，七层及以上≥1.10m
+std_sill,object,窗台高/窗台高度,"windowsill height, window sill",85.0,100.0,90,at an adult's waist,GB 50096-2011 5.8.1 窗台净高<0.90m 需防护；住宅常见 900~1000mm
+std_counter_h,object,厨房台面高/操作台高度,"kitchen counter height, worktop height",80.0,90.0,85,"at an adult's hip, a hand can rest flat on it",橱柜行业常规 800/850/900mm，住宅厨房台面 850mm 最常见
+std_wallcab_bottom,object,吊柜底沿高/吊柜下沿,wall cabinet bottom height,140.0,155.0,150,"above an adult's head, clears the counter",常规 台面高 + 700~800mm；电商橱柜 SKU 标高 1400~1550mm
+std_hood_bottom,object,油烟机底沿高/烟机下沿,range hood bottom height,65.0,75.0,70,chest height above the hob,侧吸/欧式油烟机距灶台常规 650~750mm
+std_counter_d,object,厨房台面深/台面进深,"kitchen counter depth, worktop depth",55.0,65.0,60,about an arm's length short of a full reach,橱柜台面常规 600mm（电商 SKU 550/600/650）
+std_corridor,object,过道净宽/走廊净宽,"corridor clear width, passage width",90.0,120.0,100,two people can pass shoulder to shoulder,GB 50096-2011 5.7.1 入口过道≥1.20m，卧室过道≥1.00m，厨卫≥0.90m
+std_room_clear_h,object,室内净高/房间净高,"room clear height, ceiling height",240.0,290.0,270,well above an adult's raised hand,GB 50096-2011 5.5.1 层高宜 2.80m；5.5.2 卧室起居室净高≥2.40m
+std_lift_car_h,object,电梯轿厢净高,"elevator car height, lift car",220.0,250.0,230,taller than a standing adult with headroom,住宅 1000kg 电梯轿厢约 1.6×1.5×2.3m
+std_lift_door,object,电梯门净宽,"elevator door width, lift door",80.0,110.0,90,wide enough for a stretcher,住宅电梯门净宽 800~1100mm（1000kg 常用 900mm）
+std_skirting,object,踢脚线高/踢脚高度,"skirting height, baseboard",8.0,12.0,10,ankle-high strip along the wall,常规 80~120mm（电商 SKU 80/100/120）
+std_cornice,object,石膏线宽/顶角线,"cornice width, ceiling molding",6.0,15.0,10,a narrow band where wall meets ceiling,常见 60~150mm 宽
+std_curtain_box,object,窗帘盒深,curtain box depth,12.0,20.0,15,a hand-deep recess above the window,单轨 120mm、双轨 180~200mm
+std_manhole,object,井盖直径/井盖,"manhole cover, sewer cover",60.0,70.0,68,"flat disc in the pavement, one step across",CJ/T 211 常见 600/700mm 圆形井盖
+std_tactile_tile,object,盲道砖,"tactile paving tile, blind path tile",25.0,30.5,30,square tile underfoot with raised bars,GB 50763 盲道砖常规 300×300mm
+std_curb,object,路缘石高/马路牙子,"curb height, kerb",12.0,20.0,15,ankle-high step between road and pavement,CJJ 1 城市道路缘石常见 150mm 高
+std_bolt_m6,object,M6六角螺栓,m6 hex bolt,1.5,6.0,3.0,as long as a finger joint; head 10 mm across flats,GB/T 5782-2016：M6 对边 s=10mm、头高 k=4mm、螺纹长 10~60mm
+std_bolt_m8,object,M8六角螺栓,m8 hex bolt,2.0,8.0,4.0,shorter than a palm; head 13 mm across flats,GB/T 5782-2016：M8 s=13mm、k=5.3mm、长度 16~80mm
+std_bolt_m10,object,M10六角螺栓,m10 hex bolt,2.5,10.0,5.0,about a palm long; head 16 mm across flats,GB/T 5782-2016：M10 s=16mm、k=6.4mm、长度 20~100mm
+std_bolt_m12,object,M12六角螺栓,m12 hex bolt,3.0,12.0,6.0,one hand long; head 18 mm across flats,GB/T 5782-2016：M12 s=18mm、k=7.5mm、长度 25~120mm
+std_bolt_m16,object,M16六角螺栓,m16 hex bolt,4.0,16.0,8.0,longer than a hand; head 24 mm across flats,GB/T 5782-2016：M16 s=24mm、k=10mm
+std_bolt_m20,object,M20六角螺栓,m20 hex bolt,5.0,20.0,10.0,a hand and a half long; head 30 mm across flats,GB/T 5782-2016：M20 s=30mm、k=12.5mm
+std_nut_m6,object,M6六角螺母,m6 hex nut,0.95,1.05,1.0,smaller than a fingernail; 10 mm across flats,GB/T 6170-2015：M6 对边 10mm、厚 5.2mm（此处取最大外形=对边）
+std_nut_m8,object,M8六角螺母,m8 hex nut,1.25,1.35,1.3,fingertip-sized; 13 mm across flats,GB/T 6170-2015：M8 对边 13mm、厚 6.5mm
+std_nut_m10,object,M10六角螺母,m10 hex nut,1.55,1.65,1.6,"16 mm across flats, between two fingers",GB/T 6170-2015：M10 对边 16mm、厚 8mm
+std_nut_m12,object,M12六角螺母,m12 hex nut,1.75,1.85,1.8,"18 mm across flats, thumb-sized",GB/T 6170-2015：M12 对边 18mm、厚 10mm
+std_washer_m6,object,M6平垫圈,m6 flat washer,1.15,1.25,1.2,coin-sized ring,GB/T 97.1-2002：M6 平垫外径 12mm
+std_washer_m8,object,M8平垫圈,m8 flat washer,1.55,1.7,1.6,slightly larger than a coin,GB/T 97.1-2002：M8 平垫外径 16mm
+std_washer_m10,object,M10平垫圈,m10 flat washer,1.95,2.1,2.0,two-centimetre disc,GB/T 97.1-2002：M10 平垫外径 20mm
+std_selftap_st4,object,自攻螺丝ST4/自攻钉,"self-tapping screw, wood screw",1.2,5.0,2.5,shorter than a finger; ST4 shank 4 mm,GB/T 845 常见 ST4×16~50mm
+std_socket_m6,object,内六角螺栓M6,"socket head cap screw, allen bolt",1.0,6.0,3.0,"cylindrical head 10 mm, hex socket in the top",GB/T 70.1-2008：M6 头径 10mm、头高 6mm
+std_bearing_6200,object,深沟球轴承6200,ball bearing 6200,2.9,3.1,3.0,coin-sized ring; 30 mm outer diameter,GB/T 276：6200 内径10/外径30/宽9mm
+std_bearing_6202,object,深沟球轴承6202,ball bearing 6202,3.4,3.6,3.5,35 mm outer diameter,GB/T 276：6202 内径15/外径35/宽11mm
+std_bearing_6204,object,深沟球轴承6204,ball bearing 6204,4.6,4.8,4.7,"47 mm outer diameter, palm-sized",GB/T 276：6204 内径20/外径47/宽14mm
+std_bearing_6206,object,深沟球轴承6206,ball bearing 6206,6.1,6.3,6.2,62 mm outer diameter,GB/T 276：6206 内径30/外径62/宽16mm
+std_bearing_6208,object,深沟球轴承6208,ball bearing 6208,7.9,8.1,8.0,"80 mm outer diameter, fills the palm",GB/T 276：6208 内径40/外径80/宽18mm
+std_bottle_550,object,550ml矿泉水瓶/550ml瓶装水,550 ml water bottle,21.5,23.5,22.7,"one hand grips it, two hands to twist the cap",农夫山泉 550ml 实测：总高≈227mm、瓶身直径≈64mm、瓶口≈30mm
+std_can_500,object,500ml易拉罐/大罐饮料,"500 ml beverage can, tall boy",16.0,17.2,16.8,"about a hand tall, 66 mm across",标准 500ml 铝罐：高 168mm、罐身直径 66mm
+std_can_250,object,250ml易拉罐/短罐,250 ml stubby can,9.0,9.5,9.2,"half a hand tall, 66 mm across",Stubby 250ml 罐：高 92mm、直径 66mm
+std_can_250_slim,object,250ml细长罐,250 ml slim can,13.0,13.8,13.4,tall and slim; 54 mm across,Slim 250ml 罐：高 134mm、直径 54mm
+std_pet_500,object,500ml饮料瓶,"500 ml plastic bottle, pet bottle",19.0,22.0,20.5,one hand around the waist of the bottle,常见 500ml PET 瓶：高≈200~210mm、直径≈65mm
+std_pet_1500,object,1.5L饮料瓶/大瓶饮料,"1.5 l bottle, large soda bottle",29.0,33.0,31.0,"two hands, taller than a forearm",常见 1.5L PET：高≈310mm、直径≈90mm
+std_pet_2l,object,2L可乐瓶/2升瓶,2 l soda bottle,32.0,34.0,33.0,"taller than a forearm, two hands to pour",2L PET 瓶：高≈330mm、直径≈108mm
+std_beer_640,object,640ml啤酒瓶/大啤酒瓶,640 ml beer bottle,28.0,31.0,29.5,"one hand on the neck, one on the body",640ml 玻璃啤酒瓶：高≈290~300mm、瓶身直径≈70mm
+std_cup_500,object,500ml奶茶杯/大杯,500 ml bubble tea cup,12.5,15.0,13.5,one hand wraps it; 90 mm lid,500ml 注塑杯：口径 90mm、高≈135mm
+std_cup_700,object,700ml奶茶杯/超大杯,700 ml bubble tea cup,15.0,17.5,16.0,a hand and a half tall; 90 mm lid,700ml 注塑杯：口径 90mm、高≈160mm
+std_cup_200,object,200ml一次性塑料杯/试饮杯,200 ml disposable cup,7.5,9.0,8.5,"palm-sized, one gulp cup",200ml 塑料杯：口径 70mm、高≈85mm
+std_takeout_box,object,外卖打包盒/一次性餐盒,"takeout box, food container",15.0,18.0,17.0,"two hands, fits a single portion",500ml 长方餐盒 17×12×4cm（电商 SKU 常见规格）
+std_bubble_mailer,object,气泡信封袋/气泡袋,"bubble mailer, padded envelope",20.0,35.0,28.0,"flat, one hand holds a corner",常见 25×35cm（A4 文件袋尺寸档）
+std_microwave_20l,object,微波炉20L,20 l microwave oven,40.0,48.0,45,"sits on a counter, two hands to lift",20L 微波炉 约 45×35×26cm（主流 SKU 参数）
+std_microwave_23l,object,微波炉23L,23 l microwave oven,45.0,52.0,48,"wider than a laptop, two hands to lift",23L 微波炉 约 48×39×29cm
+std_kettle_17l,object,电水壶1.7L/烧水壶,1.7 l electric kettle,20.0,26.0,24,knee-to-thigh tall on a counter; 15 cm base,1.7L 电水壶：高≈240mm、底径≈150mm
+std_airfryer_45l,object,空气炸锅4.5L,4.5 l air fryer,28.0,35.0,32,"two hands, sits under the wall cabinet",4.5L 空气炸锅 约 32×30×33cm
+std_washer_10kg,object,滚筒洗衣机10kg,front load washer 10 kg,80.0,90.0,85,"waist-high box, two people to move",10kg 滚筒 约 60×60×85cm
+std_washer_top_8kg,object,波轮洗衣机8kg/顶开洗衣机,top load washer 8 kg,85.0,95.0,90,"chest-high box, lid opens upward",8kg 波轮 约 55×57×90cm
+std_fridge_2door,object,双门冰箱,two-door refrigerator,160.0,180.0,170,"taller than an adult, two hands to open",双门冰箱 约 60×65×170cm
+std_fridge_3door,object,三门冰箱,three-door refrigerator,175.0,185.0,180,taller than an adult with a middle drawer,三门冰箱 约 65×70×180cm
+std_fridge_sbs,object,对开门冰箱,side-by-side refrigerator,175.0,185.0,178,"as wide as an arm span, taller than a person",对开门 约 90×70×178cm
+std_ac_wall_15,object,挂机空调1.5匹/壁挂空调,wall split ac indoor unit 1.5 hp,80.0,100.0,90,a wide slab high on the wall,1.5 匹内机 约 90×22×30cm
+std_ac_floor_3,object,柜机空调3匹/立式空调,floor standing ac 3 hp,170.0,190.0,180,"as tall as a person, corner of the room",3 匹柜机 约 40×40×180cm
+std_water_heater_16l,object,燃气热水器16L,gas water heater 16 l,50.0,60.0,55,a wall-mounted box at chest height,16L 燃气热水器 约 35×15×55cm
+std_dishwasher_builtin,object,嵌入式洗碗机,built-in dishwasher,78.0,88.0,82,"under the counter, door drops forward",嵌入式 60cm 宽 约 60×60×82cm
+std_hood_side,object,侧吸抽油烟机,side-draft range hood,85.0,95.0,90,a wide slab above the hob,侧吸 90cm 宽 约 90×50×60cm
+std_earbuds_case,object,蓝牙耳机充电盒/tws耳机盒,"earbuds charging case, tws case",5.0,8.0,6.0,"fits in a coin pocket, flips open",TWS 充电盒 约 6×5×2.5cm（主流 SKU 参数）
+std_smart_band,object,智能手环,"smart band, fitness tracker",4.0,5.0,4.5,"strap width of a wrist, screen 45 mm long",手环表体 约 45×20×11mm
+std_wireless_charger,object,无线充电器/无线充电板,wireless charger pad,8.0,11.0,10,a coaster-sized disc on the desk,圆形无线充 直径≈100mm、厚≈10mm
+std_powerbank_10k,object,1万毫安充电宝/10000mAh充电宝,10000 mah power bank,12.0,16.0,14,"shorter than a phone, slips into a pocket",10000mAh 约 14×7×1.5cm
+std_keyboard_104,object,104键机械键盘/全尺寸机械键盘,104-key mechanical keyboard,42.0,46.0,44,as wide as two hands side by side,104 键 约 44×13.5×3.5cm
+std_xuan_4chi,object,宣纸四尺/四尺宣,four-chi xuan paper sheet,130.0,145.0,138,"as tall as an adult, held with both hands",GB/T 18739 宣纸：四尺 1380×690mm
+std_xuan_6chi,object,宣纸六尺/六尺宣,six-chi xuan paper sheet,175.0,185.0,180,taller than an adult,六尺 1800×970mm
+std_xuan_8chi,object,宣纸八尺/八尺宣,eight-chi xuan paper sheet,240.0,255.0,248,"wall-sized, two people to hang",八尺 2480×1290mm
+std_fan_9cun,object,折扇9寸/九寸折扇,nine-inch folding fan,28.0,32.0,30,"closed in one hand, opens to a forearm span",9 寸折扇骨长 300mm（10 寸 330mm）
+std_fan_10cun,object,折扇10寸/十寸折扇,ten-inch folding fan,31.0,35.0,33,"closed in one hand, slightly longer than 9 cun",10 寸折扇骨长 330mm
+std_round_fan,object,团扇/宫扇,"round fan, palace fan",22.0,32.0,25,face-sized disc on a short handle,团扇直径 250~300mm
+std_coin,object,铜钱/制钱,"copper coin, cash coin",2.2,2.8,2.4,"coin-small, thumb and index pinch it",清代制钱直径 22~28mm（小平钱 24mm）
+std_bronze_mirror,object,铜镜,bronze mirror,8.0,25.0,15,palm-sized to face-sized disc,汉唐铜镜直径 80~250mm
+std_censer,object,香炉/三足炉,"censer, incense burner",8.0,25.0,15,a bowl two hands can cup,三足铜炉高 100~250mm
+std_abacus,object,算盘,abacus,28.0,38.0,33,"as wide as two hands, slides on the desk",13 档算盘 约 330×150mm
+std_steelyard,object,杆秤,steelyard balance,50.0,110.0,80,"as long as an arm, held one-handed",传统杆秤长 600~1000mm
+std_brush,object,毛笔/毛笔杆,writing brush,20.0,28.0,24,"held like a pen, one hand",笔杆长 220~260mm
+std_inkstone,object,砚台,inkstone,12.0,26.0,18,palm-sized slab on the desk,常见 150×100mm 至 250×180mm
+std_scroll,object,卷轴/立轴,"hanging scroll, handscroll",25.0,45.0,35,"a rolled paper roll, one hand grips it",立轴高 300~450mm（卷起直径 3~5cm）
+std_bamboo_slip,object,竹简,bamboo slip,20.0,28.0,24,a thin strip as long as a forearm,单片长 240mm、宽 10mm
+std_wine_jar,object,酒坛/陶坛,"wine jar, clay jar",30.0,60.0,45,"knee-to-waist tall, two hands to lift",陶坛高 400~600mm
+std_oil_paper_umbrella,object,油纸伞,oil-paper umbrella,75.0,105.0,90,open: a canopy wider than shoulders,油纸伞展开直径 800~1000mm
+std_bamboo_hat,object,斗笠,"bamboo hat, conical straw hat",35.0,55.0,45,wider than the shoulders,斗笠直径 400~500mm
+std_cushion,object,蒲团,"rush cushion, meditation cushion",35.0,60.0,45,a flat round cushion under a seated person,蒲团直径 400~600mm
+std_wooden_fish,object,木鱼,wooden fish,12.0,26.0,18,a hollow block struck with a mallet,木鱼直径 150~250mm
+std_altar_table,object,供桌/条案,"altar table, long console table",110.0,220.0,150,"waist-high, longer than a person is wide",供桌长 1200~2000mm、高 850mm
+std_display_shelf,object,博古架,"curio shelf, display cabinet",170.0,210.0,190,"taller than an adult, filled with objects",博古架高 1800~2000mm
+std_bronze_kettle,object,铜壶,"bronze kettle, copper pot",15.0,30.0,22,"kettle-sized, one hand lifts it",铜壶高 200~300mm
+std_brazier,object,火盆,"brazier, fire basin",35.0,65.0,45,knee-high basin on the floor,火盆直径 400~600mm
+std_crosswalk_stripe,object,斑马线条纹宽/人行横道线宽,crosswalk stripe width,30.0,50.0,45,a wide white bar underfoot,GB 5768.3 人行横道线宽 40~45cm
+std_lane,object,车道宽/一条机动车道,traffic lane width,280.0,375.0,350,one car wide plus a margin,CJJ 37 城市道路小型车车道 3.5m
+std_sidewalk,object,人行道宽,sidewalk width,150.0,400.0,300,two or three people abreast,CJJ 37 人行道 2~3m
+std_streetlight,object,路灯杆高/路灯,street light pole,600.0,1200.0,900,three to four storeys tall,城市道路照明灯杆 8~12m
+std_utility_pole,object,电线杆高,"utility pole, power pole",700.0,1200.0,900,taller than a three-storey house,混凝土电杆 8~12m（常见 10m）
+std_bus_sign,object,公交站牌高/站牌立杆,bus stop sign pole,220.0,320.0,260,"above head height, readable from the road",站牌立杆 2.5~3m
+std_bus_shelter,object,公交候车亭长,bus shelter length,350.0,700.0,500,longer than a car,候车亭 4~6m 长、深 1.5m
+std_mailbox,object,邮筒,"mailbox, post box",100.0,160.0,130,chest-high pillar by the pavement,立式邮筒高≈1.3m
+std_newsstand,object,报刊亭,newsstand kiosk,180.0,320.0,250,a small kiosk the size of a van side,报刊亭长 2~3m、深 1.5m
+std_bollard,object,石墩/挡车石,"bollard, stone sphere",25.0,45.0,35,knee-high stone that stops a car,挡车石球直径 300~400mm
+std_speed_bump,object,减速带宽/减速带,"speed bump, speed hump",25.0,40.0,35,a low ridge across the lane,橡胶减速带宽 300~350mm、高 30~50mm
+std_parking_space,object,停车位宽/小车位,parking space width,220.0,260.0,250,wide enough for one car with the door open,小型车位 2.5×5.0m
+std_fire_lane,object,消防车道宽,fire lane width,350.0,450.0,400,a fire truck plus clearance,GB 50016 消防车道净宽≥4.0m
+std_gel_pen,object,中性笔/签字笔,"gel pen, ballpoint pen",13.0,16.0,14.5,"one hand, clipped in a pocket",常见笔长 145mm
+std_triangle_ruler,object,三角尺/三角板,"set square, triangle ruler",20.0,32.0,30,a flat triangle spanning a hand,30cm 三角板（学生套装 20/30cm）
+std_protractor,object,量角器,protractor,10.0,15.0,12,a half-disc the size of a palm,直径 120mm
+std_ink_bottle,object,墨水瓶/墨汁瓶,ink bottle,4.0,7.0,6,"a short bottle, two fingers to lift",常见墨水瓶高 60mm、容量 50~100ml
