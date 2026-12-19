@@ -1,5 +1,14 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#321 dimensions.com 实测尺寸自建第 3 批 12 条锚（2026-12-19）**：用户要求「从 dimensions.com 取物品真实规格做成自己的数据」，全程按"抓得到—洗得干净—灌得进—命中提示词"四步验收。
+  - **可抓性**：`robots.txt` 只给 `Sitemap:`、无 Disallow；sitemap 是单个 urlset（1.8 MB / 11,495 URL，`/element/` 10,304）。`web_fetch` 抓 sitemap 报 `Link crawl failed`，改 `Invoke-WebRequest` + 浏览器 UA 成功（落 `%TEMP%\dimcom_sitemap.xml`）。
+  - **抽取源选 meta description**：element 页正文里的图注杂乱，但 `<meta name="description">` 是标准句式「overall height of 17.75” (45 cm), width of …, total depth of …」，英寸与 cm 成对出现，正则一次拿全（不下载图片、不抄正文）。抓 700 页（关键词白名单约 190 词 + 整词/复数匹配 + 同款 large/small 后缀去重，`--sleep 0.8`）→ **515 页可用 / 185 失败**（失败多为 informational 页：停车场布局、球场、人物/动植物）。
+  - **清洗三次收敛**（这步最容易产出垃圾，记下来）：① 按逐件中文名组合 → 出「壁挂 41~199cm」「船 8~22cm」「靴子玻璃杯」这类拼接名，且 `coffee` 当限定词生成「茶几桌子」，会污染守卫 → 弃；② 类型级聚合并加 38 类白名单 + 尺寸带 → 258 件/38 组，但 25 组与现库重名只剩 13 条，且单维度页把高度当整体尺寸，出「窗 7.6~12.7cm」→ 也不够；③ 终版：类型名 = slug 内最后一个可识别名词 + 固定搭配限定词，**只有「≥2 个方向有数 + 落在该类型尺寸带内」的样本才进锚**，同类型需 ≥2 件、中位数 2.5 倍去极值、typ 取中位数 → **243 件明细 / 22 组 / 12 条新锚**。
+  - **重复条目事故**：前两版用 `abs(hash(zh))` 生成 id，Python 进程间 hash 加盐 → 带后缀的 id 每次重跑都变，库一度涨到 1049。改用 `md5(zh)[:4]` 后先删光 `dimc_` 前缀条目（-18）回到 1031，重导 → **1043**，再跑一次仍 1043（幂等）。另修「库内已有 dimc_ 条目时被重名逻辑误判跳过」。
+  - **结果与注入实测**：斗柜 113~167（7 件）、吊灯 54~170.8（5）、搁架 112.1~147（5）、双盆梳妆台 64.1~102.9（4）、小便器 51.8~97.2（4）、扶手椅 66~90（4）、脚凳 59.2~66（4）、厨房洗手盆 44~56（3）、户外沙发 210~291.8（3）、单人梳妆台 64.1~122.9（2）、吧台洗碗机 81.4~86.5（2）、户外脚凳 59~77（2）；`imported 12 / failed 0 / total 1043`。提示词探针：「她坐在扶手椅上」→ 66-90 cm + `waist-high`、「头顶的吊灯」→ 54-170.8、「墙角立着一只斗柜」→ 113-167、「洗手间的小便器」→ 51.8-97.2。
+  - **口径对账**：顺带输出 `docs/dimensions_com_vs_library.csv`（同名 10 类，实测 vs 出厂 + Δ%）。冰箱（84.7~174.9 vs 55~75）、衣柜（149.9~300 vs 90~210）、洗碗机、打印机、书桌的 Δ>30% 属**口径差**（本批取整体最大外形，老条目多取宽/深），非数据错，已在 README 注明。
+  - 产物：`backend/tools/scrape_dimensions_com.py`、`backend/tools/build_anchors_from_dimcom.py`、`docs/dimensions_com_raw.json`（515 条原文）、`docs/dimensions_com_elements.csv`（243 件明细）、`docs/scale_anchors_dimcom.csv`（12 条可再导入）、`docs/dimensions_com_vs_library.csv`；截图 `docs/screenshots/settings_4_scale.png`（1043 条）与 `settings_4_scale_dimcom.png`（筛「扶手椅」显示来源 `dimensions.com 实测 4 件`）。
+
 - **#320 CPU 通道并发上限搬进后台配置（热改，2026-12-19）**：承接 #319 的「CPU 通道并发 1」——写死的 `asyncio.Semaphore(1)` 改成后台可配的运行时闸门。
   - **为什么不用 Semaphore**：容量不能热改，重建对象会让持旧句柄的 `release()` 打到旧对象、`acquire()` 打到新对象，计数直接失真。改成 `_light_running` 计数 + `asyncio.Condition`，`light_limit()` 每次派发现读 `settings.yaml`。
   - **热改双向生效**：调高时等着的协程睡在 `cond.wait()` 上，而 `PUT /settings` 是同步函数（线程池里，没有事件循环可 notify）→ 等待改 `asyncio.wait_for(cond.wait(), 2.0)` 超时轮询，**最多 2 s** 用上新上限；正常释放 `notify_all()` 立即唤醒。调低不动已在跑的，新派出的按新值判断。

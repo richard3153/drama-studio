@@ -1,0 +1,13 @@
+id,kind,zh,en,lo,hi,typ,hint,src
+dimc_dresser,object,斗柜,dresser,113.0,167.0,128.0,"waist to chest height, overall 128 cm typical (7 real products)",dimensions.com 实测 7 件（113 / 116 / 119 / 128 / 152 / 161 / 167 cm）
+dimc_chandelier,object,吊灯,chandelier,54.0,170.8,106.7,"waist to chest height, overall 106.7 cm typical (5 real products)",dimensions.com 实测 5 件（54 / 92.4 / 106.7 / 146.7 / 170.8 cm）
+dimc_shelf,object,搁架,shelf,112.1,147.0,147.0,"near an adult's height, overall 147 cm typical (5 real products)",dimensions.com 实测 5 件（112.1 / 147 / 147 / 147 / 147 cm）
+dimc_vanity_a632,object,双盆梳妆台,vanity,64.1,102.9,102.9,"waist to chest height, overall 102.9 cm typical (4 real products)",dimensions.com 实测 4 件（64.1 / 102.9 / 102.9 / 102.9 cm）
+dimc_urinal,object,小便器,urinal,51.8,97.2,67.3,"waist-high, overall 67.3 cm typical (4 real products)",dimensions.com 实测 4 件（51.8 / 60.3 / 74.3 / 97.2 cm）
+dimc_armchair,object,扶手椅,armchair,66.0,90.0,81.0,"waist-high, overall 81 cm typical (4 real products)",dimensions.com 实测 4 件（66 / 78 / 84 / 90 cm）
+dimc_ottoman,object,脚凳,ottoman,59.2,66.0,60.0,"waist-high, overall 60 cm typical (4 real products)",dimensions.com 实测 4 件（59.2 / 60 / 60 / 66 cm）
+dimc_washbasin_d1f0,object,厨房洗手盆,washbasin,44.0,56.0,54.4,"knee-high, overall 54.4 cm typical (3 real products)",dimensions.com 实测 3 件（44 / 54.4 / 56 cm）
+dimc_couch_7f69,object,户外沙发,couch,210.0,291.8,232.0,"taller or wider than a person, overall 232 cm typical (3 real products)",dimensions.com 实测 3 件（210 / 232 / 291.8 cm）
+dimc_vanity_7139,object,单人梳妆台,vanity,64.1,122.9,93.5,"waist-high, overall 93.5 cm typical (2 real products)",dimensions.com 实测 2 件（64.1 / 122.9 cm）
+dimc_dishwasher_ca07,object,吧台洗碗机,dishwasher,81.4,86.5,84.0,"waist-high, overall 84 cm typical (2 real products)",dimensions.com 实测 2 件（81.4 / 86.5 cm）
+dimc_ottoman_c379,object,户外脚凳,ottoman,59.0,77.0,68.0,"waist-high, overall 68 cm typical (2 real products)",dimensions.com 实测 2 件（59 / 77 cm）

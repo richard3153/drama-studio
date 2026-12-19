@@ -55,7 +55,8 @@ LoRA 根目录扫到 **189** 个；步数蒸馏挂 `lightx2v_I2V_14B_480p … ra
 ### 4. 实物比例锚
 ![配置-实物比例锚](docs/screenshots/settings_4_scale.png)
 
-**1031** 条常用物品/建筑/人体的真实尺寸区间（ISO 216、GB 458-2013、GB 50096、邮政纸箱规格等），
+**1043** 条常用物品/建筑/人体的真实尺寸区间（ISO 216、GB 458-2013、GB 50096、邮政纸箱规格，
+外加从 dimensions.com 逐页抓取的 243 件实物尺寸），
 带搜索、类型筛选、每页 100 条；分页口径与「音色源（本地）」同一套：`上一页 / 当前 10 页页码组 / 下一页`
 ＋右侧「第 X / Y 页 · 共 N 条 · 每页 100 条（已筛选）」，页码组随页码跨段自动推进。
 改完回车即落盘，脚本拿它压"道具是不是画大了"。
@@ -83,6 +84,22 @@ LoRA 根目录扫到 **189** 个；步数蒸馏挂 `lightx2v_I2V_14B_480p … ra
 - **城市道路**（GB 5768 / CJJ 37 / GB 50016）：斑马线条纹 450、车道 3500、人行道 3000、
   路灯/电杆 10m、站牌 2.6m、候车亭 5m、邮筒 1.3m、石墩 350、减速带 350、车位 2500、消防车道 4000
 - **文具**：中性笔 145、三角板 300、量角器 120、墨水瓶 60（铅笔已在库内，自动跳过重复行）
+
+**第 3 批 12 条：dimensions.com 实测尺寸自建**（`docs/scale_anchors_dimcom.csv`，id 前缀 `dimc_`）
+
+![配置-实物比例锚（dimensions.com 新条目）](docs/screenshots/settings_4_scale_dimcom.png)
+
+抓 `https://www.dimensions.com/sitemap.xml`（11,495 个 URL，`/element/` 10,304），按关键词白名单
+筛出 700 页，解析每页 `meta description` 里成对出现的英寸/cm 整体尺寸，得 515 页可用、**243 件逐件明细**
+（`docs/dimensions_com_elements.csv`），再按"≥2 个方向有数 + 落在该类型尺寸带内"过滤、同类型需 ≥2 件、
+中位数 2.5 倍去极值，聚成 12 条类型锚（`docs/scale_anchors_dimcom.csv`）：
+斗柜 113~167（7 件）、吊灯 54~170.8（5）、搁架 112.1~147（5）、双盆梳妆台 64.1~102.9（4）、
+小便器 51.8~97.2（4）、扶手椅 66~90（4）、脚凳 59.2~66（4）、厨房洗手盆 44~56（3）、
+户外沙发 210~291.8（3）、单人梳妆台 64.1~122.9（2）、吧台洗碗机 81.4~86.5（2）、户外脚凳 59~77（2）。
+脚本：`backend/tools/scrape_dimensions_com.py`（抓页面）+ `backend/tools/build_anchors_from_dimcom.py`
+（聚合 / 与现库同名比对）；同类型"实测 vs 出厂"的 Δ 对账在 `docs/dimensions_com_vs_library.csv`。
+**口径提醒**：这批取的是"整体最大外形"，出厂老条目多取宽或深，所以冰箱、衣柜、洗碗机、书桌这类
+Δ>30% 的行是口径差，不是数据错。
 
 ### 5. 服务与路径
 ![配置-服务与路径](docs/screenshots/settings_5_paths.png)
@@ -315,6 +332,8 @@ drama-studio/
 |---|---|
 | `docs/smoke_p16_cinematic.md` | 写实电影风冒烟全记录 |
 | `docs/real_world_scale_anchors.md` | 实物比例锚库设计与来源 |
+| `docs/dimensions_com_elements.csv` | dimensions.com 抓取的 243 件实物尺寸明细（含是否进锚） |
+| `docs/dimensions_com_vs_library.csv` | 同类型"实测 vs 出厂"对账（Δ% + 偏离标记） |
 | `docs/character_sheet_turn21_316.md` | 角色资产改 21:9 三视图+胸像 |
 | `docs/design_board_ratio_317.md` | 场景/道具板比例校准 |
 | `docs/radar_self_compare_314.md` | 雷达"先跟本程序比"的判据 |
