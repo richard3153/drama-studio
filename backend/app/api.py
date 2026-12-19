@@ -182,6 +182,15 @@ async def _h3_side_advice() -> dict | None:
     }
 
 
+def _comfy_gate_status() -> dict:
+    """ComfyUI 单卡闸门状态（#326）。取不到就返回空表，不能因为排查项把设置页打挂。"""
+    try:
+        from .adapters.comfyui_adapter import gpu_gate_status
+        return gpu_gate_status()
+    except Exception:
+        return {}
+
+
 @router.get("/settings")
 async def settings_get():
     from . import settings as S
@@ -203,6 +212,11 @@ async def settings_get():
             "queue": {
                 "light_concurrency": task_queue.light_limit(),
                 "light_running": task_queue.light_running(),
+                # 【#326】GPU 串行锁快照：谁在持卡、排了几条、谁在等。
+                # 前端「任务队列」页用它显示"显卡被 #1958 占着，后面还有 2 条"，
+                # 不用再靠任务列表里一堆 pending 猜。
+                "gpu": task_queue.gpu_queue_status(),
+                "comfy_gate": _comfy_gate_status(),
             },
         },
         # 显存自适应建议（借鉴 Tela 的显存安全线思路，2026-12-10）。

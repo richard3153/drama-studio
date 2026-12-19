@@ -106,6 +106,94 @@ def gpu_busy_for(task_id: int | None) -> bool:
     return gpu_busy()
 
 
+# ---------------------------------------------------------------- GPU 任务判定（#326）
+# 【#326】"要不要拿显卡串行锁"从此集中在队列这一层判，不再由调用方各自传 heavy。
+# 现场（P18 收尾）：手工逐镜派发 5 条 shot_video，3 条被判 interrupted——同一个
+# 8G 卡上两条 i2v 同时提交，ComfyUI 在模型之间反复换页，两边一起超时。队列里
+# 明明有 _heavy_lock，但它是**按调用方传的 heavy 决定要不要拿锁**的；任何新增
+# 的派发点（预览、脚本修正、同步接口）忘了传，就成了"并行上卡"。
+# 现在改成白名单 + 只升不降：白名单里的类型一律拿锁，调用方传 heavy=False 也无效。
+_GPU_TYPES = frozenset({
+    # 资产生图 / 修图 / 超分
+    "portrait", "asset", "asset_compose", "asset_board", "ref_redraw",
+    "upscale", "upscale_shot", "upscale_shots", "polish", "text_edit",
+    # 剧本/拆解（Ollama 也在显卡上）
+    "outline", "continue_outline", "script", "breakdown", "refine",
+    "rebuild_slots", "scene_anchor",
+    # 首帧 / 质检 / 3D 预演
+    "shot_frame", "shot_qc", "episode_qc", "previz3d", "camera_rig",
+    "character_white_mesh", "character_layered_mesh", "character_blender_mesh",
+    "character_mpfb_body",
+    # 视频 / 配音
+    "shot_video", "shot_talk", "shot_chain", "shot_extend", "grid9", "tts",
+    # 批量编排（内部还要再派发上面这些）
+    "batch_frames", "batch_transitions", "batch_videos", "rechain_from", "full_pipeline",
+})
+
+
+def is_gpu_task(type_: str, params: dict | None = None) -> bool:
+    """这个任务要不要占显卡（=要不要拿全局串行锁）。"""
+    tp = str(type_ or "")
+    if tp in _GPU_TYPES:
+        return True
+    # 抠图是双通道：engine=cpu 不占卡；auto/其它按 GPU 算（要用 BiRefNet 兜底）
+    if tp == "cutout":
+        return str((params or {}).get("engine") or "auto").lower() != "cpu"
+    return False
+
+
+# 同一目标的同类型任务只跑一条：两条都跑完会互相覆盖产物，而且排队白等几十分钟。
+_DEDUP_KEYS = ("shot_id", "episode_id", "character_id", "scene_id", "prop_id",
+               "asset_id", "entity_id")
+_active_targets: dict[tuple[str, int], int] = {}
+
+
+def _target_key(t: TaskRecord) -> tuple[str, int] | None:
+    try:
+        p = json.loads(t.params_json or "{}")
+    except Exception:
+        return None
+    for k in _DEDUP_KEYS:
+        if p.get(k):
+            try:
+                return (str(t.type), int(p[k]))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _dedup_conflict(db, t: TaskRecord, key: tuple[str, int]) -> TaskRecord | None:
+    """同一目标已有在跑/排队的同类型任务 → 返回那条（本条不重复执行）。
+
+    登记表是进程内内存表：进程重启后为空；登记项对应任务若已结束（done/failed/
+    cancelled/interrupted）视为过期，直接清掉，不会把后续任务永久挡在门外。
+    """
+    other_id = _active_targets.get(key)
+    if not other_id or other_id == t.id:
+        return None
+    other = db.get(TaskRecord, int(other_id))
+    if other is not None and other.status in ("running", "pending"):
+        # 还活着就挡；已经排队很久（在 _queued_ids 里）或正持卡也算活着。
+        # 只有"登记在册、DB 却挂着 pending 超过 30 分钟且既没排队也没持卡"才判过期——
+        # 那是派发流程中途崩掉留下的骨头，不能把后续同镜任务永久关在门外。
+        try:
+            from datetime import datetime, timedelta
+            fresh = (datetime.now() - (other.created_at or datetime.now())) < timedelta(minutes=30)
+        except Exception:
+            fresh = True
+        if fresh or other.id in _queued_ids or _gpu_holder == other.id:
+            return other
+    _active_targets.pop(key, None)
+    return None
+
+
+def gpu_queue_status() -> dict:
+    """队列快照（面板/排查用）：谁在持卡、排了几条、排的是哪些任务。"""
+    return {"holder": _gpu_holder, "queued": list(_queued_ids),
+            "queued_count": len(_queued_ids), "busy": gpu_busy(),
+            "light_running": _light_running, "light_limit": light_limit()}
+
+
 def _set_holder(task_id: int | None):
     """登记/清空 GPU 锁持有者（run_task 持锁期间用，供 gpu_guard 判重入）。"""
     global _gpu_holder
@@ -415,6 +503,29 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
     if t.status in ("paused", "cancelled"):   # 派发前已被暂停/取消：不启动
         await publish("task_update", {"task": task_to_dict(t)})
         return
+    # 【#326】只升不降：白名单里的 GPU 类型必须持串行锁，调用方传 heavy=False 不作数。
+    # 这样"逐镜手工并发"与"新加的派发点忘传 heavy"都不会再在 8G 卡上撞车。
+    _tkey: tuple[str, int] | None = None
+    if not heavy:
+        try:
+            _p = json.loads(t.params_json or "{}")
+        except Exception:
+            _p = {}
+        if is_gpu_task(t.type, _p):
+            heavy = True
+    # 【#326】同目标去重：同一镜头的同类型任务已有在跑/排队的，本条直接收掉，
+    # 否则两条都会跑完、先后覆盖同一份产物，前面那条的等待纯属白烧。
+    _tkey = _target_key(t)
+    if _tkey is not None:
+        _other = _dedup_conflict(db, t, _tkey)
+        if _other is not None:
+            _set(db, t, status="cancelled", finished_at=now(),
+                 stage=f"已合并：同一目标的任务 #{_other.id} 在跑/排队中",
+                 error=(f"同一目标已有任务 #{_other.id}（{_other.status}），"
+                        "本条不重复执行，避免两条同时写同一个产物"))
+            await publish("task_update", {"task": task_to_dict(t)})
+            return
+        _active_targets[_tkey] = t.id
     # 【串行闸门】同一时刻只允许一条任务真正执行，其余全是"排队中"。
     # 判断与登记之间没有 await，单线程事件循环下是原子的（不会被另一条抢进来）。
     queued_behind = bool(heavy and (_heavy_lock.locked() or _queued_ids))
@@ -504,6 +615,9 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
         # 残留的旧时间戳还会让下一轮 watchdog 误判）
         _waiting.discard(t.id)
         _ticks.pop(t.id, None)
+        # 【#326】同目标登记同样要清，否则镜头重跑会永远被判"已有一条在跑"
+        if _tkey is not None and _active_targets.get(_tkey) == t.id:
+            _active_targets.pop(_tkey, None)
 
 
 _SCOPE_ATTR = "_progress_scope"

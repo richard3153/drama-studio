@@ -729,12 +729,145 @@ def _prop_expect(db, shot) -> tuple[float, str, str]:
         return 0.0, "", ""
 
 
+# ---------------------------------------------------------------- 角色年龄表（#326）
+
+# VL 取证回的是"一个成年男人拉住一个女孩"，它不会叫角色名。内容判据先把这些人称说法
+# 归一到同一个符号，再比 2-gram——否则「卡写陈九斤、画面写成年男性」永远零重合，
+# 被判成"画面讲的是另一件事"（P18 S1 实测：连跑 4 轮、白烧 20 分钟仍 fail，
+# 而画面本身是对的）。长词在前，避免"中年男人"先被"男人"吃掉。
+_PERSON_REFS = (
+    "上了年纪的男人", "上了年纪的女人", "中年男性", "中年女性", "中年男子", "中年女子",
+    "中年男人", "中年女人", "老年男性", "老年女性", "老年男人", "老年女人",
+    "年轻男性", "年轻女性", "年轻男子", "年轻女子", "年轻男人", "年轻女人",
+    "成年男性", "成年女性", "成年男子", "成年女子", "成年男人", "成年女人",
+    "小男孩", "小女孩", "男童", "女童", "男孩", "女孩", "少年", "少女",
+    "老头", "老太太", "老人", "大爷", "大妈", "孩子", "儿童", "小孩",
+    "男性", "女性", "男子", "女子", "男人", "女人", "男士", "女士",
+    "人影", "身影", "人",
+)
+_PERSON_RE = re.compile("|".join(sorted(_PERSON_REFS, key=len, reverse=True)))
+# 年龄表冲突判定用：画面里出现"成年/中年/老年"称谓 = 成人说法
+_ADULT_REF_RE = re.compile(r"成年|中年|老年|男人|女人|男性|女性|男子|女子|老人|老头|老太太|大爷|大妈")
+_MINOR_REF_RE = re.compile(r"男孩|女孩|男童|女童|少年|少女|孩子|儿童|小孩")
+
+# 近义动词归一：用户口径是"措辞差异不算错"。卡里写"拽住"，VL 复述成"拉住"，
+# 原来的 2-gram 比对零命中→误判内容无关（P18 S1 的另一个来源）。这里把它们
+# 归到同一个动作词，只归一语义确实相同的组，不碰"推/拉"这种方向相反的。
+_VERB_GROUPS = {
+    "抓": ("拽住", "拉住", "抓住", "扯住", "揪住", "攥住", "握住", "拖住",
+           "拽", "拉", "扯", "揪", "攥", "握", "抓", "拖"),
+    "跑": ("奔跑", "疾走", "快跑", "跑", "奔", "冲"),
+    "走": ("行走", "迈步", "踱步", "走"),
+    "站": ("站立", "站着", "伫立", "站", "立着"),
+    "坐": ("坐下", "瘫坐", "盘坐", "坐"),
+    "蹲": ("蹲下", "蹲伏", "蹲身", "蹲"),
+    "俯身": ("俯身", "弯腰", "弓身"),
+    "看": ("注视", "凝视", "打量", "盯着", "看着", "望", "盯", "看"),
+    "说": ("低语", "嘀咕", "喊叫", "说话", "说", "讲", "喊", "叫", "念"),
+    "推": ("推开", "推搡", "推"),
+    "举": ("举起", "抬高", "托起", "端起", "举", "抬", "托", "端"),
+    "转身": ("转身", "回头", "扭身"),
+    "递": ("递给", "交给", "递过", "递"),
+    "打开": ("掀开", "翻开", "打开"),
+    "挖": ("挖掘", "刨", "掘", "挖"),
+    "扶": ("扶住", "扶"),
+    "挡": ("挡住", "拦住", "挡", "拦"),
+}
+_VERB_CANON = {w: c for c, ws in _VERB_GROUPS.items() for w in ws}
+_VERB_RE = re.compile("|".join(sorted(_VERB_CANON, key=len, reverse=True)))
+_PUNCT_RE = re.compile(r"[，,。.;；：:、\s\"'“”‘’（）()【】\[\]]")
+
+
+def _norm_action(text: str, names=None) -> str:
+    """动作描述归一：角色名 → 人，人称 → 人，近义动词 → 同一动作词，去标点。
+
+    归一后两边只留"谁做了什么"，2-gram 才有意义。`names` 是本镜角色名
+    （陈九斤/小满…），必须先按名字换掉，否则名字两个字会当成动作词去比。
+    """
+    t = str(text or "")
+    if not t:
+        return ""
+    for n in sorted([str(x) for x in (names or []) if x], key=len, reverse=True):
+        if len(n) >= 2:
+            t = t.replace(n, "人")
+    t = _PERSON_RE.sub("人", t)
+    t = _VERB_RE.sub(lambda m: _VERB_CANON[m.group(0)], t)
+    return _PUNCT_RE.sub("", t)
+
+
+def _verbs_in(text: str) -> set[str]:
+    """描述里出现的动作词（已归一）；"没抓到任何动作"返回空集。"""
+    return {_VERB_CANON[m.group(0)] for m in _VERB_RE.finditer(str(text or ""))}
+
+
+def _cast_age_table(db, shot) -> list[dict]:
+    """本镜角色的年龄表：名字 / 年龄 / 性别 / 是否未成年。
+
+    【#326】内容判据接这张表：VL 把 12 岁的小满读成"成年女性"时，不再判
+    "画面内容与镜头卡无关"（那是把取证模型的年龄误读当画面错误），改为记一条
+    取证偏差；年龄本身对不对由 identity/角色参考图那条线管。
+    取不到角色或槽位就返回空表，判据退回老行为。
+    """
+    try:
+        from sqlalchemy import select
+
+        from ..db import Character
+        from . import character_bible as cb
+    except Exception:
+        return []
+    names = _char_names(shot)
+    if not names or db is None:
+        return []
+    try:
+        rows = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id,
+            Character.name.in_(names[:4]))).all()
+    except Exception:
+        return []
+    out: list[dict] = []
+    for c in rows:
+        try:
+            slots = json.loads(c.prompt_json or "{}")
+        except Exception:
+            slots = {}
+        if not isinstance(slots, dict):
+            slots = {}
+        bible = cb.bible_of(slots)
+        who = str(bible.get("who") or "")
+        m = re.search(r"\b(\d{1,2})-year-old\b", who)
+        age = int(m.group(1)) if m else 0
+        gender = "female" if re.search(r"\b(woman|girl)\b", who) else (
+            "male" if re.search(r"\b(man|boy)\b", who) else "")
+        out.append({"name": c.name, "age": age, "gender": gender,
+                    "minor": bool(age and age < 18)})
+    return out
+
+
+def _age_conflict(seen: str, table: list[dict] | None) -> str:
+    """VL 的人称与年龄表冲突时给一句话；无冲突/无表返回空串。
+
+    只抓"表里有未成年、画面却全用成年称谓"这一种：多人镜里成人与儿童同框时，
+    画面描述里通常两者都会出现（"男人……女孩"），不算冲突。
+    """
+    if not table or not seen:
+        return ""
+    minors = [c for c in table if c.get("minor")]
+    if not minors:
+        return ""
+    if not _ADULT_REF_RE.search(seen) or _MINOR_REF_RE.search(seen):
+        return ""
+    nm = minors[0]
+    _age = nm.get("age") or 0
+    return (f"年龄表：{nm['name']}设定为{_age}岁儿童，画面描述全用成年称谓"
+            if _age else f"年龄表：{nm['name']}设定为未成年人，画面描述全用成年称谓")
+
+
 def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
           q4: dict | None = None, q5: dict | None = None, q6: dict | None = None,
           expect_look: dict | None = None, free_comfy: bool = True,
           expect_prop_ratio: float = 0.0, q7: dict | None = None,
           expect_style: str = "", panels: dict | None = None,
-          hands: dict | None = None) -> dict:
+          hands: dict | None = None, expect_cast: list | None = None) -> dict:
     """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
     items: list[dict] = []
     issues: list[str] = []
@@ -947,24 +1080,38 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         items.append({"k": "content", "ok": True,
                       "why": "空镜：VL 未描述画面内容（问的是人物动作），内容判据不适用"})
     elif want and seen_action:
-        _w = re.sub(r"[，,。.;；：:\s]", "", want)
-        _s = re.sub(r"[，,。.;；：:\s]", "", seen_action)
+        # 【#326】两边先归一再比：人称（陈九斤 / 成年男人）→「人」，近义动词
+        # （拽住 / 拉住 / 抓住）→ 同一动作词。原来的实现是**裸文本** 2-gram 比对，
+        # 措辞一换就零命中，于是"画面讲的是另一件事"（P18 S1 连判 4 轮 fail）。
+        _w = _norm_action(want, names)
+        _s = _norm_action(seen_action, names)
         _grams = {_w[i:i + 2] for i in range(max(0, len(_w) - 1))}
         _hit = {g for g in _grams if g in _s}
-        # 【#249】VL 只回"画面里主要人物在站立"这类**无动作细节**的句子时，不判内容不符。
-        # 本镜图是对的（s21 第 00016 版：老陈握警棍、林晚正视前方，只差"身体前倾"），
-        # 2b 级视觉模型对着合成帧就爱给这种笼统回答；把它当"画面讲了另一件事"去毙，
-        # 是拿取证模型的懒惰当画面错误。判据改成：描述必须先有细节（≥12 字且不是纯站立句），
-        # 才有资格判"内容无关"；否则记为证据不足，放行。
-        _generic = len(_s) < 14 and bool(re.search(r"站立|站着|站在|静止|不动|看向|看着", _s))
-        if not _hit and len(_w) >= 6 and len(_s) >= 12 and not _generic:
+        # 近义改写：归一后仍零重合，但两边落在同一个动作组里（拉/拽 → 抓），也算对。
+        _same_verb = sorted(_verbs_in(want) & _verbs_in(seen_action))
+        # 年龄表：表里有未成年、画面描述却全用成年称谓 → 是取证模型的年龄误读，
+        # 不是"拍错了事"。与内容判据分开记，不污染 fail。
+        _age_note = _age_conflict(seen_action, expect_cast)
+        # 阈值仍按**原句**长度判（归一后长度会缩水，拿它量会把"有细节的描述"量成笼统）
+        _s_raw = _PUNCT_RE.sub("", seen_action)
+        _generic = len(_s_raw) < 14 and bool(re.search(r"站立|站着|站在|静止|不动|看向|看着", _s_raw))
+        if not _hit and _same_verb:
+            items.append({"k": "action", "ok": True,
+                          "why": f"近义改写成同一动作（{'、'.join(_same_verb)}）：{seen_action[:24]}"})
+        elif not _hit and _age_note:
+            items.append({"k": "content", "ok": True,
+                          "why": f"{_age_note}；按取证偏差处理，不判内容无关"})
+        elif not _hit and len(want) >= 6 and len(_s_raw) >= 12 and not _generic:
             items.append({"k": "content", "ok": False,
                           "why": f"画面内容与镜头卡无关：卡写「{want[:20]}」，画面是「{seen_action[:20]}」"})
             issues.append("画面内容与动作不符：这一帧拍的不是镜头卡写的事（措辞差异除外）")
         else:
+            _why = f"画面：{seen_action[:24]}"
+            if _age_note:
+                _why += f"（{_age_note}）"
             items.append({"k": "action", "ok": True,
-                          "why": f"画面：{seen_action[:24]}" if _hit else
-                                 f"画面：{seen_action[:24]}（取证描述过于笼统，内容判据放行）"})
+                          "why": _why if _hit else
+                                 f"{_why}（取证描述过于笼统，内容判据放行）"})
     else:
         items.append({"k": "action", "ok": True, "why": seen_action or "未取证"})
 
@@ -1262,6 +1409,11 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             "evidence": {"people": seen_people, "size": seen_size,
                          "props": seen_props, "has_text": has_text, "text_ok": text_ok,
                          "carrier": carrier, "action": seen_action, "extra": extras,
+                         # 【#326】内容判据用到的角色年龄表与归一后的动作句，随结论一起存，
+                         # 复盘时不用再拿镜头卡和 VL 原文重跑一遍
+                         "cast_age": expect_cast or [],
+                         "action_norm": {"card": _norm_action(want, names),
+                                         "seen": _norm_action(seen_action, names)},
                          "prop_item": _prop5, "prop_hand_ok": q5.get("hand_ok"),
                          "prop_covers": covers if _tmp_props and seen_people != 0 else "",
                          "head_ratio": (round(_hh / max(0.02, _hh + _bh), 3)
@@ -1377,6 +1529,8 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         _q6 = Q6_TMPL if _names6 else ""
         _expect_look = _look_expect(db, shot) if _names6 else {}
         _prop_ratio, _prop_name, _prop_cls = _prop_expect(db, shot)
+        # 【#326】角色年龄表（名字→年龄/性别/是否未成年）：内容判据与 identity 共用
+        _cast_age = _cast_age_table(db, shot) if _names6 else []
         q6 = None   # 【#247】空镜没有 _q6，不预置会 UnboundLocalError（P11 s3/s9/s15 实测）
         # 【#320】期望画风族先算出来：下面的"画风复核"要靠它判断 q1 是不是答歪了
         _style_fam = ""
@@ -1493,7 +1647,9 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         _style_fam = ""
     res = judge(shot, q1, q2, q3, q4, q5, q6, expect_look=_expect_look,
                 expect_prop_ratio=_prop_ratio, q7=q7, expect_style=_style_fam,
-                panels=detect_panels(image_path), hands=_hands)
+                panels=detect_panels(image_path), hands=_hands,
+                # 【#326】角色年龄表：内容判据区分"拍错事"与"取证模型把年龄读错"
+                expect_cast=_cast_age)
     if budget_hit:
         res["note"] = ((res.get("note") or "") +
                        f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/6 项）").strip("；")

@@ -4895,7 +4895,12 @@ function SettingsModal({ open, onClose }) {
                 显卡任务始终串行（同一时刻一条，其余按派出顺序排队）；CPU 通道是另一条队列，
                 上限按这里的值，<b>不用等显卡</b>。当前运行时：CPU 通道上限
                 <b> {data.effective?.queue?.light_concurrency ?? cfg.queue?.light_concurrency ?? 1} </b>
-                条、正在跑 <b>{data.effective?.queue?.light_running ?? 0}</b> 条。
+                条、正在跑 <b>{data.effective?.queue?.light_running ?? 0}</b> 条；
+                显卡 <b>{data.effective?.queue?.gpu?.busy
+                  ? `被 #${data.effective?.queue?.gpu?.holder ?? "?"} 占着`
+                  : "空闲"}</b>，
+                排队 <b>{data.effective?.queue?.gpu?.queued_count ?? 0}</b> 条。
+                同一镜头的同类任务重复派发会被自动合并成一条，避免两条同时写同一份产物。
                 改完下一条任务派出即生效，已在跑的不受影响。
               </div>
             </div>

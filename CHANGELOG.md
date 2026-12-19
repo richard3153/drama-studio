@@ -1,5 +1,23 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#326 QC 内容判据接角色年龄表 + GPU 任务串行锁（2026-12-20）**：P18 收尾留了两条尾巴——① QC 把"措辞/年龄的取证偏差"当成画面错误，S1 连判 4 轮 fail、白烧 20 分钟；② 手工逐镜并发 5 条视频时有 3 条被判 `interrupted`，同一张 8G 卡上两条 i2v 撞在一起。这轮把两条都从根上改掉。
+
+  **① 内容判据接年龄表（`frame_qc.py`）**
+  - 新增 `_cast_age_table(db, shot)`：从 `characters.prompt_json` 经 `character_bible.bible_of()` 解析出「名字 → 年龄 / 性别 / 是否未成年」，随 QC 结论一起存进 `evidence.cast_age`（S1 实测 `[('陈九斤', 0), ('小满', 12)]`）。
+  - 新增 `_norm_action(text, names)`：角色名先换成人称符号，再把 30 余种人称说法（成年男性 / 中年男人 / 女孩 / 少女 / 人影…）归一到「人」，最后把 17 组近义动词归一（拽住|拉住|抓住 → 抓；蹲下|蹲伏 → 蹲；举起|托起|端起 → 举…）。归一后两边只留"谁做了什么"，2-gram 比对才有意义。
+  - 判定顺序：2-gram 有重合 → 过；归一后零重合但落在同一动作组 → 过（理由写明"近义改写成同一动作（抓）"）；零重合但年龄表说"表里是 12 岁儿童、画面描述全用成年称谓" → 过，记取证偏差，**不判内容无关**；三条都不成立才按老口径判 fail（仍要求原句 ≥6/≥12 字、非"纯站立"笼统句）。
+  - 实测（P18 S1 重检 #1958）：`verdict=pass / score=100`，理由「近义改写成同一动作（抓）：成年男性拉住成年女性…」——同一帧此前连续判 fail。反例仍 fail：卡写「举刀劈向尸体颈骨」、画面「女孩坐在石阶上数铜钱」→ 无重合、年龄表无冲突 → 判死。
+
+  **② GPU 任务串行锁（`scheduler/queue.py` + `adapters/comfyui_adapter.py`）**
+  - 队列层新增 `_GPU_TYPES`（37 类）+ `is_gpu_task()`：**要不要拿显卡串行锁由队列自己判**，白名单类型一律持全局锁，调用方传 `heavy=False` 也不作数（"只升不降"）。此前这条判定散在 `api._run_task` 里，任何新派发点忘传 `heavy` 就成了并行上卡。
+  - 同目标去重：`_target_key()` 取 `shot_id/episode_id/...`，同一镜头的同类型任务已有在跑/排队时，新任务直接标 `cancelled`（文案「已合并：同一目标的任务 #x 在跑/排队中」），避免两条都跑完、先后覆盖同一份产物。登记表带 30 分钟过期判定，进程中途崩溃留下的骨头不会永久挡路。
+  - 适配器再加一层进程级闸门：`run()` 拆成"闸门外壳 + `_run_locked()`"，按事件循环建 `asyncio.Lock`。队列锁只管经过任务队列的调用，预览/脚本修正/同步接口绕过队列时，这层保证**进程内同时只有一个 ComfyUI prompt 在飞**。
+  - 可观测：`GET /api/settings.effective.queue` 新增 `gpu{holder,queued,queued_count,busy}` 与 `comfy_gate{busy,holder,waits}`；配置面板「任务队列」页文案直接显示"显卡被 #1958 占着 / 排队 2 条"。
+  - 实测 A（单元并发，4 任务同目标一条重复、全部 `heavy=False`）：`max 并发=1`，执行顺序 1958→1959→1960，重复那条 `cancelled`，登记表无残留。
+  - 实测 B（HTTP 真跑，S1/S5 两条首帧质检同时派发）：`#1958 running / #1959 pending「排队中：前面还有 1 条在等 GPU」`；1958 完成后 1959 才转 running，两条各自 done。
+  - 已知边界：串行锁是**进程内**的（单 uvicorn worker 前提）；多 worker 部署需要换跨进程文件锁/Redis 锁，当前架构不涉及。
+
+
 - **#325 P18 冒烟（电影写实·盗墓）暴露的 9 处缺陷（2026-12-19）**：用户要求「新跑冒烟测试，电影写实风格，盗墓类，检查问题并修复问题」。新建 P18（`style_preset=cinematic_film` / `genre=xuanyi` / 16:9，ep5《流沙下的第一层谎言》20 镜、2 角色 3 场景 2 道具），逐环实测定位并修掉下面 9 条，全部经"库内数据 + 出图"双层验收。
   1. **中文漏进英文提示词（最严重，静默）**：`reassemble_episode_prompts` 里 `_translate_shot_slots_sync` 用 `asyncio.get_running_loop()` 探测"能不能直接跑"——在 **async 路由**（`confirm-candidates`）里探测成功就 `return` 跳过翻译，于是 rebuild 后 20 镜每条视频提示词带 5–36 个汉字（`[0s-1s] 陈九斤满脸血污死死拽住…`）、图像提示词带 `night, 冷蓝主光 + 低反差`。改成"有事件循环就另起线程 `asyncio.run` 跑完再返回"，失败打 `[#325] 重组装翻译失败`。**验收：20 镜 `video_prompt`/`image_prompt` 汉字数全为 0。**
   2. **紧景别带宽景词**：空镜用 `style_lock_for("scene", preset)`，其尾巴写死 `environmental photography, wide establishing view, natural location lighting`；`golden_structure.SHOT_TASKS["establish"]` 另有 `spatial layout fully readable`。于是 3–4s 的灯/骨/血特写里同时写着"交代整个空间"。新增 `director_pass.fit_framing(text, size)`（`size_idx>=中景` 时摘宽景词，全景/远景不动），在拆解与 rebuild 两条路径的 `image_prompt`/`end_frame_prompt`/`video_prompt` 收口处各调用一次。

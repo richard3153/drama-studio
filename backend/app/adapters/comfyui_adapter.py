@@ -35,6 +35,29 @@ from ..config import COMFYUI_URL, WORKFLOW_DIR
 PREVIEW_DIR = Path(__file__).resolve().parents[2] / "data" / "_preview"
 _LAST_PREVIEW: dict = {"path": None, "ts": 0.0, "prompt_id": ""}
 
+# ---------------------------------------------------------------- 单卡闸门（#326）
+# 队列层已经有串行锁，但它只管**经过任务队列**的调用。预览、脚本修正、同步接口
+# 这些直接调 adapter 的路径绕过了队列；两条 i2v 同时提交时，8G 卡会在主模型与
+# 文本编码器之间反复换页，表现就是"一起跑、一起超时/中断"（P18 手工逐镜并发实测）。
+# 这里是最后一层兜底：进程内同一时刻只允许一个 ComfyUI prompt 在飞。
+# 按事件循环分别建锁（asyncio.Lock 绑循环，跨循环复用会在 Python 3.10+ 直接报错）。
+_GATES: dict[int, asyncio.Lock] = {}
+_GATE_INFO: dict = {"holder": "", "since": 0.0, "waits": 0}
+
+
+def _gate_for_loop() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lk = _GATES.get(id(loop))
+    if lk is None:
+        lk = asyncio.Lock()
+        _GATES[id(loop)] = lk
+    return lk
+
+
+def gpu_gate_status() -> dict:
+    """闸门状态（面板/排查用）：有没有在跑、谁在跑、等了几次。"""
+    return {"busy": any(lk.locked() for lk in _GATES.values()), **_GATE_INFO}
+
 
 def latest_preview(max_age: float = 900.0) -> Path | None:
     """最近一帧预览图；超过 max_age 视为过期（不返回旧任务的残帧）。
@@ -400,10 +423,29 @@ class ComfyUIAdapter:
         async with httpx.AsyncClient(timeout=10) as c:
             return (await c.get(f"{self.base}/queue")).json()
 
-    async def run(self, wf: dict, *, filename_prefix: str = "drama_studio/out",
-                  save_root: str | Path = "data/downloads",
-                  timeout: float = 900.0, poll_interval: float = 1.0,
-                  on_stage=None, on_progress=None) -> list[Path]:
+    async def run(self, *args, **kwargs):
+        """进程级单卡闸门（#326）：不论谁调用，同一时刻只有一个 prompt 在跑。
+
+        队列层的串行锁按任务类型判定，走的是 `run_task`；这里再兜一层的原因见
+        文件头 `_GATES` 的注释。等锁期间不写 stage（调用方自己会推"等待 GPU"），
+        但会把 `_GATE_INFO["waits"]` 记一笔，面板上能看出"被谁挡过"。
+        """
+        gate = _gate_for_loop()
+        if gate.locked():
+            _GATE_INFO["waits"] = int(_GATE_INFO.get("waits") or 0) + 1
+        async with gate:
+            _GATE_INFO["holder"] = str(kwargs.get("filename_prefix") or "comfy")
+            _GATE_INFO["since"] = time.time()
+            try:
+                return await self._run_locked(*args, **kwargs)
+            finally:
+                _GATE_INFO["holder"] = ""
+                _GATE_INFO["since"] = 0.0
+
+    async def _run_locked(self, wf: dict, *, filename_prefix: str = "drama_studio/out",
+                          save_root: str | Path = "data/downloads",
+                          timeout: float = 900.0, poll_interval: float = 1.0,
+                          on_stage=None, on_progress=None) -> list[Path]:
         """提交并等待完成，下载输出文件，返回本地路径列表。
 
         on_stage：文案回调（"已提交/等待执行"）。
