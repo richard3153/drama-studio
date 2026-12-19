@@ -296,6 +296,12 @@ _MATERIAL_HINTS = (
     (2, ("玻璃", "车窗", "挡风", "镜面", "窗", "glass", "window", "windshield", "pane", "mirror")),
     # 墙面与涂装
     (2, ("墙面", "墙", "油漆", "涂料", "瓷砖", "砖", "wall", "plaster", "paint", "brick")),
+    # 古建与户外铺装：砖瓦木石纸绢——国风/年代/街市场景里最经得起微距的东西。
+    # 缺这一组时，「上元灯市长街」的 elements 只有"灯笼/街道/天际线"，全部命中不到，
+    # 于是掉进车内软包的兜底，材质格画成一张沙发坐垫（P17 实测）。
+    (3, ("瓦", "木", "梁", "檐", "窗棂", "门板", "青石", "石板", "石阶", "纸", "绢", "布幡",
+         "timber", "wood", "beam", "eave", "lattice", "door panel", "tile roof",
+         "paper", "paving", "cobble", "flagstone")),
 )
 # 越写越像"机位描述"而不是"材质"的词，直接减分
 _NON_MATERIAL_HINTS = (
@@ -325,11 +331,43 @@ def _material_focus(elems: str, space: str = "") -> str:
         if score > best_score:
             best, best_score = p, score
     if best_score <= 0:
-        # 一个材质词都没命中（P10 场景 6 就是：elements 只有"挡风玻璃上的雨痕 / 顶灯"），
-        # 这时硬拿首项去拍微距，只会得到一整块玻璃或一团光。退到室内空间一定有、
-        # 且最能看出做工的两样：座椅软包 + 旁边那根金属扶手。
-        return "seat upholstery fabric next to the metal handrail"
+        # 一个材质词都没命中时不能写死车内软包 + 金属扶手：那是 P10 车厢场景的特例，
+        # 拿到「上元灯市长街」上就画成一张沙发坐垫（P17 实测）。改成退回这处空间本身
+        # 最具代表性的表面，且用通用建筑材质兜底，任何场景都不会跑题到家具。
+        surf = "worn paving, carved timber and aged stone"
+        sp = str(space or "").strip()
+        return f"{sp} — close-up of its most characteristic surface: {surf}" if sp else surf
     return best
+
+
+# 「时代」槽位经常被 LLM 填成时间点或氛围（P17：上元灯市 → era="节庆之夜"），
+# 这种词进正向提示词等于什么都没约束，实测把"古代灯市"放飞成带白色虚线的现代沥青马路。
+# 只保留真正的年代词，其余丢弃；丢空后由国风族补一条"石板地面"的实物锚。
+_PERIOD_HINTS = ("古", "唐", "宋", "元", "明", "清", "汉", "秦", "民国", "近代", "现代", "当代",
+                 "未来", "科幻", "赛博", "蒸汽", "年代", "世纪", "朝",
+                 "ancient", "medieval", "tang", "song", "ming", "qing", "han", "republic",
+                 "victorian", "modern", "contemporary", "future", "cyberpunk", "retro",
+                 "19th", "20th", "1980", "1990")
+_CN_PERIOD_PRESETS = ("guofeng_3d", "guofeng_ink", "gongbi", "xianxia", "guochao")
+
+
+_ERA_NOISE = ("都市", "城市", "室内", "室外", "街头", "乡村", "室内外", "city", "urban", "indoor",
+              "outdoor", "street")
+
+
+def _era_ok(era: str) -> str:
+    e = str(era or "").strip()
+    if not e or any(k in e.lower() for k in _ERA_NOISE):
+        return ""
+    return e if any(k in e.lower() for k in _PERIOD_HINTS) else ""
+
+
+def _period_anchor(preset: str, era: str) -> str:
+    """年代槽缺失时，给国风族场景补一条不会跑味的实物锚（防现代路面/标线）。"""
+    if era or preset not in _CN_PERIOD_PRESETS:
+        return ""
+    return ("period China setting, stone-paved ground, timber-and-tile architecture, "
+            "no asphalt road, no road markings, no traffic signs")
 
 
 def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True) -> str:
@@ -337,11 +375,12 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
     from ..style_presets import (_scene_vocab, lifelike_tokens, quality_suffix,
                                  style_lock_for, medium_pos as _medium_pos)
     space = _clip(slots, "space", 26)
-    era = _clip(slots, "era", 8)
+    era = _era_ok(_clip(slots, "era", 8))
     elems = _clip(slots, "elements", 18)
     light = _clip(slots, "light", 20)
     mood = _clip(slots, "mood", 8)
     lock = style_lock_for("scene", preset)
+    era_anchor = era or _period_anchor(preset, era)
     tail = ", ".join(x for x in (
         lifelike_tokens(preset, human=False) if lifelike else "",
         _scene_vocab(preset),
@@ -368,7 +407,7 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
             "wide establishing shot of the whole space",
             "eye-level camera at the far end looking along the main axis",
             "clear foreground midground and background layers",
-            era, elems, _scale, light, (f"mood: {mood}" if mood else ""),
+            era_anchor, elems, _scale, light, (f"mood: {mood}" if mood else ""),
             "unoccupied interior space, empty set", tail) if x)
 
     if part == "angle2":
@@ -377,7 +416,7 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
             space, "the same location seen from the opposite camera angle",
             "medium-wide shot from the other end of the space looking back",
             "identical architecture, identical furniture layout, identical lighting",
-            era, _scale, light, "unoccupied empty space", lock, _medium_pos(preset), tail) if x)
+            era_anchor, _scale, light, "unoccupied empty space", lock, _medium_pos(preset), tail) if x)
 
     if part == "plan":
         # 顶视平面草图：这是工具图，故意不吃画风锁 —— 套上 anime/3D 词会变成插画版
@@ -417,7 +456,7 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
     subject = _clip(slots, "subject", 30) or (name or "").strip()
     material = _clip(slots, "material", 12)
     details = _clip(slots, "details", 20)
-    era = _clip(slots, "era", 6)
+    era = _era_ok(_clip(slots, "era", 6))
     lock = style_lock_for("prop", preset)
     tail = ", ".join(x for x in (
         lifelike_tokens(preset, human=False) if lifelike else "",

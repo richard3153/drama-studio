@@ -173,7 +173,12 @@ PRESET_VOCAB: dict[str, dict[str, list[str]]] = {
                   "soft cel-leaning shading on 3D forms"],
         "atmosphere": ["immortal mountain vistas", "flowing silk and cloud mist"],
         "fx": ["spiritual energy ribbons", "glowing rune circles", "drifting petals"],
-        "negative": ["photorealistic photograph"],
+        # 【#320】P17 s1 实测：只写 "photorealistic photograph" 挡不住 Qwen 编辑通道
+        # （init=场景图、denoise 0.92 时它会把写实照片的材质一起抄过来），
+        # 首帧出成真人夜街剧照。补足"实拍/真皮/毛孔/纪录片"这一族词。
+        "negative": ["photorealistic photograph, live-action film still, DSLR photo, "
+                     "real human skin texture, visible pores, documentary footage, "
+                     "realistic costume fabric photo"],
     },
     "disney_2d": {
         "style": ["classic hand-drawn feature animation look", "expressive squash-and-stretch shapes",

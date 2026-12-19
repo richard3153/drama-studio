@@ -72,6 +72,13 @@ class Anchor:
         d = asdict(self)
         d["zh"] = list(self.zh)
         d["en"] = list(self.en)
+        # 尺寸统一 1 位小数：内置表里有英寸/毫米换算来的值（25.4 直乘会留
+        # 24.383999999999997 这种尾巴），配置页的 number input 会原样显示成浮点噪声。
+        for k in ("lo", "hi", "typ"):
+            try:
+                d[k] = round(float(d[k]), 1)
+            except Exception:
+                pass
         return d
 
 

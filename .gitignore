@@ -40,3 +40,12 @@ _server.err.log
 
 # #299 RIFE 权重（20.5MB，从 hf-mirror 自取，见 README）
 tools/rife/*.onnx
+
+# #320 本地产物（TTS 隔离依赖备份 / Comfy 检查点 / 备份 / 权重）
+.kitten_deps/
+.kitten_torch_bak/
+backend/checkpoints/
+backups/
+/models/
+# 一次性调试脚本（_ 前缀）不进库
+tools/_*

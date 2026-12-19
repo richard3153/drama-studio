@@ -47,6 +47,7 @@ const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(
 export default function EditPage({ project }) {
   const pid = project.id
   const [eps, setEps] = useState([])
+  const [epLoaded, setEpLoaded] = useState(false)
   const [eid, setEid] = useState(null)
   const [doc, setDoc] = useState(null)
   const [sel, setSel] = useState(null)
@@ -95,10 +96,15 @@ export default function EditPage({ project }) {
   }, [])
 
   useEffect(() => {
+    let live = true
+    setEpLoaded(false)
     get(`/projects/${pid}/episodes`).then(list => {
+      if (!live) return
       setEps(list || [])
       if (list && list.length) setEid(l => l || list[0].id)
-    }).catch(e => setMsg('剧集读取失败：' + e.message))
+    }).catch(e => { if (live) setMsg('剧集读取失败：' + e.message) })
+      .finally(() => { if (live) setEpLoaded(true) })
+    return () => { live = false }
   }, [pid])
 
   const load = useCallback((id) => {
@@ -318,6 +324,7 @@ export default function EditPage({ project }) {
     } catch (e) { setMsg('选曲失败：' + e.message) } finally { setTkBusy(false) }
   }
 
+  if (!epLoaded) return <div className="page-sub">正在读取剧集…</div>
   if (!eps.length) return <div className="page-sub">本项目还没有剧集。</div>
 
   return (

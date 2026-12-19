@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select, func, or_
 
@@ -429,7 +429,17 @@ def preview_latest():
     p = latest_preview()
     if not p:
         raise HTTPException(404, "暂无生成中预览（需 ComfyUI 以 --preview-method 启动，且任务正在推理）")
-    return FileResponse(p, media_type="image/png", headers=_NO_STORE)
+    # 【实测 2026-12-19 真 bug】不能直接 FileResponse：ComfyUI 正在**持续覆写**这张
+    # 预览图，FileResponse 先按 stat 到的字节数写 Content-Length，再流式读文件，
+    # 读的时候文件已经长大了 → uvicorn 抛 "Response content longer than Content-Length"，
+    # 前端拿到半张裂图，后端每次轮询都刷一条异常堆栈。改成一次性读进内存再返回。
+    try:
+        data = Path(p).read_bytes()
+    except OSError:
+        raise HTTPException(404, "预览帧正在写入，稍后再试")
+    if not data:
+        raise HTTPException(404, "暂无生成中预览")
+    return Response(content=data, media_type="image/png", headers=_NO_STORE)
 
 
 @router.post("/workflows/inspect")
@@ -1475,6 +1485,20 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             return db.scalars(select(table).where(table.project_id == pid,
                                                  table.name == name)).first()
 
+        def _row_slots_empty(row) -> bool:
+            """占位行判定：看 prompt_json 槽位，而不是 base_prompt。
+
+            【2026-12-19 P17 现场】建行时槽位缺失会走名字兜底（`_fb`），base_prompt
+            因此永远非空。老代码用 `not row.base_prompt` 判"占位"，于是兜底行永远
+            判不成占位：第二次确认即使补到了完整槽位也会落进 `skipped_dup` 的 else
+            分支 continue 掉，道具/场景/角色停在只有名字的提示词上，出图只能是
+            "一张有个名字的图"。判槽位才是真判据。
+            """
+            try:
+                return not (json.loads(getattr(row, "prompt_json", "") or "{}") or {})
+            except Exception:
+                return True
+
         def _rename_prop_in_shots(_db, _pid, old, new):
             """道具改名后同步所有分镜的 props_json 引用（props_json = ["系统名单", ...]）。"""
             rows = _db.scalars(select(Shot).where(Shot.project_id == _pid)).all()
@@ -1527,19 +1551,29 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             # 每批 6 个、逐批合并。
             # 【#193】原来这里是裸 await：本机 4B 模型单批能干到 5~10 分钟，
             # 这个端点就整个挂在那里（前端 axios 早就超时、用户看到"确认失败"，
-            # 而服务端其实还在跑）。现在每批给 90 秒硬上限，超时就用名字兜底
+            # 而服务端其实还在跑）。现在每批给硬上限，超时就用名字兜底
             # 主体词（`_fb`），宁可设计图糙一点，也不能让"确认候选"这一步卡死。
-            for i in range(0, len(missing), 6):
+            # 【#321 P17 现场】90s/6 个在纯 CPU 推理下必然超时：10 个候选里
+            # 第一批（2 角色 + 4 场景）整批丢光，只有道具批赶上。CPU 模式
+            # （ollama_num_gpu=0）把批缩到 3 个、单批放宽到 240s；有 GPU 时维持原值。
+            try:
+                from . import settings as _settings
+                _cpu = str(_settings.get("server", "ollama_num_gpu", "") or "").strip() == "0"
+            except Exception:
+                _cpu = False
+            _bs = 3 if _cpu else 6
+            _to = 240 if _cpu else 90
+            for i in range(0, len(missing), _bs):
                 try:
                     got = await asyncio.wait_for(
                         script_service.prefill_candidates_batch(
-                            db, pid, missing[i:i + 6],
+                            db, pid, missing[i:i + _bs],
                             genre=getattr(project, "genre", "") or "",
                             style_hint=preset),
-                        timeout=90)
+                        timeout=_to)
                 except asyncio.TimeoutError:
-                    print(f"[#193] 槽位补全超时（90s，第 {i // 6 + 1} 批），"
-                          f"{len(missing[i:i + 6])} 个实体走名字兜底", flush=True)
+                    print(f"[#193] 槽位补全超时（{_to}s，第 {i // _bs + 1} 批），"
+                          f"{len(missing[i:i + _bs])} 个实体走名字兜底", flush=True)
                     got = {}
                 except Exception as e:
                     print(f"[#193] 槽位补全失败：{type(e).__name__}: {e}", flush=True)
@@ -1611,7 +1645,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             if row is not None:
                 # 同名已存在：脸不变原则不重建；但此前是空提示词占位（拆解自动发现）时，
                 # 这次补到的槽位必须回填——否则它永远渲染失败、用户永远修不好。
-                if not (row.base_prompt or "").strip():
+                if _row_slots_empty(row) and slots:
                     row.prompt_json = json.dumps(slots, ensure_ascii=False)
                     # slots 有值时 fallback 不会被使用（组装器内部判断），无需分支
                     row.base_prompt = assemble_character_design_prompt(
@@ -1658,7 +1692,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             slots = _slots_for("scene", s)
             row = _dup_row(Scene, sname)
             if row is not None:
-                if not (row.base_prompt or "").strip():
+                if _row_slots_empty(row) and slots:
                     row.prompt_json = json.dumps(slots, ensure_ascii=False)
                     row.base_prompt = assemble_scene_prompt(
                         slots, preset, lifelike, fallback_subject=sname)
@@ -1704,7 +1738,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 pass
             row = _dup_row(Prop, p.name)
             if row is not None:
-                if not (row.base_prompt or "").strip():
+                if _row_slots_empty(row) and slots:
                     row.prompt_json = json.dumps(slots, ensure_ascii=False)
                     row.base_prompt = assemble_prop_prompt(
                         slots, preset, lifelike, fallback_subject=p.name)
@@ -1729,6 +1763,27 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 # 镜头里的旧引用同步成中文名（props_json 是 name 直连，不改就断链）
                 _rename_prop_in_shots(db, pid, slot_name, p.name)
 
+        # 【#321】槽位仍然空着的实体：自动排一个 rebuild_slots 任务自愈。
+        # 之前只能靠用户逐个点「重建槽位」（冒烟时没人点，资产永远停在名字版）。
+        # 这些 id 同时进 _slot_defer：本次不派资产出图任务，等槽位落地再重出。
+        _slot_defer: set = set()
+        for etype, ids, table in (("character", created["character_ids"], Character),
+                                  ("scene", created["scene_ids"], Scene),
+                                  ("prop", created["prop_ids"], Prop)):
+            for eid in ids:
+                row = db.get(table, eid)
+                if row is None or not _row_slots_empty(row):
+                    continue
+                _slot_defer.add(eid)
+                _t = task_queue.create_task(db, "rebuild_slots", {
+                    "entity_type": etype, "entity_id": eid, "project_id": pid,
+                    "name": getattr(row, "name", "") or "",
+                    "description": getattr(row, "description", "") or ""})
+                created["task_ids"].append(_t.id)
+                created.setdefault("slot_task_ids", []).append(_t.id)
+                created.setdefault("slot_pending", []).append(
+                    f"{etype}:{getattr(row, 'name', '')}")
+
         if body.generate_images:
             jobs = ([("portrait", "character", i) for i in created["character_ids"]]
                     + [("scene", "scene", i) for i in created["scene_ids"]]
@@ -1739,6 +1794,11 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 # 最后一道闸：提示词仍为空就不派任务（不再制造"必失败"的红色任务）
                 if not (entity.base_prompt or "").strip():
                     created["skipped_empty"].append(f"{etype}:{entity.name}")
+                    continue
+                # 【#321】槽位还是空的（只有名字兜底）：先排队补槽位，这次不烧 GPU。
+                # 名字兜底出来的图与角色/场景设计对不上，重出成本远高于等一次 LLM。
+                if _row_slots_empty(entity) and eid in _slot_defer:
+                    created.setdefault("deferred_images", []).append(f"{etype}:{entity.name}")
                     continue
                 if etype == "character":
                     width, height = _portrait_dims(entity.portrait_mode)

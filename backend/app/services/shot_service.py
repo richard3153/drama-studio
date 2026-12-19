@@ -4278,6 +4278,21 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 neg = (neg + ", different face, different hairstyle, different person, "
                               "different clothes, different outfit, white background, "
                               "plain white backdrop, studio backdrop") if neg else neg
+                # 【#320】P17 s5 实测：镜头卡是「阿昭 + 小满」，出图却有 **两个一模一样的小满**
+                # （同一张脸复制两份）。多人镜的提示词写了"两个人"，模型就靠复制现成的那张脸凑数。
+                # 负向补"复制/克隆/多余同款人"一族，配合参考图逐张点名压住。
+                if _multi_names:
+                    neg = (neg + ", duplicate character, two copies of the same person, "
+                                  "cloned face, identical twins, repeated person, "
+                                  "extra person with the same look")
+        # 【#320】P17 s1 实测：首帧提示词里出现 "warm skin, warm skin"（颜值层的肤色句
+        # 与 _face_marks 的肤色锚各写一次），重复段白占 77 token 预算、还稀释主体词。
+        # 图像侧正向词此前只对负向做了去重，正向一直没做——这里在选模板前统一过一遍。
+        try:
+            from .prompt_clean import dedupe_prompt as _dd_prompt
+            prompt = _dd_prompt(prompt)
+        except Exception:
+            pass
         # 【#252】首帧按底模家族选模板：qwen_image 走 TextEncodeQwenImage21（文生图 +
         # images 列表），qwen_image_edit 走 TextEncodeQwenImageEditPlus（image1/image2 编辑）。
         # 后者就是 2511 的通道，它把"参考图直灌"做成模型级能力，不再靠提示词求它像。

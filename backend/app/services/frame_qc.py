@@ -349,6 +349,17 @@ Q2_TMPL = (
     "候选：__PROPS__"
 )
 
+# 【#320】单问复核：q1 把「人数 / 景别 / 画风」三件事塞进一个 JSON，2b 常三件全答歪。
+# P17 s5 实测：画面里三个人、明显 3D 渲染，q1 回「0 人 / 远景 / 手绘插画」，
+# 于是 people + size + identity + style 四项一起判 fail，白烧一次重掷。
+# 只在这两项看起来明显不对时各补问一句（每句一个字段），答对了就覆盖 q1。
+Q1B_PEOPLE = ("看这张图，只输出JSON，不写分析、不解释：{\"people\": 画面里一共几个真人或角色，填整数}"
+              "。注意：只要能看到人脸或身体就算一个人，包括被前景挡住一部分的人；"
+              "背景里的路人不算，画面里没有人物填 0。")
+Q1B_STYLE = ("看这张图，只输出JSON，不写分析：{\"photo\": 是不是真人实拍的照片(true/false), "
+             "\"cg3d\": 是不是电脑 CG/3D 渲染或三维动画(true/false), "
+             "\"drawing\": 是不是二维手绘/平涂插画(true/false)}")
+
 Q3 = (
     "看这张图，只输出一个 JSON，不要任何分析过程：\n"
     '{"has_text": 画面里有没有带字的纸、标牌或屏幕(true/false),'
@@ -840,10 +851,20 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     if expect_props:
         missing = [p for p in expect_props if not _prop_hit(p, seen_props)]
         ok = not missing
-        items.append({"k": "props", "ok": ok,
-                      "why": "道具齐" if ok else f"缺 {('、'.join(missing))}"})
-        if not ok:
-            issues.append(f"道具没入画：{('、'.join(missing))}")
+        # 【#320】全景/远景里的道具是"背景陈设"（灯市两侧挂的纱灯、远处灯架上的青铜灯），
+        # 2b 视觉模型在 560 分辨率下基本认不出小物件，P17 s1 实测就判「缺 青铜灯、纱灯」
+        # 而画面里灯架和灯笼都在——一判 fail 就白烧一次 GPU 重掷。全景/远景改软判：
+        # 记进 issues 供人看，但不据此判 fail（中景以内照旧硬判，那里道具占比够大）。
+        _wide = _size_idx(shot_size) >= 4
+        if not ok and _wide:
+            items.append({"k": "props", "ok": True,
+                          "why": f"缺 {('、'.join(missing))}（全景/远景背景陈设，软判不扣）"})
+            issues.append(f"道具未辨出：{('、'.join(missing))}（全景/远景背景小物，不判 fail）")
+        else:
+            items.append({"k": "props", "ok": ok,
+                          "why": "道具齐" if ok else f"缺 {('、'.join(missing))}"})
+            if not ok:
+                issues.append(f"道具没入画：{('、'.join(missing))}")
     else:
         items.append({"k": "props", "ok": True, "why": "本镜无指定道具"})
 
@@ -1357,6 +1378,15 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
         _expect_look = _look_expect(db, shot) if _names6 else {}
         _prop_ratio, _prop_name, _prop_cls = _prop_expect(db, shot)
         q6 = None   # 【#247】空镜没有 _q6，不预置会 UnboundLocalError（P11 s3/s9/s15 实测）
+        # 【#320】期望画风族先算出来：下面的"画风复核"要靠它判断 q1 是不是答歪了
+        _style_fam = ""
+        try:
+            from ..db import Project as _PJ
+            _pid0 = getattr(shot, "project_id", None)
+            _proj0 = db.get(_PJ, _pid0) if (_pid0 and db is not None) else None
+            _style_fam = expect_style_family(getattr(_proj0, "style_preset", None))
+        except Exception:
+            _style_fam = ""
         async with httpx.AsyncClient(timeout=QC_TIMEOUT) as c:
             for slot, question in (("q1", Q1),
                                    ("q2", Q2_TMPL.replace("__PROPS__", cand)),
@@ -1378,6 +1408,36 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
                     q7 = got
                 else:
                     q5 = got
+            # 【#320】q1 复核（单问单字段）：
+            #   · 人数缺失/为 0 但镜头卡有人 → 问"一共几个人"，答对就覆盖；
+            #   · 画风族与项目风格锁不一致 → 问"实拍/3D/手绘"三选，按族覆盖 label。
+            try:
+                _q1d = dict(q1) if isinstance(q1, dict) else {}
+                _need_people = bool(_char_names(shot)) and (
+                    not isinstance(_q1d.get("people"), int) or int(_q1d.get("people") or 0) <= 0)
+                if _need_people:
+                    _gp = await _as_budget(_ask(c, model, b64, Q1B_PEOPLE), t0)
+                    _n = _gp.get("people") if isinstance(_gp, dict) else None
+                    if isinstance(_n, int) and _n > int(_q1d.get("people") or 0):
+                        _q1d["people"] = _n
+                        _q1d["people_refixed"] = True
+                _vs = str(_q1d.get("style") or "")
+                _vfam = VL_STYLE_FAMILY.get(_vs, "")
+                if _style_fam and _vfam and _vfam != _style_fam:
+                    _gs = await _as_budget(_ask(c, model, b64, Q1B_STYLE), t0)
+                    if isinstance(_gs, dict):
+                        if _gs.get("cg3d") and _style_fam == "3d":
+                            _q1d["style"] = "3D"
+                            _q1d["style_refixed"] = "cg3d"
+                        elif _gs.get("photo") and _style_fam == "photo":
+                            _q1d["style"] = "写实"
+                            _q1d["style_refixed"] = "photo"
+                        elif _gs.get("drawing") and _style_fam == "2d":
+                            _q1d["style"] = "手绘插画"
+                            _q1d["style_refixed"] = "drawing"
+                q1 = _q1d or q1
+            except Exception:
+                pass
             # ⑧ 同人比对放在最后：它是"锦上添花"的一项，预算不够就跳过，
             # 不能因为它把前面几项已经拿到的证据浪费掉。
             if _q6:

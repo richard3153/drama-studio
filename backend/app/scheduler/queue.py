@@ -384,6 +384,27 @@ def _set(db, t: TaskRecord, **fields):
     _ticks[t.id] = time.monotonic()
 
 
+async def _refresh_queue_stages(db):
+    """【#320】排位文案刷新：`前面还有 N 条` 原来是入队那一刻算的，跑着不更新——
+    P17 实测：1900 跑完时待办里仍写「前面还有 3 条」，看着像卡住。队首让位时重算一遍并发推送。"""
+    ids = list(_queued_ids)
+    for i, tid in enumerate(ids):
+        try:
+            t = db.get(TaskRecord, int(tid))
+        except Exception:
+            t = None
+        if not t or t.status != "pending":
+            continue
+        stage = f"排队中：前面还有 {i + 1} 条在等 GPU"
+        if (t.stage or "") == stage:
+            continue
+        _set(db, t, status="pending", stage=stage)
+        try:
+            await publish("task_update", {"task": task_to_dict(t)})
+        except Exception:
+            pass
+
+
 async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
                    *, heavy: bool = True):
     """执行任务并全程推送 SSE 进度；heavy 任务持互斥锁保证 GPU 串行。
@@ -424,6 +445,7 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
                         # 真正拿到 GPU：这一刻才转 running、写 started_at。
                         _set(db, t, status="running", started_at=now())
                         update_progress(db, t, t.progress or 0.0, "开始执行（已拿到 GPU）")
+                    await _refresh_queue_stages(db)
                     result = await fn()
             finally:
                 _waiting.discard(t.id)

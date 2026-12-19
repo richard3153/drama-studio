@@ -383,13 +383,17 @@ function StoryboardPage({ project, setStage, wizardStage = 'storyboard' }) {
   const [episodes, setEpisodes] = useState([])
   const [selId, setSelId] = useState(null)
   const [hasShots, setHasShots] = useState(false)
+  const [epLoaded, setEpLoaded] = useState(false)
   useEffect(() => {
-    (async () => {
-      const list = await api(`/projects/${project.id}/episodes`)
-      setEpisodes(list)
-      if (list.length && !list.find(e => e.id === selId)) setSelId(list[0].id)
-      else if (!list.length) setSelId(null)
-    })()
+    let live = true
+    setEpLoaded(false)
+    api(`/projects/${project.id}/episodes`).then(list => {
+      if (!live) return
+      setEpisodes(list || [])
+      if (list && list.length && !list.find(e => e.id === selId)) setSelId(list[0].id)
+      else if (!list || !list.length) setSelId(null)
+    }).catch(() => {}).finally(() => { if (live) setEpLoaded(true) })
+    return () => { live = false }
   }, [project.id])
   useEffect(() => {
     (async () => {
@@ -401,7 +405,7 @@ function StoryboardPage({ project, setStage, wizardStage = 'storyboard' }) {
     <div>
       <div className="page-title">分镜 · {project.name}</div>
       <div className="page-sub">镜头卡是视频生成的“运动说明书”：逐镜微调运镜/速度/人物轨迹，生成首帧、尾帧、宫格与单镜视频</div>
-      {!episodes.length && <div className="page-sub">本项目还没有剧集，先去「剧本」页生成大纲与分集。</div>}
+      {epLoaded && !episodes.length && <div className="page-sub">本项目还没有剧集，先去「剧本」页生成大纲与分集。</div>}
       {!!episodes.length &&
         <div className="row" style={{ alignItems: 'center' }}>
           <label style={{ margin: 0 }}>剧集</label>
@@ -948,7 +952,17 @@ function ExportPage({ project, setStage, wizardStage = 'export' }) {
   const [busy, setBusy] = useState('')
   const [narrator, setNarrator] = useState('')
 
-  useEffect(() => { api(`/projects/${project.id}/episodes`).then(l => { setEpisodes(l); if (l.length && !l.find(e => e.id === selId)) setSelId(l[0].id) }) }, [project.id])
+  // epLoaded：接口没回来之前不能断言"本项目还没有剧集"，否则慢请求时页面会先闪一句假空态
+  const [epLoaded, setEpLoaded] = useState(false)
+  useEffect(() => {
+    let live = true
+    setEpLoaded(false)
+    api(`/projects/${project.id}/episodes`)
+      .then(l => { if (!live) return; setEpisodes(l || []); if (l && l.length && !l.find(e => e.id === selId)) setSelId(l[0].id) })
+      .catch(() => {})
+      .finally(() => { if (live) setEpLoaded(true) })
+    return () => { live = false }
+  }, [project.id])
   useEffect(() => { api(`/characters?project_id=${project.id}`).then(setCharacters).catch(() => {}) }, [project.id])
   useEffect(() => { api('/voice-presets').then(setVoiceMenu).catch(() => {}) }, [])
   useEffect(() => { api(`/projects/${project.id}/narrator-voice`).then(r => setNarrator(r.narrator_voice || '')).catch(() => {}) }, [project.id])
@@ -1168,7 +1182,8 @@ function ExportPage({ project, setStage, wizardStage = 'export' }) {
             {episodes.map(e => <option key={e.id} value={e.id}>第 {e.idx} 集 · {e.title || '（未命名）'}</option>)}
           </select>
         </div>}
-      {!episodes.length && <div className="page-sub">本项目还没有剧集。</div>}
+      {epLoaded && !episodes.length && <div className="page-sub">本项目还没有剧集。</div>}
+      {!epLoaded && <div className="page-sub">正在读取剧集…</div>}
 
       {selId && !!shots.length && (
         <div className="section-head" style={{ marginTop: 16 }}>
@@ -4202,7 +4217,14 @@ function TaskBar({ tasks, vram, refreshTasks }) {
   ]
   return (
     <div className="taskbar">
-      <span className="vram">GPU 空闲 {vram?.vram_free_gb ?? '—'} / {vram?.vram_total_gb ?? '—'} GB</span>
+      <span className="vram">{(() => {
+        // 固定写「GPU 空闲」在批出首帧时是假的（实测显示"空闲 0.48/8 GB"还有一条在跑），
+        // 按"有显卡任务在跑 或 显存余量 <15%"判占用。
+        const free = Number(vram?.vram_free_gb ?? 0)
+        const tot = Number(vram?.vram_total_gb ?? 0)
+        const busy = nRun > 0 || (tot > 0 && free / tot < 0.15)
+        return `GPU ${busy ? '占用' : '空闲'} ${vram?.vram_free_gb ?? '—'} / ${vram?.vram_total_gb ?? '—'} GB`
+      })()}</span>
       <span style={{ color: 'var(--dim)' }}>任务队列：</span>
       {active.length > 0 && (
         <span style={{ color: 'var(--dim)', fontSize: 12 }}
@@ -4476,6 +4498,8 @@ function SettingsModal({ open, onClose }) {
     return out
   }
   const editScale = (id, k, v) => setScaleEdit(o => ({ ...o, [id]: { ...(o[id] || {}), [k]: v } }))
+  // 比例锚数值列统一 1 位小数（库里存在 24.383999999999997 这类浮点尾巴）
+  const r1 = v => (v === null || v === undefined || v === '' ? '' : Math.round(Number(v) * 10) / 10)
   const saveScaleRow = async (it) => {
     const e = scaleEdit[it.id] || {}
     setScaleBusy(it.id)
@@ -4939,12 +4963,14 @@ function SettingsModal({ open, onClose }) {
                           <td><input className="cfg-input" style={{ minWidth: 76 }}
                             value={e.zh ?? it.zh[0]} onChange={num('zh')} /></td>
                           <td style={{ whiteSpace: 'nowrap' }}>{it.kind === 'object' ? '物品' : '场景'}</td>
+                          {/* 数值列统一显示 1 位小数：库里有 24.383999999999997 这类换算尾巴，
+                              直接塞进 number input 会原样显示，用户看到的是一串浮点噪声。 */}
                           <td><input className="cfg-input" style={{ width: 64 }} type="number" step="0.1"
-                            value={e.lo ?? it.lo} onChange={num('lo')} /></td>
+                            value={e.lo ?? r1(it.lo)} onChange={num('lo')} /></td>
                           <td><input className="cfg-input" style={{ width: 64 }} type="number" step="0.1"
-                            value={e.hi ?? it.hi} onChange={num('hi')} /></td>
+                            value={e.hi ?? r1(it.hi)} onChange={num('hi')} /></td>
                           <td><input className="cfg-input" style={{ width: 64 }} type="number" step="0.1"
-                            value={e.typ ?? it.typ} onChange={num('typ')} /></td>
+                            value={e.typ ?? r1(it.typ)} onChange={num('typ')} /></td>
                           <td><input className="cfg-input" style={{ minWidth: 150 }}
                             value={e.hint ?? it.hint} onChange={num('hint')} /></td>
                           <td><input className="cfg-input" style={{ minWidth: 110 }}

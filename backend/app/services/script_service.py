@@ -6712,9 +6712,32 @@ async def rebuild_slots(db, task, params: dict):
             slots = await _fill_prop_visual(db, row.project_id, row.name, slots, row.description or "")
         if etype == "prop" and not (slots.get("subject") or "").strip():
             slots.setdefault("subject", row.name or "")
+        # 纸类道具：这里同样要定死"纸上印什么"（与 confirm_candidates 一条口径）。
+        # 不加这条，重铸出来的剪纸/告示只有"红纸 + 白色图案"这种伪纹样。
+        try:
+            from .design_board import ensure_paper_slots
+            slots = ensure_paper_slots(row.name, slots)
+        except Exception:
+            pass
         row.prompt_json = json.dumps(slots, ensure_ascii=False)
         row.base_prompt = assemble_prop_prompt(slots, preset, lifelike,
                                                fallback_subject=row.name)
+    # 占位描述（"剧本新角色（拆解自动发现，需补全槽位）"）在槽位真正补全后必须换掉，
+    # 否则资产卡永远显示"需补全槽位"，用户以为补全没生效。
+    d = (row.description or "").strip()
+    if not d or "拆解自动发现" in d or "需补全槽位" in d:
+        keymap = {"character": ("identity", "appearance", "hair", "clothing", "accessories"),
+                  "scene": ("space", "elements", "light", "mood"),
+                  "prop": ("subject", "details", "material")}.get(etype, ())
+        parts = []
+        for k in keymap:
+            v = slots.get(k)
+            if isinstance(v, str) and v.strip():
+                parts.append(v.strip())
+            elif isinstance(v, list) and v:
+                parts.append("，".join(str(x) for x in v if str(x).strip()))
+        if parts:
+            row.description = "，".join(parts)[:90]
     db.commit()
     update_progress(db, task, 1.0, "槽位重铸完成")
     return {"entity_type": etype, "entity_id": row.id, "slots": slots,

@@ -66,7 +66,10 @@ STYLE_PRESETS = {
         # （林越设定是"破旧短上衣+松裤+草鞋"的落魄修士，出图却成白衣仙侠），
         # 服装交给角色槽位决定，风格锁只保留"有布料物理"这一层。
         "style_lock": ("3D chinese animation style, oriental stylized characters, smooth stylized skin, "
-                       "flowing cloth simulation, glowing vfx, cinematic bloom"),
+                       "flowing cloth simulation, glowing vfx, cinematic bloom, "
+                       # 【#320】P17 s1 出成真人剧照：风格锁只写"3D 动画"在 init=场景图的高 denoise
+                       # 出图里压不住写实倾向，明写"非实拍"这一句把材质与皮肤往渲染推。
+                       "clearly a stylized 3D render, not a photograph, no real skin pores"),
         "motion_hint": "衣袂飘飞、法术光效、发丝物理飘动",
     },
     # ---------- 国风 / 东方 ----------
