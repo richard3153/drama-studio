@@ -1333,6 +1333,49 @@ def _extra() -> list[Row]:
     ]
 
 
+# ── 口径统一：lo/hi/typ 一律是"整体最大外形"（#322）────────────────────────
+# 库的约定一直是"量最长边"，但历史条目里有一批实际填的是"名字里写的那条边"：60cm书架填 60
+# （实际高 200）、冰箱填宽 55~75（实际高 170~190）、停车位填宽 250（实际长 500）、吧凳填座宽
+# 35~45（实际座高 65~75）。守卫拿 lo/hi 跟人在画面里比大小时，这些条目就会**把正确的画法判成
+# 画大了**（也是 dimensions.com 实测对不上的根因）。
+# 这里按 src 里写明的规格统一换成整体最大外形（长/宽/高取最大那条边）：
+#   - 单件规格 → typ=该值，lo/hi 给 ±3%（不让 QC 把完全正确的尺寸判越界）；
+#   - 本来就是区间/多型号 → 取最大那条轴自己的上下限；
+#   - 场景条目不动（场景量的就是层高/净高，另有约定）。
+# 审计脚本 `backend/tools/audit_overall_max.py` 会把仍然冲突的条目列出来，改完应为 0 条。
+OVERALL_MAX: dict[str, tuple[float, float, float]] = {
+    # 书架：60/80/90/120×30×200 → 高 200
+    "bookshelf_60": (198.0, 202.0, 200.0),
+    "bookshelf_80": (198.0, 202.0, 200.0),
+    "bookshelf_90": (198.0, 202.0, 200.0),
+    "bookshelf_120": (198.0, 202.0, 200.0),
+    # 冰箱 / 洗衣机 / 衣柜 三条在手写表（real_scale.OBJECTS）里，那边已经改过，这里不再重复
+    # 衣柜多门款：2/3/4 门 高 200~240 → 高
+    "wardrobe_2d": (200.0, 240.0, 220.0),
+    "wardrobe_3d": (200.0, 240.0, 220.0),
+    "wardrobe_4d": (200.0, 240.0, 220.0),
+    # 车位：2.5×5.0m → 长 500
+    "std_parking_space": (485.0, 515.0, 500.0),
+    # 吧凳：座高 65~75（脚踏/座面的进深都更小）
+    "bar_stool": (65.0, 75.0, 70.0),
+    # 鞋柜：60/80×35×100 → 高 100
+    "shoe_cabinet_60": (98.0, 102.0, 100.0),
+    "shoe_cabinet_80": (98.0, 102.0, 100.0),
+    # 讲台 55×45×110、文件柜 90×40×180、办公椅 65×65×110、洗衣机/洗碗机 60×60×85
+    "podium": (108.0, 112.0, 110.0),
+    "file_cabinet": (175.0, 185.0, 180.0),
+    "office_chair": (107.0, 113.0, 110.0),
+    "washing_machine": (82.0, 88.0, 85.0),
+    "dishwasher": (82.0, 88.0, 85.0),
+    # 60cm 书桌：桌面 60×60、高 75 → 高 75（100/120/140/160/180/200cm 那几款宽 ≥ 高，不用改）
+    "desk_60": (72.8, 77.2, 75.0),
+    # 快递袋 32×45 → 45
+    "mailer": (43.7, 46.4, 45.0),
+    # 2400 宽的双开门：宽 2400 > 高 2100
+    "door_2400": (233.0, 247.0, 240.0),
+}
+
+
 def generate() -> list[Row]:
     """全部批量条目（去重前）。"""
     rows: list[Row] = []
@@ -1352,4 +1395,18 @@ def generate() -> list[Row]:
                        long_mm / 10 * 0.98, long_mm / 10, long_mm / 10,
                        "cardboard box, carried with two hands",
                        f"邮政 {no}号箱 内径 {'×'.join(str(x) for x in dims)}mm"))
+
+    # 口径统一（#322）：把"填的是宽/深/座高"的条目换成整体最大外形，src 里留痕
+    if OVERALL_MAX:
+        out: list[Row] = []
+        for row in rows:
+            i, kind, zh, en, lo, hi, typ, hint, src = row
+            fix = OVERALL_MAX.get(i)
+            if fix and kind == "object":
+                lo, hi, typ = fix
+                span = f"{lo:g}" if lo == hi else f"{lo:g}~{hi:g}"
+                src = f"{src}；整体最大外形 {span}cm（#322 口径统一）"
+                row = (i, kind, zh, en, lo, hi, typ, hint, src)
+            out.append(row)
+        rows = out
     return rows

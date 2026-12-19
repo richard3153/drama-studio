@@ -1,0 +1,996 @@
+﻿id,zh,kind,lo,hi,typ,src_max,frag,verdict,delta
+phone,手机/智能手机/电话机/移动电话,object,14,17,15.9,15.9,15.9×7.5×0.8cm,ok,-6.5
+pocket_watch,怀表/挂表,object,4.0,5.6,4.7,,,no-spec,
+wrist_watch,手表/腕表,object,3.5,4.6,4.0,,,no-spec,
+id_card,身份证/银行卡/门禁卡/工牌/证件卡/卡片,object,8.0,9.0,8.56,8.6,85.60×54.00mm,ok,-4.9
+a4_sheet,a4纸/a4/打印纸/文件纸,object,29.0,30.0,29.7,29.7,210×297mm,ok,-1.0
+a5_sheet,a5/a5纸/a5本,object,20.5,21.5,21.0,21.0,148×210mm,ok,-2.3
+paper_note,纸条/便签/票据/车票/receipt/小票,object,7.0,15.0,10.0,,,no-spec,
+envelope,信封,object,11.0,23.0,22.0,22.9,162×229mm / 110×220mm,ok,-0.4
+document_folder,档案袋/文件袋/卷宗/档案盒/文件夹,object,22.0,34.0,31.0,33.0,24×33cm,ok,-2.9
+book,书/书本/簿/册/笔记本,object,14.0,27.0,21.0,26.0,13×18.4cm / 18.4×26cm,ok,-3.7
+key,钥匙,object,5.0,7.5,6.0,,,no-spec,
+lighter,打火机,object,7.0,8.6,8.0,8.0,8.0×2.5cm,ok,-7.0
+pen,钢笔/圆珠笔/笔/铅笔,object,12.0,15.5,14.0,,,no-spec,
+glasses,眼镜/墨镜/老花镜,object,12.5,15.5,14.0,14.0,4.3×3.2cm / 长 14cm,ok,-9.7
+wallet,钱包/皮夹,object,9.5,12.5,11.0,11.0,11×9cm,ok,-12.0
+cash_note,钞票/现金/纸币/人民币,object,12.0,16.5,15.5,15.5,155×77mm,ok,-6.1
+photo_print,照片/相片/合影,object,9.0,16.0,15.2,15.2,10.2×15.2cm,ok,-5.0
+medicine_bottle,药瓶/药盒/试剂瓶,object,5.0,11.0,8.0,,,no-spec,
+flashlight,手电筒/电筒,object,12.0,22.0,16.0,,,no-spec,
+camera,相机/单反/摄像机,object,12.0,20.0,14.0,15.0,宽 12~15cm,ok,-25.0
+phone_charger,充电器/充电宝/移动电源,object,9.0,16.0,14.0,14.0,14×7cm,ok,-12.5
+cigarette,香烟/烟,object,7.5,9.0,8.4,,,no-spec,
+umbrella_fold,折叠伞/雨伞,object,24.0,34.0,30.0,,,no-spec,
+umbrella_long,长柄伞/直柄伞,object,78.0,100.0,90.0,,,no-spec,
+knife,菜刀/厨刀/刀,object,25.0,34.0,30.0,,,no-spec,
+dagger,匕首/短刀/军刺,object,18.0,32.0,25.0,,,no-spec,
+pistol,手枪/配枪/警枪,object,16.0,22.0,19.0,,,no-spec,
+rifle,步枪/长枪/狙击枪,object,70.0,120.0,95.0,,,no-spec,
+baton,警棍/甩棍/棍,object,45.0,65.0,55.0,,,no-spec,
+handcuffs,手铐,object,8.0,12.0,9.0,,,no-spec,
+steel_pipe,钢管/铁管/水管,object,60.0,300.0,100.0,6.0,直径 2~6cm,ok,-98.0
+brick,砖/砖头/红砖,object,22.0,25.0,24.0,24.0,240×115×53mm,ok,-4.0
+shovel,铁锹/铲子/镐,object,90.0,130.0,110.0,120.0,长 100~120cm,ok,-7.7
+suitcase,行李箱/拉杆箱/箱子,object,45.0,75.0,55.0,55.0,55×35×23cm,ok,-26.7
+backpack,背包/双肩包/书包,object,38.0,52.0,45.0,45.0,45×30×15cm,ok,-13.5
+briefcase,公文包/手提包/手提袋,object,28.0,42.0,38.0,38.0,38×28cm,ok,-9.5
+bucket,水桶/桶,object,26.0,38.0,32.0,,,no-spec,
+extinguisher,灭火器,object,45.0,62.0,55.0,,,no-spec,
+helmet,安全帽/头盔,object,24.0,32.0,28.0,,,no-spec,
+walkie_talkie,对讲机,object,9.0,14.0,12.0,,,no-spec,
+binoculars,望远镜,object,11.0,19.0,15.0,,,no-spec,
+microphone,话筒/麦克风,object,14.0,22.0,18.0,,,no-spec,
+cpu_tower,主机/电脑主机/服务器,object,35.0,60.0,45.0,45.0,45×20×45cm,ok,-25.0
+laptop,笔记本电脑/笔记本电脑/笔电,object,28.0,38.0,34.0,32.0,32×22cm,ok,-15.8
+keyboard,键盘,object,28.0,46.0,44.0,,,no-spec,
+mouse,鼠标,object,9.0,13.0,11.0,,,no-spec,
+monitor,显示器/电脑屏幕,object,45.0,70.0,53.0,53.0,53×31cm,ok,-24.3
+tv,电视/电视机,object,80.0,145.0,123.0,123.0,123×71cm,ok,-15.2
+fridge,冰箱,object,170.0,190.0,180.0,190.0,高 170~190cm / 宽 55~70cm,ok,0.0
+washing_machine,洗衣机,object,82.0,88.0,85.0,85.0,60×60×85cm,ok,-3.4
+microwave,微波炉,object,45.0,55.0,50.0,50.0,50×40cm,ok,-9.1
+desk_lamp,台灯,object,30.0,55.0,45.0,,,no-spec,
+chair,椅子/座椅/凳子,object,42.0,100.0,90.0,95.0,高 42~46cm / 高 80~95cm,ok,-5.0
+table,桌子/餐桌/办公桌/书桌,object,70.0,240.0,120.0,78.0,高 70~78cm,ok,-67.5
+bed,床/双人床/单人床,object,190.0,220.0,200.0,200.0,2000×1500mm / 2000×800mm,ok,-9.1
+wardrobe,衣柜/柜子/立柜,object,180.0,240.0,210.0,65.0,深 55~65cm,ok,-72.9
+sofa,沙发,object,120.0,250.0,180.0,,,no-spec,
+shelf,货架/书架/架子,object,80.0,220.0,180.0,200.0,高 180~200cm / 深 40~60cm,ok,-9.1
+trash_bin,垃圾桶/垃圾箱,object,25.0,120.0,95.0,,,no-spec,
+oil_drum,油桶/铁桶,object,55.0,95.0,88.0,88.0,高 88cm / 直径 60cm,ok,-7.4
+bicycle,自行车/单车,object,160.0,190.0,175.0,175.0,175×60×100cm,ok,-7.9
+motorcycle,摩托/摩托车,object,190.0,230.0,210.0,,,no-spec,
+car,汽车/轿车/小汽车,object,430.0,520.0,470.0,180.0,宽 1.8m,ok,-65.4
+van,面包车/商务车/mpv,object,460.0,540.0,500.0,530.0,长 4.8~5.3m / 高 1.9~2.2m,ok,-1.9
+bus,公交车/大巴/客车,object,900.0,1300.0,1100.0,,,no-spec,
+elevator,电梯/轿厢,object,140.0,220.0,160.0,230.0,1.4×1.6×2.3m,ok,4.5
+paper_a0,A0纸/A0尺寸,object,115.3,118.9,118.9,,,no-spec,
+paper_a1,A1纸/A1尺寸,object,81.6,84.1,84.1,,,no-spec,
+paper_a2,A2纸/A2尺寸,object,57.6,59.4,59.4,,,no-spec,
+paper_a3,A3纸/A3尺寸,object,40.7,42.0,42.0,,,no-spec,
+paper_a4,A4纸/A4尺寸,object,28.8,29.7,29.7,,,no-spec,
+paper_a5,A5纸/A5尺寸,object,20.4,21.0,21.0,,,no-spec,
+paper_a6,A6纸/A6尺寸,object,14.4,14.8,14.8,,,no-spec,
+paper_a7,A7纸/A7尺寸,object,10.2,10.5,10.5,,,no-spec,
+paper_a8,A8纸/A8尺寸,object,7.2,7.4,7.4,,,no-spec,
+paper_a9,A9纸/A9尺寸,object,5.0,5.2,5.2,,,no-spec,
+paper_a10,A10纸/A10尺寸,object,3.6,3.7,3.7,,,no-spec,
+paper_b0,B0纸/B0尺寸,object,137.2,141.4,141.4,,,no-spec,
+paper_b1,B1纸/B1尺寸,object,97.0,100.0,100.0,,,no-spec,
+paper_b2,B2纸/B2尺寸,object,68.6,70.7,70.7,,,no-spec,
+paper_b3,B3纸/B3尺寸,object,48.5,50.0,50.0,,,no-spec,
+paper_b4,B4纸/B4尺寸,object,34.2,35.3,35.3,,,no-spec,
+paper_b5,B5纸/B5尺寸,object,24.2,25.0,25.0,,,no-spec,
+paper_b6,B6纸/B6尺寸,object,17.1,17.6,17.6,,,no-spec,
+paper_b7,B7纸/B7尺寸,object,12.1,12.5,12.5,,,no-spec,
+paper_b8,B8纸/B8尺寸,object,8.5,8.8,8.8,,,no-spec,
+paper_b9,B9纸/B9尺寸,object,6.0,6.2,6.2,,,no-spec,
+paper_b10,B10纸/B10尺寸,object,4.3,4.4,4.4,,,no-spec,
+paper_c3,C3纸/C3尺寸,object,44.4,45.8,45.8,,,no-spec,
+paper_c4,C4纸/C4尺寸,object,31.4,32.4,32.4,,,no-spec,
+paper_c5,C5纸/C5尺寸,object,22.2,22.9,22.9,,,no-spec,
+paper_c6,C6纸/C6尺寸,object,15.7,16.2,16.2,,,no-spec,
+paper_c7,C7纸/C7尺寸,object,11.1,11.4,11.4,,,no-spec,
+paper_letter,美式信纸/letter纸,object,27.9,28.0,27.9,27.9,216×279mm,ok,-0.4
+paper_legal,法律文书纸/legal纸,object,35.5,35.7,35.6,35.6,216×356mm,ok,-0.3
+paper_tabloid,小报开纸/tabloid纸,object,43.1,43.3,43.2,43.2,279×432mm,ok,-0.2
+book_8k,8开/8开本,object,36.0,38.0,37.0,37.0,260×370mm,ok,-2.6
+book_16k,16开/16开本,object,25.5,26.5,26.0,26.0,185×260mm,ok,-1.9
+book_32k,32开/32开本,object,18.0,19.0,18.5,18.5,130×185mm,ok,-2.6
+book_64k,64开/64开本,object,12.8,13.2,13.0,13.0,92×130mm,ok,-1.5
+photo_1寸,1寸照片/1寸相纸,object,3.4,3.5,3.5,,,no-spec,
+photo_2寸,2寸照片/2寸相纸,object,5.1,5.3,5.3,,,no-spec,
+photo_小2寸,小2寸照片/小2寸相纸,object,4.6,4.8,4.8,,,no-spec,
+photo_5寸,5寸照片/5寸相纸,object,12.2,12.7,12.7,,,no-spec,
+photo_6寸,6寸照片/6寸相纸,object,14.6,15.2,15.2,,,no-spec,
+photo_7寸,7寸照片/7寸相纸,object,17.1,17.8,17.8,,,no-spec,
+photo_8寸,8寸照片/8寸相纸,object,19.5,20.3,20.3,,,no-spec,
+photo_10寸,10寸照片/10寸相纸,object,24.4,25.4,25.4,,,no-spec,
+photo_12寸,12寸照片/12寸相纸,object,29.3,30.5,30.5,,,no-spec,
+photo_14寸,14寸照片/14寸相纸,object,34.2,35.6,35.6,,,no-spec,
+photo_16寸,16寸照片/16寸相纸,object,39.0,40.6,40.6,,,no-spec,
+photo_20寸,20寸照片/20寸相纸,object,48.8,50.8,50.8,,,no-spec,
+photo_24寸,24寸照片/24寸相纸,object,58.6,61.0,61.0,,,no-spec,
+frame_5,5寸相框/5寸画框,object,12.1,13.3,12.7,12.7,内径 12.7cm,ok,-4.5
+frame_6,6寸相框/6寸画框,object,14.5,16.0,15.2,15.2,内径 15.2cm,ok,-5.0
+frame_7,7寸相框/7寸画框,object,16.9,18.7,17.8,17.8,内径 17.8cm,ok,-4.8
+frame_8,8寸相框/8寸画框,object,19.3,21.3,20.3,20.3,内径 20.3cm,ok,-4.7
+frame_10,10寸相框/10寸画框,object,24.1,26.7,25.4,25.4,内径 25.4cm,ok,-4.9
+frame_12,12寸相框/12寸画框,object,29.0,32.0,30.5,30.5,内径 30.5cm,ok,-4.7
+frame_16,16寸相框/16寸画框,object,38.6,42.7,40.6,40.6,内径 40.6cm,ok,-4.9
+frame_20,20寸相框/20寸画框,object,48.3,53.3,50.8,50.8,内径 50.8cm,ok,-4.7
+frame_24,24寸相框/24寸画框,object,57.9,64.0,61.0,61.0,内径 61.0cm,ok,-4.7
+monitor_19,19寸显示器/19寸屏幕,object,40.8,42.9,42.1,42.0,宽约 42cm,ok,-2.1
+monitor_21.5,21.5寸显示器/21.5寸屏幕,object,46.2,48.6,47.6,48.0,宽约 48cm,ok,-1.2
+monitor_23.8,23.8寸显示器/23.8寸屏幕,object,51.1,53.7,52.7,53.0,宽约 53cm,ok,-1.3
+monitor_24,24寸显示器/24寸屏幕,object,51.5,54.2,53.1,53.0,宽约 53cm,ok,-2.2
+monitor_27,27寸显示器/27寸屏幕,object,58.0,61.0,59.8,60.0,宽约 60cm,ok,-1.6
+monitor_32,32寸显示器/32寸屏幕,object,68.7,72.3,70.8,71.0,宽约 71cm,ok,-1.8
+monitor_43,43寸显示器/43寸屏幕,object,92.3,97.1,95.2,95.0,宽约 95cm,ok,-2.2
+monitor_55,55寸显示器/55寸屏幕,object,118.1,124.2,121.8,122.0,宽约 122cm,ok,-1.8
+monitor_65,65寸显示器/65寸屏幕,object,139.6,146.8,143.9,144.0,宽约 144cm,ok,-1.9
+monitor_uw_34,34寸带鱼屏/34寸超宽屏,object,75.1,79.0,77.5,77.0,宽约 77cm,ok,-2.5
+monitor_uw_38,38寸带鱼屏/38寸超宽屏,object,84.0,88.3,86.6,87.0,宽约 87cm,ok,-1.5
+monitor_uw_49,49寸带鱼屏/49寸超宽屏,object,108.3,113.9,111.6,112.0,宽约 112cm,ok,-1.7
+tv_32,32寸电视/32寸电视机,object,68.7,72.3,70.8,71.0,宽约 71cm,ok,-1.8
+tv_40,40寸电视/40寸电视机,object,85.9,90.3,88.6,89.0,宽约 89cm,ok,-1.4
+tv_43,43寸电视/43寸电视机,object,92.3,97.1,95.2,95.0,宽约 95cm,ok,-2.2
+tv_50,50寸电视/50寸电视机,object,107.4,112.9,110.7,111.0,宽约 111cm,ok,-1.7
+tv_55,55寸电视/55寸电视机,object,118.1,124.2,121.8,122.0,宽约 122cm,ok,-1.8
+tv_60,60寸电视/60寸电视机,object,128.9,135.5,132.8,133.0,宽约 133cm,ok,-1.8
+tv_65,65寸电视/65寸电视机,object,139.6,146.8,143.9,144.0,宽约 144cm,ok,-1.9
+tv_70,70寸电视/70寸电视机,object,150.3,158.1,155.0,155.0,宽约 155cm,ok,-2.0
+tv_75,75寸电视/75寸电视机,object,161.1,169.4,166.1,166.0,宽约 166cm,ok,-2.0
+tv_85,85寸电视/85寸电视机,object,182.5,192.0,188.2,188.0,宽约 188cm,ok,-2.1
+tv_98,98寸电视/98寸电视机,object,210.5,221.3,217.0,217.0,宽约 217cm,ok,-1.9
+phone_4_7,4.7寸手机,object,13.2,14.2,13.8,13.8,长约 13.8cm,ok,-2.8
+phone_5_5,5.5寸手机,object,14.5,15.5,15.1,15.1,长约 15.1cm,ok,-2.6
+phone_6_1,6.1寸手机,object,14.1,15.1,14.7,14.7,长约 14.7cm,ok,-2.6
+phone_6_5,6.5寸手机,object,15.5,16.5,16.1,16.1,长约 16.1cm,ok,-2.4
+phone_6_7,6.7寸手机,object,15.8,16.8,16.4,16.4,长约 16.4cm,ok,-2.4
+phone_6_9,6.9寸手机,object,16.2,17.2,16.8,16.8,长约 16.8cm,ok,-2.3
+tablet_7_9,7.9寸平板,object,19.5,20.9,20.3,20.3,长约 20.3cm,ok,-2.9
+tablet_8_3,8.3寸平板,object,20.4,21.8,21.2,21.2,长约 21.2cm,ok,-2.8
+tablet_10_2,10.2寸平板,object,24.2,25.6,25.0,25.0,长约 25.0cm,ok,-2.3
+tablet_11,11寸平板,object,24.3,25.7,25.1,25.1,长约 25.1cm,ok,-2.3
+tablet_12_4,12.4寸平板,object,27.2,28.6,28.0,28.0,长约 28.0cm,ok,-2.1
+tablet_12_9,12.9寸平板,object,27.3,28.7,28.1,28.1,长约 28.1cm,ok,-2.1
+tablet_14_6,14.6寸平板,object,31.8,33.2,32.6,32.6,长约 32.6cm,ok,-1.8
+laptop_11_6,11.6寸笔记本,object,27.0,28.6,28.0,28.0,宽约 28.0cm,ok,-2.1
+laptop_13_3,13.3寸笔记本,object,29.5,31.1,30.5,30.5,宽约 30.5cm,ok,-1.9
+laptop_14,14寸笔记本,object,31.0,32.6,32.0,32.0,宽约 32.0cm,ok,-1.8
+laptop_15_6,15.6寸笔记本,object,35.0,36.6,36.0,36.0,宽约 36.0cm,ok,-1.6
+laptop_16,16寸笔记本,object,34.6,36.2,35.6,35.6,宽约 35.6cm,ok,-1.7
+laptop_17_3,17.3寸笔记本,object,38.7,40.3,39.7,39.7,宽约 39.7cm,ok,-1.5
+router,路由器/无线AP,object,18.0,30.0,25.0,25.0,25×15cm,ok,-16.7
+switch_box,交换机,object,20.0,48.0,30.0,,,no-spec,
+settop_box,机顶盒/电视盒子,object,14.0,22.0,18.0,18.0,18×12cm,ok,-18.2
+remote,遥控器,object,12.0,18.0,15.0,,,no-spec,
+power_strip,插排/接线板,object,25.0,60.0,32.0,,,no-spec,
+socket_plate,开关面板/插座面板,object,8.0,9.5,8.6,8.6,86×86mm,ok,-9.5
+webcam,摄像头/网络摄像头,object,6.0,12.0,9.0,8.0,8×5cm,ok,-33.3
+cctv_dome,监控摄像头/球机,object,10.0,22.0,15.0,18.0,直径 12~18cm,ok,-18.2
+drone,无人机,object,25.0,45.0,35.0,,,no-spec,
+gimbal,稳定器/云台,object,25.0,40.0,33.0,,,no-spec,
+tripod,三脚架,object,50.0,180.0,65.0,,,no-spec,
+light_stand,灯架/灯架立杆,object,80.0,300.0,200.0,,,no-spec,
+reflector,反光板,object,60.0,120.0,90.0,,,no-spec,
+speaker,音箱/音响,object,20.0,60.0,35.0,,,no-spec,
+bluetooth_speaker,蓝牙音箱,object,8.0,25.0,18.0,,,no-spec,
+headphone,头戴耳机/耳机,object,16.0,24.0,20.0,,,no-spec,
+earbud,耳塞/耳机塞,object,2.0,3.5,2.5,,,no-spec,
+usb_drive,u盘/优盘,object,4.0,7.5,6.0,,,no-spec,
+sd_card,sd卡/内存卡,object,3.0,3.4,3.2,3.2,32×24mm,ok,-5.9
+micro_sd,tf卡/microsd卡,object,1.4,1.6,1.5,1.5,15×11mm,ok,-6.3
+cf_card,cf卡/cfexpress卡,object,3.6,4.4,4.0,4.3,43×36mm,ok,-2.3
+ssd_m2,m.2固态/固态硬盘,object,4.0,8.2,8.0,8.0,80×22mm,ok,-2.4
+hdd,机械硬盘/硬盘,object,10.0,15.0,14.7,14.7,147×102mm,ok,-2.0
+power_bank_20k,2万毫安充电宝/大容量充电宝,object,14.5,16.5,15.5,15.5,155×75mm,ok,-6.1
+keyboard_full,全尺寸键盘,object,43.0,46.0,44.0,,,no-spec,
+keyboard_60,小键盘/60键盘,object,28.0,31.0,29.0,,,no-spec,
+mousepad,鼠标垫,object,20.0,90.0,30.0,30.0,30×25cm,ok,-66.7
+projector,投影仪,object,20.0,40.0,30.0,30.0,30×22cm,ok,-25.0
+projection_screen,投影幕布,object,150.0,300.0,220.0,221.0,221×124cm,ok,-26.3
+camera_lens,镜头/相机镜头,object,8.0,30.0,12.0,,,no-spec,
+camera_body,单反机身/微单机身,object,11.0,15.0,13.0,13.0,13×10cm,ok,-13.3
+gopro,运动相机/小相机,object,5.0,9.0,7.0,,,no-spec,
+radio,收音机,object,15.0,30.0,22.0,,,no-spec,
+battery_aa,5号电池/aa电池,object,4.9,5.1,5.0,5.1,50.5×14.5mm,ok,-1.0
+battery_aaa,7号电池/aaa电池,object,4.3,4.5,4.4,4.5,44.5×10.5mm,ok,-1.1
+battery_c,2号电池/c电池,object,4.9,5.1,5.0,5.0,50×26mm,ok,-2.0
+battery_d,1号电池/d电池,object,6.0,6.2,6.1,6.2,61.5×34mm,ok,-0.8
+battery_9v,9v电池/方块电池,object,4.7,4.9,4.8,4.9,48.5×26.5×17.5mm,ok,-1.0
+battery_18650,18650电池/锂电池,object,6.4,6.6,6.5,6.5,65×18mm,ok,-1.5
+battery_21700,21700电池,object,6.9,7.1,7.0,7.0,70×21mm,ok,-1.4
+battery_coin,纽扣电池/cr2032,object,1.9,2.1,2.0,2.0,直径 20mm,ok,-4.8
+cable_usbc,type-c线/数据线,object,90.0,200.0,100.0,,,no-spec,
+hdmi_cable,hdmi线,object,100.0,500.0,150.0,,,no-spec,
+ethernet_cable,网线,object,100.0,3000.0,200.0,,,no-spec,
+extension_cord,延长线/电源线,object,100.0,1000.0,300.0,,,no-spec,
+screw_m,螺丝/螺栓,object,1.0,12.0,3.0,,,no-spec,
+nail,钉子/铁钉,object,1.5,15.0,6.0,,,no-spec,
+drill_bit,钻头,object,3.0,15.0,8.0,,,no-spec,
+wrench,扳手/呆扳手,object,11.0,40.0,20.0,,,no-spec,
+screwdriver,螺丝刀/改锥,object,12.0,28.0,20.0,,,no-spec,
+pliers,钳子/老虎钳,object,15.0,25.0,20.0,,,no-spec,
+hammer,锤子/铁锤,object,28.0,40.0,33.0,,,no-spec,
+tape_measure,卷尺,object,6.0,10.0,8.0,7.0,7×6cm,ok,-30.0
+utility_knife,美工刀,object,13.0,18.0,15.0,,,no-spec,
+scissors,剪刀,object,15.0,25.0,21.0,,,no-spec,
+cable_tie,扎带/尼龙扎带,object,8.0,50.0,20.0,,,no-spec,
+hose_clamp,卡箍/喉箍,object,3.0,12.0,6.0,12.0,直径 3~12cm,ok,0.0
+hinge,合页/铰链,object,5.0,12.0,10.0,,,no-spec,
+door_handle,门把手/门锁,object,10.0,25.0,15.0,,,no-spec,
+padlock,挂锁/锁,object,4.0,10.0,6.0,,,no-spec,
+caster,脚轮/万向轮,object,5.0,15.0,8.0,,,no-spec,
+anchor_bolt,膨胀螺栓,object,5.0,20.0,10.0,,,no-spec,
+rivet,铆钉,object,1.0,4.0,2.0,,,no-spec,
+washer,垫片/垫圈,object,1.0,6.0,2.5,,,no-spec,
+spring,弹簧,object,2.0,20.0,6.0,,,no-spec,
+wire_roll,电线卷/电缆盘,object,25.0,60.0,40.0,,,no-spec,
+bucket_paint,油漆桶/涂料桶,object,18.0,30.0,22.0,30.0,高 30cm,ok,0.0
+gas_cylinder,煤气罐/液化气瓶,object,55.0,75.0,68.0,68.0,高 68cm,ok,-9.3
+oxygen_cylinder,氧气瓶,object,70.0,140.0,110.0,140.0,高 1.4m,ok,0.0
+pipe_dn15,dn15管/15管/15口径管,object,2.1,2.1,2.1,2.1,外径 21mm,ok,0.0
+pipe_dn20,dn20管/20管/20口径管,object,2.6,2.8,2.7,2.7,外径 27mm,ok,-3.6
+pipe_dn25,dn25管/25管/25口径管,object,3.3,3.5,3.4,3.4,外径 34mm,ok,-2.9
+pipe_dn32,dn32管/32管/32口径管,object,4.1,4.3,4.2,4.2,外径 42mm,ok,-2.3
+pipe_dn40,dn40管/40管/40口径管,object,4.7,4.9,4.8,4.8,外径 48mm,ok,-2.0
+pipe_dn50,dn50管/50管/50口径管,object,5.9,6.1,6.0,6.0,外径 60mm,ok,-1.6
+pipe_dn65,dn65管/65管/65口径管,object,7.4,7.8,7.6,7.6,外径 76mm,ok,-2.6
+pipe_dn80,dn80管/80管/80口径管,object,8.7,9.1,8.9,8.9,外径 89mm,ok,-2.2
+pipe_dn100,dn100管/100管/100口径管,object,11.2,11.6,11.4,11.4,外径 114mm,ok,-1.7
+pipe_dn125,dn125管/125管/125口径管,object,13.7,14.3,14.0,14.0,外径 140mm,ok,-2.1
+pipe_dn150,dn150管/150管/150口径管,object,16.2,16.8,16.5,16.5,外径 165mm,ok,-1.8
+pipe_dn200,dn200管/200管/200口径管,object,21.5,22.3,21.9,21.9,外径 219mm,ok,-1.8
+pipe_dn250,dn250管/250管/250口径管,object,26.8,27.8,27.3,27.3,外径 273mm,ok,-1.8
+pipe_dn300,dn300管/300管/300口径管,object,31.8,33.1,32.5,32.5,外径 325mm,ok,-1.8
+pipe_dn350,dn350管/350管/350口径管,object,36.9,38.5,37.7,37.7,外径 377mm,ok,-2.1
+pipe_dn400,dn400管/400管/400口径管,object,41.7,43.5,42.6,42.6,外径 426mm,ok,-2.1
+pipe_dn500,dn500管/500管/500口径管,object,51.9,54.1,53.0,53.0,外径 530mm,ok,-2.0
+pipe_dn600,dn600管/600管/600口径管,object,62.2,64.8,63.5,63.5,外径 635mm,ok,-2.0
+rebar_6,φ6钢筋/6厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_8,φ8钢筋/8厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_10,φ10钢筋/10厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_12,φ12钢筋/12厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_14,φ14钢筋/14厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_16,φ16钢筋/16厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_18,φ18钢筋/18厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_20,φ20钢筋/20厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_22,φ22钢筋/22厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_25,φ25钢筋/25厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_28,φ28钢筋/28厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+rebar_32,φ32钢筋/32厘钢筋,object,900.0,1200.0,1200.0,,,no-spec,
+tile_100x100,100×100瓷砖/100×100地砖,object,9.8,10.0,10.0,10.0,100×100mm,ok,0.0
+tile_150x150,150×150瓷砖/150×150地砖,object,14.7,15.0,15.0,15.0,150×150mm,ok,0.0
+tile_200x200,200×200瓷砖/200×200地砖,object,19.6,20.0,20.0,20.0,200×200mm,ok,0.0
+tile_250x250,250×250瓷砖/250×250地砖,object,24.5,25.0,25.0,25.0,250×250mm,ok,0.0
+tile_300x300,300×300瓷砖/300×300地砖,object,29.4,30.0,30.0,30.0,300×300mm,ok,0.0
+tile_300x600,300×600瓷砖/300×600地砖,object,58.8,60.0,60.0,60.0,300×600mm,ok,0.0
+tile_400x400,400×400瓷砖/400×400地砖,object,39.2,40.0,40.0,40.0,400×400mm,ok,0.0
+tile_400x800,400×800瓷砖/400×800地砖,object,78.4,80.0,80.0,80.0,400×800mm,ok,0.0
+tile_500x500,500×500瓷砖/500×500地砖,object,49.0,50.0,50.0,50.0,500×500mm,ok,0.0
+tile_600x600,600×600瓷砖/600×600地砖,object,58.8,60.0,60.0,60.0,600×600mm,ok,0.0
+tile_600x1200,600×1200瓷砖/600×1200地砖,object,117.6,120.0,120.0,120.0,600×1200mm,ok,0.0
+tile_800x800,800×800瓷砖/800×800地砖,object,78.4,80.0,80.0,80.0,800×800mm,ok,0.0
+tile_750x1500,750×1500瓷砖/750×1500地砖,object,147.0,150.0,150.0,150.0,750×1500mm,ok,0.0
+tile_900x1800,900×1800瓷砖/900×1800地砖,object,176.4,180.0,180.0,180.0,900×1800mm,ok,0.0
+plasterboard,石膏板,object,200.0,244.0,240.0,244.0,1220×2440mm,ok,0.0
+plywood,多层板/胶合板,object,200.0,244.0,244.0,244.0,1220×2440mm,ok,0.0
+mdf,密度板,object,200.0,244.0,244.0,244.0,1220×2440mm,ok,0.0
+lumber_2x4,木方/木条,object,100.0,400.0,300.0,400.0,40×60mm / 长 2~4m,ok,0.0
+alu_profile,铝型材,object,100.0,300.0,200.0,,,no-spec,
+cement_bag,水泥袋/水泥,object,50.0,70.0,60.0,60.0,60×40cm,ok,-14.3
+sand_bag,沙袋/沙包,object,40.0,70.0,55.0,,,no-spec,
+insulation_roll,保温棉/岩棉卷,object,60.0,120.0,100.0,100.0,宽 1m,ok,-16.7
+wire_mesh,钢筋网/铁丝网,object,100.0,200.0,100.0,200.0,1×2m,ok,0.0
+chain,铁链/链条,object,50.0,300.0,100.0,,,no-spec,
+rope,绳子/麻绳,object,100.0,5000.0,1000.0,,,no-spec,
+paint_roller,滚筒刷,object,20.0,35.0,25.0,,,no-spec,
+trowel,抹子/灰刀,object,25.0,40.0,30.0,,,no-spec,
+ladder_step,人字梯,object,120.0,250.0,180.0,,,no-spec,
+scaffold,脚手架,object,170.0,200.0,180.0,180.0,1.7×1.8m,ok,-10.0
+wheelbarrow,手推车/独轮车,object,120.0,160.0,140.0,,,no-spec,
+door_700,700宽门/700门洞,object,205.0,215.0,210.0,210.0,宽 700mm / 高 2100mm,ok,-2.3
+door_800,800宽门/800门洞,object,205.0,215.0,210.0,210.0,宽 800mm / 高 2100mm,ok,-2.3
+door_900,900宽门/900门洞,object,205.0,215.0,210.0,210.0,宽 900mm / 高 2100mm,ok,-2.3
+door_1000,1000宽门/1000门洞,object,205.0,215.0,210.0,210.0,宽 1000mm / 高 2100mm,ok,-2.3
+door_1200,1200宽门/1200门洞,object,205.0,215.0,210.0,210.0,宽 1200mm / 高 2100mm,ok,-2.3
+door_1500,1500宽门/1500门洞,object,205.0,215.0,210.0,210.0,宽 1500mm / 高 2100mm,ok,-2.3
+door_1800,1800宽门/1800门洞,object,205.0,215.0,210.0,210.0,宽 1800mm / 高 2100mm,ok,-2.3
+door_2400,2400宽门/2400门洞,object,233.0,247.0,240.0,240.0,宽 2400mm / 高 2100mm,ok,-2.8
+window_600x900,600×900窗/600×900窗户,object,88.2,90.0,90.0,90.0,600×900mm,ok,0.0
+window_900x1200,900×1200窗/900×1200窗户,object,117.6,120.0,120.0,120.0,900×1200mm,ok,0.0
+window_1200x1500,1200×1500窗/1200×1500窗户,object,147.0,150.0,150.0,150.0,1200×1500mm,ok,0.0
+window_1500x1800,1500×1800窗/1500×1800窗户,object,176.4,180.0,180.0,180.0,1500×1800mm,ok,0.0
+window_1800x2100,1800×2100窗/1800×2100窗户,object,205.8,210.0,210.0,210.0,1800×2100mm,ok,0.0
+window_2400x2400,2400×2400窗/2400×2400窗户,object,235.2,240.0,240.0,240.0,2400×2400mm,ok,0.0
+luggage_16,16寸行李箱,object,41,45,43,43.0,高约 43cm,ok,-4.4
+luggage_18,18寸行李箱,object,44,48,46,46.0,高约 46cm,ok,-4.2
+luggage_20,20寸行李箱,object,53,57,55,55.0,高约 55cm,ok,-3.5
+luggage_22,22寸行李箱,object,56,60,58,58.0,高约 58cm,ok,-3.3
+luggage_24,24寸行李箱,object,63,67,65,65.0,高约 65cm,ok,-3.0
+luggage_26,26寸行李箱,object,66,70,68,68.0,高约 68cm,ok,-2.9
+luggage_28,28寸行李箱,object,71,75,73,73.0,高约 73cm,ok,-2.7
+luggage_30,30寸行李箱,object,76,80,78,78.0,高约 78cm,ok,-2.5
+luggage_32,32寸行李箱,object,81,85,83,83.0,高约 83cm,ok,-2.4
+shoe_20,20码鞋/20号鞋,object,14.6,15.4,15.0,15.0,长 15.0cm,ok,-2.6
+shoe_21,21码鞋/21号鞋,object,15.1,15.9,15.5,15.5,长 15.5cm,ok,-2.5
+shoe_22,22码鞋/22号鞋,object,15.6,16.4,16.0,16.0,长 16.0cm,ok,-2.4
+shoe_23,23码鞋/23号鞋,object,16.1,16.9,16.5,16.5,长 16.5cm,ok,-2.4
+shoe_24,24码鞋/24号鞋,object,16.6,17.4,17.0,17.0,长 17.0cm,ok,-2.3
+shoe_25,25码鞋/25号鞋,object,17.1,17.9,17.5,17.5,长 17.5cm,ok,-2.2
+shoe_26,26码鞋/26号鞋,object,17.6,18.4,18.0,18.0,长 18.0cm,ok,-2.2
+shoe_27,27码鞋/27号鞋,object,18.1,18.9,18.5,18.5,长 18.5cm,ok,-2.1
+shoe_28,28码鞋/28号鞋,object,18.6,19.4,19.0,19.0,长 19.0cm,ok,-2.1
+shoe_29,29码鞋/29号鞋,object,19.1,19.9,19.5,19.5,长 19.5cm,ok,-2.0
+shoe_30,30码鞋/30号鞋,object,19.6,20.4,20.0,20.0,长 20.0cm,ok,-2.0
+shoe_31,31码鞋/31号鞋,object,20.1,20.9,20.5,20.5,长 20.5cm,ok,-1.9
+shoe_32,32码鞋/32号鞋,object,20.6,21.4,21.0,21.0,长 21.0cm,ok,-1.9
+shoe_33,33码鞋/33号鞋,object,21.1,21.9,21.5,21.5,长 21.5cm,ok,-1.8
+shoe_34,34码鞋/34号鞋,object,21.6,22.4,22.0,22.0,长 22.0cm,ok,-1.8
+shoe_35,35码鞋/35号鞋,object,22.1,22.9,22.5,22.5,长 22.5cm,ok,-1.7
+shoe_36,36码鞋/36号鞋,object,22.6,23.4,23.0,23.0,长 23.0cm,ok,-1.7
+shoe_37,37码鞋/37号鞋,object,23.1,23.9,23.5,23.5,长 23.5cm,ok,-1.7
+shoe_38,38码鞋/38号鞋,object,23.6,24.4,24.0,24.0,长 24.0cm,ok,-1.6
+shoe_39,39码鞋/39号鞋,object,24.1,24.9,24.5,24.5,长 24.5cm,ok,-1.6
+shoe_40,40码鞋/40号鞋,object,24.6,25.4,25.0,25.0,长 25.0cm,ok,-1.6
+shoe_41,41码鞋/41号鞋,object,25.1,25.9,25.5,25.5,长 25.5cm,ok,-1.5
+shoe_42,42码鞋/42号鞋,object,25.6,26.4,26.0,26.0,长 26.0cm,ok,-1.5
+shoe_43,43码鞋/43号鞋,object,26.1,26.9,26.5,26.5,长 26.5cm,ok,-1.5
+shoe_44,44码鞋/44号鞋,object,26.6,27.4,27.0,27.0,长 27.0cm,ok,-1.5
+shoe_45,45码鞋/45号鞋,object,27.1,27.9,27.5,27.5,长 27.5cm,ok,-1.4
+shoe_46,46码鞋/46号鞋,object,27.6,28.4,28.0,28.0,长 28.0cm,ok,-1.4
+shoe_47,47码鞋/47号鞋,object,28.1,28.9,28.5,28.5,长 28.5cm,ok,-1.4
+shoe_48,48码鞋/48号鞋,object,28.6,29.4,29.0,29.0,长 29.0cm,ok,-1.4
+cloth_xs,XS号衣服,object,59,65,62,62.0,长约 62cm,ok,-4.6
+cloth_s,S号衣服,object,62,68,65,65.0,长约 65cm,ok,-4.4
+cloth_m,M号衣服,object,65,71,68,68.0,长约 68cm,ok,-4.2
+cloth_l,L号衣服,object,68,74,71,71.0,长约 71cm,ok,-4.1
+cloth_xl,XL号衣服,object,71,77,74,74.0,长约 74cm,ok,-3.9
+cloth_xxl,XXL号衣服,object,74,80,77,77.0,长约 77cm,ok,-3.8
+cloth_3xl,3XL号衣服,object,77,83,80,80.0,长约 80cm,ok,-3.6
+cloth_4xl,4XL号衣服,object,79,85,82,82.0,长约 82cm,ok,-3.5
+cloth_5xl,5XL号衣服,object,81,87,84,84.0,长约 84cm,ok,-3.4
+glove,手套,object,20.0,28.0,24.0,26.0,长 22~26cm,ok,-7.1
+scarf,围巾,object,140.0,200.0,170.0,180.0,180×30cm,ok,-10.0
+belt,皮带/腰带,object,95.0,130.0,110.0,,,no-spec,
+hat_cap,帽子/棒球帽,object,25.0,32.0,28.0,,,no-spec,
+handbag,女包/挎包,object,25.0,40.0,32.0,32.0,32×24cm,ok,-20.0
+waist_bag,腰包/胸包,object,22.0,35.0,28.0,28.0,28×15cm,ok,-20.0
+duffel,旅行袋/行李袋,object,45.0,70.0,55.0,55.0,55×30cm,ok,-21.4
+tote_bag,帆布袋/购物袋,object,30.0,45.0,38.0,40.0,38×40cm,ok,-11.1
+pillow,枕头,object,45.0,75.0,66.0,74.0,48×74cm,ok,-1.3
+quilt,被子/棉被,object,190.0,230.0,200.0,230.0,200×230cm,ok,0.0
+towel,毛巾,object,60.0,80.0,70.0,75.0,34×75cm,ok,-6.2
+bath_towel,浴巾,object,120.0,160.0,140.0,140.0,70×140cm,ok,-12.5
+curtain,窗帘,object,150.0,300.0,240.0,,,no-spec,
+carpet,地毯,object,120.0,300.0,200.0,300.0,2×3m,ok,0.0
+mirror,镜子/穿衣镜,object,40.0,180.0,160.0,160.0,160×50cm,ok,-11.1
+vase,花瓶,object,15.0,45.0,30.0,,,no-spec,
+clock_wall,挂钟,object,25.0,50.0,35.0,,,no-spec,
+fan_floor,落地扇,object,35.0,50.0,45.0,,,no-spec,
+heater,取暖器/电暖器,object,30.0,60.0,45.0,,,no-spec,
+humidifier,加湿器,object,20.0,35.0,28.0,,,no-spec,
+vacuum,吸尘器,object,60.0,130.0,110.0,,,no-spec,
+iron,熨斗,object,22.0,30.0,26.0,,,no-spec,
+ironing_board,熨衣板,object,110.0,150.0,130.0,130.0,130×35cm,ok,-13.3
+drying_rack,晾衣架,object,100.0,180.0,140.0,,,no-spec,
+storage_box,收纳箱,object,30.0,70.0,50.0,50.0,50×35×30cm,ok,-28.6
+hanger,衣架,object,38.0,45.0,42.0,,,no-spec,
+broom,扫把/笤帚,object,80.0,130.0,110.0,,,no-spec,
+mop,拖把,object,100.0,140.0,120.0,,,no-spec,
+dustpan,簸箕/垃圾铲,object,25.0,40.0,32.0,,,no-spec,
+dish_rack,沥水架/碗架,object,30.0,55.0,42.0,,,no-spec,
+chopping_board,砧板/菜板,object,30.0,50.0,40.0,40.0,40×28cm,ok,-20.0
+thermos,保温杯/热水瓶,object,20.0,35.0,25.0,,,no-spec,
+water_bottle,水瓶/矿泉水瓶,object,20.0,30.0,23.0,23.0,高 23cm,ok,-23.3
+cup,杯子/水杯,object,8.0,12.0,9.5,9.0,9×8cm,ok,-25.0
+paper_cup,纸杯,object,7.0,12.0,9.0,,,no-spec,
+bowl,碗,object,10.0,25.0,15.0,,,no-spec,
+plate,盘子/碟子,object,15.0,35.0,23.0,,,no-spec,
+chopsticks,筷子,object,22.0,26.0,24.0,,,no-spec,
+spoon,勺子/汤匙,object,15.0,25.0,20.0,,,no-spec,
+wok,炒锅/锅,object,26.0,40.0,32.0,,,no-spec,
+rice_cooker,电饭煲,object,25.0,38.0,32.0,,,no-spec,
+kettle,电水壶/水壶,object,18.0,28.0,24.0,,,no-spec,
+air_fryer,空气炸锅,object,28.0,40.0,34.0,34.0,34×28cm,ok,-15.0
+oven,烤箱,object,45.0,65.0,60.0,,,no-spec,
+dishwasher,洗碗机,object,82.0,88.0,85.0,85.0,60×60×85cm,ok,-3.4
+range_hood,抽油烟机,object,60.0,90.0,75.0,,,no-spec,
+gas_stove,燃气灶/灶台,object,55.0,80.0,75.0,75.0,75×45cm,ok,-6.2
+sink,水槽/洗菜盆,object,50.0,90.0,78.0,78.0,78×45cm,ok,-13.3
+bathtub,浴缸,object,140.0,180.0,160.0,160.0,160×75cm,ok,-11.1
+toilet,马桶/坐便器,object,65.0,78.0,70.0,75.0,70×40×75cm,ok,-3.8
+shower,淋浴房/花洒,object,85.0,100.0,90.0,90.0,900×900mm,ok,-10.0
+washbasin,洗手盆/台盆,object,45.0,120.0,60.0,,,no-spec,
+bed_90,0.9米床/0.9米双人床/0.9米单人床,object,195.0,220.0,200.0,200.0,900×2000mm,ok,-9.1
+bed_120,1.2米床/1.2米双人床/1.2米单人床,object,195.0,220.0,200.0,200.0,1200×2000mm,ok,-9.1
+bed_150,1.5米床/1.5米双人床/1.5米单人床,object,195.0,220.0,200.0,200.0,1500×2000mm,ok,-9.1
+bed_180,1.8米床/1.8米双人床/1.8米单人床,object,195.0,220.0,200.0,200.0,1800×2000mm,ok,-9.1
+bed_200,2米床/2米双人床/2米单人床,object,195.0,220.0,200.0,200.0,2000×2000mm,ok,-9.1
+desk_60,60cm书桌/60cm办公桌,object,72.8,77.2,75.0,75.0,60×60cm / 高 75cm,ok,-2.8
+desk_80,80cm书桌/80cm办公桌,object,78,82,80,80.0,80×60cm / 高 75cm,ok,-2.4
+desk_100,100cm书桌/100cm办公桌,object,98,102,100,100.0,100×60cm / 高 75cm,ok,-2.0
+desk_120,120cm书桌/120cm办公桌,object,118,122,120,120.0,120×60cm / 高 75cm,ok,-1.6
+desk_140,140cm书桌/140cm办公桌,object,138,142,140,140.0,140×60cm / 高 75cm,ok,-1.4
+desk_160,160cm书桌/160cm办公桌,object,158,162,160,160.0,160×60cm / 高 75cm,ok,-1.2
+desk_180,180cm书桌/180cm办公桌,object,178,182,180,180.0,180×60cm / 高 75cm,ok,-1.1
+desk_200,200cm书桌/200cm办公桌,object,198,202,200,200.0,200×60cm / 高 75cm,ok,-1.0
+round_table_90,90cm圆桌,object,88,92,90,90.0,直径 90cm,ok,-2.2
+round_table_120,120cm圆桌,object,118,122,120,120.0,直径 120cm,ok,-1.6
+round_table_150,150cm圆桌,object,148,152,150,150.0,直径 150cm,ok,-1.3
+coffee_table_60,60cm茶几,object,58,62,60,60.0,60×50cm,ok,-3.2
+coffee_table_90,90cm茶几,object,88,92,90,90.0,90×50cm,ok,-2.2
+coffee_table_120,120cm茶几,object,118,122,120,120.0,120×50cm,ok,-1.6
+coffee_table_150,150cm茶几,object,148,152,150,150.0,150×50cm,ok,-1.3
+tv_stand_120,120cm电视柜,object,118,122,120,120.0,120×40cm,ok,-1.6
+tv_stand_160,160cm电视柜,object,158,162,160,160.0,160×40cm,ok,-1.2
+tv_stand_180,180cm电视柜,object,178,182,180,180.0,180×40cm,ok,-1.1
+tv_stand_200,200cm电视柜,object,198,202,200,200.0,200×40cm,ok,-1.0
+wardrobe_2d,2门衣柜,object,200.0,240.0,220.0,240.0,宽 100cm / 高 200~240cm,ok,0.0
+wardrobe_3d,3门衣柜,object,200.0,240.0,220.0,240.0,宽 150cm / 高 200~240cm,ok,0.0
+wardrobe_4d,4门衣柜,object,200.0,240.0,220.0,240.0,宽 200cm / 高 200~240cm,ok,0.0
+wardrobe_5d,5门衣柜,object,247,253,250,250.0,宽 250cm / 高 200~240cm,ok,-1.2
+bookshelf_60,60cm书架,object,198.0,202.0,200.0,200.0,60×30×200cm,ok,-1.0
+bookshelf_80,80cm书架,object,198.0,202.0,200.0,200.0,80×30×200cm,ok,-1.0
+bookshelf_90,90cm书架,object,198.0,202.0,200.0,200.0,90×30×200cm,ok,-1.0
+bookshelf_120,120cm书架,object,198.0,202.0,200.0,200.0,120×30×200cm,ok,-1.0
+shoe_cabinet_60,60cm鞋柜,object,98.0,102.0,100.0,100.0,60×35×100cm,ok,-2.0
+shoe_cabinet_80,80cm鞋柜,object,98.0,102.0,100.0,100.0,80×35×100cm,ok,-2.0
+shoe_cabinet_100,100cm鞋柜,object,98,102,100,100.0,100×35×100cm,ok,-2.0
+shoe_cabinet_120,120cm鞋柜,object,118,122,120,120.0,120×35×100cm,ok,-1.6
+nightstand,床头柜,object,40.0,55.0,45.0,55.0,45×40×55cm,ok,0.0
+dining_chair,餐椅,object,42.0,50.0,45.0,45.0,高 45cm,ok,-10.0
+office_chair,办公椅/电脑椅,object,107.0,113.0,110.0,110.0,65×65×110cm,ok,-2.7
+bar_stool,吧凳/高脚凳,object,65.0,75.0,70.0,75.0,高 65~75cm,ok,0.0
+bar_counter,吧台,object,150.0,300.0,240.0,110.0,高 105~110cm,ok,-63.3
+bench,长凳/条凳,object,100.0,200.0,150.0,,,no-spec,
+dressing_table,梳妆台,object,80.0,120.0,100.0,100.0,100×40×75cm,ok,-16.7
+file_cabinet,文件柜/档案柜,object,175.0,185.0,180.0,180.0,90×40×180cm,ok,-2.7
+safe,保险柜,object,35.0,100.0,50.0,60.0,45×40×60cm,ok,-40.0
+whiteboard,白板,object,90.0,240.0,120.0,120.0,120×90cm,ok,-50.0
+bulletin_board,公告板/软木板,object,60.0,180.0,120.0,120.0,120×90cm,ok,-33.3
+partition,屏风/隔断,object,150.0,200.0,180.0,180.0,180×180cm,ok,-10.0
+podium,讲台/演讲台,object,108.0,112.0,110.0,110.0,55×45×110cm,ok,-1.8
+piano_upright,立式钢琴,object,145.0,155.0,150.0,150.0,150×60×120cm,ok,-3.2
+pool_table,台球桌,object,200.0,290.0,254.0,290.0,290×160cm,ok,0.0
+gym_bench,哑铃凳/训练凳,object,110.0,140.0,120.0,,,no-spec,
+mannequin,人体模特/假人,object,160.0,190.0,175.0,,,no-spec,
+car_mini,微型车/小车,object,320.0,370.0,350.0,,,no-spec,
+car_compact,紧凑型轿车,object,430.0,470.0,450.0,,,no-spec,
+car_midsize,中型轿车/b级车,object,470.0,495.0,485.0,,,no-spec,
+car_large,中大型轿车/c级车,object,495.0,520.0,505.0,,,no-spec,
+car_luxury,豪华轿车/加长车,object,520.0,620.0,545.0,,,no-spec,
+suv_compact,紧凑型suv,object,450.0,470.0,460.0,,,no-spec,
+suv_midsize,中型suv,object,470.0,495.0,480.0,,,no-spec,
+suv_large,大型suv/全尺寸suv,object,495.0,540.0,515.0,,,no-spec,
+mpv,mpv/商务车,object,470.0,540.0,510.0,,,no-spec,
+pickup,皮卡,object,520.0,600.0,550.0,,,no-spec,
+light_truck,轻卡/小货车,object,500.0,700.0,600.0,,,no-spec,
+truck,卡车/货车,object,700.0,1200.0,900.0,,,no-spec,
+semi_truck,重卡/半挂车头,object,600.0,700.0,650.0,,,no-spec,
+trailer,挂车/集装箱挂车,object,1200.0,1700.0,1360.0,,,no-spec,
+van_box,厢式货车,object,500.0,700.0,600.0,,,no-spec,
+mini_bus,中巴/小巴,object,600.0,750.0,700.0,,,no-spec,
+school_bus,校车,object,900.0,1100.0,1000.0,,,no-spec,
+double_decker,双层巴士,object,1000.0,1200.0,1100.0,430.0,高 4.3m,ok,-64.2
+ambulance,救护车,object,550.0,650.0,600.0,,,no-spec,
+fire_truck,消防车,object,800.0,1200.0,1000.0,,,no-spec,
+police_car,警车,object,460.0,500.0,480.0,,,no-spec,
+taxi,出租车/的士,object,450.0,490.0,470.0,,,no-spec,
+excavator,挖掘机,object,700.0,1100.0,900.0,,,no-spec,
+bulldozer,推土机,object,600.0,900.0,750.0,,,no-spec,
+roller,压路机,object,500.0,800.0,600.0,,,no-spec,
+forklift,叉车,object,250.0,400.0,350.0,,,no-spec,
+tractor,拖拉机,object,400.0,600.0,450.0,,,no-spec,
+crane_truck,汽车吊/吊车,object,900.0,1500.0,1200.0,,,no-spec,
+boat_small,小艇/渔船,object,500.0,1200.0,800.0,,,no-spec,
+ship,货轮/轮船,object,8000.0,40000.0,20000.0,,,no-spec,
+subway_car,地铁车厢,object,1900.0,2400.0,2200.0,,,no-spec,
+train_car,火车车厢/高铁车厢,object,2400.0,2600.0,2500.0,,,no-spec,
+aircraft,客机/飞机,object,3000.0,7000.0,3800.0,,,no-spec,
+helicopter,直升机,object,900.0,2000.0,1200.0,,,no-spec,
+bike_12,12寸自行车,object,85,95,90,,,no-spec,
+bike_14,14寸自行车,object,95,105,100,,,no-spec,
+bike_16,16寸自行车,object,105,115,110,,,no-spec,
+bike_18,18寸自行车,object,115,125,120,,,no-spec,
+bike_20,20寸自行车,object,125,135,130,,,no-spec,
+bike_24,24寸自行车,object,155,165,160,,,no-spec,
+bike_26,26寸自行车,object,170,180,175,,,no-spec,
+bike_27.5,27.5寸自行车,object,175,185,180,,,no-spec,
+bike_29,29寸自行车,object,180,190,185,,,no-spec,
+ebike,电动车/电瓶车,object,165.0,195.0,180.0,,,no-spec,
+kick_scooter,电动滑板车/滑板车,object,100.0,125.0,110.0,,,no-spec,
+tricycle,三轮车,object,240.0,320.0,280.0,,,no-spec,
+wheelchair,轮椅,object,100.0,120.0,110.0,,,no-spec,
+stroller,婴儿车/童车,object,85.0,115.0,100.0,,,no-spec,
+angle_grinder,角磨机,object,25.0,40.0,30.0,,,no-spec,
+electric_drill,电钻/冲击钻,object,20.0,35.0,28.0,,,no-spec,
+circular_saw,电圆锯,object,25.0,40.0,32.0,,,no-spec,
+jigsaw,曲线锯,object,22.0,32.0,26.0,,,no-spec,
+sledgehammer,大锤/铁锤长柄,object,70.0,95.0,85.0,,,no-spec,
+crowbar,撬棍/铁撬,object,60.0,150.0,100.0,,,no-spec,
+axe,斧头,object,50.0,90.0,70.0,,,no-spec,
+saw_hand,手锯,object,45.0,70.0,55.0,,,no-spec,
+chisel,凿子,object,15.0,30.0,22.0,,,no-spec,
+file_tool,锉刀,object,20.0,35.0,28.0,,,no-spec,
+clamp,夹具/g字夹,object,15.0,60.0,30.0,,,no-spec,
+glue_gun,热熔胶枪,object,15.0,25.0,20.0,,,no-spec,
+multimeter,万用表,object,15.0,22.0,18.0,,,no-spec,
+soldering_iron,电烙铁,object,20.0,30.0,25.0,,,no-spec,
+paint_brush,刷子/油漆刷,object,15.0,30.0,22.0,,,no-spec,
+syringe,注射器/针筒,object,8.0,14.0,11.0,,,no-spec,
+iv_bag,输液袋/吊瓶,object,15.0,25.0,20.0,,,no-spec,
+thermometer,体温计,object,10.0,15.0,12.0,,,no-spec,
+stethoscope,听诊器,object,60.0,80.0,70.0,,,no-spec,
+blood_pressure,血压计,object,12.0,20.0,15.0,,,no-spec,
+scalpel,手术刀,object,12.0,18.0,15.0,,,no-spec,
+forceps,镊子/止血钳,object,12.0,20.0,16.0,,,no-spec,
+bandage_roll,纱布卷/绷带,object,5.0,12.0,8.0,,,no-spec,
+band_aid,创可贴,object,6.0,8.0,7.0,,,no-spec,
+test_tube,试管/试剂管,object,10.0,16.0,12.0,,,no-spec,
+xray_film,x光片,object,30.0,45.0,35.0,43.0,35×43cm,ok,-4.4
+stretcher,担架,object,180.0,220.0,200.0,,,no-spec,
+crutch,拐杖/腋杖,object,110.0,150.0,130.0,,,no-spec,
+oxygen_mask,氧气面罩,object,10.0,18.0,14.0,,,no-spec,
+basketball,篮球,object,24.0,25.0,24.6,,,no-spec,
+football,足球,object,21.5,22.5,22.0,,,no-spec,
+volleyball,排球,object,20.5,21.5,21.0,,,no-spec,
+tennis_ball,网球,object,6.5,6.9,6.7,,,no-spec,
+badminton,羽毛球/羽毛球拍,object,65.0,70.0,68.0,67.0,长 67cm,ok,-4.3
+table_tennis,乒乓球,object,3.9,4.1,4.0,,,no-spec,
+billiard_ball,台球,object,5.6,5.8,5.7,,,no-spec,
+dumbbell,哑铃,object,30.0,45.0,35.0,,,no-spec,
+barbell,杠铃/杠铃杆,object,200.0,220.0,220.0,,,no-spec,
+weight_plate,杠铃片,object,20.0,45.0,45.0,,,no-spec,
+yoga_mat,瑜伽垫,object,170.0,190.0,183.0,183.0,183×61cm,ok,-3.7
+jump_rope,跳绳,object,250.0,300.0,280.0,,,no-spec,
+hula_hoop,呼啦圈,object,80.0,100.0,90.0,,,no-spec,
+treadmill,跑步机,object,170.0,200.0,185.0,185.0,185×80cm,ok,-7.5
+exercise_bike,动感单车,object,110.0,130.0,120.0,120.0,120×60cm,ok,-7.7
+boxing_glove,拳击手套,object,28.0,35.0,32.0,,,no-spec,
+punching_bag,沙袋/拳击沙袋,object,90.0,180.0,120.0,,,no-spec,
+swim_ring,救生圈,object,60.0,80.0,70.0,70.0,外径 70cm,ok,-12.5
+skateboard,滑板,object,75.0,85.0,80.0,,,no-spec,
+snowboard,滑雪板,object,140.0,165.0,155.0,,,no-spec,
+guitar,吉他,object,95.0,105.0,100.0,,,no-spec,
+ukelele,尤克里里,object,53.0,60.0,58.0,,,no-spec,
+violin,小提琴,object,58.0,62.0,60.0,,,no-spec,
+cello,大提琴,object,115.0,125.0,120.0,,,no-spec,
+bass_guitar,贝斯/电贝司,object,110.0,120.0,115.0,,,no-spec,
+keyboard_piano,电子琴,object,90.0,140.0,130.0,,,no-spec,
+flute,长笛,object,65.0,70.0,67.0,,,no-spec,
+clarinet,单簧管,object,55.0,65.0,60.0,,,no-spec,
+saxophone,萨克斯,object,70.0,90.0,80.0,,,no-spec,
+trumpet,小号,object,45.0,55.0,50.0,,,no-spec,
+trombone,长号,object,100.0,130.0,120.0,,,no-spec,
+harmonica,口琴,object,10.0,14.0,12.0,,,no-spec,
+erhu,二胡,object,75.0,85.0,80.0,,,no-spec,
+guzheng,古筝,object,155.0,170.0,163.0,,,no-spec,
+pipa,琵琶,object,95.0,105.0,100.0,,,no-spec,
+drum_kit,架子鼓,object,180.0,220.0,200.0,,,no-spec,
+hand_drum,手鼓/非洲鼓,object,55.0,70.0,60.0,,,no-spec,
+lego_brick,乐高积木/积木,object,1.5,8.0,3.2,3.2,32×16mm,ok,-60.0
+doll,娃娃/人偶,object,25.0,35.0,30.0,,,no-spec,
+rc_car,遥控车,object,25.0,45.0,32.0,,,no-spec,
+puzzle,拼图,object,50.0,100.0,70.0,70.0,70×50cm,ok,-30.0
+kite,风筝,object,100.0,200.0,150.0,,,no-spec,
+toy_gun,玩具枪,object,20.0,45.0,30.0,,,no-spec,
+teddy_bear,毛绒玩具/泰迪熊,object,25.0,80.0,40.0,,,no-spec,
+can_soda,易拉罐/可乐罐,object,11.0,13.0,12.2,12.2,高 12.2cm,ok,-6.2
+bottle_water,瓶装水/矿泉水,object,20.0,24.0,23.0,23.0,高 23cm,ok,-4.2
+bottle_beer,啤酒瓶,object,24.0,30.0,28.0,,,no-spec,
+bottle_wine,红酒瓶/酒瓶,object,29.0,33.0,30.0,,,no-spec,
+milk_carton,牛奶盒,object,20.0,25.0,23.0,23.0,23×7×10cm,ok,-8.0
+instant_noodle,泡面桶/方便面,object,10.0,13.0,11.5,,,no-spec,
+bread,面包/吐司,object,15.0,30.0,20.0,20.0,20×10cm,ok,-33.3
+apple,苹果,object,7.0,9.0,8.0,9.0,直径 7~9cm,ok,0.0
+watermelon,西瓜,object,25.0,40.0,30.0,35.0,直径 25~35cm,ok,-12.5
+egg,鸡蛋,object,5.0,6.5,5.7,5.7,长约 5.7cm,ok,-12.3
+rice_bag,大米袋/米袋,object,55.0,85.0,70.0,70.0,70×40cm,ok,-17.6
+flour_bag,面粉袋,object,50.0,80.0,65.0,65.0,65×40cm,ok,-18.8
+coffee_cup,咖啡杯/纸咖啡杯,object,8.0,14.0,11.0,,,no-spec,
+cigarette_pack,烟盒/香烟盒,object,8.0,9.0,8.5,8.5,85×55×23mm,ok,-5.6
+liquor_bottle,白酒瓶,object,25.0,32.0,28.0,,,no-spec,
+thermos_bottle,保温壶/暖瓶,object,28.0,40.0,32.0,,,no-spec,
+cat,猫,object,45.0,55.0,48.0,,,no-spec,
+dog_medium,中型犬/狗,object,70.0,100.0,85.0,,,no-spec,
+dog_large,大型犬,object,100.0,130.0,115.0,,,no-spec,
+horse,马,object,220.0,260.0,240.0,260.0,长 2.2~2.6m / 高 1.5m,ok,0.0
+cattle,牛,object,220.0,280.0,250.0,280.0,长 2.2~2.8m,ok,0.0
+pig,猪,object,120.0,180.0,150.0,,,no-spec,
+sheep,羊,object,100.0,130.0,115.0,130.0,长 1.0~1.3m,ok,0.0
+chicken,鸡,object,35.0,45.0,40.0,45.0,长 35~45cm,ok,0.0
+duck,鸭,object,45.0,60.0,55.0,60.0,长 45~60cm,ok,0.0
+goose,鹅,object,65.0,90.0,75.0,90.0,长 65~90cm,ok,0.0
+rabbit,兔子,object,35.0,50.0,42.0,50.0,长 35~50cm,ok,0.0
+pigeon,鸽子,object,30.0,35.0,33.0,35.0,长 30~35cm,ok,0.0
+rat,老鼠,object,15.0,30.0,22.0,30.0,长 15~30cm,ok,0.0
+cockroach,蟑螂,object,2.0,5.0,3.0,,,no-spec,
+mosquito,蚊子,object,0.5,1.0,0.8,0.9,长 6~9mm,ok,-10.0
+butterfly,蝴蝶,object,4.0,12.0,8.0,,,no-spec,
+snake,蛇,object,60.0,300.0,120.0,,,no-spec,
+fish,鱼,object,15.0,60.0,30.0,,,no-spec,
+tree_street,行道树/树,object,300.0,800.0,500.0,800.0,高 3~8m,ok,0.0
+bamboo,竹子,object,300.0,1000.0,600.0,1000.0,高 3~10m,ok,0.0
+bush,灌木/绿篱,object,60.0,150.0,100.0,150.0,高 0.6~1.5m,ok,0.0
+potted_plant,盆栽/绿植,object,30.0,150.0,60.0,,,no-spec,
+grass,草坪/草地,object,20.0,30.0,25.0,5.0,高度 2~5cm,ok,-83.3
+stapler,订书机,object,12.0,18.0,15.0,,,no-spec,
+hole_punch,打孔机,object,15.0,25.0,20.0,,,no-spec,
+calculator,计算器,object,12.0,20.0,16.0,,,no-spec,
+marker,马克笔/白板笔,object,12.0,16.0,14.0,,,no-spec,
+highlighter,荧光笔,object,12.0,15.0,13.5,,,no-spec,
+eraser,橡皮/橡皮擦,object,4.0,6.0,5.0,,,no-spec,
+ruler,直尺/尺子,object,15.0,50.0,30.0,,,no-spec,
+tape,胶带/透明胶,object,5.0,10.0,8.0,4.8,宽 4.8cm,ok,-52.0
+glue_stick,固体胶/胶棒,object,8.0,12.0,10.0,,,no-spec,
+compass_tool,圆规,object,12.0,16.0,14.0,,,no-spec,
+pencil_case,文具盒/笔袋,object,18.0,24.0,21.0,,,no-spec,
+notebook_a5,a5笔记本/手账本,object,20.0,22.0,21.0,21.0,148×210mm,ok,-4.5
+sticky_note,便利贴/便签本,object,7.0,10.0,7.5,7.6,76×76mm,ok,-24.0
+business_card,名片,object,8.5,9.5,9.0,9.0,90×54mm,ok,-5.3
+name_badge,工牌/胸牌,object,8.0,10.0,8.6,8.6,86×54mm,ok,-14.0
+stamp,印章/公章,object,3.0,6.0,4.0,,,no-spec,
+ink_pad,印泥,object,6.0,9.0,7.0,,,no-spec,
+shredder,碎纸机,object,30.0,45.0,35.0,,,no-spec,
+time_clock,打卡机/考勤机,object,15.0,25.0,20.0,,,no-spec,
+cash_register,收银机,object,30.0,45.0,38.0,,,no-spec,
+label_printer,标签机,object,12.0,20.0,16.0,,,no-spec,
+envelope_big,大信封/牛皮纸袋,object,25.0,40.0,32.0,33.0,33×24cm,ok,-17.5
+clipboard,文件夹板/写字板,object,22.0,35.0,32.0,32.0,32×23cm,ok,-8.6
+badge_holder,证件套,object,9.0,12.0,10.0,,,no-spec,
+desk_organizer,笔筒/桌面收纳,object,8.0,15.0,11.0,,,no-spec,
+mouse_wireless,无线鼠标,object,9.0,13.0,11.0,,,no-spec,
+usb_hub,usb扩展坞/扩展坞,object,8.0,20.0,12.0,,,no-spec,
+printer,打印机,object,35.0,55.0,45.0,45.0,45×35cm,ok,-18.2
+scanner,扫描仪,object,40.0,55.0,48.0,,,no-spec,
+fax,传真机,object,30.0,45.0,38.0,,,no-spec,
+spatula,锅铲/铲,object,25.0,38.0,32.0,,,no-spec,
+ladle,汤勺/大勺,object,25.0,35.0,30.0,,,no-spec,
+whisk,打蛋器,object,22.0,30.0,26.0,,,no-spec,
+strainer,漏勺/滤网,object,20.0,35.0,28.0,,,no-spec,
+peeler,削皮刀/刨子,object,15.0,20.0,17.0,,,no-spec,
+grater,擦丝器/刨丝器,object,20.0,30.0,25.0,,,no-spec,
+measuring_cup,量杯,object,10.0,18.0,14.0,,,no-spec,
+food_scale,厨房秤/电子秤,object,15.0,25.0,20.0,,,no-spec,
+pressure_cooker,高压锅,object,30.0,40.0,35.0,,,no-spec,
+steamer,蒸锅,object,26.0,40.0,32.0,,,no-spec,
+stockpot,汤锅,object,24.0,40.0,30.0,,,no-spec,
+pan,平底锅/煎锅,object,20.0,32.0,26.0,,,no-spec,
+baking_tray,烤盘,object,30.0,45.0,38.0,38.0,38×26cm,ok,-15.6
+cake_mold,蛋糕模具,object,15.0,25.0,20.0,,,no-spec,
+rice_bowl,饭碗/小碗,object,10.0,13.0,11.5,,,no-spec,
+soup_bowl,汤碗,object,14.0,20.0,17.0,,,no-spec,
+dinner_plate,餐盘,object,22.0,28.0,25.0,,,no-spec,
+teapot,茶壶,object,15.0,25.0,20.0,,,no-spec,
+teacup,茶杯/茶盏,object,6.0,10.0,8.0,,,no-spec,
+glass_tumbler,玻璃杯,object,8.0,14.0,11.0,,,no-spec,
+wine_glass,酒杯/高脚杯,object,18.0,25.0,22.0,,,no-spec,
+beer_glass,啤酒杯,object,14.0,20.0,17.0,,,no-spec,
+cutlery_set,餐具套餐/刀叉,object,18.0,24.0,21.0,,,no-spec,
+food_container,保鲜盒,object,12.0,30.0,20.0,,,no-spec,
+thermos_food,保温饭盒,object,18.0,28.0,22.0,,,no-spec,
+detergent,洗衣液,object,25.0,35.0,30.0,,,no-spec,
+bleach,消毒液/84消毒液,object,25.0,32.0,28.0,,,no-spec,
+shampoo,洗发水,object,18.0,26.0,22.0,,,no-spec,
+soap_bar,香皂/肥皂,object,8.0,11.0,9.5,,,no-spec,
+toothbrush,牙刷,object,17.0,20.0,18.5,,,no-spec,
+toothpaste,牙膏,object,15.0,20.0,17.0,,,no-spec,
+razor,剃须刀/刮胡刀,object,12.0,18.0,15.0,,,no-spec,
+hairdryer,吹风机,object,20.0,30.0,25.0,,,no-spec,
+comb,梳子,object,18.0,24.0,21.0,,,no-spec,
+tissue_box,抽纸盒/纸巾,object,20.0,26.0,23.0,23.0,23×12cm,ok,-11.5
+toilet_paper,卷纸/卫生纸,object,10.0,12.0,11.0,,,no-spec,
+trash_bag,垃圾袋,object,40.0,90.0,60.0,60.0,50×60cm,ok,-33.3
+sponge,海绵/洗碗海绵,object,8.0,12.0,10.0,,,no-spec,
+scrub_brush,刷锅刷/清洁刷,object,12.0,20.0,16.0,,,no-spec,
+cleaning_spray,清洁喷雾,object,20.0,30.0,25.0,,,no-spec,
+floor_mop_pad,拖布/抹布,object,25.0,40.0,32.0,,,no-spec,
+laundry_basket,洗衣篮,object,40.0,60.0,50.0,,,no-spec,
+toilet_brush,马桶刷,object,35.0,45.0,40.0,,,no-spec,
+air_freshener,空气清新剂,object,15.0,25.0,20.0,,,no-spec,
+mosquito_coil,蚊香/蚊香盘,object,10.0,14.0,12.0,,,no-spec,
+bubble_wrap,气泡膜,object,50.0,150.0,100.0,150.0,宽 0.5~1.5m,ok,0.0
+stretch_film,缠绕膜/保鲜膜,object,20.0,50.0,30.0,50.0,宽 30~50cm,ok,0.0
+packing_tape,封箱胶带,object,8.0,15.0,12.0,6.0,宽 4.8~6cm,ok,-60.0
+pallet,托盘/栈板,object,100.0,120.0,120.0,120.0,1200×1000mm,ok,0.0
+hand_truck,手推车/平板车,object,100.0,130.0,120.0,,,no-spec,
+shopping_cart,购物车,object,90.0,110.0,100.0,,,no-spec,
+basket,购物篮/篮子,object,35.0,50.0,42.0,,,no-spec,
+scale_platform,地磅/台秤,object,30.0,80.0,40.0,50.0,40×50cm,ok,-37.5
+barcode_scanner,扫码枪,object,12.0,20.0,16.0,,,no-spec,
+sealer,封口机,object,25.0,40.0,32.0,,,no-spec,
+strap,打包带/捆扎带,object,100.0,500.0,200.0,,,no-spec,
+mailer,快递袋,object,43.7,46.4,45.0,45.0,32×45cm,ok,-3.0
+bulb,灯泡,object,9.0,13.0,11.0,,,no-spec,
+tube_light,日光灯管/灯管,object,60.0,120.0,120.0,,,no-spec,
+panel_light,面板灯,object,30.0,60.0,60.0,60.0,600×600mm,ok,0.0
+track_light,射灯/轨道灯,object,8.0,16.0,12.0,,,no-spec,
+work_light,工矿灯/投光灯,object,20.0,45.0,30.0,,,no-spec,
+neon_sign,霓虹灯/灯牌,object,40.0,150.0,80.0,,,no-spec,
+stage_par,舞台灯/帕灯,object,20.0,35.0,25.0,,,no-spec,
+truss,桁架,object,100.0,400.0,200.0,,,no-spec,
+smoke_machine,烟雾机/烟机,object,30.0,50.0,40.0,,,no-spec,
+speaker_large,大音箱/阵列音箱,object,60.0,120.0,80.0,,,no-spec,
+mixer_audio,调音台,object,40.0,80.0,55.0,,,no-spec,
+cable_coil,线缆盘/线圈,object,20.0,40.0,30.0,,,no-spec,
+gobo,图案片/遮光板,object,10.0,20.0,14.0,,,no-spec,
+stand_bag,器材包/灯架包,object,60.0,130.0,100.0,,,no-spec,
+gaffer_tape,大力胶/布景胶带,object,10.0,16.0,12.0,,,no-spec,
+rollup_banner,易拉宝,object,80.0,200.0,160.0,200.0,80×200cm,ok,0.0
+x_banner,x展架/展架,object,60.0,180.0,160.0,160.0,60×160cm,ok,-11.1
+poster,海报,object,40.0,120.0,60.0,59.0,42×59cm,ok,-50.8
+banner_cloth,横幅/条幅,object,200.0,1000.0,600.0,,,no-spec,
+standee,立牌/人形立牌,object,60.0,180.0,170.0,,,no-spec,
+sign_plate,门牌/指示牌,object,10.0,30.0,20.0,20.0,20×10cm,ok,-33.3
+warning_sign,警示牌,object,20.0,40.0,30.0,,,no-spec,
+exit_sign,安全出口牌/疏散指示,object,30.0,50.0,35.0,,,no-spec,
+menu_board,菜单牌/价目牌,object,30.0,90.0,60.0,,,no-spec,
+led_screen,led屏/电子屏,object,100.0,600.0,300.0,,,no-spec,
+billboard,广告牌/户外大牌,object,300.0,2000.0,800.0,600.0,6×3m,ok,-70.0
+flag,旗帜/旗子,object,60.0,150.0,96.0,96.0,96×64cm,ok,-36.0
+fire_hose,消防水带,object,1500.0,2500.0,2000.0,,,no-spec,
+fire_hydrant,消火栓/消防栓,object,60.0,100.0,80.0,100.0,高 0.8~1m,ok,0.0
+fire_ax,消防斧,object,60.0,90.0,75.0,,,no-spec,
+smoke_detector,烟感/烟雾报警器,object,8.0,12.0,10.0,10.0,直径 10cm,ok,-16.7
+sprinkler,喷淋头,object,5.0,10.0,7.0,7.0,直径 7cm,ok,-30.0
+escape_rope,逃生绳,object,1000.0,3000.0,2000.0,,,no-spec,
+first_aid_kit,急救箱,object,30.0,50.0,38.0,,,no-spec,
+life_jacket,救生衣,object,50.0,65.0,58.0,,,no-spec,
+alarm_bell,警铃/报警器,object,10.0,20.0,15.0,,,no-spec,
+door_closer,闭门器,object,20.0,30.0,25.0,,,no-spec,
+access_panel,门禁读头/刷卡器,object,8.0,18.0,12.0,,,no-spec,
+barrier_tape,警戒带,object,50.0,500.0,100.0,,,no-spec,
+vest_tactical,战术背心/防弹衣,object,50.0,65.0,58.0,,,no-spec,
+shield_riot,防暴盾牌,object,90.0,120.0,100.0,,,no-spec,
+helmet_riot,防暴头盔,object,28.0,34.0,30.0,,,no-spec,
+gas_mask,防毒面具,object,20.0,28.0,24.0,,,no-spec,
+radio_police,警用对讲机,object,12.0,18.0,15.0,,,no-spec,
+taser,电击枪,object,15.0,25.0,20.0,,,no-spec,
+magazine,弹匣,object,10.0,25.0,15.0,,,no-spec,
+holster,枪套,object,15.0,25.0,20.0,,,no-spec,
+evidence_bag,物证袋,object,25.0,45.0,35.0,35.0,35×25cm,ok,-22.2
+fingerprint_kit,指纹采集箱/勘查箱,object,35.0,50.0,42.0,,,no-spec,
+road_barrier,路障/拒马,object,100.0,250.0,150.0,,,no-spec,
+traffic_cone,锥桶/雪糕筒,object,45.0,90.0,70.0,,,no-spec,
+gloves_medical,医用手套,object,20.0,26.0,23.0,,,no-spec,
+mask_surgical,口罩/医用口罩,object,15.0,18.0,17.0,,,no-spec,
+gauze_pad,纱布块,object,5.0,10.0,7.5,,,no-spec,
+cotton_ball,棉球/棉签,object,7.0,10.0,8.0,,,no-spec,
+saline_bag,生理盐水袋,object,18.0,24.0,21.0,,,no-spec,
+catheter,导管/输液管,object,100.0,200.0,150.0,,,no-spec,
+suture_kit,缝合包,object,15.0,25.0,20.0,,,no-spec,
+specimen_bag,标本袋,object,15.0,25.0,20.0,,,no-spec,
+monitor_vital,监护仪,object,30.0,45.0,38.0,,,no-spec,
+infusion_pump,输液泵,object,20.0,30.0,25.0,,,no-spec,
+defibrillator,除颤仪,object,30.0,45.0,38.0,,,no-spec,
+wheelchair_med,医用轮椅,object,100.0,120.0,110.0,,,no-spec,
+hospital_bed,病床,object,200.0,230.0,210.0,,,no-spec,
+iv_stand,输液架,object,170.0,220.0,190.0,,,no-spec,
+dressing_trolley,换药车,object,60.0,80.0,70.0,,,no-spec,
+softbox,柔光箱,object,60.0,120.0,90.0,,,no-spec,
+camera_strap,相机背带,object,100.0,150.0,120.0,,,no-spec,
+battery_grip,电池手柄,object,12.0,18.0,15.0,,,no-spec,
+flash_unit,闪光灯,object,10.0,20.0,15.0,,,no-spec,
+clapperboard,场记板/打板,object,25.0,35.0,30.0,,,no-spec,
+boom_pole,挑杆/麦克风杆,object,150.0,400.0,250.0,,,no-spec,
+lav_mic,领夹麦/小蜜蜂,object,2.0,4.0,3.0,,,no-spec,
+recorder,录音机/录音笔,object,10.0,18.0,14.0,,,no-spec,
+monitor_field,监视器/小监,object,15.0,30.0,22.0,,,no-spec,
+gimbal_arm,摇臂,object,200.0,600.0,400.0,,,no-spec,
+dolly,轨道车/移动车,object,60.0,120.0,90.0,,,no-spec,
+film_reel,胶片盘,object,25.0,40.0,30.0,,,no-spec,
+baby_bottle,奶瓶,object,15.0,25.0,20.0,,,no-spec,
+diaper,纸尿裤,object,20.0,35.0,28.0,,,no-spec,
+pacifier,奶嘴,object,4.0,6.0,5.0,,,no-spec,
+baby_crib,婴儿床,object,100.0,140.0,120.0,,,no-spec,
+high_chair,儿童餐椅,object,50.0,65.0,58.0,,,no-spec,
+school_bag,小学生书包,object,35.0,45.0,40.0,,,no-spec,
+lunch_box,饭盒,object,15.0,25.0,20.0,,,no-spec,
+water_cup_kid,儿童水杯,object,15.0,22.0,18.0,,,no-spec,
+pet_bowl,宠物碗,object,12.0,25.0,18.0,,,no-spec,
+pet_leash,狗绳/牵引绳,object,100.0,200.0,150.0,,,no-spec,
+pet_carrier,宠物笼/航空箱,object,40.0,70.0,55.0,,,no-spec,
+cat_litter,猫砂盆,object,45.0,65.0,55.0,,,no-spec,
+hoe,锄头,object,100.0,140.0,120.0,,,no-spec,
+rake,耙子,object,100.0,150.0,130.0,,,no-spec,
+sickle,镰刀,object,30.0,50.0,40.0,,,no-spec,
+watering_can,洒水壶/喷壶,object,20.0,40.0,30.0,,,no-spec,
+flower_pot,花盆,object,12.0,60.0,25.0,,,no-spec,
+garden_hose,水管/花园水管,object,500.0,3000.0,1500.0,,,no-spec,
+wheelbarrow_garden,园艺手推车,object,100.0,150.0,120.0,,,no-spec,
+seed_bag,种子袋/肥料袋,object,50.0,80.0,65.0,,,no-spec,
+pruner,修枝剪,object,20.0,30.0,24.0,,,no-spec,
+shovel_small,小铲子/花铲,object,25.0,35.0,30.0,,,no-spec,
+fishing_rod,鱼竿,object,180.0,400.0,250.0,,,no-spec,
+fishing_net,渔网/抄网,object,100.0,300.0,150.0,,,no-spec,
+tackle_box,渔具箱,object,25.0,45.0,35.0,,,no-spec,
+bucket_water,洒水桶,object,25.0,40.0,32.0,,,no-spec,
+pesticide_sprayer,喷雾器,object,30.0,50.0,40.0,,,no-spec,
+jack,千斤顶,object,30.0,60.0,45.0,,,no-spec,
+tire,轮胎,object,55.0,80.0,65.0,63.0,外径 63cm,ok,-21.2
+wheel_hub,轮毂,object,30.0,50.0,40.0,,,no-spec,
+jump_cable,搭电线,object,200.0,400.0,300.0,,,no-spec,
+oil_bottle,机油桶,object,25.0,35.0,30.0,,,no-spec,
+toolbox,工具箱,object,35.0,60.0,45.0,,,no-spec,
+creeper,躺板/修车躺板,object,90.0,120.0,100.0,,,no-spec,
+air_compressor,空压机,object,50.0,90.0,65.0,,,no-spec,
+welding_machine,电焊机,object,30.0,50.0,40.0,,,no-spec,
+welding_mask,焊帽/面罩,object,25.0,32.0,28.0,,,no-spec,
+grinder_disc,切割片/砂轮片,object,10.0,18.0,12.5,,,no-spec,
+bearing,轴承,object,3.0,20.0,8.0,10.0,内径 10~100mm,ok,-50.0
+gear,齿轮,object,5.0,40.0,15.0,,,no-spec,
+chain_hoist,手拉葫芦/倒链,object,30.0,60.0,45.0,,,no-spec,
+noodle_bowl,面碗,object,16.0,24.0,20.0,,,no-spec,
+hotpot,火锅,object,28.0,40.0,32.0,,,no-spec,
+bbq_skewer,烤串/签子,object,25.0,40.0,32.0,,,no-spec,
+dumpling_plate,饺子盘,object,20.0,28.0,24.0,,,no-spec,
+fruit_basket,果盘/果篮,object,25.0,40.0,32.0,,,no-spec,
+cake_box,蛋糕盒,object,20.0,40.0,30.0,,,no-spec,
+snack_bag,零食袋/薯片袋,object,20.0,32.0,26.0,,,no-spec,
+sausage,火腿肠/香肠,object,12.0,20.0,15.0,,,no-spec,
+biscuit_box,饼干盒,object,18.0,30.0,24.0,,,no-spec,
+candy_jar,糖果罐,object,12.0,25.0,18.0,,,no-spec,
+soy_sauce,酱油瓶/调料瓶,object,18.0,26.0,22.0,,,no-spec,
+cooking_oil,食用油桶,object,25.0,35.0,30.0,,,no-spec,
+spice_jar,调料罐,object,8.0,14.0,11.0,,,no-spec,
+cutting_board_round,圆砧板,object,30.0,45.0,38.0,38.0,直径 38cm,ok,-15.6
+rice_spoon,饭勺,object,20.0,28.0,24.0,,,no-spec,
+ladder_aluminum,铝合金梯/梯子,object,150.0,600.0,250.0,,,no-spec,
+cart_trolley,平板推车/手推板车,object,90.0,130.0,110.0,,,no-spec,
+pallet_jack,地牛/液压搬运车,object,150.0,180.0,160.0,,,no-spec,
+stool_plastic,塑料凳,object,28.0,35.0,32.0,,,no-spec,
+folding_table,折叠桌,object,70.0,180.0,120.0,,,no-spec,
+folding_chair,折叠椅,object,40.0,50.0,45.0,,,no-spec,
+parasol,遮阳伞/太阳伞,object,200.0,300.0,250.0,250.0,直径 2.5m,ok,-16.7
+bbq_grill,烧烤架,object,50.0,90.0,70.0,,,no-spec,
+camp_stove,户外炉头,object,10.0,20.0,14.0,,,no-spec,
+tent,帐篷,object,200.0,400.0,250.0,210.0,2.1×1.4m,ok,-47.5
+sleeping_bag,睡袋,object,190.0,220.0,200.0,,,no-spec,
+backpack_large,登山包/大背包,object,60.0,80.0,70.0,,,no-spec,
+water_filter,净水器,object,30.0,45.0,38.0,,,no-spec,
+water_dispenser,饮水机,object,90.0,110.0,100.0,,,no-spec,
+fan_ceiling,吊扇,object,100.0,140.0,120.0,120.0,直径 1.2m,ok,-14.3
+air_conditioner,空调/挂机,object,75.0,110.0,90.0,90.0,90×30cm,ok,-18.2
+ac_outdoor,空调外机,object,70.0,95.0,85.0,85.0,85×35cm,ok,-10.5
+water_heater,热水器,object,40.0,80.0,60.0,,,no-spec,
+range_hood_small,小抽油烟机,object,50.0,70.0,60.0,,,no-spec,
+carton_1,1号纸箱/1号快递箱/大纸箱,object,51.9,53.0,53.0,53.0,530×290×370mm,ok,0.0
+carton_2,2号纸箱/2号快递箱,object,51.9,53.0,53.0,53.0,530×230×290mm,ok,0.0
+carton_3,3号纸箱/3号快递箱,object,42.1,43.0,43.0,43.0,430×210×270mm,ok,0.0
+carton_4,4号纸箱/4号快递箱,object,34.3,35.0,35.0,35.0,350×190×230mm,ok,0.0
+carton_5,5号纸箱/5号快递箱,object,28.4,29.0,29.0,29.0,290×170×190mm,ok,0.0
+carton_6,6号纸箱/6号快递箱,object,25.5,26.0,26.0,26.0,260×150×180mm,ok,0.0
+carton_7,7号纸箱/7号快递箱,object,22.5,23.0,23.0,23.0,230×130×160mm,ok,0.0
+carton_8,8号纸箱/8号快递箱,object,20.6,21.0,21.0,21.0,210×110×140mm,ok,0.0
+carton_9,9号纸箱/9号快递箱,object,19.1,19.5,19.5,19.5,195×105×135mm,ok,0.0
+carton_10,10号纸箱/10号快递箱,object,17.1,17.5,17.5,17.5,175×95×115mm,ok,0.0
+carton_11,11号纸箱/11号快递箱,object,14.2,14.5,14.5,14.5,145×85×105mm,ok,0.0
+carton_12,12号纸箱/12号快递箱,object,12.7,13.0,13.0,13.0,130×80×90mm,ok,0.0
+std_stair_tread,楼梯踏步宽度/踏步宽,object,25.5,30.5,26.0,,,no-spec,
+std_stair_riser,楼梯踏步高度/踏步高,object,15.0,17.5,16.0,,,no-spec,
+std_handrail,楼梯扶手/扶手高度,object,90.0,105.0,95.0,,,no-spec,
+std_balcony_rail,阳台栏杆/阳台护栏,object,100.0,115.0,105.0,,,no-spec,
+std_sill,窗台高/窗台高度,object,85.0,100.0,90.0,,,no-spec,
+std_counter_h,厨房台面高/操作台高度,object,80.0,90.0,85.0,,,no-spec,
+std_wallcab_bottom,吊柜底沿高/吊柜下沿,object,140.0,155.0,150.0,155.0,高 1400~1550mm,ok,0.0
+std_hood_bottom,油烟机底沿高/烟机下沿,object,65.0,75.0,70.0,,,no-spec,
+std_counter_d,厨房台面深/台面进深,object,55.0,65.0,60.0,,,no-spec,
+std_corridor,过道净宽/走廊净宽,object,90.0,120.0,100.0,,,no-spec,
+std_room_clear_h,室内净高/房间净高,object,240.0,290.0,270.0,,,no-spec,
+std_lift_car_h,电梯轿厢净高,object,220.0,250.0,230.0,230.0,1.6×1.5×2.3m,ok,-8.0
+std_lift_door,电梯门净宽,object,80.0,110.0,90.0,110.0,宽 800~1100mm,ok,0.0
+std_skirting,踢脚线高/踢脚高度,object,8.0,12.0,10.0,,,no-spec,
+std_cornice,石膏线宽/顶角线,object,6.0,15.0,10.0,,,no-spec,
+std_curtain_box,窗帘盒深,object,12.0,20.0,15.0,,,no-spec,
+std_manhole,井盖直径/井盖,object,60.0,70.0,68.0,,,no-spec,
+std_tactile_tile,盲道砖,object,25.0,30.5,30.0,30.0,300×300mm,ok,-1.6
+std_curb,路缘石高/马路牙子,object,12.0,20.0,15.0,,,no-spec,
+std_bolt_m6,M6六角螺栓,object,1.5,6.0,3.0,6.0,长 10~60mm,ok,0.0
+std_bolt_m8,M8六角螺栓,object,2.0,8.0,4.0,8.0,长度 16~80mm,ok,0.0
+std_bolt_m10,M10六角螺栓,object,2.5,10.0,5.0,10.0,长度 20~100mm,ok,0.0
+std_bolt_m12,M12六角螺栓,object,3.0,12.0,6.0,12.0,长度 25~120mm,ok,0.0
+std_bolt_m16,M16六角螺栓,object,4.0,16.0,8.0,,,no-spec,
+std_bolt_m20,M20六角螺栓,object,5.0,20.0,10.0,,,no-spec,
+std_nut_m6,M6六角螺母,object,0.9,1.1,1.0,0.5,厚 5.2mm,ok,-52.7
+std_nut_m8,M8六角螺母,object,1.2,1.4,1.3,0.7,厚 6.5mm,ok,-53.6
+std_nut_m10,M10六角螺母,object,1.6,1.6,1.6,0.8,厚 8mm,ok,-50.0
+std_nut_m12,M12六角螺母,object,1.8,1.9,1.8,1.0,厚 10mm,ok,-47.4
+std_washer_m6,M6平垫圈,object,1.1,1.2,1.2,1.2,外径 12mm,ok,0.0
+std_washer_m8,M8平垫圈,object,1.6,1.7,1.6,1.6,外径 16mm,ok,-5.9
+std_washer_m10,M10平垫圈,object,1.9,2.1,2.0,2.0,外径 20mm,ok,-4.8
+std_selftap_st4,自攻螺丝ST4/自攻钉,object,1.2,5.0,2.5,,,no-spec,
+std_socket_m6,内六角螺栓M6,object,1.0,6.0,3.0,0.6,高 6mm,ok,-90.0
+std_bearing_6200,深沟球轴承6200,object,2.9,3.1,3.0,0.9,宽9mm,ok,-71.0
+std_bearing_6202,深沟球轴承6202,object,3.4,3.6,3.5,1.1,宽11mm,ok,-69.4
+std_bearing_6204,深沟球轴承6204,object,4.6,4.8,4.7,1.4,宽14mm,ok,-70.8
+std_bearing_6206,深沟球轴承6206,object,6.1,6.3,6.2,1.6,宽16mm,ok,-74.6
+std_bearing_6208,深沟球轴承6208,object,7.9,8.1,8.0,1.8,宽18mm,ok,-77.8
+std_bottle_550,550ml矿泉水瓶/550ml瓶装水,object,21.5,23.5,22.7,,,no-spec,
+std_can_500,500ml易拉罐/大罐饮料,object,16.0,17.2,16.8,16.8,高 168mm / 直径 66mm,ok,-2.3
+std_can_250,250ml易拉罐/短罐,object,9.0,9.5,9.2,9.2,高 92mm / 直径 66mm,ok,-3.2
+std_can_250_slim,250ml细长罐,object,13.0,13.8,13.4,13.4,高 134mm / 直径 54mm,ok,-2.9
+std_pet_500,500ml饮料瓶,object,19.0,22.0,20.5,,,no-spec,
+std_pet_1500,1.5L饮料瓶/大瓶饮料,object,29.0,33.0,31.0,,,no-spec,
+std_pet_2l,2L可乐瓶/2升瓶,object,32.0,34.0,33.0,,,no-spec,
+std_beer_640,640ml啤酒瓶/大啤酒瓶,object,28.0,31.0,29.5,,,no-spec,
+std_cup_500,500ml奶茶杯/大杯,object,12.5,15.0,13.5,,,no-spec,
+std_cup_700,700ml奶茶杯/超大杯,object,15.0,17.5,16.0,,,no-spec,
+std_cup_200,200ml一次性塑料杯/试饮杯,object,7.5,9.0,8.5,,,no-spec,
+std_takeout_box,外卖打包盒/一次性餐盒,object,15.0,18.0,17.0,17.0,17×12×4cm,ok,-5.6
+std_bubble_mailer,气泡信封袋/气泡袋,object,20.0,35.0,28.0,35.0,25×35cm,ok,0.0
+std_microwave_20l,微波炉20L,object,40.0,48.0,45.0,45.0,45×35×26cm,ok,-6.2
+std_microwave_23l,微波炉23L,object,45.0,52.0,48.0,48.0,48×39×29cm,ok,-7.7
+std_kettle_17l,电水壶1.7L/烧水壶,object,20.0,26.0,24.0,,,no-spec,
+std_airfryer_45l,空气炸锅4.5L,object,28.0,35.0,32.0,33.0,32×30×33cm,ok,-5.7
+std_washer_10kg,滚筒洗衣机10kg,object,80.0,90.0,85.0,85.0,60×60×85cm,ok,-5.6
+std_washer_top_8kg,波轮洗衣机8kg/顶开洗衣机,object,85.0,95.0,90.0,90.0,55×57×90cm,ok,-5.3
+std_fridge_2door,双门冰箱,object,160.0,180.0,170.0,170.0,60×65×170cm,ok,-5.6
+std_fridge_3door,三门冰箱,object,175.0,185.0,180.0,180.0,65×70×180cm,ok,-2.7
+std_fridge_sbs,对开门冰箱,object,175.0,185.0,178.0,178.0,90×70×178cm,ok,-3.8
+std_ac_wall_15,挂机空调1.5匹/壁挂空调,object,80.0,100.0,90.0,90.0,90×22×30cm,ok,-10.0
+std_ac_floor_3,柜机空调3匹/立式空调,object,170.0,190.0,180.0,180.0,40×40×180cm,ok,-5.3
+std_water_heater_16l,燃气热水器16L,object,50.0,60.0,55.0,55.0,35×15×55cm,ok,-8.3
+std_dishwasher_builtin,嵌入式洗碗机,object,78.0,88.0,82.0,82.0,60×60×82cm,ok,-6.8
+std_hood_side,侧吸抽油烟机,object,85.0,95.0,90.0,90.0,90×50×60cm,ok,-5.3
+std_earbuds_case,蓝牙耳机充电盒/tws耳机盒,object,5.0,8.0,6.0,6.0,6×5×2.5cm,ok,-25.0
+std_smart_band,智能手环,object,4.0,5.0,4.5,4.5,45×20×11mm,ok,-10.0
+std_wireless_charger,无线充电器/无线充电板,object,8.0,11.0,10.0,,,no-spec,
+std_powerbank_10k,1万毫安充电宝/10000mAh充电宝,object,12.0,16.0,14.0,14.0,14×7×1.5cm,ok,-12.5
+std_keyboard_104,104键机械键盘/全尺寸机械键盘,object,42.0,46.0,44.0,44.0,44×13.5×3.5cm,ok,-4.3
+std_xuan_4chi,宣纸四尺/四尺宣,object,130.0,145.0,138.0,138.0,1380×690mm,ok,-4.8
+std_xuan_6chi,宣纸六尺/六尺宣,object,175.0,185.0,180.0,180.0,1800×970mm,ok,-2.7
+std_xuan_8chi,宣纸八尺/八尺宣,object,240.0,255.0,248.0,248.0,2480×1290mm,ok,-2.7
+std_fan_9cun,折扇9寸/九寸折扇,object,28.0,32.0,30.0,30.0,长 300mm,ok,-6.2
+std_fan_10cun,折扇10寸/十寸折扇,object,31.0,35.0,33.0,33.0,长 330mm,ok,-5.7
+std_round_fan,团扇/宫扇,object,22.0,32.0,25.0,30.0,直径 250~300mm,ok,-6.2
+std_coin,铜钱/制钱,object,2.2,2.8,2.4,2.8,直径 22~28mm,ok,0.0
+std_bronze_mirror,铜镜,object,8.0,25.0,15.0,25.0,直径 80~250mm,ok,0.0
+std_censer,香炉/三足炉,object,8.0,25.0,15.0,25.0,高 100~250mm,ok,0.0
+std_abacus,算盘,object,28.0,38.0,33.0,33.0,330×150mm,ok,-13.2
+std_steelyard,杆秤,object,50.0,110.0,80.0,100.0,长 600~1000mm,ok,-9.1
+std_brush,毛笔/毛笔杆,object,20.0,28.0,24.0,26.0,长 220~260mm,ok,-7.1
+std_inkstone,砚台,object,12.0,26.0,18.0,25.0,150×100mm / 250×180mm,ok,-3.8
+std_scroll,卷轴/立轴,object,25.0,45.0,35.0,45.0,高 300~450mm / 直径 3~5cm,ok,0.0
+std_bamboo_slip,竹简,object,20.0,28.0,24.0,24.0,长 240mm / 宽 10mm,ok,-14.3
+std_wine_jar,酒坛/陶坛,object,30.0,60.0,45.0,60.0,高 400~600mm,ok,0.0
+std_oil_paper_umbrella,油纸伞,object,75.0,105.0,90.0,100.0,直径 800~1000mm,ok,-4.8
+std_bamboo_hat,斗笠,object,35.0,55.0,45.0,50.0,直径 400~500mm,ok,-9.1
+std_cushion,蒲团,object,35.0,60.0,45.0,60.0,直径 400~600mm,ok,0.0
+std_wooden_fish,木鱼,object,12.0,26.0,18.0,25.0,直径 150~250mm,ok,-3.8
+std_altar_table,供桌/条案,object,110.0,220.0,150.0,200.0,长 1200~2000mm / 高 850mm,ok,-9.1
+std_display_shelf,博古架,object,170.0,210.0,190.0,200.0,高 1800~2000mm,ok,-4.8
+std_bronze_kettle,铜壶,object,15.0,30.0,22.0,30.0,高 200~300mm,ok,0.0
+std_brazier,火盆,object,35.0,65.0,45.0,60.0,直径 400~600mm,ok,-7.7
+std_crosswalk_stripe,斑马线条纹宽/人行横道线宽,object,30.0,50.0,45.0,45.0,宽 40~45cm,ok,-10.0
+std_lane,车道宽/一条机动车道,object,280.0,375.0,350.0,,,no-spec,
+std_sidewalk,人行道宽,object,150.0,400.0,300.0,,,no-spec,
+std_streetlight,路灯杆高/路灯,object,600.0,1200.0,900.0,,,no-spec,
+std_utility_pole,电线杆高,object,700.0,1200.0,900.0,,,no-spec,
+std_bus_sign,公交站牌高/站牌立杆,object,220.0,320.0,260.0,,,no-spec,
+std_bus_shelter,公交候车亭长,object,350.0,700.0,500.0,150.0,深 1.5m,ok,-78.6
+std_mailbox,邮筒,object,100.0,160.0,130.0,,,no-spec,
+std_newsstand,报刊亭,object,180.0,320.0,250.0,300.0,长 2~3m / 深 1.5m,ok,-6.2
+std_bollard,石墩/挡车石,object,25.0,45.0,35.0,40.0,直径 300~400mm,ok,-11.1
+std_speed_bump,减速带宽/减速带,object,25.0,40.0,35.0,35.0,宽 300~350mm / 高 30~50mm,ok,-12.5
+std_fire_lane,消防车道宽,object,350.0,450.0,400.0,,,no-spec,
+std_gel_pen,中性笔/签字笔,object,13.0,16.0,14.5,14.5,长 145mm,ok,-9.4
+std_triangle_ruler,三角尺/三角板,object,20.0,32.0,30.0,,,no-spec,
+std_protractor,量角器,object,10.0,15.0,12.0,12.0,直径 120mm,ok,-20.0
+std_ink_bottle,墨水瓶/墨汁瓶,object,4.0,7.0,6.0,6.0,高 60mm,ok,-14.3
+dimc_dresser,斗柜,object,113.0,167.0,128.0,,,no-spec,
+dimc_chandelier,吊灯,object,54.0,170.8,106.7,,,no-spec,
+dimc_shelf,搁架,object,112.1,147.0,147.0,,,no-spec,
+dimc_vanity_a632,双盆梳妆台,object,64.1,102.9,102.9,,,no-spec,
+dimc_urinal,小便器,object,51.8,97.2,67.3,,,no-spec,
+dimc_armchair,扶手椅,object,66.0,90.0,81.0,,,no-spec,
+dimc_ottoman,脚凳,object,59.2,66.0,60.0,,,no-spec,
+dimc_washbasin_d1f0,厨房洗手盆,object,44.0,56.0,54.4,,,no-spec,
+dimc_couch_7f69,户外沙发,object,210.0,291.8,232.0,,,no-spec,
+dimc_vanity_7139,单人梳妆台,object,64.1,122.9,93.5,,,no-spec,
+dimc_dishwasher_ca07,吧台洗碗机,object,81.4,86.5,84.0,,,no-spec,
+dimc_ottoman_c379,户外脚凳,object,59.0,77.0,68.0,,,no-spec,
+std_parking_space,停车位/小车位,object,485.0,515.0,500.0,500.0,2.5×5.0m / 长 500cm,ok,-2.9
