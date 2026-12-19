@@ -4489,14 +4489,6 @@ function SettingsModal({ open, onClose }) {
     if (scaleTimer.current) clearTimeout(scaleTimer.current)
     scaleTimer.current = setTimeout(() => loadScale(q, 1), 260)
   }
-  // 分页条：每 10 页一组，组内 10 个页码 + 前进后退
-  const pageRange = (cur, total, span = 10) => {
-    const start = Math.floor((Math.max(1, cur) - 1) / span) * span + 1
-    const end = Math.min(start + span - 1, Math.max(1, total))
-    const out = []
-    for (let i = start; i <= end; i++) out.push(i)
-    return out
-  }
   const editScale = (id, k, v) => setScaleEdit(o => ({ ...o, [id]: { ...(o[id] || {}), [k]: v } }))
   // 比例锚数值列统一 1 位小数（库里存在 24.383999999999997 这类浮点尾巴）
   const r1 = v => (v === null || v === undefined || v === '' ? '' : Math.round(Number(v) * 10) / 10)
@@ -4936,18 +4928,27 @@ function SettingsModal({ open, onClose }) {
                   头高约为身高的 1/{scale.person.heads_typical}，肩宽约 2 个头宽。
                   风格化预设（{scale.stylized_presets.join(' / ')}）不注入该约束。
                 </div>
-                <div className="cfg-inline cfg-pager" style={{ marginTop: 8, flexWrap: 'wrap', gap: 4 }}>
-                  <button className="cfg-mini" disabled={scalePage <= 1}
-                    onClick={() => loadScale(scaleQ, scalePage - 1, scaleOnly)}>‹ 上一页</button>
-                  {pageRange(scale.page || 1, scale.pages || 1).map(p => (
-                    <button key={p}
-                      className={'cfg-mini' + (p === (scale.page || 1) ? ' cfg-page-on' : '')}
-                      onClick={() => loadScale(scaleQ, p, scaleOnly)}>{p}</button>
-                  ))}
-                  <button className="cfg-mini" disabled={scalePage >= (scale.pages || 1)}
-                    onClick={() => loadScale(scaleQ, scalePage + 1, scaleOnly)}>下一页 ›</button>
-                  <span style={{ fontSize: 12, opacity: .8, marginLeft: 6 }}>
-                    第 {scale.page || 1} / {scale.pages || 1} 页 · 每页 100 条 · 共 {scale.total} 条
+                <div className="lib-pager" style={{ marginTop: 8 }}>
+                  <button className="small ghost" disabled={scalePage <= 1}
+                    onClick={() => loadScale(scaleQ, scalePage - 1, scaleOnly)}>上一页</button>
+                  {(() => {
+                    // 分页口径与「音色源（本地）」一致：以当前页所在 10 页为一段列页码，跨段用前后页推进
+                    const total = scale.pages || 1
+                    const base = Math.floor((Math.max(1, scale.page || 1) - 1) / LIB_PAGE_WINDOW) * LIB_PAGE_WINDOW
+                    const nums = []
+                    for (let p = base + 1; p <= Math.min(base + LIB_PAGE_WINDOW, total); p++) nums.push(p)
+                    return nums.map(p => (
+                      <button key={p}
+                        className={'small ghost page-num' + (p === (scale.page || 1) ? ' cur' : '')}
+                        disabled={p === (scale.page || 1)}
+                        onClick={() => loadScale(scaleQ, p, scaleOnly)}>{p}</button>
+                    ))
+                  })()}
+                  <button className="small ghost" disabled={scalePage >= (scale.pages || 1)}
+                    onClick={() => loadScale(scaleQ, scalePage + 1, scaleOnly)}>下一页</button>
+                  <span>
+                    第 {scale.page || 1} / {scale.pages || 1} 页 · 共 {scale.total} 条 · 每页 100 条
+                    {(scaleQ || scaleOnly) ? '（已筛选）' : ''}
                   </span>
                 </div>
                 <div className="cfg-scale-wrap">
