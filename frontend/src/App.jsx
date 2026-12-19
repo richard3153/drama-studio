@@ -4439,6 +4439,9 @@ function SettingsModal({ open, onClose }) {
   const [probe, setProbe] = useState(null)
   const [newVoice, setNewVoice] = useState({ group: '本地音色', label: '', voice: '', gender: 'f' })
   const [confirmDel, setConfirmDel] = useState('')   // 两段式删除：第一次点亮，3s 内再点才真删
+  // 音色清单分页：积木音色库整批写入后清单有 1200+ 行，一次性铺开会卡，改为每页 100 条
+  const [vsPage, setVsPage] = useState(1)
+  const VS_PAGE_SIZE = 100
   // 本地音色库（积木音色库 1248 款参考音频）：分页浏览 + 原声试听 + 加入配音清单
   const [lib, setLib] = useState(null)
   const [libQ, setLibQ] = useState('')
@@ -5076,35 +5079,72 @@ function SettingsModal({ open, onClose }) {
                 <div className="cfg-group-title">音色清单
                   <span className="cfg-badge">{vs.count} 个 · {vs.groups.length} 组</span>
                 </div>
-                <div className="vs-table">
-                  {vs.groups.map(g => (
-                    <div className="vs-grp" key={g.group}>
-                      <div className="vs-grp-name">{g.group}</div>
-                      {(g.items || []).map(it => (
-                        <div className="vs-row" key={it.key}>
-                          <span className="vs-label">{it.label}</span>
-                          <code className="vs-voice">{it.voice}</code>
-                          <span className="vs-gender">{it.gender === 'f' ? '女' : it.gender === 'm' ? '男' : '—'}</span>
-                          <span className={'vs-src' + (it.provider === 'local' ? ' local' : '')}>
-                            {it.provider === 'local'
-                              ? (/\.(wav|mp3|flac|m4a|ogg)$/i.test(String(it.voice || ''))
-                                  ? '本地·克隆'
-                                  : (vsDraft?.provider === 'local_http' ? '本地·启用' : '本地·未启用'))
-                              : '在线'}
-                          </span>
-                          <button className="small ghost" onClick={() => previewVoice(it.voice)} title="试听">🔊</button>
-                          {vs.builtin_keys.indexOf(it.key) < 0
-                            ? <button className={'small ghost vs-del' + (confirmDel === it.key ? ' armed' : '')}
-                                disabled={!!vsBusy}
-                                onClick={() => delVsItem(it.key, it.label)}>
-                                {confirmDel === it.key ? '确认删' : '删'}
-                              </button>
-                            : <span className="vs-del-ph" title="内置音色不可删" />}
+                {(() => {
+                  // 摊平成「分组 + 条目」再分页：积木整批写入后 1262 行，直接铺开会把弹窗拖死。
+                  // 分页口径与本地音色库一致（当前 10 页成段 + 上一页/下一页 + 页脚说明）。
+                  const rows = []
+                  ;(vs.groups || []).forEach(g => (g.items || []).forEach(it => rows.push({ g: g.group, it })))
+                  const total = rows.length
+                  const pages = Math.max(1, Math.ceil(total / VS_PAGE_SIZE))
+                  const page = Math.min(Math.max(1, vsPage), pages)
+                  const slice = rows.slice((page - 1) * VS_PAGE_SIZE, page * VS_PAGE_SIZE)
+                  // 本页内同组的连续行合并成一个 .vs-grp，组名表头跟着出现
+                  const runs = []
+                  slice.forEach(r => {
+                    const last = runs[runs.length - 1]
+                    if (last && last.group === r.g) last.items.push(r.it)
+                    else runs.push({ group: r.g, items: [r.it] })
+                  })
+                  return <>
+                    <div className="lib-pager">
+                      <button className="small ghost" disabled={page <= 1}
+                        onClick={() => setVsPage(v => Math.max(1, v - 1))}>上一页</button>
+                      {(() => {
+                        const base = Math.floor((page - 1) / LIB_PAGE_WINDOW) * LIB_PAGE_WINDOW
+                        const nums = []
+                        for (let p = base + 1; p <= Math.min(base + LIB_PAGE_WINDOW, pages); p++) nums.push(p)
+                        return nums.map(p => (
+                          <button key={p}
+                            className={'small ghost page-num' + (p === page ? ' cur' : '')}
+                            disabled={p === page}
+                            onClick={() => setVsPage(p)}>{p}</button>
+                        ))
+                      })()}
+                      <button className="small ghost" disabled={page >= pages}
+                        onClick={() => setVsPage(v => Math.min(pages, v + 1))}>下一页</button>
+                      <span>第 {page} / {pages} 页 · 共 {total} 个 · 每页 {VS_PAGE_SIZE} 条</span>
+                    </div>
+                    <div className="vs-table">
+                      {runs.map(r => (
+                        <div className="vs-grp" key={r.group}>
+                          <div className="vs-grp-name">{r.group}</div>
+                          {r.items.map(it => (
+                            <div className="vs-row" key={it.key}>
+                              <span className="vs-label">{it.label}</span>
+                              <code className="vs-voice">{it.voice}</code>
+                              <span className="vs-gender">{it.gender === 'f' ? '女' : it.gender === 'm' ? '男' : '—'}</span>
+                              <span className={'vs-src' + (it.provider === 'local' ? ' local' : '')}>
+                                {it.provider === 'local'
+                                  ? (/\.(wav|mp3|flac|m4a|ogg)$/i.test(String(it.voice || ''))
+                                      ? '本地·克隆'
+                                      : (vsDraft?.provider === 'local_http' ? '本地·启用' : '本地·未启用'))
+                                  : '在线'}
+                              </span>
+                              <button className="small ghost" onClick={() => previewVoice(it.voice)} title="试听">🔊</button>
+                              {vs.builtin_keys.indexOf(it.key) < 0
+                                ? <button className={'small ghost vs-del' + (confirmDel === it.key ? ' armed' : '')}
+                                    disabled={!!vsBusy}
+                                    onClick={() => delVsItem(it.key, it.label)}>
+                                    {confirmDel === it.key ? '确认删' : '删'}
+                                  </button>
+                                : <span className="vs-del-ph" title="内置音色不可删" />}
+                            </div>
+                          ))}
                         </div>
                       ))}
                     </div>
-                  ))}
-                </div>
+                  </>
+                })()}
                 <div className="vs-add">
                   <div className="vs-add-title">添加本地音色</div>
                   <div className="vs-add-row">
