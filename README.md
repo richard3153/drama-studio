@@ -325,6 +325,18 @@ identical twins, repeated person, extra person with the same look`。
 > 另：QC 不合格重掷上限从 3 降到 1——S1 因 `content` 类判红（VL 把 12 岁读成"成年女性"）连跑 4 轮、
 > 白烧 20 分钟仍 fail，这类措辞差异换种子修不好，留给人看更快。
 
+跑通的产物（ep5，20 镜 80s，`style_preset=cinematic_film`）：
+
+| 环节 | 实测 |
+|---|---|
+| 首帧 20 镜 | 约 70 分钟（空镜 1–2 分钟、双人合成 4–6 分钟）；QC 15 pass / 5 fail |
+| 视频 20 镜（`vid_wan21_480p` 提速档） | 约 55 分钟（热态 2–3 分钟/条）；H3 Turbo 档同一批实测 4 分钟才出第 1 条，整批估 100 分钟以上，冒烟改用 480P |
+| TTS + 字幕 | 3 句台词，`export/final_ep5.srt` 时长与镜头卡对得上 |
+| 成片 `export/final_ep5.mp4` | 80s、9.9MB，台词混音 + 字幕烧录完成 |
+
+联系表与前后对比：`docs/screenshots/p18_firstframes_sheet.png`、`p18_s5_before_after.png`、`p18_s12_before_after.png`；
+逐镜问题清单：`docs/smoke_p18_cinematic_tomb.md`。
+
 ---
 
 ## 本轮（#324，2026-12-19）逐秒叙事 / 施法编排 / 动作分层 / 运动模糊 / 自发光分层
