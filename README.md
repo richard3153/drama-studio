@@ -302,6 +302,24 @@ identical twins, repeated person, extra person with the same look`。
 
 ---
 
+## 本轮（#324，2026-12-19）逐秒叙事 / 施法编排 / 动作分层 / 运动模糊 / 自发光分层
+
+新模块 `backend/app/services/shot_language.py`，两条链路在视频提示词组装处调用：
+
+| 要求 | 做法 |
+|---|---|
+| 按秒拆解 | `second_timeline()` 每秒一条 `[0s-1s] …`，长拍按分句铺开，拍数多于秒数时合并拍；静势拍补"只呼吸/布料在动"，动作拍补"继续推进" |
+| 施法具体动作 | `concretize_beats()` 把"他施法"拆成掐诀（剑诀+拇指压小指）→ 翻掌（腕外翻、掌心朝目标）→ 推掌（胸口到肩高、重心上前脚、肩随掌转），一秒一步 |
+| 动作别只有一层 | 有人物镜固定追加次级动作：袖/袍摆滞半拍、碎发迟落、灯穗与垂布被同一次动作带起，且要求与主动作同秒可见 |
+| Motion Blur | 180° 快门观感，拖影只跟手/袖/粒子，脸与静止背景保持锐利；有快速动作或粒子才加（防整屏拖花） |
+| Massive 自发光 | 白热核心 → 琥珀中层 → 边缘雾化弥散三段写死，bloom 收在光源内，不许糊到皮肤与布纹；画面里有发光体才加 |
+
+实测 P17 ep3：18 镜逐秒 4–5 段；次级动作 13 镜、运动模糊 4 镜、自发光 18 镜（门控生效）；
+提示词 2078 → 2347–3199 字符。规则与踩坑（首版合并拍写成合并秒导致死循环，faulthandler 定位）
+写在 `docs/shot_language_324.md`。
+
+---
+
 ## 本轮（#323，2026-12-19）导演执法层：运镜弧线 / 手性 / 落地 / 转场 / 光影
 
 用户逐镜验收 P17 ep3 的 18 镜，指出九类"不像导演拍的"问题。新增 `backend/app/services/director_pass.py`
@@ -387,6 +405,7 @@ drama-studio/
 | `docs/face_restore_313.md` | GFPGAN 接入 |
 | `docs/wan5b_camera_profile_313.md` | Wan 5B 相机档与 48ch VAE |
 | `docs/kitten_tts_313.md` | kitten 多语 TTS 替换中文档 |
+| `docs/shot_language_324.md` | 逐秒叙事 / 施法编排 / 动作分层 / 运动模糊 / 自发光分层 |
 | `docs/director_rules_323.md` | 导演执法 14 条规则 + 5 条网络来源 + 分层关系表 |
 | `docs/queue_concurrency_cfg_320.md` | 轻量通道并发与后台配置 |
 | `docs/healthcheck_318.md` | 全程序自查清单 |

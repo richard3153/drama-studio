@@ -29,6 +29,7 @@ from .vfx_vocab import detect_vfx, vfx_tokens   # 特效词库（特效镜自动
 from .prompt_clean import clean_video_prompt, clean_image_prompt   # 提示词去重（2026-12-05）
 from . import golden_structure as golden   # 爆款结构库（单集节拍表/题材五幕/镜头任务/状态账本）
 from . import director_pass   # #323 导演执法层（运镜弧线/手性/落地/转场/光影）
+from . import shot_language   # #324 逐秒叙事 / 施法编排 / 动作分层 / 运动模糊 / 自发光分层
 
 LLM_TEMP = 0.3
 
@@ -5996,7 +5997,11 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             "quality": "",
             # 图像"活人感/抗过曝"锁也不进视频层（同属图像质感锁，且含多条否定句）
             "lifelike": "",
-            "beats": beats_text(beats, shot.get("duration", 4)),
+            # #324 逐秒叙事：一拍一秒，长拍按分句铺开；施法拍先拆成"掐诀→翻掌→推掌"，
+            # 模型才知道第 2 秒手在哪、第 3 秒臂推到哪（旧版一拍三秒只有一句笼统描述）
+            "beats": shot_language.second_timeline(
+                shot_language.concretize_beats(beats, shot.get("duration", 4)),
+                shot.get("duration", 4)),
             "motion_cues": motion_vid,
             "camera": cam_seg,
             # 视频默认走 MiniMax H3（#87）：组装期就喂 H3 方言（运镜短语/动作分解/氛围音），
@@ -6009,6 +6014,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 model_tokens(vfamily, "video"),
                 action_tokens(_act_level(shot), "video"),
                 (shot.get("motion_ground") or ""),
+                # #324 分层渲染：次级动作/跟随、受控运动模糊、自发光三层（都带门控）
+                shot_language.video_layers({**shot, "action_beats": beats}),
                 _vfx_tokens(shot, "video")) if x),
             # #323 落地约束：站定的人物不许原地踏步，行走的人物必须真的走过地面
             "blocking": _clean(_en_of(shot, "blocking", shot.get("blocking", ""))),
@@ -6524,7 +6531,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         v4.update({
             "quality": "",   # 同上：视频不喂图像画质尾词（贴图诱导词 + 否定句，H3 cfg=1 无效）
             "lifelike": "",  # 同上：图像质感锁（含否定句）不进 I2V 视频提示词
-            "beats": beats_text(d["action_beats"], r.duration),
+            "beats": shot_language.second_timeline(
+                shot_language.concretize_beats(d["action_beats"], r.duration),
+                r.duration),
             "motion_cues": _motion_video_tokens(d.get("motion") or {}),
             "camera": cam_seg,
             "motion_constraints": ", ".join(x for x in (
@@ -6532,6 +6541,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 model_tokens(vfamily, "video"),
                 action_tokens(_act_level(d), "video"),
                 (d.get("motion_ground") or ""),
+                shot_language.video_layers({**d, "action_beats": d["action_beats"]}),
                 _vfx_tokens(d, "video")) if x),
             "blocking": _clean(_en_of(d, "blocking", r.blocking or "")),
             "character_path": _strip_camera_cue(
