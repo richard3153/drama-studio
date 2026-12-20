@@ -19,7 +19,11 @@
 
   **上下文预算**：注入后 `_plan_system` 从约 3.8k 涨到 4.2k 字符，`_PLAN_CTX` 4096 → **5120**、`_DETAIL_CTX` 4096 → **4608**。不改的话 Ollama 从尾部截断，被砍掉的正好是末尾的输出格式要求。两档都仍低于 8192 的掉页阈值（8GB 卡上 8k 会往 CPU 换页，单次调用 5 分钟起）。
 
-  **验证状态**：静态校验通过——`_plan_system` / `_detail_system` / `SCRIPT_FORMAT_SYSTEM` 都含对应文本块，两套 schema 都带 `why` + `scene_intent`，`plan_lint` 对 `[{why:""}]` 正确报 empty。**真机 LLM 实测未做**：此刻 ComfyUI 正用 6.3/8GB 显存跑 P18 视频批次，加载 Ollama 模型会和采样抢卡，留到批次结束后补跑。
+  **验证状态（已真机实测）**：
+  - **切镜层 2**：取 P19 ep1《雨夜半玉换剑意》场景「锁妖井边」前 4 块剧本，`_plan_chunk` 单次调用 **78.7s 出 4 镜**，四镜全带理由且都不是套话——`why` 依次为「极致反差制造开场钩子」「确立空间关系与权力高低」「视线连接，强调关键证据」「情绪转折，展示主角牺牲意愿」，第 1 镜带 `scene_intent`「绝境求生，让观众感受压迫与恐惧」，`plan_lint` 返回 `{"empty":[],"weak":[],"ok":true}`。旧 prompt 下这个字段根本不存在。
+  - **剧本环节**：用 `SCRIPT_FORMAT_SYSTEM` 单独生成前 40 秒，输出落在"可拍的动作 + 空间关系"上（「跪在泥泞中，手中攥着半块断玉，指节发白」「立于井口高台，目光冷冽俯视」），而不是心理描写。
+  - **实体环节**（pipeline 模式的结构化拆解）：`BREAKDOWN_BLOCK` 挂在 `_fill_candidates` 上——pipeline 模式下"登记实体"就是这一次调用，挂在切镜 prompt 上会白占上下文。chunk 模式则挂在 `_breakdown_scene` 的 system 上（`BREAKDOWN_BLOCK` + `CUT_BLOCK` 都进）。
+  - 实测环境：ComfyUI 先 `POST /free {"unload_models":true}` 释放显存（6.3G → 1.1G），否则 Ollama 加载 qwen3.5:4b 会和采样抢卡。
 
 - **#331 流程顺序纠正（配音→剪辑→成片）+ 道具设计图补全（2026-12-20）**：用户看 `?stage=export` 时提出两点——"配音之后应该是剪辑流程，最后才是成片，现在顺序好像是反的"、"场景里涉及的道具最好也有专门的道具设计图，避免分镜时道具形象不一致"。
 

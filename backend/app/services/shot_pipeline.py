@@ -240,8 +240,13 @@ async def _fill_candidates(scene: dict, assets: dict, project_name: str, model: 
     if not todo:
         return {"new_characters": [], "new_scenes": [], "new_props": []}
     schema = json.dumps(S.CANDIDATE_SCHEMA, ensure_ascii=False)
+    from . import director_thinking as DT
     system = (
         f"你是短剧的美术指导，为《{project_name}》把新出现的角色/道具写成资产槽位。\n"
+        # 【#332】导演思维：实体不是清单，是调度工具（场景怎样限制人物、角色想要什么、
+        # 道具在动作里真的被用上）。pipeline 模式下"结构化拆解"的实体环节就是这一次调用，
+        # 所以 BREAKDOWN_BLOCK 挂在这里，而不是挂在切镜的 _plan_system 上。
+        f"{DT.BREAKDOWN_BLOCK}\n"
         "只填给定的这几个实体，一个都不要多写；剧本没写的细节按人物身份合理推断，"
         "但**不要编造剧本里没有的身份、地名、线路号**。\n"
         "输出 JSON（只需有内容的那些数组）：\n" + schema + "\n只输出 JSON。"
