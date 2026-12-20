@@ -1,5 +1,56 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#338b 三镜首帧/视频真出 + 两个"提示词与判据打架"的口子（2026-12-21）**：#338 落完代码后按用户要求把 ep5 s1/s9/s13 的首帧和视频真跑了一遍，出的都是新问题，逐个修掉。
+
+  **① 近景锚会锁死新构图 → 加可关开关**（`api.ShotGenBody`）
+  s13「推开尸体露出青铜灯」重出后 QC fail（"道具没入画：青铜灯；画面内容与动作不符"），图里只有陈九斤蹲在墓道。stage 显示 `init=同角色同景别锚，denoise 0.60`——`shot_service` L3678 那一档拿上一张 QC-pass 首帧当底图，0.6 的 denoise 把旧构图整段带过来，新动作根本没被画。这一档对"同机位只换动作"很好用，对"要新构图"的镜就是毒药。加 `near_anchor` / `near_anchor_denoise` 两个入参写进 `params_json`，脚本和接口重出这类镜时显式 `near_anchor: false`（退回场景弱锚 0.93 或纯文生图）。关掉后 s13 一次过。
+
+  **② 近景/特写不该判下装**（`frame_qc` ⑧ identity）
+  关掉锚之后 s13 又判"下装要黑，画面是灰色长裤"——但装配层 `_head_shot_clothes` 对近景/特写本来就把下半身词摘掉了（#307，防"一颗巨头 + 一个站地上的小人"），提示词里根本没写过裤子。质检拿资产的下装去比，是自相矛盾。改法：`size_is_closeup` 时跳过 `bottom_color` 判据，与 #307 同口径——没让画的不判。改完 s13 第四次出图 `p18_s13_first_00016_.png` **pass 100 分**（手按青铜灯、左侧木乃伊头露出、土堆与火光都在）。
+
+  **③ 场景氛围词把现实镜写成闹鬼**（s13 视频）
+  旧成片 s13 视频里出现绿色鬼火光斑 + 青铜灯凭空挂了红黄流苏。查 `video_prompt`：场景 concept 带了 `occasional flashes of ghostly green light ... supernatural presence`，模板固定句式里还有 `the lantern tassels and hanging cloth`（s1 无灯也照样写）。这条镜是"土里挖出灯"的现实戏，绿光与流苏都是氛围词硬塞的。改法：删绿光句、`supernatural presence` 换成 `the tomb feels sealed and airless`、`lantern tassels` 换 `loose earth and torn burial cloth`，动作 beat 与首帧统一成"shoves a decayed cloth-wrapped corpse aside, uncovering the bronze lantern"。
+
+  **④ 空镜模板的"鬼影"会被画成真人**（s9 视频）
+  s9 空镜视频末帧出现一个**金发白袍女子**，与 ep5（陈九斤 + 小满，汉墓）完全无关。原因是 `ghostly figure` 没有任何形态约束，模型按先验补了个人。改法：视频 beat 改成纯环境（`flame flares and steadies, dust motes drift`），守卫句写死 `strictly no people, no human figure, no face anywhere in frame`。重出 `p18_s9_video_00006__lc.mp4` 干净了；**代价是"照亮鬼影"这个叙事点没有落地**（首帧 `p18_s9_first_00008_.png` 同样只有灯与台阶），要补得单独给鬼影一版形态描述。
+
+  **⑤ 8G 卡跑 960 长边会崩在解码段**（s1 视频）
+  s1 视频连续三次（#2023 / #2026 / #2029）都跑到"采样 4/4"后 ComfyUI 进程直接消失，任务报"已从 ComfyUI 队列消失"。s9/s13 同一档 960 都成功——差别是 s1 是双人 + 4.45s。临时把 `models.h3_long_side` 从 960 降到 704 跑通（`p18_s1_video_00005__lc.mp4`，704×384），跑完已恢复 960。代价是 s1 比其它镜低一档分辨率，成片里会被放大到 832 宽，开场略糊。
+
+  **本轮产出**：三镜首帧 s1 `00007` / s9 `00008` / s13 `00016`（全 pass 100 分）；三镜视频 s1 `00005` / s9 `00006` / s13 `00005`；`export/final_ep5_edit.mp4` 85.81s / 832×464 / 16fps / 20 段（剪辑工程版，含片头片尾卡、LUT、颗粒、转场、烧字幕）。
+
+- **#338 三件收口修 + 一次真实重出（2026-12-21）**：用户拍板"只放开 ep5 三镜、顺手把两处判据修掉、脚本归档"。
+
+  **① ep5 s1/s9/s13 定点放开景别（特写 → 近景）**
+  三镜是三个场景的开场镜，`open_first_size` 的判据本该命中，但历史数据在 #337 之前就已落库，闸门不会回头改。手工改：`shot_size`/`framing_start` 写近景、清 `framing_end`、`qc_note` 追加 `景别:开场放开(特写→近景)#338`，并把 `image_prompt` 里对应的景别短语逐句替换（不整体 rebuild——20 镜视频素材都已出了，重建会让文本和素材对不上）。
+  | 镜 | 原短语 | 改成 |
+  |---|---|---|
+  | s1 | `close-up two-shot, heads and shoulders` | `medium close-up two-shot, chest-up framing` |
+  | s9 | `detail shot of the empty space` / `macro product shot` | `close shot of the empty space` / `tight product shot with surrounding context visible` |
+  | s13 | `close-up, the subject fills the frame edge to edge` | `medium close-up, the subject occupies most of the frame with a little surrounding space` |
+
+  **② 重出首帧时暴露的两个真 bug（都已修）**
+
+  - **角色服装拆槽把裤子丢了**（`character_bible._seg_clothing`）：`_BOTTOM_WORDS` 里有裸 `short`，于是小满的 `coarse grey hemp short robe ..., faded blue cloth trousers, straw sandals` 被拆成 `top=patched sleeves` / `bottom=短袍`，**蓝裤整段被丢弃**。QC 拿"灰短袍"当她的下装去对，看到蓝裤就判"人物与资产不一致"，s1 连判两轮 fail（图其实是对的）。改法：下装词表去掉裸 `short`（只留 `shorts`），`robe/gown/tunic/袍` 归上装；下装槽允许后到的强下装词顶掉先前"归不进去"的段落。
+  - **暗部深色被判成"换了衣服"**（`frame_qc` ⑧）：`#247` 早已为**发色**开了"读作黑不硬判"的口子，衣服没有。暖光洞窟里深灰汉服被 VL 报成"黑色衬衫"，s1 第三轮又 fail。改法：同一条口径管到上衣/下装——期望色是灰/蓝/褐/棕/深时，"画面读作黑"只记提示级，不扣分；期望是白/红这类亮色时照旧判死。
+
+  **③ 空镜动作句的道具主语还原**（`script_service._restore_tool_subject`）
+  中文「铁锹挖出半截发黑白骨」译成 `half-bone emerges from earth`，施动者整个消失，画面成了"白骨自己浮出来"（s7 的现场）。两层修：翻译 `sys_p` 明确要求"动作句必须保留施动者，不许改被动/无主语句"并给正例；组装层加程序兜底——中文动作以道具名打头、译文里又没有该道具的英文名时，把 `"<道具短名> in action, "` 补到句首（只对无角色镜生效，有人时主语是人）。道具短名取资产串首段的头 4 个词（`a rust-pitted spade with ...` → `a rust-pitted spade`）。
+
+  **④ hand_qc 换判据**（`hand_qc`）
+  旧的指骨比/指序量不出"两根手指粘成一根"（21 点仍落在原位、比值照常过），也量不出"多长一根"。新增三条，阈值全部来自本机 14 只**已验收正常手**的实测分布：
+  | 判据 | 阈值 | 依据 | 级别 |
+  |---|---|---|---|
+  | 指缝粘连（相邻指尖距/掌长） | < 0.10 | 正常手 min 0.143 / p50 0.372，留 30% 余量 | fail |
+  | 疑似重复指（长差 + 夹角 + 指尖距同时满足） | < 0.04 / < 10° / < 0.25 | 正常 p50 长差 0.169、夹角 16.8°；小指与无名指长差可小到 0.004，故只 warn | warn |
+  | 巨手（手占画面宽度） | > 0.55 | 判据不知道景别，只提示不判死 | warn |
+
+  **回归**：ep5 + ep7 共 45 帧跑新判据 → 12 帧检出手、33 帧无手（远景/道具镜）、**判畸形 0**，没有误杀任何已验收帧。
+
+  **⑤ 模板 cfg 对齐**：`char_qwen_img2img.json` 的 `KSampler.cfg` 从 1.0 抬到 2.5，与首帧模板一致（cfg==1 时 ComfyUI 不走 unconditional 分支，负向词完全不生效）。
+
+  **⑥ 临时脚本归档**：`backend/` 根目录 90+ 个 `_*.py` 与 `backend/tools/_*.py` 20 个，按"能不能重跑"分三档入库，索引见 `backend/tools/README.md`：`selftest/`（7 个纯内存自检，随时可跑）· `probes/`（19 个连真实数据的探针，只读为主）· `archive/`（86 个一次性补丁/数据修补，**禁止重跑**——`patch_*` 是改源码的字符串替换，`p18*/p19_*` 会覆盖已验收数据）。
+
 - **#337 开场景别硬闸：开场镜不许顶到本场最紧一级（2026-12-21）**：#336 实测发现同一套视觉宪法下，两次切镜一次给 `远→全→中→近`（合规）、一次给 `特写→全→中→近`（开场跳级）——提示词里的"景别递进"只是软约束，采样随机性就能顶翻。
 
   **落点** `post_pipeline.open_first_size()`，在 `finalize()` 里**最先**执行（它改 `shot_size`，必须早于"`framing_start` 由 `shot_size` 派生"）。判据刻意保守，三条全中才动：

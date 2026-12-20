@@ -31,10 +31,17 @@ LAYER_CN = {"face": "脸型五官", "hair": "发型发色", "top": "上衣",
 
 _SHOE_WORDS = ("sneaker", "boot", "shoe", "heel", "sandal", "loafer", "slipper",
                "鞋", "靴")
-_BOTTOM_WORDS = ("legging", "jean", "pant", "trouser", "skirt", "short", "slack",
+# 【#338】下装词必须"强"，不能收裸 short：`short robe`（短袍）是上装，
+# 收了裸 short 之后 P18 小满的资产串
+# `coarse grey hemp short robe with rope belt, patched sleeves, faded blue cloth
+#  trousers, straw sandals` 会被拆成 top=patched sleeves / bottom=短袍，
+# **真正的蓝裤被整段丢弃**；QC 于是拿"灰短袍"当她的下装去对，看到画面是蓝裤
+# 就判"人物与角色资产不一致"，s1 连判两轮 fail（图其实是对的）。
+_BOTTOM_WORDS = ("legging", "jean", "pant", "trouser", "skirt", "shorts", "slack",
                  "裤", "裙")
 _TOP_WORDS = ("sweater", "hoodie", "shirt", "blazer", "suit", "jacket", "coat",
               "dress", "tee", "t-shirt", "uniform", "vest", "trench", "cardigan",
+              "robe", "gown", "tunic", "汉服", "袍",
               "毛衣", "卫衣", "衬衫", "西装", "外套", "大衣", "连衣裙", "T恤", "制服",
               "马甲", "风衣", "针织")
 
@@ -58,7 +65,9 @@ def _seg_clothing(clothing: str) -> dict:
         if any(w in low or w in s for w in _SHOE_WORDS):
             out["shoe"] = out["shoe"] or s
         elif any(w in low or w in s for w in _BOTTOM_WORDS):
-            out["bottom"] = out["bottom"] or s
+            # 【#338】下装槽被"归不进去"的段落（袍/围裙）占过时，真正的裤子要能顶掉它：
+            # 资产串里常是"短袍在前、裤子在后"，先到先得不合理。
+            out["bottom"] = s
         elif any(w in low or w in s for w in _TOP_WORDS):
             out["top"] = out["top"] or s
         else:

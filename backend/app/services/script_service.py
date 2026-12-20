@@ -1681,6 +1681,48 @@ def _empty_shot_framing(framing: str, n_people: int) -> str:
     return framing
 
 
+# 【#338】道具当施动者时，动作句主语会被译文吃掉。
+# 现场（P18 ep5 s7）：中文「铁锹挖出半截发黑白骨，白骨卡在土里」→ 译文
+# "half-bone emerges from earth"。施动者（铁锹）在译文里整个消失，只在后方的
+# 道具槽出现 "a rust-pitted spade ..."。CLIP 读前 30 token 的动作句，看到的是一个
+# 无人称事件，于是画出"白骨自己从土里浮出来"，锹把只剩半根在画面边缘。
+# 中文原文里"谁在动"是明确的（道具名打头），这里按这个事实把主语补回句首。
+_TOOL_LEAD_RE = re.compile(r"^(?:那|这)?\s*(?:一|两|三|半)?\s*(?:把|柄|根|只|盏|块|张|截|面|枚|个|条)?")
+
+
+def _prop_short_en(base_prompt: str) -> str:
+    """道具英文外观串里取最短的可读名词短语（"a rust-pitted spade with ..." → "a rust-pitted spade"）。"""
+    head = (base_prompt or "").split(",")[0].strip()
+    if not head:
+        return ""
+    return " ".join(head.split()[:4]).strip()
+
+
+def _restore_tool_subject(action_zh: str, action_en: str, props, props_db,
+                          characters) -> str:
+    """道具打头的中文动作，译文丢了道具主语时补回句首（#338）。
+
+    只在空镜（无角色）里做：有人拿道具时主语是那个人，`_bind_subject` 已负责。
+    """
+    if not action_zh or not action_en or characters or not props:
+        return action_en
+    body = _TOOL_LEAD_RE.sub("", str(action_zh).strip())
+    for name in props:
+        if not body.startswith(str(name)):
+            continue
+        p = props_db.get(name)
+        short = _prop_short_en(getattr(p, "base_prompt", "") if p is not None else "")
+        if not short:
+            continue
+        if short.lower() in action_en.lower() or str(name) in action_en:
+            return action_en
+        # 动作句已经很长时不再加词：CLIP 77 token 里前段权重最高，加词会把动词挤掉
+        if len(action_en.split()) > 10:
+            return action_en
+        return f"{short} in action, {action_en}"
+    return action_en
+
+
 def _two_shot_framing(framing: str, n_people: int) -> str:
     """双人「特写」改写成「双人特写 two-shot」。
 
@@ -5665,6 +5707,11 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
         return
     sys_p = ("你是影视分镜的中文→英文译者。把中文镜头描述译成简洁、具体、可视觉化的英文短语："
              "保留人名/地名并用拼音，动词具体，不加评论、不加引号、不加句号。"
+             # 【#338】动作句的主语不许丢：中文"铁锹挖出白骨"译成 "half-bone emerges
+             # from earth" 之后，画面就只剩骨头自己浮出来（见 _restore_tool_subject）。
+             "动作句必须保留**施动者**（人、手、工具、道具）作主语，不许改成被动句或无主语句："
+             "铁锹挖出白骨 → a spade digs out a half-bone，不是 a half-bone emerges from earth；"
+             "青铜灯亮起照亮鬼影 → a bronze lamp flares up and lights the ghostly figure。"
              "键名为 camera_motivation 的项要译成「as / when / after + 具体动作事件」的从句，"
              "只描述是什么事件带动了镜头（如 as he looks down at the list），"
              "不要写成 shot type、不要写成运镜指令、不要出现 camera 这个词。"
@@ -6052,6 +6099,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             _nm0 = shot["characters"][0]
             _act_ff = f"{_nm0} is in frame, upper body in view, facing the other party"
         _act_ff = _dehand_subject(_act_ff, slots_en.get("shot_size", ""))
+        # 【#338】空镜动作句的道具主语还原（铁锹挖出白骨 → 不能只剩 "half-bone emerges"）
+        _act_ff = _restore_tool_subject(
+            str(shot.get("action") or shot.get("subject_action") or ""),
+            _act_ff, shot.get("props") or [], props_db, shot.get("characters") or [])
         vars_ff.update({
             # 动作必须挂住人（见 _bind_subject 的现场记录：s2 动作只有"门弹开"，
             # 模型只好自己编姿势，出成迎战站姿）

@@ -73,6 +73,14 @@ def _load():
 
 # ---------------------------------------------------------------- 几何工具
 
+def tip(i: str) -> int:
+    return {"thumb": 4, "index": 8, "middle": 12, "ring": 16, "pinky": 20}[i]
+
+
+def mcp(i: str) -> int:
+    return {"thumb": 2, "index": 5, "middle": 9, "ring": 13, "pinky": 17}[i]
+
+
 def _seg_cross(p1, p2, p3, p4) -> bool:
     """两线段是否真相交（严格交叉，共端点不算）。"""
     def orient(a, b, c):
@@ -134,7 +142,21 @@ def _measure_one(land, world) -> dict:
             if _seg_cross(land[a][:2], land[b][:2], land[c][:2], land[d][:2]):
                 cross += 1
     ratio = round(wid / palm, 3) if palm > 1e-6 else 0.0
+    # 【#338】指缝与指间夹角：指骨比量不出"两根手指在画面上粘成一根"——
+    # 融合时 21 点仍然落在原位，spans 照常过关，只有"相邻指尖离得太近"能暴露它。
+    # 同理"多长一根"在 21 点模型里表现为：两指长度几乎一样、指向几乎平行。
+    gaps, angs = {}, {}
+    for a, b in (("index", "middle"), ("middle", "ring"), ("ring", "pinky")):
+        ta, tb = land[tip(a)][:2], land[tip(b)][:2]
+        gaps[f"{a}-{b}"] = round(float(np.linalg.norm(ta - tb)) / palm_2d, 3) if palm_2d > 1e-6 else 0.0
+        va = land[tip(a)][:2] - land[mcp(a)][:2]
+        vb = land[tip(b)][:2] - land[mcp(b)][:2]
+        na, nb = float(np.linalg.norm(va)), float(np.linalg.norm(vb))
+        if na > 1e-6 and nb > 1e-6:
+            cos = float(np.dot(va, vb) / (na * nb))
+            angs[f"{a}-{b}"] = round(math.degrees(math.acos(max(-1.0, min(1.0, cos)))), 1)
     return {"spans": spans, "straight": straight, "cross": cross,
+            "gaps": gaps, "angles": angs,
             "palm_ratio": ratio, "palm_2d": round(palm_2d, 1)}
 
 
@@ -163,6 +185,19 @@ _JUDGE_MIN_SCORE = 0.75
 # 手在首帧里占的宽度不到画面 6% 就不判定（远景小人物）。6% 是 P13/P14 上量出来的分界：
 # 通过验收的手都在 8% 以上，被判死的异常见到的都在 10% 以上。
 _MIN_W_FRAC = 0.06
+
+# 【#338】换判据：原有三条判"骨节比例/次序"，量不出"手指融合"与"多长一根"。
+# 补两条几何判据，阈值全部来自本机 P18 ep5 + P19 ep7 共 14 只**已验收正常手**的实测：
+#   · 相邻指尖距/掌长：min 0.143，p50 0.372 → 粘连阈值取 0.10（对最小值留 30% 余量）；
+#   · 相邻指长差：p50 0.169，最小 0.004（小指与无名指本来就接近）→ 单看长度差会误杀，
+#     必须叠加"指向几乎平行"才判，且只记 warn（样本太少，不够格判死）。
+_GAP_MIN = 0.10
+_DUP_SPAN = 0.04
+_DUP_ANG = 10.0
+_DUP_GAP = 0.25
+# 手占画面宽度超过这个比例且不是"手掌特写"时提示巨手：hand_qc 不知道景别，
+# 所以只记 warn，让 QC 报告里能看见，由景别/构图判据决定要不要判死。
+_BIG_W = 0.55
 
 
 # ---------------------------------------------------------------- 主入口
@@ -257,6 +292,26 @@ def analyze(path: str | Path, *, det_threshold: float = 0.5,
         if m["palm_ratio"] and not (_PALM_RANGE[0] <= m["palm_ratio"] <= _PALM_RANGE[1]):
             warn.append(f"掌宽/掌长比 {m['palm_ratio']}（参考 {_PALM_RANGE[0]}–{_PALM_RANGE[1]}）")
             m["issues"].append("palm")
+        # ④ 【#338】指缝粘连：两指在画面上贴成一根（融合手），21 点仍在原位、
+        #    指骨比照常过关，只有"相邻指尖太近"能抓到。
+        for k, g in (m.get("gaps") or {}).items():
+            if g and g < _GAP_MIN:
+                bucket.append(f"指缝粘连 {k}（指尖距/掌长 {g} < {_GAP_MIN}）")
+                m["issues"].append(f"gap-{k}")
+        # ⑤ 【#338】疑似重复指：两指长度几乎一样 + 指向几乎平行 + 指尖又挨得近，
+        #    很可能是同一根手指被画了两遍（多指）。只记 warn——正常人手的小指与
+        #    无名指长度差可以小到 0.004，单看长度差会误杀。
+        for k, ang in (m.get("angles") or {}).items():
+            a, b = k.split("-")
+            d = abs((m["spans"].get(a) or 0) - (m["spans"].get(b) or 0))
+            g = (m.get("gaps") or {}).get(k) or 0
+            if d < _DUP_SPAN and ang < _DUP_ANG and g < _DUP_GAP:
+                warn.append(f"疑似重复指 {k}（长差 {round(d, 3)} / 夹角 {ang}° / 指尖距 {g}）")
+                m["issues"].append(f"dup-{k}")
+        # ⑥ 【#338】巨手：判据不知道景别，只在宽度大得离谱时提示，供报告取证
+        if m["w_frac"] > _BIG_W:
+            warn.append(f"手占画面宽度 {m['w_frac']:.2f}（>{_BIG_W}，疑似巨手/贴脸特写）")
+            m["issues"].append("big-hand")
         per.append(m)
     ok = not bad
     why = "手型正常" if ok else "；".join(bad[:3])

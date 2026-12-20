@@ -3566,6 +3566,13 @@ class ShotGenBody(BaseModel):
     # 【#245】候选制：本次出 N 张（1–4）不同种子的候选，逐张质检按分排序，
     # 最高分自动当选写回首帧，其余留 candidates_json 供人挑。默认 1。
     candidates: int | None = None
+    # 【#338】近景/特写镜默认会拿"同角色同景别、QC 已过"的上一张首帧当 img2img 底图
+    # （denoise 0.60）。这一档在"同一机位、只换动作"时很好用，但遇到**要新构图**的镜
+    # 会把旧构图整段带过来：P18 ep5 s13 动作是"推开尸体露出青铜灯"，底图是蹲姿看灯，
+    # denoise 0.6 压不掉，出图里既没尸体也没灯，QC 直接判「道具没入画」。
+    # 前端没暴露这个开关，脚本/接口重出这类镜时要显式关掉。
+    near_anchor: bool | None = None          # False = 不用近景锚，退回场景弱锚或文生图
+    near_anchor_denoise: float | None = None  # 要保留锚但动作幅度大时抬到 0.75–0.85
 
 
 @router.post("/shots/{sid}/split-prop")
@@ -3622,7 +3629,9 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "previz_init": bool(b.previz_init),
                                                "previz_denoise": b.previz_denoise,
                                                "candidates": max(1, min(4, int(b.candidates or 1))),
-                                               "frame_engine": b.frame_engine},
+                                               "frame_engine": b.frame_engine,
+                                               "near_anchor": b.near_anchor,
+                                               "near_anchor_denoise": b.near_anchor_denoise},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()

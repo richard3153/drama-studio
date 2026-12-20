@@ -1250,6 +1250,12 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                     want = set(_ch.get(key) or ())
                     if not want:
                         continue
+                    # 【#338b】近景/特写装配时会把下半身词摘掉（`_head_shot_clothes`，防
+                    # "一颗巨头 + 一个站地上的小人"），提示词里根本没写下装；质检再拿下装
+                    # 资产去比就是自相矛盾 —— P18 ep5 s13（近景）连判"下装要黑，画面是
+                    # 灰色长裤"，图里那条裤子从没被要求过。与 #307 同口径：没让画的不判。
+                    if key == "bottom_color" and size_is_closeup:
+                        continue
                     seen_set = _colors_in(_seen[sk])
                     # 【#247】颜色只判"说了、且明确不是期望色"。VL 常只写"黑色长袖"
                     # 不写发色，此时 seen_set 为空 —— 不能当"不符"。
@@ -1258,9 +1264,14 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                     # 【#247】深发色不硬判：棕/灰发在暗部（地铁车厢、夜戏）VL 一律报"黑色"，
                     # s7/s8/s18 连续三轮都卡在"要灰/棕、画面是黑"。期望里没有纯黑时，
                     # 黑色描述只当参考，不当不认识这个人。
-                    if key == "hair_color" and seen_set == {"黑"} and not (want & {"黑"}):
-                        soft.append(f"{label}偏深（要{'/'.join(sorted(want))}，画面读作黑）")
-                        continue
+                    # 【#338】同一条口径要管到衣服：P18 ep5 s1 是暖光洞窟，深灰汉服
+                    # 被 VL 报成"黑色衬衫"，连判两轮 fail（图里两件都是灰的、小满还是
+                    # 蓝裤，与资产一致）。深色（灰/蓝/褐/棕）在暗部一律往黑读，
+                    # 与发色同性质；期望是白/红这类亮色时不豁免，真换了衣服照样判死。
+                    if seen_set == {"黑"} and not (want & {"黑"}):
+                        if key == "hair_color" or (want & {"灰", "蓝", "褐", "棕", "深"}):
+                            soft.append(f"{label}偏深（要{'/'.join(sorted(want))}，画面读作黑）")
+                            continue
                     bad.append(f"{label}要{'/'.join(sorted(want))}，画面是{_seen[sk] or '?'}")
                 garments = [g for g in (_ch.get("garments") or []) if g]
                 _gcn = [g for g in (_ch.get("garment_cn") or []) if g]
