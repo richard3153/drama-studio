@@ -8839,9 +8839,40 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         except Exception as e:      # 特效层是增强，失败不能毁掉刚跑出来的片
             logger.warning("fx 合成失败（保留原片）：%s", e)
 
+    # 【#328】时长对齐（逐镜）：单帧 i2v 为了不跑飞被 49 帧封顶（16fps≈3.06s），
+    # 拆解里 4-5s 的镜只剩 3 秒；成片是"按视频真实长度拼"的，于是整集越拼越短、
+    # 台词节拍和 SRT 也跟着整体前移。这里出片后直接把片子拉到声明的 duration
+    # （setpts 重定时，动作节奏等比还原，不补静止帧），只做"变短"的方向，
+    # 最多拉长 1.75 倍，防止把 2s 硬撑成 5s 那种慢动作。
+    _retimed = None
+    try:
+        from .voice_service import _ffprobe_duration as _probe_dur
+        _want = float(shot.duration or 0) or float(duration or 0)
+        _got = _probe_dur(Path(out[0]))
+        if _want and _got and (_want - _got) > 0.25 and _want <= _got * 1.75:
+            from ..config import FFMPEG as _ff2
+            _rt = Path(out[0]).with_name(Path(out[0]).stem + "_rt.mp4")
+            _r = subprocess.run([str(_ff2), "-y", "-v", "error", "-i", str(out[0]),
+                                 "-filter:v", f"setpts=PTS*{_want / _got:.6f}",
+                                 "-r", str(int(fps)), "-an",
+                                 "-c:v", "libx264", "-preset", "veryfast",
+                                 "-crf", "18", "-pix_fmt", "yuv420p", str(_rt)],
+                                capture_output=True, text=True)
+            if _r.returncode == 0 and _rt.exists() and _rt.stat().st_size > 1024:
+                _retimed = {"from": round(_got, 2), "to": round(_want, 2)}
+                out = [str(_rt)]
+                shot.video_path = str(_rt)
+                update_progress(db, task, 0.96,
+                                f"时长对齐 {_got:.2f}s → {_want:.2f}s")
+            else:
+                logger.warning("时长对齐失败（保留原片）：%s", (_r.stderr or "")[-300:])
+    except Exception as _e:      # 对齐是增强，失败不能毁掉刚跑出来的片
+        logger.warning("时长对齐异常（保留原片）：%s", _e)
+
     shot.status = "video_ready"
     _meta = {"shot_id": shot.id, "episode_id": shot.episode_id, "shot_idx": shot.idx,
              "model_key": model_key, "weight": model.get("weight"), "family": family,
+             "retime": _retimed,
              "fps": fps, "frames": length, "duration_s": round(length / float(fps), 2),
              "duration_requested": duration, "width": int(w) if is_h3 else None,
              "height": int(h) if is_h3 else None, "end_frame": bool(end_name),

@@ -339,6 +339,21 @@ identical twins, repeated person, extra person with the same look`。
 
 ---
 
+## 本轮（#328，2026-12-20）视频→成片：两处静默截断（时长 + 音轨）
+
+P19 的 25 镜视频跑完后走成片，发现"片子比剧本短 20 秒、而且几乎没声音"。两处都是**不报错但吃内容**的截断，已在链路里修掉：
+
+| # | 现象 | 根因 | 做法 | 实测 |
+|---|---|---|---|---|
+| 1 | 拆解 4–5s 的镜，出片一律 **3.06s**（49 帧 @16fps），`export_final` 按真实长度拼 → 103s 的戏拼成 ~80s | 单帧 i2v 为防末帧跑飞封顶 49 帧，下游没人把时长补回来 | `generate_shot_video` 出片后做**时长对齐**：实测与 `shot.duration` 差 >0.25s 且 ≤1.75 倍时 `setpts` 等比重定时（动作节奏还原、不补静帧），落 `*_rt.mp4` 写回 `video_path`，meta 记 `retime`；失败只告警 | 21 镜需要对齐，全部落在 4.00s / 4.94s；逐镜 `实际/目标` **25/25 OK**，成片 **102.81s**（拆解总长 103s） |
+| 2 | **103s 成片音轨只有 4.79s / 2 kbps**，后半段完全无声，字幕时间轴却是对的 | `export_final` 台词轨 `adelay=开始时间, atrim=0:remain`：先延迟再"从 0 截 remain 秒"，截掉的正好是延迟后的台词本身 | 改 `atrim=0:{start+adur}` + `asetpts` 复位；`amix` 后再 `atrim=0:total` 掐到成片总长 | 音轨 **101.53s / 60 kbps**；ASR 复核 19 行覆盖 07s→100s |
+
+另记两次环境故障（非代码）：批量末尾 ComfyUI 自行退出，s22–s25 报 `All connection attempts failed` → 重启后 `batch-videos` 幂等补齐；s23 卡在采样 4/4 超 40 分钟且 `/interrupt` 无效（8G 卡解码换页卡死）→ 结束进程树重启、单镜补跑。**这类推理中卡死只能重启进程。**
+
+报告：`docs/smoke_p19_guoman.md` 第 4.1 节；成片抽帧联系表 `docs/screenshots/p19_video_frames_sheet.png`（25 格，标实际/目标时长）。
+
+---
+
 ## 本轮（#327，2026-12-20）换风格锁冒烟：国漫（2D 族）漂成 3D 的五处修复
 
 前两轮跑的是写实摄影（P18 `cinematic_film`）与 3D 族（P17）。这轮换到 **2D 族的 `guoman`（国漫新番）**，因为它的风格锁自带 `semi-realistic cel shading`，正好卡在 2D↔3D 边界上。新建 P19（仙侠、16:9、25 镜）全链路实测，修掉 5 条：

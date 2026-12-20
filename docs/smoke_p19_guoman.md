@@ -66,10 +66,29 @@
 | 2 | 令牌没进资产库 | 少将手中的令牌在 s10/s11/s20/s23 是关键物，但拆解没把它识别成道具，画面只能现编 |
 | 3 | 8 镜内容级 fail | s3 碎玉没入画、s4 多出铁链、s6 长剑比例像海报 + 发色偏白、s7/s16 上衣颜色偏灰、s13/s16 动作不符、s15 多出绿手镯、s23 空镜里出现 2 人 + 发光十字架 |
 | 4 | 首帧速度 | 8G 卡单镜 2–2.5 分钟、双人合成 4–6 分钟；比 P18 慢不到，但 25 镜整批仍要 50+ 分钟 |
-| 5 | 视频 | 5–6 分钟/条，25 条约 2 小时（本轮仍在跑） |
+| 5 | 视频 | 已完成：25 镜全部出片，单条 1–2 分钟（8G 换页波动大），整批约 50 分钟；尾段两次因 ComfyUI 退出/卡死中断，靠幂等补跑补齐 |
+
+## 4.1 视频 → 成片（#328，本轮续跑）
+
+25 镜 i2v 全部出齐（`vid_wan21_480p`，单帧 49 帧封顶），过程里连撞两次环境问题、查出两个真实链路缺陷：
+
+| 现象 | 定位 | 修复 |
+|---|---|---|
+| 尾段 s22–s25 全失败，报 `All connection attempts failed` | ComfyUI 8188 进程在批量末尾自行退出（不是代码错误） | 用原命令行重启 ComfyUI，`batch-videos` 幂等补跑 |
+| s23 卡在「采样 4/4」40 分钟以上，`/interrupt` 无响应，GPU 100%/7.3GB | 8G 卡在 832×468×49 帧解码阶段换页卡死，进程已不处理队列 | 结束进程树 → 重启 → 单镜补跑成功；`/interrupt` 对这类**推理中**卡死无效，只能重启 |
+| **每镜 4–5s 的镜头出片只有 3.06s** | 单帧 i2v 为防末帧跑飞封顶 49 帧（16fps≈3.06s），`export_final` 按视频真实长度拼 → 整集从 103s 缩到 ~80s，台词整体前移 | `generate_shot_video` 出片后加**时长对齐**：`setpts` 等比拉到声明 duration（只做变短方向，上限 1.75 倍），写回 `video_path` 并在 meta 记 `retime` |
+| **103s 成片音轨只有 4.79s** | `export_final` 台词轨滤镜 `adelay=…,atrim=0:remain`：先延迟再按"镜内可用时长"从 0 截，截掉的正好是延迟后的台词本身，只剩前几秒有声 | 改为 `atrim=0:{start+adur}` + `asetpts` 复位；混音结果再掐到成片总长 |
+
+验收（全部实测）：
+
+- 25 条镜头视频时长与拆解 duration 逐镜对齐：25/25 `OK`（见 `docs/screenshots/p19_video_frames_sheet.png`，每格标 `实际/目标`）
+- 成片 `backend/data/projects/19/export/final_ep7.mp4`：**102.81s**，832×464 @16fps，h264+aac，16.6 MB
+- 音轨 **101.53s / 60 kbps**（修前 4.79s）：ASR 复核 19 行字幕覆盖 07s→100s，台词确实铺满全片
+- 烧字幕 SRT 954 B，`final_ep7_asr.srt` 19 行（外录/校对用，不参与烧录）
 
 ## 5. 归档
 
+- 成片抽帧联系表：`docs/screenshots/p19_video_frames_sheet.png`（25 格，标实际/目标时长）
 - 首帧联系表：`docs/screenshots/p19_firstframes_sheet.png`（25 格，绿=pass / 橙=fail）
 - s2 修复前后：`docs/screenshots/p19_s2_merge_before_after.png`
 - 资产：`backend/data/projects/19/assets/p19_portrait{41..44}_sheet_*.png`（21:9 三视图 + 面部特写四格，硬绑生效）、`p19_scene9_*`、`p19_prop{9,10,11}_*`

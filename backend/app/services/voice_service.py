@@ -833,11 +833,15 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
             # 行开始按实际音频时长顺序排布（不再是镜内平分），越过镜尾则贴到镜尾
             start = min(cur_line, max(cursor, shot_end - adur))
             remain = max(shot_end - start, 0.5)
+            # 【#328】这里以前写的是 atrim=0:remain —— 先 adelay 再按"镜内可用时长"
+            # 从 0 开始截。镜头起点在 0.15s 之后的台词，adelay 出来的前 N 秒是静音，
+            # 于是被截掉的正好是台词本身：整片只剩前几秒有声音（实测 103s 成片
+            # 混完只有 4.79s 音轨）。正确做法是截到「起点+本行时长」。
             filters.append(
                 f"[{len(mix_inputs) + 1}:a]aresample=44100,"
                 f"aformat=channel_layouts=stereo,"
                 f"adelay={int(start * 1000)}|{int(start * 1000)},"
-                f"atrim=0:{remain}[a{n}]")
+                f"atrim=0:{start + adur:.3f},asetpts=PTS-STARTPTS[a{n}]")
             mix_inputs.append(f"[a{n}]")
             n += 1
             # 字幕只放台词本身，不带说话人名（说话人由配音音色区分）；
@@ -962,8 +966,11 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
 
     if mix_inputs:
         head = ";".join(filters)
+        # 【#328】混音结果掐到成片总长：amix 取最长输入，台词行贴镜尾时可能多出零点几秒，
+        # 容器时长会被音频撑长，跟画面最后一帧对不齐（剪辑软件里表现为尾巴黑帧）。
         fc = (head + ";" if head else "") + "".join(mix_inputs) + \
-             f"amix=inputs={len(mix_inputs)}:duration=longest:normalize=0[mixout]"
+             f"amix=inputs={len(mix_inputs)}:duration=longest:normalize=0[mixraw];" \
+             f"[mixraw]atrim=0:{total_dur:.3f}[mixout]"
         mixed = export_dir / f"final_ep{eid}_mix.mp4"
         cmd = [str(FFMPEG), "-y", "-i", str(novoice)]
         for it in inputs:
