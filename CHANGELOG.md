@@ -25,6 +25,14 @@
   - 首帧 **20/20 pass**（`docs/screenshots/p18_ep5_firstframes_sheet.png` 逐格标 qc）；s7 拿到铁锹+白骨+飞土、s17 拿到跌入流沙+倾倒的灯。
   - 视频链路：清空 `video_path` 后 `POST /api/episodes/5/batch-videos {"with_end_frame":true}`（task 2007，20 镜 + 5 个尾帧，8G 卡约 2 小时）→ `POST /api/episodes/5/export-final` 出成片；日志 `backend/data/projects/18/_rerun_videos.log`。
 
+  **⑥ 首帧 cfg 1.0 → 2.5：负向词从"写了但没生效"变成"真生效"**
+  - 用户看 s2 原话说「图多了一只手」，并指出之前明明加过负面提示词。查证结果：`negative_for()` 里那串 `extra fingers, fused fingers, six fingers, malformed hands, oversized hands, macro hand…` 确实齐，但首帧模板 `char_portrait_qwen.json` 的 `KSampler.cfg = 1.0` —— **ComfyUI 在 cfg==1 时不算 unconditional 分支，正负条件不做差，负向词一个都没进采样**。负向唯一渠道是 `NAGuidance(nag_scale 4.0)`，NAG 管整体质感（lowres/水印/糊），管不了"几根手指"。
+  - 改法：`cfg 1.0 → 2.5`（`workflows/char_portrait_qwen.json`）。`load_template` 每次读盘无缓存，改完即时生效，不用重启后端。
+  - **硬证据**：ComfyUI `/history` 里新提交的 prompt `ac6a538a…` 的 `KSampler.cfg = 2.5`，同批更早的 `240164d4…` 仍是 1.0。
+  - **耗时实测**：s2 162 s、s4 124 s（cfg 2.5），同镜 cfg=1 时约 85–90 s —— 慢 40–80%，不是理论上的"翻倍"（NAG 本来就在算注意力引导）。
+  - **画面实测**：s4 从"四指挤成一坨"变成五指结构清楚、指缝分开；s2 的畸形前伸手消失（双手改成交叠抱灯）。**代价**：s2 构图从半身退成全景，与卡片"近景"不符 —— 负向生效会连带改变构图取向，已在文档记边界。
+  - 另一个独立缺口：`hand_qc.py` 用 MediaPipe 21 点，只测**指骨比与指序**，测不出"指缝粘连/多指融合"（s2 被强行拟合成正常骨架 → "手型正常"），手掌正对镜头时关键点直接检测失败（s4 → "未检出手，跳过"）。所以这两镜是整个 QC 判据的盲区，不是阈值问题。
+
 - **#329 P18 分镜"各演各的"：承接、因果、像素约束三层修复（2026-12-20）**：用户看完成片原话是「所有的分镜完全没有关联性，各自演各自的，没有叙事逻辑，没有承接，完全不知道发生了什么」。逐字段读 `shots` 表后确认这不是"某一镜画错了"，是**三层同时缺失**，任何一层单独修都看不出效果。
 
   **① 承接文案是空的（`continuity.py`）**

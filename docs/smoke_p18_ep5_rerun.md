@@ -77,7 +77,42 @@ detail shot of the empty space, no people, the place itself is the subject, half
 - 视频：清空 `video_path` 后 `POST /api/episodes/5/batch-videos {"with_end_frame":true}`（task 2007），20 镜 + 5 个接续尾帧，8G 卡预计约 2 小时；完成后 `POST /api/episodes/5/export-final` 出成片。
 - 流水线与日志：`backend/_p18_ep5_videos.py`、`backend/data/projects/18/_rerun_videos.log`、清空前的备份 `_video_paths_backup_<epoch>.json`。
 
-## 6. 仍存在的边界
+## 6. 追加：首帧 cfg 1.0 → 2.5（负向词原来没进采样）
+
+用户指出 s2「图多了一只手」，并追问"之前明明加过负面提示词"。
+
+查证链条：
+
+| 环节 | 事实 |
+|---|---|
+| 负向词表 | `negative_for()` 里已有 `extra fingers, fused fingers, six fingers, malformed hands, oversized hands, macro hand, hand filling the frame …`（#302 加的） |
+| 首帧模板 | `char_portrait_qwen.json`：`KSampler.cfg = 1.0`，`positive = TextEncodeQwenImage21[0]`，`negative = TextEncodeQwenImage21[1]` |
+| ComfyUI 行为 | `cfg == 1.0` 时**不算 unconditional 分支**，正负条件不做差 → 负向词等于没写 |
+| 唯一渠道 | `NAGuidance(nag_scale 4.0)`：管整体质感（lowres/水印/糊），管不了手指数量与结构 |
+
+改法：`cfg 1.0 → 2.5`。`load_template` 每次读盘、无缓存，改完即时生效，不必重启后端。
+
+**硬证据**：ComfyUI `/history` 中新 prompt `ac6a538a…` 的 `KSampler.cfg = 2.5`，同批更早的 `240164d4…` 仍是 `1.0`。
+
+**耗时与画面实测**
+
+| 镜 | cfg=1（旧） | cfg=2.5（新） | 画面变化 |
+|---|---|---|---|
+| s4 手掌特写 | ≈85 s，"四指挤成一坨" | 124 s，五指结构清楚、指缝分开 | 修复 |
+| s2 双人对峙 | ≈90 s，前伸的手畸形 + 视觉上像多一只手 | 162 s，畸形手消失（双手交叠抱灯） | 修复，但**构图从半身退成全景**，与卡片"近景"不符 |
+
+结论：负向真生效后手部结构明显改善，代价是构图取向会被负向带偏，两者要一起看。
+
+## 7. QC 的手部盲区（本轮未修）
+
+`hand_qc.py` 用 MediaPipe 21 点，只测**指骨长度比 + 指序**：
+
+- 手指融合/粘连时，检测器会强行拟合成 5 指 21 点 → 量出来"手型正常"（s2 实测）。
+- 手掌正对镜头、手指并拢（s4）时关键点检测直接失败 → 返回"未检出手，跳过"。
+
+所以这两镜能一路绿灯不是阈值松，而是判据看不见这类缺陷。补法（未实施）：检出手框后裁切放大，用 VL 再问一次"几根手指、指缝是否分开"；检出后走手部 inpainting 重绘。
+
+## 8. 仍存在的边界
 
 - **空镜 + 工具主语**（第 4 节）只有定点修法，没有通用修法。
 - `vid_h3_turbo` 4 步对 `last_frame` 收敛弱（#329 已记录）：双帧接续只能保"同人同场同光"，像素级接缝要靠全步数档。

@@ -364,6 +364,10 @@ identical twins, repeated person, extra person with the same look`。
 
 结果：首帧 **20/20 pass**（`docs/screenshots/p18_ep5_firstframes_sheet.png`），随后清空 `video_path` 跑 `batch-videos {"with_end_frame":true}`（task 2007）→ `export-final` 出成片。
 
+**首帧 cfg 1.0 → 2.5**：用户指出 s2「图多了一只手」。查证发现负向词（`extra fingers, fused fingers, malformed hands…`）虽已写进 `negative_for()`，但首帧模板 `KSampler.cfg = 1.0` —— ComfyUI 在 cfg==1 时不算 unconditional 分支，**正负条件不做差，负向词一个都没进采样**，唯一渠道是 `NAGuidance`（治质感不治手指）。改 `cfg=2.5` 后 `/history` 证实 `KSampler.cfg = 2.5`；s4 从"四指挤成一坨"变成五指结构清楚，s2 畸形手消失，代价是 s2 构图从半身退成全景。耗时 124–162 s/镜（cfg=1 时约 85–90 s）。
+
+另记一个判据盲区：`hand_qc.py` 的 MediaPipe 21 点只测指骨比与指序，测不出"指缝粘连/多指融合"（s2 被拟合成正常骨架），手掌正对镜头时还会直接检不出（s4）。
+
 完整过程：`docs/smoke_p18_ep5_rerun.md`。
 
 ---
