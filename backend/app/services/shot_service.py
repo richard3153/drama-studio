@@ -352,10 +352,16 @@ def negative_for(preset_key: str, genre: str = "", no_hands: bool = False,
                "jpeg artifacts, worst quality, blurry, deformed, "
                "cropped figure, extra limbs, "
                + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key, beauty))
+        _ft, _fn = _fam_anchor(preset_key)
+        if _ft:
+            out = out + (", " + _fn if _fn else "")
         return _beauty_neg(beauty, out) if beauty else out
     out = ("nsfw, lowres, bad anatomy, bad hands, " + extra + ", text, watermark, "
            "signature, jpeg artifacts, worst quality, blurry, deformed, "
            + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key, beauty))
+    _ft, _fn = _fam_anchor(preset_key)
+    if _ft:
+        out = out + (", " + _fn if _fn else "")
     return _beauty_neg(beauty, out) if beauty else out
 
 
@@ -2946,6 +2952,35 @@ def _style_lock_text(preset: str | None) -> str:
         return ""
 
 
+# 【#327】按风格族的"反族"负向 + 句尾族锚。2D 族（国漫/厚涂/水墨）最大失效模式是
+# 被半写实先验拉成 3D CG：`_ANTI_NEG_BY_FAM` 为动漫族**故意不含** cgi/3d render 词
+# （那是为了防"塑料感"误伤），结果 3D 渲染没有任何负向拦；同时风格锁写在第 1 段、
+# 编辑/合成类底模对头部服从度低。P19（guoman）实测 25 镜里 11 镜被质检判
+# "要 2D 动画，画面是 3D"。两处一起补：正向句尾再锚一次 + 负向加反族词。
+_FAM_TAIL_2D = ("single flat cel-shaded 2D animation frame, clean ink lineart, "
+                "flat matte color fills, painterly 2D background, no 3D render, "
+                "no photoreal skin")
+_FAM_NEG_2D = ("3d render, cgi, octane render, unreal engine, vray render, "
+               "photorealistic, realistic skin texture, subsurface scattering, "
+               "plastic 3d model, pixar style, disney 3d")
+_FAM_TAIL_3D = ("single clean stylized 3D CG frame, physically based shading, "
+                "consistent 3D character model, no live-action photo")
+_FAM_NEG_3D = "live-action photograph, real human photo, 2D flat cel shading"
+
+
+def _fam_anchor(preset: str | None) -> tuple[str, str]:
+    """返回 (句尾正向族锚, 负向反族词)；写实族两者都为空。"""
+    try:
+        fam = style_family(preset)
+    except Exception:
+        return "", ""
+    if fam in ("anime", "paint"):
+        return _FAM_TAIL_2D, _FAM_NEG_2D
+    if fam == "3d":
+        return _FAM_TAIL_3D, _FAM_NEG_3D
+    return "", ""
+
+
 def _force_style_head(text: str, lock: str, *, window: int = 140) -> str:
     """【#250】把风格锁钉成本次提示词的第一个词。
 
@@ -3291,6 +3326,11 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 print(f"[#263] s{shot.idx} 补人体结构约束", flush=True)
     except Exception as _e:
         print(f"[#263] 人体结构兜底失败 s{shot.idx}: {_e}", flush=True)
+    # 【#327】2D 族句尾族锚：风格锁在第 1 段，但 Qwen 对尾部也有服从性，
+    # 头尾各锚一次才压得住"半写实 → 3D CG"的漂移（P19 单镜实测 11/25 被判 3D）。
+    _fam_tail, _fam_neg = _fam_anchor(getattr(project, "style_preset", None))
+    if _fam_tail and _fam_tail.split(",")[0].lower() not in (prompt or "").lower()[-200:]:
+        prompt = f"{prompt}, {_fam_tail}"
     # 【#198】落库的 prompt 必须等于**实际发给模型的这一串**。
     # 原来 `_record_frame` 记的是 `shot.image_prompt`（拆解落库的原始值），
     # 而运行时兜底（场景词/外形锚词/站位词/特效词/室内天气摘除）全都是在它之后
@@ -5697,11 +5737,32 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
         "cave", "catacomb", "sarcophagus", "torch", "oil lamp", "hanfu",
         "古墓", "墓", "汉代", "古代", "宫殿", "客栈", "油灯"))
     if "night" in _lit or "night" in (getattr(shot, "scene_name", "") or ""):
-        if _premodern:
+        # 【#327 P19 现场】旧代码把"前现代 + 夜"一律写成"dark enclosed ancient interior"，
+        # 于是 [外][夜] 暴雨的锁妖井边被合成成"洞窟 + 火把 + 无雨"（s2 实测），
+        # 与剧本的暴雨外景直接冲突。内外景必须分开写。
+        # 【#327 二修】首版用 `k in _sc_hint` 判室内，被**子串**骗了：镜头卡的
+        # "with headroom above" 命中 "room"、"grey streaks at temples" 命中 "temple"，
+        # 结果 int_ext 明明写着"外"，仍然走室内火把分支（s21 实测：悬崖井边变砖墙洞窟）。
+        # 现在以 int_ext 为权威；只有它为空时才退回关键词，且一律按词边界匹配。
+        _ie = (getattr(shot, "int_ext", "") or "")
+        if "内" in _ie:
+            _indoor = True
+        elif "外" in _ie:
+            _indoor = False
+        else:
+            _indoor = bool(re.search(
+                r"\b(indoor|interior|cave|cavern|tomb|catacomb|room|hall|chamber|"
+                r"underground|basement|tunnel)\b", _sc_hint))
+        if _premodern and _indoor:
             _merge_tail += (", the scene is a dark enclosed ancient interior lit only by "
                             "warm torch flame and a dim oil lamp, heavy darkness beyond "
                             "the firelight, smoke haze in the air, no electric light, "
                             "no street lamps, no daylight, no wet asphalt, no modern city")
+        elif _premodern:
+            _merge_tail += (", the scene is outdoors at night in heavy rain, torch flame and "
+                            "oil lanterns are the only light sources, wet stone ground "
+                            "reflecting the flames, rain streaks visible, no electric light, "
+                            "no street lamps, no modern buildings, no daylight")
         else:
             _merge_tail += (", the whole scene is at night, cool blue street-lamp key light and "
                             "warm sodium accents, dark night sky, wet pavement mirroring the lamps, "
@@ -5738,6 +5799,24 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
     if _close_merge:
         _cneg += (", full body shot, feet, legs, wide shot, distant figures, tiny heads, "
                   "crowded environment")
+    # 【#327】合成底模 img_qwen_image 是"半写实"先验：2D 族（国漫/厚涂/水墨…）的
+    # 双人镜一律被它拉成 3D CG（P19 s2 实测：单人镜是赛璐璐国漫，合成镜变 3D 渲染，
+    # 质检按"要 2D 动画，画面是 3D"判 fail —— 判据没错，是这一步漂了）。
+    # 风格锁写在最前对编辑/合成类模型权重偏低，必须在**句尾**再加一次族锚，并把反族词写进负向。
+    try:
+        _fam = style_family(getattr(project, "style_preset", None))
+    except Exception:
+        _fam = ""
+    if _fam in ("anime", "paint"):
+        _mp += (", single flat cel-shaded 2D animation frame, clean ink lineart, "
+                "flat color fills, painterly 2D background, no 3D render, no photoreal skin")
+        _cneg += (", 3d render, cgi, octane render, unreal engine, photorealistic, "
+                  "realistic skin texture, subsurface scattering, plastic 3d model, "
+                  "pixar style, disney 3d")
+    elif _fam == "3d":
+        _mp += (", single clean stylized 3D CG frame, physically based shading, "
+                "consistent 3D character model, no live-action photo")
+        _cneg += ", live-action photograph, real human photo, 2D flat cel shading"
     shot._sent_prompt = _mp
     try:
         out = [await _qwen_t2i(comfy, model, _mp,

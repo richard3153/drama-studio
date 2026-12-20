@@ -339,6 +339,25 @@ identical twins, repeated person, extra person with the same look`。
 
 ---
 
+## 本轮（#327，2026-12-20）换风格锁冒烟：国漫（2D 族）漂成 3D 的五处修复
+
+前两轮跑的是写实摄影（P18 `cinematic_film`）与 3D 族（P17）。这轮换到 **2D 族的 `guoman`（国漫新番）**，因为它的风格锁自带 `semi-realistic cel shading`，正好卡在 2D↔3D 边界上。新建 P19（仙侠、16:9、25 镜）全链路实测，修掉 5 条：
+
+| # | 问题 | 做法 | 实测 |
+|---|---|---|---|
+| 1 | **2D 族双人合成镜漂成 3D**：单人镜是赛璐璐国漫，同场合成帧却是 3D 半写实；质检判「要 2D 动画，画面是 3D」 | 新增 `_fam_anchor(preset)`：2D 族给「句尾族锚（`single flat cel-shaded 2D animation frame, clean ink lineart…`）+ 反族负向（`3d render, cgi, octane render, unreal engine, pixar style…`）」，3D 族反向给；**合成路径与单镜路径都接**（动漫族的 `_ANTI_NEG_BY_FAM` 当初为防塑料感故意不含 3d 词，等于 3D 无人拦） | 修前 25 镜 **11 镜**被判 2D/3D 不符；修后 **0 镜**，整批 9 pass/16 fail → **17 pass/8 fail**（剩余全是内容级） |
+| 2 | **「暴雨夜外景」被写成「洞窟+火把」**：`_merge_tail` 只判"前现代+夜"就无条件写 `dark enclosed ancient interior … no daylight` | 内外景分档：室内走火把油灯原句；室外走「暴雨夜 + 火把/油灯唯一光源 + 湿石反光 + 雨丝，no electric light / no modern buildings」 | s2 合成帧：修前洞内无雨 → 修后雨丝+悬崖井台+火把油灯 |
+| 2b | 上一条首版用子串判室内，被镜头卡自身的英文骗了：`headroom` 命中 `room`、`temples` 命中 `temple`，`int_ext=外` 仍走室内 | 改成 **`int_ext` 含"内/外"时作权威**，为空才退回关键词，且用 `\b` 词边界 | s21 悬崖井边不再变砖墙洞窟 |
+| 3 | **跨表 id 撞号**：`scene 9` 与 `prop 9` 同号，道具的 `asset` 任务被去重逻辑判成场景任务的重复，直接 `cancelled`（0 秒、无产物） | `queue._target_key()` 并入 `entity_type / role` | 单资产 `POST /api/regenerate` 正常落 `p19_prop9_main_*.png` |
+| 4 | 拆解四类机械错误：主体越界、同拍重复、`定帧`（i2v 会真冻住）、自己的特效掐自己 | 新增 `services/shot_consistency.py` 三闸门（`fix_offcast_subjects / dedupe_shots / de_freeze / fix_self_vfx`）串在道具收口之后；道具侧补别名合并、body-vfx 不当道具、手持单次出现即晋升 | 首轮 32 镜 → 25 镜；主体越界修 2 处、去重 5 镜、定帧 0、自噬 0 |
+| 5 | ComfyUI 单任务卡死 30+ 分钟，后续全部积压（`/interrupt` 与删队列均无效） | 确认 8188 只有一套 ComfyUI → 结束进程树 → 原命令行重启；启动日志显示 `3.78GB free / 8.00GB total`（启动前已被其它程序占约 4.2GB），8G 卡上 3 参考合成极易换页 | 重启后在跑的那批 6 镜判失败（环境原因），已重跑补齐 |
+
+报告：`docs/smoke_p19_guoman.md`；首帧联系表 `docs/screenshots/p19_firstframes_sheet.png`（25 格，绿 pass / 橙 fail）；修前修后 `docs/screenshots/p19_s2_merge_before_after.png`。
+
+> 本轮未解决（照实记）：少将造型"现代军装感"（角色服装需年代档）、令牌没进资产库、8 镜内容级 fail（碎玉没入画/多出铁链/长剑比例/服色偏差/空镜里出现 2 人）。
+
+---
+
 ## 本轮（#326，2026-12-20）QC 内容判据接年龄表 + GPU 任务串行锁
 
 P18 收尾留下的两条尾巴，这轮都从根上改掉：

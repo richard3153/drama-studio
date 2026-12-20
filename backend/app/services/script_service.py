@@ -3793,9 +3793,19 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
     known = {p.get("name", "") for p in assets.get("props", [])} | \
             {p.get("name", "") for p in new_props}
     known.discard("")
+    # 【#327】同一件东西两个名字先归一：碎玉 / 断玉 / 半块断玉 是同一块玉，
+    # 各按 1 次计数就会被逐个丢掉（P19 ep7 现场：全片主线道具"断玉"直接消失）。
+    _renames = _merge_prop_name_variants(all_shots, ref_counts)
+    if _renames:
+        prop_notes.setdefault("prop_alias", []).extend(
+            f"{k}→{v}" for k, v in sorted(_renames.items()))
     promoted = []
     for name, cnt in sorted(ref_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         if name in known:
+            continue
+        # 【#327】长在身上的特效（青纹/利爪）不是道具：不进库、不出图、不合成。
+        if _is_body_vfx_prop(name):
+            prop_notes.setdefault("body_vfx", []).append(f"{name}({cnt})")
             continue
         # 【#193】车窗玻璃 / 方向盘 / 隧道尽头红灯 这类"长在场景上"的东西不能被
         # "全片出现 ≥2 次"晋升成道具——它一旦成道具，资产库会多一张诡异的玻璃
@@ -3804,9 +3814,14 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
             prop_notes.setdefault("ambient_structure", []).append(
                 f"{name}({cnt})")
             continue
-        if cnt >= 2 or _is_text_paper_prop(name):
+        # 【#327】手持镜里被攥/举/托的道具，只出现一次也是叙事道具（断玉只被掏出来一次，
+        # 按"出现≥2次"的旧口径会连人带玉一起丢掉，镜头里就剩空手做动作）。
+        if cnt >= 2 or _is_text_paper_prop(name) or _held_in_action(all_shots, name):
             if cnt >= 2:
                 desc = f"剧本关键道具（全片出现{cnt}次，自动晋升）"
+            elif _held_in_action(all_shots, name):
+                desc = (f"剧本关键道具（全片仅 {cnt} 次，但被人物手持/举起，"
+                        "按「手持即道具」规则晋升：尺寸按实物比例锚，必须能被一只手拿住）")
             else:
                 desc = ("纸质文本道具（全片出现 1 次，按「带字纸」规则直接晋升）："
                         "牌面必须有真实内容——按本集剧本里的姓名 / 站名 / 金额 / 时间写，"
@@ -3865,6 +3880,75 @@ _AMBIENT_STRUCTURE_WORDS = (
 def _is_ambient_structure(name: str) -> bool:
     n = (name or "").strip()
     return bool(n) and any(w in n for w in _AMBIENT_STRUCTURE_WORDS)
+
+
+# 【#327】长在身上的特效不是道具。
+# P19 ep7 现场：道具库里冒出「青纹」「青色利爪」两张 core 道具（各被引用 2 次），
+# 它们是林晚手背青纹变的肢体特效，一旦成道具就会：①白出一张道具设计图；
+# ②首帧合成按"道具参考图"把它贴成一个独立物体（爪贴在人身上）。
+# 判据只认"明确是身体标记"的词，普通道具名不受影响。
+_BODY_VFX_WORDS = ("青纹", "剑纹", "血纹", "魔纹", "纹路", "利爪", "鬼手", "鳞片", "骨刺", "触手")
+
+
+def _is_body_vfx_prop(name: str) -> bool:
+    n = (name or "").strip()
+    return bool(n) and any(w in n for w in _BODY_VFX_WORDS)
+
+
+# 手持动词：道具在这句里被"拿/托/举"，哪怕全片只出现一次也是叙事道具，不能当陈设丢掉
+_HOLD_VERBS = ("掏", "托", "递", "举", "捧", "攥", "拎", "拿", "捏", "抓", "扯", "甩", "握", "按在")
+
+# 同物异名的修饰字："碎玉 / 断玉 / 半块断玉" 去掉修饰都是"玉"
+_PROP_MODIFIERS = ("破碎的", "半块的", "断裂的", "染血的", "沾血的", "破碎", "半块",
+                   "断裂", "染血", "碎", "断", "破", "旧", "残")
+
+
+def _prop_core(name: str) -> str:
+    n = (name or "").strip()
+    for m in _PROP_MODIFIERS:
+        if n.startswith(m) and len(n) > len(m):
+            return n[len(m):]
+    return n
+
+
+def _merge_prop_name_variants(all_shots: list[dict], ref_counts: dict) -> dict:
+    """同一件道具的多个叫法先合并计数，再谈晋升（只合"短名同核"，避免误合长名）。"""
+    groups: dict = {}
+    for n in list(ref_counts):
+        if len(n) <= 4:
+            groups.setdefault(_prop_core(n), []).append(n)
+    renames: dict = {}
+    for core, names in groups.items():
+        if len(names) < 2:
+            continue
+        keep = max(names, key=lambda n: (ref_counts.get(n, 0), len(n)))
+        for n in names:
+            if n == keep:
+                continue
+            renames[n] = keep
+            ref_counts[keep] = ref_counts.get(keep, 0) + ref_counts.pop(n, 0)
+    if renames:
+        for sh in all_shots:
+            props, new = sh.get("props") or [], []
+            for p in props:
+                p2 = renames.get(p, p)
+                if p2 not in new:
+                    new.append(p2)
+            sh["props"] = new
+    return renames
+
+
+def _held_in_action(all_shots: list[dict], name: str) -> bool:
+    import re as _re
+    for sh in all_shots or []:
+        act = str(sh.get("action") or "")
+        if not act or name not in act:
+            continue
+        for m in _re.finditer(re.escape(name), act):
+            head = act[max(0, m.start() - 6):m.start()]
+            if any(v in head for v in _HOLD_VERBS):
+                return True
+    return False
 
 
 def _is_text_paper_prop(name: str) -> bool:
@@ -5196,6 +5280,20 @@ async def breakdown_episode(db, task, params: dict) -> dict:
 
     update_progress(db, task, 0.93, "道具口径收尾：全片引用计数 → 晋升核心道具 / 剔除幽灵道具")
     _finalize_props(all_shots, assets, new_props, prop_refs, prop_notes)
+
+    # 【#327】拆解三闸门：主体越界 / 近重复镜 / 定帧。
+    # 位置很关键——必须在轴线、光影、导演执法、镜头语法之前：
+    # 这几个执法层都是"就地改字段并跨镜看"，先合并镜号才不会让执法层基于已删掉的镜算基线。
+    from . import shot_consistency
+    _sc = shot_consistency.apply(all_shots, cap=24)
+    all_shots = _sc["shots"]
+    if _sc["offcast_fixed"] or _sc["dropped"] or _sc["freeze_fixed"]:
+        update_progress(db, task, 0.935,
+                        f"拆解三闸门：主体越界改 {len(_sc['offcast_fixed'])} 镜 / "
+                        f"近重复合并 {len(_sc['dropped'])} 镜 / 定帧改微动 "
+                        f"{len(_sc['freeze_fixed'])} 镜")
+    for _i, _n in _sc["offcast_warn"]:
+        print(f"[#327] s{_i} {_n}", flush=True)
 
     # #174 180 度轴线执法：全片跑完再统一按场取基线。放在这里是因为要跨场次看，
     # 且必须在提示词组装（_translate_shot_slots / _assemble_shot_prompts）之前，

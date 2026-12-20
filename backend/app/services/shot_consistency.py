@@ -1,0 +1,251 @@
+"""#327 拆解后处理三闸门：主体越界 / 近重复镜 / 定帧。
+
+为什么要有这一层：拆解是 LLM 逐场写的，它会在"单镜画面"里犯三类机械错误，
+而这三类错误每一类都被下游（首帧/视频/成片）成倍放大：
+
+1. **主体越界**：镜头 `characters` 只写了林晚，动作却写成「苏清右手利爪扣住林晚手腕」。
+   P19 ep7 s22/s23 现场：利爪是林晚手背青纹变的（同一集 s21 明写），却被安到苏清身上；
+   s22 还让"爪"去扣林晚自己的手腕。这种句子会直接进首帧提示词，模型只能照画。
+   规则可判的部分就地改：越界人名 → 本镜实到角色；再修"扣住自己"的自指宾语。
+2. **近重复镜**：同一件事（青纹浮现）连写 4 镜（P19 s7/s9/s21/s26），
+   成片就是同一格画面反复闪，且白烧 4 次显卡。同场同角色 + 动作文本高度重合 → 合掉后一镜。
+3. **定帧**：动作里写「拉远至…全身定帧」（P19 s24）。i2v 拿到"定格"就真的不动，
+   成片出现"视频却像图片"的静帧。这里把定格词改成环境微动句。
+
+全部就地改 `shots`（list[dict]），返回统计 + 问题清单，由调用方 decide 是否 update_progress。
+"""
+from __future__ import annotations
+
+import re
+from difflib import SequenceMatcher
+
+# 肢体类特效：这类词出现在"某人右手…"里时，归属是唯一的（谁的纹/爪就是谁的），
+# 因此可以直接判定越界人名是写错了。
+BODY_VFX = ("利爪", "青色利爪", "青纹", "剑纹", "血纹", "鳞片", "骨刺", "触手", "鬼手")
+
+# 定格类词：i2v 拿到就会真的冻住画面
+_FREEZE_RE = re.compile(r"[，,；;]?\s*(?:镜头)?(?:死死|猛地)?(?:定格|定帧|静帧|冻结)(?:一瞬|一帧|成定帧|至[^，。；]*)?")
+_MICRO_MOTION = "雨丝持续斜落，衣角与发丝被风扯动，画面不冻结"
+
+# 自指宾语：爪/手扣住"自己"。中间要原样保留（"右手利爪"），只换宾语那一个人名。
+_SELF_OBJ_RE = r"({actor})([^，。；]{{0,6}}?)(扣住|抓住|掐住|勒住|按住|捏住)({actor})"
+
+_PUNCT_RE = re.compile(r"[\s，,。.、；;：:「」“”\"'（）()！!？?~—\-]+")
+
+# 高信息量镜（点名、破碎、见血、爆发）：任何"合并"都不许删它们，
+# 否则上限一压就把"抓碎令牌"这种全片 pay-off 删掉（P19 实测：s22/s23 被删）。
+_KEEP_RE = re.compile(r"碎|裂|爆|撞|斩|刺穿|血|纹|爪|令牌|断玉|剑")
+
+
+def _names(shots: list[dict]) -> list[str]:
+    """全片出现过的角色名（按出现次数降序），用于识别"越界人名"。"""
+    from collections import Counter
+    c: Counter = Counter()
+    for sh in shots or []:
+        for n in (sh.get("characters") or []):
+            n = str(n or "").strip()
+            if n:
+                c[n] += 1
+    return [n for n, _ in c.most_common()]
+
+
+def _as_list(v) -> list[str]:
+    if isinstance(v, str):
+        try:
+            import json
+            v = json.loads(v)
+        except Exception:
+            v = [v]
+    return [str(x).strip() for x in (v or []) if str(x).strip()]
+
+
+def _fix_self_object(text: str, actor: str, other: str) -> str:
+    rx = re.compile(_SELF_OBJ_RE.format(actor=re.escape(actor)))
+    return rx.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{other}", text)
+
+
+_VERB = ("扣住", "抓住", "掐住", "勒住", "按住", "捏住", "握紧", "捏碎", "抬手", "俯视",
+         "踏", "踩", "后退", "抬头", "转身", "伸手", "挥", "劈", "刺", "弹", "举", "推")
+
+
+def _is_subject(text: str, name: str) -> bool:
+    """人名是不是这句的主语（句首，或逗号后紧跟动词/身体部位）。宾语位置不算越界。"""
+    for m in re.finditer(re.escape(name), text or ""):
+        before = text[:m.start()]
+        head = bool(re.search(r"(^|[，,。；;：:])\s*$", before))
+        tail = text[m.end():m.end() + 8]
+        if head and (any(tail.startswith(v) for v in _VERB)
+                     or re.match(r"(的)?(右|左)?(手|指|掌|腕|臂|身体|身影|脸)", tail)):
+            return True
+    return False
+
+
+def fix_offcast_subjects(shots: list[dict]) -> dict:
+    """主体越界：动作里出现本镜 cast 之外的角色名 → 归属肢体特效的改回本人，其余只报不擅改。"""
+    episode_names = _names(shots)
+    scene_cast: dict = {}
+    for sh in shots or []:
+        scene_cast.setdefault(sh.get("scene_no"), set()).update(_as_list(sh.get("characters")))
+    fixed, warn = [], []
+    for sh in shots or []:
+        cast = _as_list(sh.get("characters"))
+        act = str(sh.get("action") or "")
+        if not cast or not act:
+            continue
+        present = set(cast)
+        strangers = [n for n in episode_names if n not in present and n in act]
+        if not strangers:
+            continue
+        # 只有"主语位置"才算越界：宾语位置（苏清俯视林晚里的林晚）是正常称呼。
+        subjects = [n for n in strangers if _is_subject(act, n)]
+        if not subjects:
+            continue
+        owner = cast[0]
+        others = [n for n in sorted(scene_cast.get(sh.get("scene_no")) or set())
+                  if n not in present]
+        other = others[0] if others else "对手"
+        new = act
+        for s in subjects:
+            new = new.replace(s, owner)
+        new = _fix_self_object(new, owner, other)
+        if new != act:
+            sh["action"] = new
+            slots = sh.get("image_slots")
+            if isinstance(slots, dict) and slots.get("subject_action"):
+                slots["subject_action"] = new
+            note = f"主体越界：{'、'.join(subjects)}→{owner}"
+            sh["state"] = (str(sh.get("state") or "") + f"｜{note}")[:80]
+            fixed.append((sh.get("idx"), note))
+    return {"fixed": fixed, "warn": warn}
+
+
+def _norm_action(text: str) -> str:
+    t = _PUNCT_RE.sub("", str(text or ""))
+    for w in ("镜头", "画面", "特写", "近景", "中景", "全景", "远景", "拉远", "推向"):
+        t = t.replace(w, "")
+    return t
+
+
+def _sim(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a in b or b in a:
+        return 0.95
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def _beat_key(sh: dict) -> tuple:
+    """同一拍的结构指纹：同场 + 同 cast + 同景别 + 同"关键物"。
+    文本改写骗不过它——P19 s7/s9 换了说法（细纹/纹路）其实是同一格青纹特写。"""
+    act = str(sh.get("action") or "")
+    tokens = [t for t in BODY_VFX if t in act]
+    tokens += [p for p in _as_list(sh.get("props")) if p and p in act]
+    return (sh.get("scene_no"), "|".join(_as_list(sh.get("characters"))),
+            str(sh.get("shot_size") or ""), tokens[0] if tokens else "")
+
+
+def dedupe_shots(shots: list[dict], cap: int = 24, thresh: float = 0.82) -> dict:
+    """近重复镜合并 + 单集镜数上限（同场同 cast，动作文本高度重合即视为同一拍）。"""
+    shots = shots or []
+    keep: list[dict] = []
+    dropped: list[tuple] = []
+    seen_keys: set = set()
+    for sh in shots:
+        cast = "|".join(_as_list(sh.get("characters")))
+        act = _norm_action(sh.get("action") or "")
+        key = _beat_key(sh)
+        if key[3] and key in seen_keys and not str(sh.get("dialogue") or "").strip():
+            dropped.append((sh.get("idx"), "-", "同拍重复（关键物+景别一致）"))
+            continue
+        hit = None
+        for k in reversed(keep[-4:]):
+            if k.get("scene_no") != sh.get("scene_no"):
+                continue
+            if "|".join(_as_list(k.get("characters"))) != cast:
+                continue
+            if _sim(_norm_action(k.get("action") or ""), act) >= thresh:
+                hit = k
+                break
+        if hit is not None:
+            dropped.append((sh.get("idx"), hit.get("idx"), "近重复"))
+        else:
+            keep.append(sh)
+            if key[3]:
+                seen_keys.add(key)
+    # 上限：仍然超，就把"和相邻镜最像"的冗余拍掉；高信息量镜（见 _KEEP_RE）不参与。
+    while len(keep) > max(cap, 1):
+        best, best_i = 0.0, None
+        for i in range(1, len(keep)):
+            a, b = keep[i - 1], keep[i]
+            if a.get("scene_no") != b.get("scene_no"):
+                continue
+            if str(b.get("dialogue") or "").strip() or _KEEP_RE.search(str(b.get("action") or "")):
+                continue
+            s = _sim(_norm_action(a.get("action") or ""), _norm_action(b.get("action") or ""))
+            if s >= best:
+                best, best_i = s, i
+        if best_i is None:
+            break
+        dropped.append((keep[best_i].get("idx"), keep[best_i - 1].get("idx"), "超上限合并"))
+        keep.pop(best_i)
+    if dropped:
+        for i, sh in enumerate(keep, 1):
+            sh["idx"] = i
+    return {"shots": keep, "dropped": dropped}
+
+
+def de_freeze(shots: list[dict]) -> list[tuple]:
+    """定格/定帧 → 环境微动。i2v 里写"定格"必然出静帧。"""
+    fixed = []
+    for sh in shots or []:
+        act = str(sh.get("action") or "")
+        if not act or not _FREEZE_RE.search(act):
+            continue
+        new = _FREEZE_RE.sub("", act).strip(" ，,。；;")
+        if new and not new.endswith(("动", "落", "晃")):
+            new = f"{new}，{_MICRO_MOTION}"
+        sh["action"] = new
+        slots = sh.get("image_slots")
+        if isinstance(slots, dict) and slots.get("subject_action"):
+            slots["subject_action"] = new
+        fixed.append((sh.get("idx"), act))
+    return fixed
+
+
+def fix_self_vfx(shots: list[dict]) -> list[tuple]:
+    """肢体特效打自己： 「林晚的脖颈被青色利爪扣住」——爪是她自己的（同一集明写青纹变爪），
+    这种句子进首帧就会被画成"自己被自己的爪子掐住"。改成可拍的自残/反噬写法：
+    "{人}的{部位}被勒紧，{特效}在身侧暴涨张开"。"""
+    fixed = []
+    for sh in shots or []:
+        act = str(sh.get("action") or "")
+        cast = _as_list(sh.get("characters"))
+        if not act or len(cast) != 1:
+            continue
+        owner = cast[0]
+        vfx = next((t for t in BODY_VFX if t in act), "")
+        if not vfx:
+            continue
+        rx = re.compile(rf"{re.escape(owner)}的(脖颈|咽喉|喉咙|手腕|肩|胸口)被[^，。；]{{0,8}}"
+                        rf"({re.escape(vfx)})[^，。；]{{0,4}}(扣住|勒住|掐住|按住在?)")
+        if not rx.search(act):
+            continue
+        part = rx.search(act).group(1)
+        new = f"{owner}的{part}被勒紧，手背的{vfx}在身侧暴涨张开"
+        sh["action"] = new
+        slots = sh.get("image_slots")
+        if isinstance(slots, dict) and slots.get("subject_action"):
+            slots["subject_action"] = new
+        fixed.append((sh.get("idx"), act))
+    return fixed
+
+
+def apply(shots: list[dict], cap: int = 24) -> dict:
+    off = fix_offcast_subjects(shots)
+    dd = dedupe_shots(shots, cap=cap)
+    shots = dd["shots"]
+    fr = de_freeze(shots)
+    sv = fix_self_vfx(shots)
+    return {"offcast_fixed": off["fixed"], "offcast_warn": off["warn"],
+            "dropped": dd["dropped"], "freeze_fixed": fr, "self_vfx_fixed": sv,
+            "shots": shots}

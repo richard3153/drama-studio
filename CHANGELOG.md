@@ -1,5 +1,34 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#327 国漫风格锁冒烟（P19）暴露的 5 处缺陷（2026-12-20）**：用户要求「新跑冒烟测试，尝试不同风格锁，检查问题并修复」。换了与 P18（写实摄影 `cinematic_film`）、P17（3D 族）都不同族的 `guoman`（国漫新番，2D 族，风格锁里带 `semi-realistic cel shading`）新建 P19（`genre=xuanhuan_xianxia`、16:9、25 镜），全链路实测后修掉下面 5 条，每条都有"修前/修后"画面。
+
+  **① 2D 族双人合成镜漂成 3D（最严重，11/25 镜）**
+  - 现象：单人镜是赛璐璐国漫，同一场的双人合成帧却是 3D 半写实 + 洞内火把，质检判「要 2D 动画，画面是 3D」。
+  - 根因三层：合成底模 `img_qwen_image` 是半写实先验；风格锁只写在提示词第 1 段（编辑/合成类模型对头部服从度低）；`_ANTI_NEG_BY_FAM` 里动漫族**故意不含** `cgi / 3d render`（防塑料感误伤），导致 3D 渲染没有任何负向拦截。
+  - 修法（`shot_service.py`）：新增 `_fam_anchor(preset)`——2D 族返回「句尾族锚 + 反族负向」（`single flat cel-shaded 2D animation frame, clean ink lineart…` / `3d render, cgi, octane render, unreal engine, pixar style, disney 3d…`），3D 族反向给；**合成路径与单镜路径都接**（单镜侧接在 `negative_for()` 与落库前 prompt 收口处）。
+  - 实测：修前 25 镜 11 镜被判 2D/3D 不符；修后 **0 镜**，整批质检从 9 pass/16 fail 变 **17 pass/8 fail**，剩余 fail 全是内容级（道具没入画、多出物件、服色偏差）。
+
+  **② 合成路径把「暴雨夜外景」写成「洞窟 + 火把」**
+  - `_merge_tail` 原来只判"前现代 + 夜"就无条件追加 `dark enclosed ancient interior … no daylight`，`[外][夜]` 的井边被合成成室内、雨也没了。改为内外景分档：室内原句；室外 `outdoors at night in heavy rain, torch flame and oil lanterns are the only light sources, wet stone reflecting flames, rain streaks visible, no electric light / no modern buildings`。
+  - **二修（值得记的坑）**：首版用子串判室内，被镜头卡自身的英文骗了——`with headroom above` 命中 `room`、`streaks at temples` 命中 `temple`，`int_ext=外` 仍走室内分支（s21 实测变砖墙洞窟）。改成 **`int_ext` 含"内/外"时作权威**，为空才退回关键词，且用 `\b` 词边界。
+
+  **③ 道具/场景跨表 id 撞号，资产任务被误合并**
+  - `queue._target_key()` 原来只取 `(type, id)`：`scene 9` 与 `prop 9` 撞号，prop 9（碎玉）的 `asset` 任务被判成 scene 9 的重复，直接 `cancelled`（0 秒完成、无产物）。
+  - 修法：去重键并入 `entity_type / role`。验收：`POST /api/regenerate` 单资产重出可正常落 `p19_prop9_main_*.png`。
+
+  **④ 拆解四类机械错误 → 新增三闸门模块**
+  - 新增 `backend/app/services/shot_consistency.py`：`fix_offcast_subjects()`（主语不在 cast 表里按"谁有对应肢体"改写）、`dedupe_shots()`（同拍指纹 + 文本相似度 0.82 去重，`_KEEP_RE` 保护碎/裂/爆/纹/爪/令牌等高信息镜）、`de_freeze()`（`定帧` → 环境微动，否则 i2v 真冻住）、`fix_self_vfx()`（自己的特效掐自己 → 可拍的反噬写法）。
+  - 在 `script_service` 的 `_finalize_props` 之后、轴线执法之前串起来；道具侧补别名合并（`断玉→碎玉`）、body-vfx 词（`青纹/青色利爪`）不再当道具、手持单次出现即晋升道具。
+  - 实测：首轮 32 镜 → 重拆 25 镜，主体越界修正 2 处（s19/s20 苏清→林晚）、去重 5 镜、定帧 0、自噬 0。
+
+  **⑤ 环境层：ComfyUI 单任务卡死 30+ 分钟**
+  - 一次 3 参考合成任务在 8188 `running` 超过 30 分钟不动，后面积压全部堵死；`/interrupt`、删队列均无效（卡在节点内部），GPU 100%、显存 7.3/8.2GB。
+  - 处置：确认 8188 只有一套 ComfyUI（父子两进程）→ 结束进程树 → 按原命令行重启；重启日志 `Initial CUDA memory: 3.78GB free / 8.00GB total` 说明启动前约 4.2GB 已被其它程序占用，8G 卡上 3 参考合成极易换页。
+  - 代价：重启瞬间在跑的 s2–s7 判失败（环境原因，非代码），已重跑补齐。
+
+  - 相关文件：`backend/app/services/shot_service.py`、`backend/app/services/shot_consistency.py`（新增）、`backend/app/services/script_service.py`、`backend/app/scheduler/queue.py`、`docs/smoke_p19_guoman.md`（本轮报告）、`docs/screenshots/p19_firstframes_sheet.png`、`docs/screenshots/p19_s2_merge_before_after.png`。
+  - 未解决（已写入报告）：少将造型"现代军装感"（角色资产服装需年代档）、令牌没进资产库、8 镜内容级 fail（道具没入画/多物件/服色偏差）、首帧 2–2.5 分钟/镜、视频 5–6 分钟/条。
+
 - **#326 QC 内容判据接角色年龄表 + GPU 任务串行锁（2026-12-20）**：P18 收尾留了两条尾巴——① QC 把"措辞/年龄的取证偏差"当成画面错误，S1 连判 4 轮 fail、白烧 20 分钟；② 手工逐镜并发 5 条视频时有 3 条被判 `interrupted`，同一张 8G 卡上两条 i2v 撞在一起。这轮把两条都从根上改掉。
 
   **① 内容判据接年龄表（`frame_qc.py`）**

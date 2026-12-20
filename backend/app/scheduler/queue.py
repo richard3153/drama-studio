@@ -149,14 +149,24 @@ _active_targets: dict[tuple[str, int], int] = {}
 
 
 def _target_key(t: TaskRecord) -> tuple[str, int] | None:
+    """同目标判定键。
+
+    #327 修正：`asset` / `asset_compose` 这类任务的主键参数只是 **表内 id**，
+    而 scene 9 / prop 9 / character 9 是三张表各自的 9。旧实现只用 (type, id)，
+    P19 实测把「道具·碎玉(prop_id=9)」判成「场景·锁妖井边(scene_id=9)」的重复，
+    直接 cancelled —— 结果那个道具永远没有设计图，首帧只能凭空捏一块玉。
+    实体类型必须进键。
+    """
     try:
         p = json.loads(t.params_json or "{}")
     except Exception:
         return None
+    kind = str(p.get("entity_type") or p.get("role") or "").strip()
     for k in _DEDUP_KEYS:
         if p.get(k):
             try:
-                return (str(t.type), int(p[k]))
+                key = f"{t.type}:{kind}" if kind else str(t.type)
+                return (key, int(p[k]))
             except (TypeError, ValueError):
                 return None
     return None
