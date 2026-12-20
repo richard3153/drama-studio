@@ -541,24 +541,13 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
             "_brief": brief,
         })
 
-    # 【#332】切镜自检：没写理由 / 理由像套话的镜，只报告不改——
-    # 理由缺失时由程序替它编一个，正好掩盖"这刀没必要"，所以宁可在日志里点名。
-    try:
-        from . import director_thinking as _dt
-        _lint = _dt.plan_lint(plan_shots)
-        if not _lint["ok"]:
-            print(f"[#332] {scene.get('name')} 切镜理由缺失 {len(_lint['empty'])} 镜"
-                  f"（{_lint['empty'][:8]}）· 套话 {len(_lint['weak'])} 镜（{_lint['weak'][:8]}）",
-                  flush=True)
-    except Exception:
-        pass
-
-    # 【#333】分镜 QA：景别/运镜分布、重复 brief、时长预算、理由缺失，整场汇总成一条日志。
-    # 同样只报告不改镜——"全片都在动"这类失衡必须让人看见。
+    # 【#335】合并审计：缺理由 / 套话理由 / 景别分布 / 运镜占比 / 重复 brief / 预算，
+    # 一次说完。原来 #332 的 plan_lint 与 #333 的 qa 各报一遍，同一镜会被点两次名。
     try:
         from . import storyboard_skill as _sb
-        _rep = _sb.qa(plan_shots, total_sec=scene_sec)
-        _txt = _sb.format_report(_rep, name=str(scene.get("name") or ""))
+        _rep = _sb.audit(plan_shots, total_sec=scene_sec,
+                         name=str(scene.get("name") or ""))
+        _txt = _sb.format_report(_rep)
         if _txt:
             print(_txt, flush=True)
     except Exception:

@@ -118,14 +118,39 @@ def qa(shots: list[dict], total_sec: float = 0.0) -> dict:
     }
 
 
+def audit(shots: list[dict], total_sec: float = 0.0, name: str = "") -> dict:
+    """合并审计（#335）：分布 / 预算 / 缺理由 / 套话理由 / 重复 brief，一次说完。
+
+    #332 的 `plan_lint` 与 #333 的 `qa` 都在查"这刀有没有写理由"，口径还不同；
+    合成一处后日志只出一条，前端也只需读一个结构。
+    """
+    r = qa(shots, total_sec)
+    empty, weak = [], []
+    try:
+        from .director_thinking import plan_lint
+        _l = plan_lint(shots)
+        empty, weak = list(_l.get("empty") or []), list(_l.get("weak") or [])
+    except Exception:
+        pass
+    no_why = sorted(set(r.get("no_why") or []) | set(empty))
+    r["no_why"] = no_why
+    r["weak_why"] = weak
+    r["name"] = name
+    r["ok"] = not (no_why or weak or r["dup_briefs"] or r["size_skew"] or r["move_over"])
+    return r
+
+
 def format_report(r: dict, name: str = "") -> str:
     if not r or r.get("shots") is None:
         return ""
-    lines = [f"[#333] 分镜 QA{('·' + name) if name else ''}：{r['shots']} 镜，"
+    lines = [f"[#335] 分镜审计{('·' + name) if name else ''}：{r['shots']} 镜，"
              f"时长合计 {r['duration_sum']}s（预算 {r['budget']['expect']} 镜，"
              f"均 {r['budget']['avg']}s/镜）"]
     if r["no_why"]:
         lines.append(f"  · 缺切镜理由 {len(r['no_why'])} 镜：{r['no_why'][:10]}")
+    if r.get("weak_why"):
+        lines.append(f"  · 理由像套话（好看/氛围/过渡）{len(r['weak_why'])} 镜："
+                     f"{r['weak_why'][:8]}")
     if r["dup_briefs"]:
         lines.append(f"  · 重复 brief：{r['dup_briefs']}")
     if r["size_skew"]:

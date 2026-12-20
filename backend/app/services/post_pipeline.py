@@ -1,0 +1,141 @@
+"""#335 后处理仲裁层：每个字段只有一个最终写入者。
+
+**为什么需要这一层**：从 #199 到 #334 八层 skill 是一条条叠上来的，每层都会改
+`camera_move` / `framing_*` / `light` / `prompt`，但没有任何一处声明"谁说了算"，
+于是后执行的会推翻先执行的，日志里的计数变成虚的。实测到的三处：
+
+1. **运镜被下游改回去**：`_enforce_motivated_camera`（先）把没由头的运镜降成固定，
+   `director_pass._fix_camera_arc`（后）又从动作句里反推出"推近"，把机位改回推——
+   同一镜被判两次，结论相反，观众最后还是看到无由头的运动。
+2. **景别两套账**：出图读 `framing_start or shot_size`，统计（#333 QA）读 `shot_size`。
+   director_pass 会写 framing_start 却不回写 shot_size，于是报告统计的是旧景别。
+3. **"画面有没有人"三套判据**：`#334` 手部约束看 `characters` 非空，空镜清洗
+   （`_empty_prompt_clean`）和视频层去人物词（`strip_human_tokens`）也各看各的，
+   LLM 写了"画面只有一个人"却给了两个 characters 时，三条规则同时命中、方向相反。
+
+**本层不做新创作**，只做三件收口的事，并且每次都把"改了几镜"报出来（可审计）。
+"""
+from __future__ import annotations
+
+import re
+
+# 字段所有权：写在这里是给后来的人看，也是给"想再加一层 skill"的人看——
+# 要改这些字段，先确认自己是不是表里写的那个所有者。
+OWNERS = {
+    "camera_move": "motivate（终审：无由头即降固定）；director 只许补 framing_end，不许改回运动",
+    "camera_motivation": "motivate（固定镜一律清空）",
+    "framing_start": "align_framing（由 shot_size 派生，单一权威）",
+    "framing_end": "director（运镜落幅；固定镜必须为空）",
+    "shot_size": "llm 层2 声明 + align_framing 回写（统计与出图都读它）",
+    "light": "enforce_light（本场基线统一）",
+    "character_path": "llm 层2（不参与运镜决策的终审，只作为由头证据）",
+    "image_prompt": "assemble_shot_prompts（唯一组装入口）+ prompt_optimizer.enforce（只补解剖约束）",
+    "characters": "llm 层2 + demote_props_from_cast（道具误入时归位）",
+}
+
+# 动作句里"整句就是运镜"的分句（与 director_pass 同一套规则，收口时用于剥离）
+_CAMERA_CLAUSE = [
+    re.compile(r"^(快摇|甩镜|摇镜|横摇|摇至|摇向)"),
+    re.compile(r"^(缓缓?推|推近|推进|推向|镜头推)"),
+    re.compile(r"^(缓缓?拉远|拉远|拉开|后拉|镜头拉)"),
+    re.compile(r"^(缓缓?升起|缓缓?上升|升镜|升到高处)"),
+    re.compile(r"^(下降|俯冲|下摇|镜头下沉)"),
+    re.compile(r"^(俯瞰|俯拍)"),
+]
+_MOVING = ("推", "拉", "跟", "横摇", "竖摇", "升降", "环绕", "手持")
+
+
+_BODY_WORDS = ("手", "指", "掌", "腕", "脸", "面", "眼", "眉", "唇", "嘴", "颈", "肩",
+               "背", "腰", "膝", "脚", "发", "身体", "身影", "人")
+
+
+def visual_has_people(shot: dict) -> bool:
+    """统一判据：这一镜画面里到底有没有人。
+
+    不只看 `characters` 非空——LLM 常把"画面只有一个人"的镜写成 2 个 characters，
+    也常把道具名塞进 characters。判据：名单非空 **且** 满足任一条
+    - 动作句里出现了名单上的某个人名；
+    - 动作句里有身体部位/人像词（"手掌摊开""面孔扭曲"——这类镜不写名字但确实有人）；
+    - 景别是近景/特写（贴着人拍，默认画面里有身体，手部特写正是畸形手高发区）。
+
+    动作句为空时退回只看名单（不能因为没写动作就判空镜）。
+    """
+    names = [str(x).strip() for x in (shot.get("characters") or []) if str(x).strip()]
+    if not names:
+        return False
+    act = str(shot.get("subject_action") or shot.get("action") or "")
+    if not act.strip():
+        return True
+    if any(n in act for n in names):
+        return True
+    if any(w in act for w in _BODY_WORDS):
+        return True
+    return str(shot.get("shot_size") or "").strip() in ("近景", "特写")
+
+
+def _strip_camera_clauses(act: str) -> str:
+    """删掉动作句里"整句就是运镜"的分句，保留人物动作。
+
+    固定机位 + 动作句写着"镜头推近"，等于给模型两条相反指令（画面推、机位不动）。
+    既然终审权判了固定，就该让文字也一致，而不是反过来改机位。
+    """
+    parts = re.split(r"([，,。；;、])", act or "")
+    out, dropped = [], 0
+    for i, seg in enumerate(parts):
+        if i % 2 == 1:          # 分隔符原样保留
+            out.append(seg)
+            continue
+        c = seg.strip()
+        if c and any(p.search(c) for p in _CAMERA_CLAUSE):
+            dropped += 1
+            out.append("")
+        else:
+            out.append(seg)
+    if not dropped:
+        return act
+    cleaned = "".join(out)
+    cleaned = re.sub(r"[，,；;]{2,}", "，", cleaned).strip(" ，,；;、")
+    return cleaned or act
+
+
+def finalize(shots: list[dict]) -> dict:
+    """运镜终审 + 景别单一权威。在所有"改字段"的层之后、组装提示词之前调用一次。"""
+    cam_stripped, frame_fixed, end_cleared = 0, 0, 0
+    for s in shots:
+        mv = str(s.get("camera_move") or "固定").strip()
+        act = str(s.get("subject_action") or s.get("action") or "")
+        if mv == "固定":
+            # ① 固定机位不许在动作句里藏运镜
+            if act:
+                new_act = _strip_camera_clauses(act)
+                if new_act != act:
+                    s["subject_action"] = new_act
+                    cam_stripped += 1
+            # ② 固定镜没有落幅
+            if str(s.get("framing_end") or "").strip():
+                s["framing_end"] = ""
+                end_cleared += 1
+        # ③ 景别单一权威：framing_start 由 shot_size 派生
+        size = str(s.get("shot_size") or "").strip()
+        fs = str(s.get("framing_start") or "").strip()
+        if size and fs != size:
+            s["framing_start"] = size
+            frame_fixed += 1
+        elif size and not fs:
+            s["framing_start"] = size
+            frame_fixed += 1
+    return {"cam_clause_stripped": cam_stripped, "frame_aligned": frame_fixed,
+            "end_cleared": end_cleared}
+
+
+def report(r: dict) -> str:
+    if not r:
+        return ""
+    bits = []
+    if r.get("cam_clause_stripped"):
+        bits.append(f"固定镜动作句剥离运镜 {r['cam_clause_stripped']} 镜")
+    if r.get("frame_aligned"):
+        bits.append(f"景别回写 shot_size {r['frame_aligned']} 镜")
+    if r.get("end_cleared"):
+        bits.append(f"固定镜清空落幅 {r['end_cleared']} 镜")
+    return "后处理仲裁：" + " / ".join(bits) if bits else ""

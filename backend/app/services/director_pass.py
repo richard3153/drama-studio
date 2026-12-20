@@ -145,15 +145,16 @@ def _fix_camera_arc(shots: list[dict], stats: dict) -> None:
     for s in shots:
         act = _act(s)
         mv = (s.get("camera_move") or "固定").strip()
-        # 动作句里藏着运镜，但机位写的是固定 → 认动作句（观众最终看的是画面）
+        # 【#335】运镜终审权在 _enforce_motivated_camera：它已经把"没由头"的运镜降成固定。
+        # 这里再按动作句把机位改回推/拉，等于同一镜被判两次、结论相反（旧行为）。
+        # 正确的收口是让文字与机位一致：剥掉动作句里"整句就是运镜"的分句，保留人物动作。
         if mv == "固定" and act:
-            move, direction = _camera_from_action(act)
+            move, _direction = _camera_from_action(act)
             if move:
-                s["camera_move"] = move
-                s["camera_dir"] = direction or s.get("camera_dir") or ""
-                s["camera_speed"] = s.get("camera_speed") or "slow"
-                mv = move
-                stats["camera_from_action"] += 1
+                from .post_pipeline import _strip_camera_clauses
+                s["subject_action"] = _strip_camera_clauses(act)
+                stats["camera_clause_stripped"] = stats.get("camera_clause_stripped", 0) + 1
+                act = s["subject_action"]
         if mv == "固定":
             if (s.get("framing_end") or "").strip():
                 s["framing_end"] = ""
@@ -453,7 +454,8 @@ def apply(shots: list[dict]) -> dict:
     调用点：拆解组装与 rebuild-prompts 两条链路，都要在**提示词渲染之前**跑，
     且要在 _enforce_light 之后（基线统一优先于单镜自己的光位）。
     """
-    stats = {"camera_from_action": 0, "end_cleared": 0, "push_hold": 0, "arc_fixed": 0,
+    stats = {"camera_from_action": 0, "camera_clause_stripped": 0, "end_cleared": 0,
+             "push_hold": 0, "arc_fixed": 0,
              "motive_fixed": 0, "ground": 0, "trans_insert": 0, "trans_match": 0,
              "trans_filled": 0, "light_inherited": 0, "light_reset": 0, "light_accent": 0,
              "empty_stripped": 0}

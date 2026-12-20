@@ -5434,6 +5434,16 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     from . import shot_grammar
     grammar = shot_grammar.apply(all_shots)   # 就地重标 transition_in，产出体检与补镜建议
 
+    # 【#335】后处理仲裁：所有"改字段"的层都跑完了，这里做最终收口——
+    # 固定机位不许在动作句里藏运镜、景别统一以 shot_size 为准、固定镜不留落幅。
+    # 放在组装提示词之前，否则提示词读到的是没收口的旧值。
+    from . import post_pipeline
+    _ppr = post_pipeline.finalize(all_shots)
+    _pp_msg = post_pipeline.report(_ppr)
+    if _pp_msg:
+        update_progress(db, task, 0.947, _pp_msg)
+        print(f"[#335] {_pp_msg}", flush=True)
+
     update_progress(db, task, 0.95, "组装每镜头首帧/尾帧/视频提示词（风格锁+运动向量+活人感）")
     lip = bool(project.lifelike) if project else True
     lfull = bool(getattr(project, "lifelike_full", 0)) if project else False
@@ -5443,17 +5453,21 @@ async def breakdown_episode(db, task, params: dict) -> dict:
 
     # 【#333】整集 QA：单场 QA 看不出的"全片都在动 / 全是特写"在这层才暴露。
     # 只报告不改镜——QA 的价值是让人看见代价，不是替导演做决定。
+    _audit_res: dict = {}
     try:
         from . import storyboard_skill as _sbq
         _total = sum(float(_s.get("duration") or 0) for _s in all_shots)
-        _r = _sbq.qa(all_shots, total_sec=_total)
-        _t = _sbq.format_report(_r, name="整集")
+        # 【#335】整集走合并审计：单场看不出的"全片都在动/全是特写"+ 缺理由 + 套话，一条日志。
+        _r = _sbq.audit(all_shots, total_sec=_total, name="整集")
+        _t = _sbq.format_report(_r)
         if _t:
             print(_t, flush=True)
-            prop_notes["qa"] = {k: _r[k] for k in ("shots", "sizes", "move_ratio",
-                                                  "no_why", "dup_briefs", "duration_sum")}
+            # 单独返回，不塞进 prop_notes——那里会被 sorted(set(...)) 压成 key 列表
+            _audit_res = {k: _r.get(k) for k in
+                          ("shots", "sizes", "move_ratio", "no_why",
+                           "weak_why", "dup_briefs", "duration_sum")}
     except Exception as _e:
-        print(f"[#333] QA 跳过：{type(_e).__name__}: {_e}", flush=True)
+        print(f"[#335] 审计跳过：{type(_e).__name__}: {_e}", flush=True)
 
     ep.status = "broken_down"
     db.commit()
@@ -5469,6 +5483,7 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                        "props": _dedup(new_props)},
         "prop_notes": prop_notes,
         "grammar": grammar,
+        "audit": _audit_res,
         "known_assets": {k: [x["name"] for x in v] for k, v in assets.items()},
     }
 
@@ -5784,6 +5799,7 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
     from ..db import Character, Prop, Scene
     from .continuity import apply_continuity, beats_text, pick_beat, split_beats
     from .prompt_templates import render, resolve
+    from . import post_pipeline as _pp
     from ..style_vocab import combined_shot_vocab
     from ..light_grades import apply_grade
     from ..db import Project as _Proj
@@ -6313,7 +6329,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 _tail_segs.append(_hd_v)
         if _tail_segs:
             shot["video_prompt"] = f"{shot['video_prompt']}, {', '.join(_tail_segs)}"
-        if not (shot.get("characters") or []):
+        # 【#335】空镜判据统一走 post_pipeline.visual_has_people：
+        # 只看 characters 非空会把"名单里挂着人、画面其实是空镜"判成有人，
+        # 于是 #334 给它补手部约束、这一层又给它剥人物词，两条规则互相抹。
+        if not _pp.visual_has_people(shot):
             # #323 空镜去人物词（视频层）：空景里带着 "face fills the frame" 就会长出人脸
             shot["video_prompt"] = director_pass.strip_human_tokens(shot["video_prompt"])
         # #325 景别对齐（放在最后：站位/光影尾段之外，避免被后续追加绕过）
@@ -6544,6 +6563,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
     _enforce_axis(dicts)           # #174 轴线执法（rebuild 路径）
     _enforce_light(dicts)          # #175 光影执法（同一位置、同一理由：要赶在翻译之前）
     director_pass.apply(dicts)     # #323 导演执法：运镜弧线/转场/光位/落地（同一位置）
+    # 【#335】重建链路同样要收口：不跑这一步，rebuild 出来的 framing/运镜仍是执法前的状态
+    from . import post_pipeline as _pp2
+    _pp2.finalize(dicts)
     _translate_shot_slots_sync(dicts)
     for d in dicts:
         d["action_beats"] = split_beats(_en_of(d, "action", d["action"]))

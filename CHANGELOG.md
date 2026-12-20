@@ -1,5 +1,25 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#335 后处理仲裁层：三处 skill 冲突消解 + 审计合并（2026-12-21）**：从 #199 到 #334 八层 skill 是一条条叠上来的，每层都改 `camera_move` / `framing_*` / `light` / `prompt`，但**没有任何一处声明"谁说了算"**，于是后执行的推翻先执行的、日志计数变成虚的。本轮不新增创作规则，只立仲裁并合并重复检查。
+
+  **冲突一：运镜被下游改回去**（真 bug）——`_enforce_motivated_camera`（先，5229）把没由头的运镜降成固定；`director_pass._fix_camera_arc`（后，5371）里有一段"动作句藏着运镜但机位写固定 → 认动作句"，又把 `camera_move` 改回推/拉。同一镜被判两次、结论相反，观众最后还是看到无由头的运动。**改法**：终审权归 `_enforce_motivated_camera`；`_fix_camera_arc` 不再改 `camera_move`，改为**剥掉动作句里"整句就是运镜"的分句**（固定机位 + 文字里写"镜头推近"等于给模型两条相反指令，本就该让文字服从机位）。新增 stats `camera_clause_stripped`。
+
+  **冲突二：景别两套账**——出图读 `framing_start or shot_size`，统计（#333 QA）读 `shot_size`；`director_pass` 会写 `framing_start` 却不回写 `shot_size`，于是报告统计的是旧景别。**改法**：`shot_size` 是单一权威，`framing_start` 一律由它派生；固定镜不许留 `framing_end`（没有运镜就没有落幅）。
+
+  **冲突三："画面有没有人"三套判据**——#334 手部约束看 `characters` 非空、空镜清洗与视频层去人物词各看各的；LLM 写"画面只有一个人"却给两个 characters 时，补手部约束和剥人物词会互相抹掉。**改法**：`post_pipeline.visual_has_people()` 一个判据——名单非空 **且**（动作句出现人名 / 出现身体部位词 / 景别是近景特写）。实测 P18 ep5 判出 14 个有人镜，与 #334 报的 14 个手部缺失镜完全一致（之前 s14 因动作句没写人名被漏判）。
+
+  **新增 `backend/app/services/post_pipeline.py`**：
+  - `OWNERS`：字段所有权表（`camera_move`=motivate 终审、`framing_start`=align_framing 派生、`light`=enforce_light、`image_prompt`=assemble 唯一入口……）。写给"想再加一层 skill"的人看：要改字段先确认自己是不是表里的所有者。
+  - `finalize(shots)`：三件收口，每次返回"改了几镜"（可审计，不再是黑箱）。
+  - 接入两条链路：拆解在 `shot_grammar.apply` 之后、组装提示词之前；`rebuild-prompts` 在 `director_pass.apply` 之后（否则重建出来的是收口前的状态）。
+
+  **审计合并**（用户要的方向二）：`storyboard_skill.audit()` 把 #332 `plan_lint`（缺理由/套话）与 #333 `qa`（景别分布/运镜占比/重复 brief/预算）合成一份，`no_why` 取两者并集、只报一次。`shot_pipeline` 每场一次、`script_service` 整集一次；整集结果单独放进 `breakdown_episode` 返回值的 `audit` 键（**不塞 `prop_notes`**——那里会被 `sorted(set(...))` 压成 key 列表）。
+
+  **验收**：
+  - 合成脏样本：`固定 + "陈九斤猛地回头，镜头推近他颤抖的手掌"` → 动作句剥成「陈九斤猛地回头」；`shot_size=中景 / framing_start=近景 / framing_end=特写` → 对齐成中景、落幅清空。三项计数 `{cam_clause_stripped:1, frame_aligned:2, end_cleared:1}`。
+  - 真实数据 P18 ep5：20 镜收口零改动（说明历史数据本就一致），审计报出真问题——`缺切镜理由 20 镜`（该集是 #332 之前拆的）、`景别分布异常 中景5% / 特写50%`（新规则抓到的老毛病）。
+  - 端到端：重启后 `POST /episodes/5/rebuild-prompts` 20 镜全过，s2/s4 重建后仍带手部约束且不重复追加（`has_hand_guard` 幂等），s9（青铜灯空镜）不加，`framing_start == shot_size` 全对齐。
+
 - **#334 提示词优化层：体检 / 手部约束补齐 / 五段式构造器（2026-12-20）**：用户给出提示词优化方法论（明确任务 / 设定角色 / 补充上下文 / 明确限制 / 固定输出格式 / 变量化）与几个在线优化工具，要求应用于提示词生成。
 
   **先说已经有的**：LLM 侧每个 system 本来就是"你是<角色> + 铁律（限制）+ 输出 JSON（格式）"；出图侧的 `assemble_shot_prompt` 六模块公式顺序即优先级。**缺的是"可检查"这一半**——提示词组装完直接进 workflow，没人回头看一眼它是否自相矛盾。

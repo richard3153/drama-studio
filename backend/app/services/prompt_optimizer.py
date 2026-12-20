@@ -139,13 +139,20 @@ def enforce(shots: list[dict], preset: str = "") -> dict:
         lock = str((get_style(preset) or {}).get("style_lock") or "")
     except Exception:
         pass
+    # 【#335】"画面有没有人"统一走 post_pipeline：名单里挂着人、动作句里却没人 = 空镜，
+    # 这种镜补手部约束会和空镜清词规则互相抹掉。
+    try:
+        from .post_pipeline import visual_has_people
+    except Exception:
+        visual_has_people = lambda s: bool((s or {}).get("characters"))  # noqa: E731
     guard, bad = 0, []
     for sh in shots or []:
+        n_people = 1 if visual_has_people(sh) else 0
         for field, kind in (("image_prompt", "image"), ("video_prompt", "video")):
             txt = str(sh.get(field) or "")
             if not txt:
                 continue
-            r = lint(txt, kind=kind, n_people=len(sh.get("characters") or []),
+            r = lint(txt, kind=kind, n_people=n_people,
                      style_lock=lock if kind == "image" else "")
             codes = [c for c, _ in r["issues"]]
             if "hands" in codes:
