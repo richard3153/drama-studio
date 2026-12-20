@@ -1,5 +1,32 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#334 提示词优化层：体检 / 手部约束补齐 / 五段式构造器（2026-12-20）**：用户给出提示词优化方法论（明确任务 / 设定角色 / 补充上下文 / 明确限制 / 固定输出格式 / 变量化）与几个在线优化工具，要求应用于提示词生成。
+
+  **先说已经有的**：LLM 侧每个 system 本来就是"你是<角色> + 铁律（限制）+ 输出 JSON（格式）"；出图侧的 `assemble_shot_prompt` 六模块公式顺序即优先级。**缺的是"可检查"这一半**——提示词组装完直接进 workflow，没人回头看一眼它是否自相矛盾。
+
+  新增 `backend/app/services/prompt_optimizer.py`：
+  | 函数 | 作用 |
+  |---|---|
+  | `lint(text, kind, n_people, style_lock)` | 六道体检：`var` 未替换的 `{变量}`、`long` 超 1200 字符、`style_back` 风格锁不在前 40%、`indoor_weather` 室内写雨雪雷、`dup` 同一实词 ≥3 次、`hands` 有人却无手部结构约束 |
+  | `enforce(shots, preset)` | 整集跑一遍；**只改一处**——缺手部约束时追加 `hand_guard()`，其余写 `qc_note` + 日志 |
+  | `build_system(role, context, task, constraints, fmt)` | 五段式 system 构造器，新环节不必再手写长 prompt |
+  | `optimize_draft(text, kind)` | 草稿 → 五段式（零 LLM，只补结构不编内容） |
+  | `hand_guard()` | `anatomically correct hands, five fingers on each hand, hands consistent with body pose, no extra limbs` |
+
+  **两条接入路径都要过**（这是本轮最容易漏的地方）：`_assemble_shot_prompts`（拆解时）尾部调 `enforce`；`reassemble_episode_prompts`（重建提示词）走的是独立组装代码，**不经过**前者——首版只在拆解路径加了体检，结果 `rebuild-prompts` 重建完 s2 提示词末尾依旧没有手部约束，等于白改。现已在 `fit_framing` 之后单点补上。
+
+  **为什么 `dup` 第一版全是误报**：按"任意词 ≥3 次"统计，`the / with / frame / skin` 这类功能词与摄影模板词必然超标——ep5 20 镜报 19 镜有问题，真问题被噪音埋掉。现加 `_EN_STOP`（约 60 个功能词 + 摄影模板词）并只统计中文 ≥3 字、英文 ≥5 字符的实词，重跑降到 14 镜、全部是真问题（手部约束缺失 + `compass` / `bronze` 各一处真重复）。
+
+  **手部约束为什么必须写正向**：`char_portrait_qwen.json` 的负向词在 `KSampler.cfg == 1.0` 时完全不生效（ComfyUI cfg==1 不走 unconditional 分支），NAGuidance 也治不了"几根手指"。抬 cfg 到 2.5 只是让负向能说话，**正向从来没要求过"手是五只手指"**——ep5 全部 14 个有人镜头实测都没有任何手部约束，正是 s2/s4 反复畸形手的直接原因。手部结构是纯解剖补丁、不含叙事意图，所以由程序自动补是安全的（不改变画面内容）。
+
+  **真机验收（P18 ep5，提示词重建 + 重出首帧）**：
+  - `POST /episodes/5/rebuild-prompts` → 20 镜全过；s2 / s4 的 `image_prompt` 末尾已带手部约束，s7（道具空镜）不加（正确）。
+  - s2（陈九斤 + 小满双人对峙全景）重出：两人双手均自然垂在体侧，**无多手、无融合**，QC `pass`（100 分）。
+  - s4（手掌特写）重出：五指分开、指节结构正确、无多余指，QC `pass`。
+  - 反向验证：人为构造一条坏提示词，五个闸门（`var/long/style_back/indoor_weather/hands`）全部命中。
+
+  API：`POST /api/prompts/lint`、`POST /api/prompts/optimize`（零 LLM，都不落库）。
+
 - **#333 分镜 Skill 体系接进结构化分镜（视觉宪法 / 时间预算 / 三层范式 / QA）（2026-12-20）**：用户给出分镜 Skill 的九项能力（剧本结构化、视觉锚定、全局视觉策略、镜头规划与时间预算、构图设计、声音转场动作、提示词三层范式、连续性检查、QA）与四个开源框架（ai-director-skill / storyboard-prompt-skill / video-storyboard-gen-skill / storyboard-skills-v3），要求作用于结构化分镜。
 
   **先盘点，只补真缺口**——九项里程序**已经有的**：剧本结构化（`parse_script` 规则解析 + 层 2 切镜）、镜头规划（`CUTTING_RULES` 3~6s/镜）、构图设计（景别/机位/构图/运镜）、声音与转场（`sfx` / `transition_in` / `TRANSITION_GUIDE`）、连续性（`#329` entry/exit state + `#327` 三闸门）、提示词组装（`style_presets.assemble_shot_prompt` 六模块）。真缺三块，全落在新模块 `backend/app/services/storyboard_skill.py`：

@@ -6322,6 +6322,18 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             n_cast=len(shot.get("characters") or []))
         shot["video_template_id"] = tid_vd
 
+    # 【#334】提示词体检：组装完立刻看一遍，手部结构约束缺失时自动补（纯解剖补丁），
+    # 其余问题只写 qc_note + 日志——自动"修好"叙事会让"这镜为什么一直画不对"失去线索。
+    try:
+        from . import prompt_optimizer as _po
+        _r = _po.enforce(shots, preset)
+        if _r["guard"]:
+            print(f"[#334] 手部约束补齐 {_r['guard']} 处（正向，含五指定量）", flush=True)
+        if _r["bad"]:
+            print(f"[#334] 提示词体检：{len(_r['bad'])} 处问题 {_r['bad'][:8]}", flush=True)
+    except Exception as _e:
+        print(f"[#334] 体检跳过：{type(_e).__name__}: {_e}", flush=True)
+
 
 def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
     """镜头卡落库（故事板数据层）：重建本集 shots（重拆即覆盖，保留已生成首尾帧路径）。"""
@@ -6746,7 +6758,11 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         r.image_prompt = director_pass.fit_framing(
             r.image_prompt, r.framing_start or r.shot_size or "",
             n_cast=len(d.get("characters") or []))
-        r.prompt_template_id = tid_x
+        # 【#334】重组装也必须过手部体检：这条路径不经过 _assemble_shot_prompts，
+        # 漏掉就会出现"重建了提示词但畸形手照旧"（首版实测正是如此）。
+        from . import prompt_optimizer as _po
+        if (d.get("characters") or []) and not _po.has_hand_guard(r.image_prompt or ""):
+            r.image_prompt = f"{r.image_prompt}, {_po.hand_guard()}"
         # 重组装同样回写每人外观短句（顺序同 characters_json）
         r.char_looks_json = json.dumps(char_looks or [], ensure_ascii=False)
         if len(d.get("characters") or []) == 2:

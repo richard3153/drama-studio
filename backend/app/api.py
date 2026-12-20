@@ -3305,6 +3305,29 @@ def props_lexicon():
                       for n in prop_lexicon.known_names()]}
 
 
+@router.post("/prompts/lint")
+def prompts_lint(body: dict):
+    """提示词体检（#334）：零 LLM，返回问题清单，不改写。"""
+    from .services import prompt_optimizer
+    res = prompt_optimizer.lint(
+        str(body.get("text") or ""), kind=str(body.get("kind") or "image"),
+        n_people=int(body.get("n_people") or 0),
+        style_lock=str(body.get("style_lock") or ""))
+    return {"ok": res["ok"], "chars": res["chars"],
+            "issues": [{"code": c, "msg": m} for c, m in res["issues"]],
+            "report": prompt_optimizer.format_report(res)}
+
+
+@router.post("/prompts/optimize")
+def prompts_optimize(body: dict):
+    """把草稿提示词重写成五段式（角色/上下文/任务/限制/输出格式），零 LLM。"""
+    from .services import prompt_optimizer
+    out = prompt_optimizer.optimize_draft(
+        str(body.get("text") or ""), kind=str(body.get("kind") or "image"),
+        audience=str(body.get("audience") or ""))
+    return {"ok": bool(out), "prompt": out}
+
+
 @router.post("/episodes/{eid}/rebuild-prompts")
 def rebuild_episode_prompts(eid: int):
     """不重跑 LLM，按当前模板/运镜/拍点就地重组装全部镜头提示词。"""
