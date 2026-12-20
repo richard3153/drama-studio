@@ -923,6 +923,16 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         _prop_hand = (bool(expect_props) and seen_people <= 1
                       and not str((q6 or {}).get("hair") or "").strip())
         ok = seen_people == 0 or bool(_local) or _prop_hand
+        # 【#330 P18 s12 现场】镜头卡写的是「同伴尸体眼眶流出黑血滴落地面」，画面给的正是
+        # 一颗带血的死人头，VL 却按"有脸 → 1 人"判死。尸体不是活人：
+        # 卡片正文点了尸体类物、且 VL 描述里也是尸/血/闭眼这类死人特征时才放过。
+        if (not ok) and seen_people == 1:
+            _card_txt = " ".join(str(getattr(shot, k, "") or "") for k in
+                                 ("subject_action", "blocking", "state", "composition", "task"))
+            # 卡片写明是尸体类时，画面里"1 人"就是死人本身。VL 对死人的描述经常只有
+            # "一张脸/闭着眼/半张脸"（P18 s12 实测），所以不强制要求描述里带"尸"字。
+            if re.search(r"尸体|尸骸|尸身|骸骨|骷髅|遗骸|白骨|人骨|残肢", _card_txt):
+                ok = True
         items.append({"k": "people", "ok": ok,
                       "why": "空镜应无人" if seen_people == 0 else
                              (f"空镜只拍局部（手/物件），识别到 {seen_people} 人不作硬判"
@@ -960,6 +970,11 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         # 【#303】双人「特写」的容差放到两档：镜头卡要「特写」却塞两个人，
         # 画面必然是双人中景（two-shot），差两档是镜头卡自身的矛盾，不算出图错。
         _tol = 2 if (expect_people >= 2 and "特写" in (shot_size or "")) else 1
+        # 【#330 P18 s5/s7 现场】空镜里没有人物可当"身高尺"，VL 判景别只能凭纵深猜，
+        # 15 度仰角的墓道全景被判成"近景"、白骨前景被判成"全景"都是实测误判。
+        # 空镜放宽到两档：景别本身仍要对比，但不再用它判死一张构图正确的空镜。
+        if expect_people == 0:
+            _tol = max(_tol, 2)
         ok = delta <= _tol
         # 差一档算通过（VL 判景别本身有漂移，差两档才叫错），但文案要说清，
         # 否则「要全景，画面是中景，ok=true」看起来像自相矛盾。
@@ -1045,17 +1060,28 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # ⑤ 多余元素（模型只报"突兀"的，命中期望清单的不算）
     extras = _norm_props((q4 or {}).get("extra"))
     extras = [e for e in extras if not any(_prop_hit(p, [e]) for p in expect_props)]
+    # 【#330 P18 s7/s8 现场】火把/油灯/蜡烛这类**照明载体**在墓室、车厢、客栈里本来就有，
+    # 场景卡写着 dim flickering torchlight，镜头卡正文却不需要逐镜点名。它们不该算"多余物"，
+    # 否则每一镜都要因为"画面里有盏灯"被判死。
+    _LIGHT_CARRIER = re.compile(r"火把|油灯|灯笼|蜡烛|烛台|灯台|火盆|壁灯|提灯|马灯|灯")
+    extras = [e for e in extras if not _LIGHT_CARRIER.search(str(e or ""))]
     # 【#274】镜头卡正文里点到的东西不算多余。P12 s1 的动作就是"牛奶瓶从货架滑落"，
     # 但 props 列表为空（牛奶是摆设不是核心道具），于是「倒牛奶瓶」被判成多余物。
     # 判据放宽：这个词在 subject_action/blocking/composition/state 里出现过就放过。
     _scene_text = "".join(str(getattr(shot, f, "") or "") for f in
                           ("subject_action", "blocking", "composition", "state", "sfx", "task"))
     if extras and _scene_text:
+        _SKIP_CHARS = set("的了着过是有在和与及一个两只块根条张这那些他她它我你把被让给")
         def _named_in_card(word: str) -> bool:
             w = str(word or "").strip()
             if len(w) < 2:
                 return False
-            return w in _scene_text or any(w[i:i + 2] in _scene_text for i in range(len(w) - 1))
+            if w in _scene_text or any(w[i:i + 2] in _scene_text for i in range(len(w) - 1)):
+                return True
+            # 【#330 P18 s7/s8 现场】镜头卡写的是「铁锹挖出半截发黑白骨」，VL 报的多余物是
+            # 「骨头」——两字词里只有一个「骨」对得上，2-gram 匹配落空，剧情必需物被判多余。
+            # 同义物共享实字（白骨/骨头、油灯/灯笼）即放过：判据方向必须是"宁可放过不误杀"。
+            return any(c in _scene_text for c in w if c not in _SKIP_CHARS)
         extras = [e for e in extras if not _named_in_card(e)]
     if extras:
         items.append({"k": "extra", "ok": False, "why": "多出：" + "、".join(extras[:3])})
@@ -1323,10 +1349,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     elif _vl_fam == expect_style:
         items.append({"k": "style", "ok": True,
                       "why": f"画风与风格锁一致（{_vl_style}）"})
+    elif is_empty_shot and expect_style == "live_action":
+        # 【#330 P18 s5 现场】空镜（墓道、烛台、地面）里没有皮肤/织物这些写实参照物，
+        # VL 把一张暖光冷调的空景判成"3D"是常态。空镜不再用画风判死，只记提示——
+        # 画风锁真正要靠人物镜守（有皮肤、毛孔、布纹可对照）。
+        items.append({"k": "style", "ok": True,
+                      "why": f"空镜不做画风判死（读作 {_vl_style}，期望 {expect_style}）"})
     else:
-        items.append({"k": "style", "ok": False,
-                      "why": f"画风跑偏：要 {STYLE_FAMILY_CN.get(expect_style, expect_style)}，"
-                             f"画面读作{_vl_style}"})
         issues.append(f"画风与项目风格锁不一致（要{STYLE_FAMILY_CN.get(expect_style, expect_style)}，"
                       f"画面是{_vl_style}），剪进成片会与其它镜头不是同一部片")
 

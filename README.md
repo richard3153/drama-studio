@@ -339,6 +339,35 @@ identical twins, repeated person, extra person with the same look`。
 
 ---
 
+## 本轮（#330，2026-12-20）P18 ep5 整集重跑：质检判据五处纠偏，首帧 20/20
+
+「全部重跑一遍」之后用户又说「一直在报错」。先定位"报错"是什么：浏览器 console 无 error、`/api/` 无 4xx/5xx、`tasks` 表无 failed、ComfyUI 正在正常占卡 —— **用户看到的是分镜卡上的红字「质检不通过」**。
+
+首帧重出后通过率从 16 pass 掉到 10 pass，逐镜读 `qc_note` 拆成两类：
+
+| 类别 | 镜 | 处置 |
+|---|---|---|
+| 真缺陷（6） | s6 手指畸形、s11 罗盘没入画+服装漂移、s13 灯像海报、s14 内容不符、s16 分格拼版、s17 服装漂移 | 改措辞后逐镜重出 |
+| 判据误杀（4） | s5 空镜被判 3D + 景别、s7/s8 灯与骨头算多余物、s12 尸体当活人 | 改判据 |
+
+判据纠偏（`frame_qc.py` 五处）：
+
+- **多余物词根匹配**：2-gram 落空后按共享实字放过（"骨头"↔"白骨"）→ s8 当场 pass。
+- **照明白名单**：火把/油灯/灯笼/蜡烛/烛台/灯台/火盆/壁灯/提灯/马灯不算多余物（场景卡本就写着 dim flickering torchlight）。
+- **空镜尸体**：卡片正文含尸体类词 + 画面 1 人 → 放过（VL 对死人常只描述"一张脸"）。
+- **空镜不做画风判死**：空景没有皮肤/织物参照，暖光冷调的写实空镜被判 3D 是常态。
+- **空镜景别容差 2 档**：空镜没有人物当身高尺，VL 判景别只能凭纵深猜。
+
+另外把服装措辞改成显式正向（`medium grey, clearly lighter than black, long sleeves` / `pure black, not grey, not skinny`），并给全部首帧提示词加 `single continuous frame, no panel borders, no split screen, no collage` 治拼版。
+
+还发现一个真 bug：**空镜模板会吃掉工具主语**。s7 卡片「铁锹挖出半截发黑白骨」落到提示词只剩 `half-bone emerges from earth`，铁锹和"挖"整个消失，画面自然是一根静物白骨。本轮用定点文案补强绕过，模板层通用修法记入待办。
+
+结果：首帧 **20/20 pass**（`docs/screenshots/p18_ep5_firstframes_sheet.png`），随后清空 `video_path` 跑 `batch-videos {"with_end_frame":true}`（task 2007）→ `export-final` 出成片。
+
+完整过程：`docs/smoke_p18_ep5_rerun.md`。
+
+---
+
 ## 本轮（#329，2026-12-20）分镜"各演各的"：承接 / 因果 / 像素约束三层修复
 
 P18 成片被用户判为「**所有的分镜完全没有关联性，各自演各自的，没有承接，完全不知道发生了什么**」。逐字段读库后确认是三层同时缺失：

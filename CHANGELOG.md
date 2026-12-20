@@ -1,5 +1,30 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#330 P18 ep5 整集重跑 + 质检判据五处纠偏（2026-12-20）**：用户在 #329 后要求「全部重跑一遍」，跑起来又说「一直在报错」。先查"报错"是什么：内置浏览器 `tab.dev.logs` 无 error、`/api/` 无 4xx/5xx、`tasks` 表无 failed、ComfyUI `/queue` 正常占用 GPU —— **用户看到的"报错"是分镜卡上的红字「质检不通过」**，不是接口或任务异常。
+
+  **① 首帧重出把通过率打回 10/20**
+  - `POST /api/episodes/5/batch-frames {"redo":true,"chain":true}`（task 1989，约 55 分钟），旧首帧 16 pass/4 fail → 新首帧 **10 pass/10 fail**。
+  - 逐镜读 `qc_note` 分类：**6 镜真缺陷**（s6 指骨比 1.377/1.554 手指畸形、s11 罗盘没入画+服装漂移、s13 青铜灯像海报、s14 内容与动作不符、s16 分格拼版、s17 服装漂移），**4 镜判据误杀**（s5 空镜被判"3D"、s5/s7 景别、s7/s8 灯与骨头算多余、s12 尸体当活人）。
+
+  **② 质检判据五处纠偏（`frame_qc.py`）**
+  - **多余物词根匹配**：2-gram 落空后按共享实字放过（"骨头"vs 卡片"白骨"），s8 当场由 fail 转 pass。
+  - **照明白名单**：火把/油灯/灯笼/蜡烛/烛台/火盆/壁灯/提灯/马灯 → 不算多余物。场景卡写着 dim flickering torchlight，镜头卡不必逐镜点名灯。
+  - **空镜尸体**：镜头卡正文含尸体类词且画面 1 人 → 放过。VL 对死人的描述常常只有"一张脸/闭着眼"，要求描述含"尸/血"这条路走不通（s12 实测两项都失败）。
+  - **空镜画风**：空景没有皮肤/织物参照，VL 把暖光冷调的写实空镜判成 3D 是常态 → 空镜不做画风判死，画风锁交给有人物的镜头守。
+  - **空镜景别容差 2 档**：空镜没有人物当"身高尺"，15 度仰角墓道全景被判"近景"、白骨前景被判"全景"都是实测误判。
+
+  **③ 服装措辞统一（20 镜提示词 + 角色定义）**
+  - 原措辞 `tattered dark grey hanfu top, loose black trousers` 在模型侧被画成黑长袍/黑短袖和灰色紧身裤。改成显式正向：`worn long-sleeved grey hanfu robe reaching the knees (medium grey, clearly lighter than black…)` + `loose black wide-leg trousers (pure black, not grey, not skinny)`。
+  - 全部首帧提示词追加单幅负向 `single continuous frame, no panel borders, no split screen, no collage, no grid lines`（治 s16 拼版）。
+
+  **④ 空镜模板吃掉了工具主语（s7）**
+  - 实证：s7 卡片是「铁锹挖出半截发黑白骨」，落到 `image_prompt` 只剩 `detail shot of the empty space, no people, the place itself is the subject, half-bone emerges from earth` —— **铁锹和"挖"这个动作整个消失**，画面自然成了一根静物白骨。同批 s17「脚滑跌入流沙」也被压成"站在石棺前的人"。
+  - 本轮先以定点补强文案修复（铁锹切入土、土块崩落、骨半露；靴子踩破硬壳、左腿陷进流沙、身体后仰失衡、青铜灯倾倒），重出后两镜通过；**模板层"空镜 + 工具主语"的通用修法仍未落代码，已记入待办**。
+
+  **⑤ 结果**
+  - 首帧 **20/20 pass**（`docs/screenshots/p18_ep5_firstframes_sheet.png` 逐格标 qc）；s7 拿到铁锹+白骨+飞土、s17 拿到跌入流沙+倾倒的灯。
+  - 视频链路：清空 `video_path` 后 `POST /api/episodes/5/batch-videos {"with_end_frame":true}`（task 2007，20 镜 + 5 个尾帧，8G 卡约 2 小时）→ `POST /api/episodes/5/export-final` 出成片；日志 `backend/data/projects/18/_rerun_videos.log`。
+
 - **#329 P18 分镜"各演各的"：承接、因果、像素约束三层修复（2026-12-20）**：用户看完成片原话是「所有的分镜完全没有关联性，各自演各自的，没有叙事逻辑，没有承接，完全不知道发生了什么」。逐字段读 `shots` 表后确认这不是"某一镜画错了"，是**三层同时缺失**，任何一层单独修都看不出效果。
 
   **① 承接文案是空的（`continuity.py`）**
