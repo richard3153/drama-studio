@@ -81,6 +81,9 @@
 
 验收（全部实测）：
 
+- 其余环节一轮过：`/tts` 13 条（13/13）、`/align-srt` 19 行、`/tracks/export` 4 条 WAV（台词 RMS −28.7dB 有内容；BGM/环境音是空轨并给出原因）、`/export-jianying` 25 段 / 102.8s / 1920×1080 草稿落到 `JianyingPro\...\DramaStudio_ep7`
+- 已知小瑕疵（未修，记在案）：`tracks/export` 的 `balance.worst_delta` 拿"空环境音轨（−180dB）"参与差值，13 行全是 ~160dB 的假告警（`buried` 仍为 0，不影响判断）
+
 - 25 条镜头视频时长与拆解 duration 逐镜对齐：25/25 `OK`（见 `docs/screenshots/p19_video_frames_sheet.png`，每格标 `实际/目标`）
 - 成片 `backend/data/projects/19/export/final_ep7.mp4`：**102.81s**，832×464 @16fps，h264+aac，16.6 MB
 - 音轨 **101.53s / 60 kbps**（修前 4.79s）：ASR 复核 19 行字幕覆盖 07s→100s，台词确实铺满全片
