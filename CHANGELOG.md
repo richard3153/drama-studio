@@ -1,5 +1,36 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#329 P18 分镜"各演各的"：承接、因果、像素约束三层修复（2026-12-20）**：用户看完成片原话是「所有的分镜完全没有关联性，各自演各自的，没有叙事逻辑，没有承接，完全不知道发生了什么」。逐字段读 `shots` 表后确认这不是"某一镜画错了"，是**三层同时缺失**，任何一层单独修都看不出效果。
+
+  **① 承接文案是空的（`continuity.py`）**
+  - 实证：修前 20 镜的 `continuity_guidance` 全是机位模板句（`same staging as the previous shot … 180-degree line`），`prev_summary` 里 `en_act` 只接受纯 ASCII 的 `action`，而拆解写的是中文 → 一律为空 → 退化成 `continuous scene from the previous shot`。**20 镜里有动作承接的 0 镜。**
+  - 修法：`en_act` 优先取翻译层 `_en.action`；`prev_summary` 改成 `continues directly from the previous shot, which ended with: <上一镜 state;action>; pick up the same pose, same hand position, same props, same light and same character look`；新增 **`entry_state` / `exit_state`**（本镜入口 = 上一镜出口，出口写 `ends with: …`）与中文版 `*_cn`；占位词（`无角色动作/静止`）不再被当成"上一镜在做什么"。
+  - 落库：`shots` 加 4 列（`db.py` 迁移 + 模型 + `api.py` 序列化 + `script_service` 写回）；`shot_service` 拆分镜时清空，避免新镜挂着上一镜的承接句。
+  - 实测：动作承接 **0 → 17/20 镜**（另 3 镜是跨场首镜），`entry/exit` **20/20 全部有值**。
+
+  **② 拆解缺因果 + 无主的手（`shot_consistency.fix_orphan_action`，三闸门升为四道）**
+  - 实证：s6 `characters=[]`、`props=[]`，动作却写「手握着铁锹疯狂挖掘」；s7「铁锹挖出白骨」同样没有主体；s8「白骨悬浮旋转」凭空出现。落到首帧提示词就是"一只凭空出现的手"。
+  - 修法：`characters` 为空但动作含肢体词（手/手指/握/抓/提/拖…）→ ① 继承上一镜的人 → ② 退到全片首个出场角色 → ③ 都没有就改成环境动作；文案同步打理（`手握着铁锹…` → `陈九斤双手握着铁锹…`）。
+  - 拆解 prompt 加"叙事链自检"硬约束：同场不许重复起手 / 新道具新人物首次入画必须有上一镜铺垫 / **空镜不许写手部动作** / 连续动作才用 `match_cut`。
+  - **rebuild 路径同跑**（只跑不删镜的越界/孤儿/定帧三项）——否则老项目点「重组装提示词」会把错误原样保留（本轮实测就是这个坑：第一遍重算后 s6 仍未修）。
+  - 实测：s6 → `characters=["小满"]` + `小满双手握着铁锹疯狂挖掘`。
+
+  **③ 生成侧没有任何像素约束（`shot_service._continuation_end_frame`）**
+  - 实证：修前 `needs_end_frame` 几乎全 0、`end_frame_path` **全空**，每镜都是单帧 i2v 自由演化，镜与镜之间没有一帧是相连的——"各演各的"在物理上就成立。
+  - 修法：同 episode、idx 紧邻、同场、人物有交集且人数差 ≤1、景别跨度 ≤1 档（wide/mid/close）、下镜首帧存在 → **把下一镜首帧当本镜尾帧**，走双帧 i2v。同时把接续纳入 `has_end`（提示词改"首尾帧"措辞、解除单帧 49 帧封顶），H3 / Wan 两条模板分支都接。
+  - **判据调整过两轮**：首版要"景别同族 + cast 完全相同"，只命中 1/20——正常剪辑语言（全景→近景→特写）几乎永远接不上；放宽到"跨度 ≤1 档 + 人有交集"命中 6/20；跑完端到端后再补一条 **下镜首帧自身 QC 不得为 fail**（s13 接的 s14 首帧质检结论是"分格拼版"，废帧当尾帧会把格线拉进本镜末段），最终 **5/20**（s2/s7/s10/s18/s19），其余 15 镜是不同主体的正反打/空镜/跨场/废帧，主动不接（硬接会把 A 的脸拉到 B 身上）。
+  - 实测：可双帧接续镜 **0 → 5/20**，判定结果逐镜打印核对。
+
+  **③b 视频端到端验证（不是只看数据库）**
+  - s13（shot 46）真跑一镜：task 1988，`vid_h3_turbo`，产物 `p18_s13_video_00002__lc.mp4`（4,193,305 B，960×544@24fps，107 帧，4.46 s，meta `end_frame: true`）。
+  - **接线层有硬证据**：ComfyUI `/history` 里该 prompt 的原始输入是 `LoadImage 110 = p18_s13_first_00006_.png → first_frame`、`LoadImage 111 = p18_s14_first_00002_.png → last_frame`、`length=107`——首/尾帧确实进了采样图。
+  - **画面层偏弱**：`docs/screenshots/p18_s13_cont_endframe.png` 三联对比显示，turbo 4 步 LoRA 对 `last_frame` 收敛力弱，末帧仍是"人举灯"而没被拉到 s14 的静物特写。结论：双帧接续在 turbo 档只能保"同人同场同光"，像素级接缝要靠全步数档或末帧 anchor 重采样（本轮未做，已记入文档边界）。
+
+  **④ 分镜页把承接摊开（`App.jsx`）**
+  - 卡片在 #323 承接条下新增一行 **`切入：… / 转出：…`**（中文，hover 看英文原文）。证据：`docs/screenshots/p18_cont_bridge.png`。
+
+  **完整诊断与实测**：`docs/smoke_p18_continuity.md`。
+
 - **#328 视频→成片两个静默截断缺陷（2026-12-20，P19 续跑查出）**：P19 的 25 镜 i2v 跑完、走成片时发现"片子比剧本短、而且几乎没声音"，顺链查出两处**不报错但吃掉内容**的截断。
 
   **① 镜头时长被 49 帧封顶，整集越拼越短**

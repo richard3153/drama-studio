@@ -6521,6 +6521,11 @@ def split_prop_shot(db, shot: Shot, prop_name: str, main_ratio: float = 0.6) -> 
     # "still Close-up of Zhou Cheng's lowered hand at center"）。
     shot.state = ""
     shot.prev_summary = ""
+    # 【#329】拆分后的新镜也要断掉旧的入口/出口，否则卡片还挂着上一镜的承接句
+    shot.entry_state = ""
+    shot.exit_state = ""
+    shot.entry_state_cn = ""
+    shot.exit_state_cn = ""
     shot.blocking = ""
     shot.first_frame_path = ""
     shot.video_path = ""
@@ -8419,6 +8424,67 @@ def _auto_video_model(shot, params: dict):
     return default_video_model()
 
 
+def _cast_of(shot) -> list[str]:
+    try:
+        return sorted({str(x).strip() for x in (json.loads(shot.characters_json or "[]") or []) if str(x).strip()})
+    except Exception:
+        return []
+
+
+_SIZE_FAMILY = {"远": "wide", "全景": "wide", "中": "mid", "近": "mid", "特写": "close", "大特写": "close"}
+_SIZE_ORDER = {"wide": 0, "mid": 1, "close": 2}
+
+
+def _size_family(text: str) -> str:
+    t = str(text or "")
+    for k, v in _SIZE_FAMILY.items():
+        if k in t:
+            return v
+    return ""
+
+
+def _continuation_end_frame(db, shot):
+    """【#329】接续尾帧：返回下镜首帧路径（可用作本镜 end_image），否则 None。
+
+    判据（全部满足才接）：
+      1. 同 episode、idx 紧邻（下一条）；
+      2. 同 scene_name（跨场就是导演要的切，不该硬接）；
+      3. 人物有交集、且人数差不超 1（人换了再接就会把 A 硬拉到 B 的脸上；
+         空镜接空镜也允许，同场的空镜链本来就是同一空间）；
+      4. 景别跨度 ≤1 档（wide/mid/close）——特写硬接全景会变成"镜头自己撞上去"，
+         但 全景→近景、近景→特写 这种正常剪辑语言必须放行（否则几乎永远接不上）；
+      5. 下镜首帧文件真实存在；
+      6. 下镜首帧本身质检没被判 fail —— 拿一张废帧（分格拼版/比例失真/空镜混人）
+         做尾帧，等于把废帧的毛病传染进本镜末段。实测 P18 s14 首帧 QC fail
+         （"画面是分格拼版"），接上去后 s13 末段被往静物构图拉，得不偿失。
+    """
+    try:
+        nxt = db.scalars(select(Shot).where(Shot.episode_id == shot.episode_id,
+                                            Shot.idx == shot.idx + 1)).first()
+        if not nxt:
+            return None
+        if (nxt.scene_name or "") != (shot.scene_name or ""):
+            return None
+        c1, c2 = _cast_of(shot), _cast_of(nxt)
+        if c1 or c2:
+            if not (set(c1) & set(c2)):
+                return None
+            if abs(len(c1) - len(c2)) > 1:
+                return None
+        f1, f2 = _size_family(getattr(shot, "shot_size", "")), _size_family(getattr(nxt, "shot_size", ""))
+        if f1 and f2 and abs(_SIZE_ORDER[f1] - _SIZE_ORDER[f2]) > 1:
+            return None
+        if (getattr(nxt, "qc_status", "") or "") == "fail":
+            return None
+        fp = (nxt.first_frame_path or "").strip()
+        if not fp or not Path(fp).exists():
+            return None
+        return Path(fp)
+    except Exception as e:
+        logger.warning("[#329] 接续尾帧判定失败 %s: %s", getattr(shot, "idx", "?"), e)
+        return None
+
+
 async def generate_shot_video(db, task, params: dict) -> dict:
     """双帧 i2v：首帧必给，尾帧按 needs_end_frame。params: shot_id, duration?"""
     shot = db.get(Shot, params["shot_id"])
@@ -8449,12 +8515,15 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     fps = 25 if is_ltx else (24 if is_h3 else 16)
     raw_duration = int(params.get("duration") or shot.duration or 5)
     duration = clamp_duration(raw_duration, family)      # 模型方言层收住时长上限
+    # 【#329】接续尾帧提前判定：它要参与 has_end（决定提示词"首尾帧"措辞、
+    # 是否受 49 帧单帧封顶），不能等到上传阶段才算。
+    _cont_end = _continuation_end_frame(db, shot)
     if is_h3:
         # H3：帧数网格 17k+5 @24fps，成片带原生音频；1MP 训练分辨率画幅
         length = _h3_length(duration)
         w, h = _h3_dims(project)
         has_end = bool(shot.needs_end_frame and shot.end_frame_path
-                       and Path(shot.end_frame_path).exists())
+                       and Path(shot.end_frame_path).exists()) or bool(_cont_end)
     elif is_ltx:
         # LTX-2.3 distilled：8k+1 帧 @25fps，单阶段 i2v（首帧 inplace 锁死），
         # 音频 latent 与视频帧数必须同网格，否则 ConcatAVLatent 报形状不匹配。
@@ -8466,7 +8535,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         # 单帧 i2v（无尾帧约束）超过约 3s 后 4 步蒸馏模型容易漂移、末帧跑飞（实测 65 帧末帧塌进货架），
         # 所以单帧模式封顶 49 帧；需要更长就走首尾帧双约束。
         has_end = bool(shot.needs_end_frame and shot.end_frame_path
-                       and Path(shot.end_frame_path).exists())
+                       and Path(shot.end_frame_path).exists()) or bool(_cont_end)
         if not has_end:
             length = min(length, 49)
     # 【2026-12-10 #183】室内镜：视频提示词里的降水/湿身词先摘掉再包模板，
@@ -8595,6 +8664,11 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         if shot.needs_end_frame and shot.end_frame_path and Path(shot.end_frame_path).exists():
             end_name = await comfy.upload_image(shot.end_frame_path)
             overrides["LoadImage@1.image"] = end_name
+        elif _cont_end:
+            # 【#329】接续镜（H3 同 wan 口径）：本镜尾帧 = 下镜首帧
+            end_name = await comfy.upload_image(str(_cont_end))
+            overrides["LoadImage@1.image"] = end_name
+            logger.info("[#329] 镜 %s 用下镜首帧做尾帧（%s）", shot.idx, Path(str(_cont_end)).name)
         else:
             overrides["MiniMaxH3ImageToVideo.last_frame"] = None
             overrides["LoadImage@1.image"] = start_name
@@ -8645,6 +8719,14 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         if shot.needs_end_frame and shot.end_frame_path and Path(shot.end_frame_path).exists():
             end_name = await comfy.upload_image(shot.end_frame_path)
             overrides["LoadImage@1.image"] = end_name
+        elif _cont_end:
+            # 【#329】接续镜：同场、紧邻、同批人 → 直接把下一镜的首帧当本镜尾帧。
+            # 为什么这么做：P18 ep5 实测 20 镜 end_frame_path 全空，每镜都在单帧 i2v
+            # 自由演化，镜与镜之间没有任何像素级约束——用户看到的就是"各演各的"。
+            # 双帧 i2v 让本镜最后一帧 ≈ 下镜第一帧，"接着演"这件事在物理上成立。
+            end_name = await comfy.upload_image(str(_cont_end))
+            overrides["LoadImage@1.image"] = end_name
+            logger.info("[#329] 镜 %s 用下镜首帧做尾帧（%s）", shot.idx, Path(str(_cont_end)).name)
         else:
             overrides["WanFirstLastFrameToVideo.end_image"] = None   # None = 摘掉该输入，退化为单帧 i2v
             # [2026-11-29] 双帧模板 node111 的 image 默认是 "{{END_IMAGE}}" 字面量，

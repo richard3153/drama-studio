@@ -2986,6 +2986,18 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "establish/insert 可给足 4~6s；整集不要前松后紧，也不要把 30 秒塞进一镜\n"
         "- **状态账本**：state 只写会延续到后续镜头的持久状态（流血/湿透/衣衫破损/跪地/手里一直攥着的东西），"
         "瞬时动作不写；同一场戏里状态变了（包扎了、换了衣服）要在该镜 state 里写明\n"
+        "- **叙事链自检（硬性要求，2026-12-20 用户口径）**：写完一镜先自问两句——"
+        "『上一镜结束在什么状态？这一镜从哪里接上？』『这一镜结束后，下一镜能接住什么？』"
+        "同一场戏的镜头必须是一条连续的动作链：**上一镜的结尾姿势/手的位置/手里的东西，就是本镜的起点**，"
+        "不许每镜重新站好、重新开场。具体做法：\n"
+        "  ① 同一个连续动作不许在同场相邻镜里重复起手（'举起手'两镜各写一次 = 观众看到举了两次）；\n"
+        "  ② 新道具/新人物第一次入画，必须有**上一镜的铺垫**（看见了、伸手去拿、画外传来声音），"
+        "禁止凭空出现在画面中央；\n"
+        "  ③ **characters 为空（空镜）时，subject_action 不许出现手/手指/手臂/握/抓/提/拖这类"
+        "需要人才能做的动作**——空镜只写环境在动（沙尘浮动、火把跳动、水纹扩散）；"
+        "要拍'手在挖土'就把挖土的人写进 characters，人和手一起出现；\n"
+        "  ④ 同一场戏的转场用 match_cut 而不是 hard_cut：只有真的换时间/换空间/跳切才用 hard_cut；"
+        "连续动作被切断会让观众觉得'跳片了'\n"
         "- subject_action/light/composition **一律用中文**（英文由后台统一转换，不需要你写）、"
         "客观具体、可视觉化，禁止抽象形容词（帅气/霸气）\n"
         "- subject_action 必须写到身体部位级（谁+身体部位+做什么+朝向），"
@@ -5287,11 +5299,15 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     from . import shot_consistency
     _sc = shot_consistency.apply(all_shots, cap=24)
     all_shots = _sc["shots"]
-    if _sc["offcast_fixed"] or _sc["dropped"] or _sc["freeze_fixed"]:
+    _orph = _sc.get("orphan_action_fixed") or []
+    if _sc["offcast_fixed"] or _sc["dropped"] or _sc["freeze_fixed"] or _orph:
         update_progress(db, task, 0.935,
-                        f"拆解三闸门：主体越界改 {len(_sc['offcast_fixed'])} 镜 / "
+                        f"拆解闸门：主体越界改 {len(_sc['offcast_fixed'])} 镜 / "
+                        f"无主动作补主体 {len(_orph)} 镜 / "
                         f"近重复合并 {len(_sc['dropped'])} 镜 / 定帧改微动 "
                         f"{len(_sc['freeze_fixed'])} 镜")
+    for _i, _a, _w in _orph:
+        print(f"[#329] s{_i} 无主动作「{_a}」→ {_w}", flush=True)
     for _i, _n in _sc["offcast_warn"]:
         print(f"[#327] s{_i} {_n}", flush=True)
 
@@ -6436,6 +6452,26 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
     # 轴线执法必须在翻译之前：#174 的 staging 段要用英文名，若先翻译再执法，
     # 翻译时 axis_* 还是空、拿不到译文，提示词里就会出现「陈默 on frame left」（2026-12-09 实测）
     golden.inherit_states(dicts)   # 跨镜持久状态账本
+    # 【#329】就地闸门（rebuild 也要跑）：老项目里那些"characters=[] 却写手在挖土"
+    # 的孤儿动作，只在拆解时修的话，重算提示词会把错误原样保留。这里只跑不删镜的
+    # 三项（越界/孤儿动作/定帧），dedupe 会删镜——rebuild 阶段不能删，跳过。
+    try:
+        from . import shot_consistency as _sc
+        _orph = _sc.fix_orphan_action(dicts)
+        _off = _sc.fix_offcast_subjects(dicts)
+        _fz = _sc.de_freeze(dicts)
+        for _d in dicts:
+            _row = _d.get("row")
+            if _row is None:
+                continue
+            _row.subject_action = _d.get("action", _row.subject_action)
+            _row.characters_json = json.dumps(_d.get("characters") or [], ensure_ascii=False)
+            _row.state = _d.get("state", getattr(_row, "state", "") or "")
+        if _orph or _off["fixed"] or _fz:
+            print(f"[#329] rebuild 闸门：孤儿动作 {len(_orph)} / 越界 {_off['fixed']} / "
+                  f"定帧 {_fz}", flush=True)
+    except Exception as _e:
+        print(f"[#329] rebuild 闸门跳过：{_e}", flush=True)
     _enforce_axis(dicts)           # #174 轴线执法（rebuild 路径）
     _enforce_light(dicts)          # #175 光影执法（同一位置、同一理由：要赶在翻译之前）
     director_pass.apply(dicts)     # #323 导演执法：运镜弧线/转场/光位/落地（同一位置）
@@ -6803,6 +6839,12 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         r.prev_summary = d.get("prev_summary", "")
         r.next_goal = d.get("next_goal", "")
         r.continuity_guidance = d.get("continuity_guidance", "")
+        # 【#329】入口/出口状态落库：分镜页要能一眼看到"上一镜怎么结束、本镜从哪里接"，
+        # 光靠提示词里的英文句子在库里看不到。
+        r.entry_state = d.get("entry_state", "") or ""
+        r.exit_state = d.get("exit_state", "") or ""
+        r.entry_state_cn = d.get("entry_state_cn", "") or ""
+        r.exit_state_cn = d.get("exit_state_cn", "") or ""
         # 注意：prompt_template_id 已在上方按"单镜自定义 > 默认"写为 tid_x，
         # 此处不得再用 tid_ff 无条件覆盖（否则单镜特殊模板被重组操作抹掉）。
     db.commit()

@@ -339,6 +339,24 @@ identical twins, repeated person, extra person with the same look`。
 
 ---
 
+## 本轮（#329，2026-12-20）分镜"各演各的"：承接 / 因果 / 像素约束三层修复
+
+P18 成片被用户判为「**所有的分镜完全没有关联性，各自演各自的，没有承接，完全不知道发生了什么**」。逐字段读库后确认是三层同时缺失：
+
+| 层 | 实证（修前） | 做法 | 修后实测 |
+|---|---|---|---|
+| 承接文案 | 20 镜 `continuity_guidance` 全是机位模板句，`prev_summary` 里中文 `action` 取不到 → 动作承接 **0/20** | `continuity.py`：取翻译层 `_en.action`，`prev_summary` 写成"上一镜 ended with: state;action，接着同一姿势/同一只手/同一道具/同一光"；新增 `entry_state`/`exit_state`（+中文版）并落库 | 动作承接 **17/20**（另 3 镜是跨场首镜），`entry/exit` **20/20** |
+| 拆解因果 | s6 `characters=[]`、`props=[]`，动作却是「手握着铁锹疯狂挖掘」——无主的手；s8 白骨凭空出现 | 三闸门升为四道：`fix_orphan_action()`（空 cast + 肢体动作 → 继承上一镜的人 → 全片首个出场角色 → 改环境动作）；拆解 prompt 加"叙事链自检"（不许重复起手 / 新道具要有铺垫 / 空镜不许写手部动作）；**rebuild 路径同跑** | s6 → `["小满"]` + 「小满双手握着铁锹疯狂挖掘」 |
+| 像素约束 | `needs_end_frame` 几乎全 0、`end_frame_path` **全空** → 每镜单帧 i2v 自由演化，镜间没有一帧相连 | `_continuation_end_frame()`：同场 + 紧邻 + 人有交集（人数差 ≤1）+ 景别跨度 ≤1 档 + **下镜首帧自身 QC 不为 fail** → **下镜首帧当本镜尾帧**走双帧 i2v；纳入 `has_end`（解除 49 帧封顶），H3/Wan 两分支都接 | 可接续镜 **0 → 5/20**（s2/s7/s10/s18/s19）；s13 因下镜首帧被判"分格拼版"而退回单帧，其余 14 镜是不同主体正反打/空镜/跨场，主动不接 |
+
+分镜页同步把承接摊开：卡片在 #323 承接条下新增一行 **`切入：… / 转出：…`**（hover 看英文原文），单看一张卡就能读出"从哪接上、交到哪去"。证据 `docs/screenshots/p18_cont_bridge.png`。
+
+**端到端验证（不只查库）**：真跑 s13 一镜视频（task 1988，`vid_h3_turbo`，`p18_s13_video_00002__lc.mp4`，960×544@24fps / 107 帧 / 4.46s，meta `end_frame: true`）。ComfyUI `/history` 里该 prompt 的原始输入确认 `first_frame = p18_s13_first_00006_.png`、`last_frame = p18_s14_first_00002_.png`、`length = 107`——首尾帧确实进了采样图。但 `docs/screenshots/p18_s13_cont_endframe.png` 三联对比显示：**turbo 4 步 LoRA 对 last_frame 收敛力弱**，末帧仍停在"人举灯"而没被拉到 s14 的静物特写。即双帧接续在 turbo 档只能保"同人同场同光"，像素级接缝要换全步数档或末帧 anchor 重采样（本轮未做，已记入文档边界）。
+
+完整诊断与实测：`docs/smoke_p18_continuity.md`。
+
+---
+
 ## 本轮（#328，2026-12-20）视频→成片：两处静默截断（时长 + 音轨）
 
 P19 的 25 镜视频跑完后走成片，发现"片子比剧本短 20 秒、而且几乎没声音"。两处都是**不报错但吃内容**的截断，已在链路里修掉：

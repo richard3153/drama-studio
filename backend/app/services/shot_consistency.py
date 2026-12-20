@@ -36,6 +36,71 @@ _PUNCT_RE = re.compile(r"[\s，,。.、；;：:「」“”\"'（）()！!？?~�
 # 否则上限一压就把"抓碎令牌"这种全片 pay-off 删掉（P19 实测：s22/s23 被删）。
 _KEEP_RE = re.compile(r"碎|裂|爆|撞|斩|刺穿|血|纹|爪|令牌|断玉|剑")
 
+# 【#329】"有肢体、没人物"的动作：P18 ep5 s6 现场 —— characters=[]、props=[]，
+# 动作却写「手握着铁锹疯狂挖掘」。这种镜头进提示词就是"无主的手"，
+# 模型只能画一只凭空出现的手，前后完全接不上（用户原话：不知道发生了什么）。
+_ORPHAN_BODY_RE = re.compile(
+    r"(?:一只|一双)?(?:手|双手|手指|手掌|手腕|手臂|拳头|指尖)"
+    r"|握着|抓住|攥着|捏着|提着|举着|拖着|按着")
+# 空镜里允许的动作词（环境本身在动），这些不算"有肢体没人物"
+_AMBIENT_OK_RE = re.compile(r"沙|尘|雾|雨|风|光|影|火|烟|水|滴|晃|摇|闪|飘|落|升|蔓|渗")
+
+
+def fix_orphan_action(shots: list[dict]) -> list[tuple]:
+    """「有手部/持物动作，却没有人物」的镜 → 补主体或改成空镜环境动作。
+
+    P18 ep5 实测：20 镜里 s6 是"手握着铁锹疯狂挖掘"却 characters=[]、props=[]；
+    s5 是"无角色动作"的空镜。用户看到的剪辑就是"黑漆漆一场 → 莫名其妙一只手挖土"。
+    处理顺序：
+      1. 上一镜同场有人 → 继承同一个人（谁在挖土一目了然）；
+      2. 否则取全片首个出场角色（本集主角）；
+      3. 一个角色都没有（真·空镜集）→ 把动作改写成环境动作，别画无主的手。
+    """
+    fixed: list[tuple] = []
+    cast_seen: list[str] = []
+    for sh in shots or []:
+        for n in _as_list(sh.get("characters")):
+            if n not in cast_seen:
+                cast_seen.append(n)
+    prev_chars: list[str] = []
+    for i, sh in enumerate(shots or []):
+        names = _as_list(sh.get("characters"))
+        act = str(sh.get("action") or "")
+        if names or not act or _AMBIENT_OK_RE.search(act) and not _ORPHAN_BODY_RE.search(act):
+            if names:
+                prev_chars = names
+            continue
+        if not _ORPHAN_BODY_RE.search(act):
+            prev_chars = names or prev_chars
+            continue
+        donor = [x for x in prev_chars if x] or ([cast_seen[0]] if cast_seen else [])
+        if donor:
+            sh["characters"] = list(donor)
+            _d0 = donor[0]
+            if not re.match(rf"^\s*{re.escape(_d0)}", act):
+                if act.startswith("手"):
+                    # "手握着铁锹" → "陈九斤双手握着铁锹"（去一个"手"字，避免"陈九斤的手握着"这种别扭句）
+                    sh["action"] = f"{_d0}双手{act[1:]}" if act[1:2] in ("握", "抓", "攥", "按", "举", "提", "拖", "挖") \
+                        else f"{_d0}的{act}"
+                elif act[0] in "，。、；":
+                    sh["action"] = f"{_d0}{act}"
+                else:
+                    sh["action"] = f"{_d0}的{act}" if act[:2] in ("双手", "手指", "手掌", "手臂", "拳头") else f"{_d0}{act}"
+            slots = sh.get("image_slots")
+            if isinstance(slots, dict) and slots.get("subject_action"):
+                slots["subject_action"] = sh["action"]
+            fixed.append((sh.get("idx"), act, f"补主体 {donor[0]}"))
+            prev_chars = list(donor)
+        else:
+            # 没有任何角色可用：改成"环境里有什么在动"，不给模型画手的机会
+            sh["action"] = f"沙尘与碎屑在黑暗中缓慢浮动，{act}留下的痕迹留在画面里"
+            slots = sh.get("image_slots")
+            if isinstance(slots, dict) and slots.get("subject_action"):
+                slots["subject_action"] = sh["action"]
+            fixed.append((sh.get("idx"), act, "改为空镜环境动作"))
+        sh["_idx_keep"] = i
+    return fixed
+
 
 def _names(shots: list[dict]) -> list[str]:
     """全片出现过的角色名（按出现次数降序），用于识别"越界人名"。"""
@@ -242,10 +307,12 @@ def fix_self_vfx(shots: list[dict]) -> list[tuple]:
 
 def apply(shots: list[dict], cap: int = 24) -> dict:
     off = fix_offcast_subjects(shots)
+    orph = fix_orphan_action(shots)
     dd = dedupe_shots(shots, cap=cap)
     shots = dd["shots"]
     fr = de_freeze(shots)
     sv = fix_self_vfx(shots)
     return {"offcast_fixed": off["fixed"], "offcast_warn": off["warn"],
+            "orphan_action_fixed": orph,
             "dropped": dd["dropped"], "freeze_fixed": fr, "self_vfx_fixed": sv,
             "shots": shots}

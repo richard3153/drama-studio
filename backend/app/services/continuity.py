@@ -142,6 +142,16 @@ _CLIP_TAIL_STOP = {"with", "and", "of", "in", "on", "at", "under", "over", "for"
                    "a", "an", "the", "from", "by", "into", "onto", "is", "are", "his",
                    "her", "their", "its"}
 
+# 【#329】拆解里表示"这镜没动作"的占位词。它们不该被当成"上一镜结尾在做什么"
+# 写进承接句（P18 ep5 s5「无角色动作」→ 承接成了"ended with: as dark dampness fills
+# scene; dark and damp"，等于把空镜头当动作镜接下文）。
+_PLACEHOLDER_ACT = {"无角色动作", "无动作", "静止", "静态", "无", "-", "—", "none", "n/a"}
+
+
+def _real_act(txt: str) -> str:
+    t = str(txt or "").strip()
+    return "" if t.lower() in _PLACEHOLDER_ACT else t
+
 
 def apply_continuity(shots: list[dict]) -> None:
     """就地补全 continuity_guidance / prev_summary / next_goal / screen_direction。
@@ -162,14 +172,29 @@ def apply_continuity(shots: list[dict]) -> None:
         carried = list(sh.get("carried_state") or [])
         state_tail = (", persistent state: " + ", ".join(carried)) if carried else ""
         if prev is not None and prev.get("scene_name") == sh.get("scene_name"):
-            # 承接摘要只进英文 token：上一镜动作若为中文（CLIP/Wan 噪声）就只保留通用承接短语
-            act = (prev.get("action") or "").strip()
-            en_act = act if act and all(ord(c) < 128 for c in act) else ""
-            prev_summary = ("continuous scene from the previous shot"
-                            + (f" ({_clip_chars(en_act, 60)})" if en_act else "")
-                            + ", same location, consistent environment, "
-                              "lighting and character appearance"
+            # 【#329】承接必须说"接着上一镜结束时的什么状态"，不能只写机位。
+            # 原实现：`en_act` 只认纯 ASCII 的 action（拆解写的是中文）→ 永远为空，
+            # 于是 prev_summary 退化成 "continuous scene from the previous shot, same
+            # location…" 这种通用句，等于没承接。P18 实测 20 镜里有动作承接的 0 镜，
+            # 用户看到的就是"每镜各演各的"。现在优先取翻译层产出的 `_en.action`。
+            act = _real_act(prev.get("action") or "")
+            en_act = ((prev.get("_en") or {}).get("action") or "").strip()
+            if not en_act and act and all(ord(c) < 128 for c in act):
+                en_act = act
+            _prev_state_en = ((prev.get("_en") or {}).get("state") or "").strip()
+            _carry_bits = [x for x in (en_act, _prev_state_en) if x]
+            prev_summary = ("continues directly from the previous shot"
+                            + (f", which ended with: {_clip_chars('; '.join(_carry_bits), 90)}"
+                               if _carry_bits else "")
+                            + "; pick up the same pose, same hand position, same props, "
+                              "same light and same character look"
                             + state_tail)
+            # 结构化承接（供分镜页展示 + 提示词入口/出口句）：上游出口 = 本镜入口
+            sh["entry_state"] = prev_summary
+            # 分镜页是中文界面：同一句承接也给一份中文版，否则卡片上会突然冒出英文
+            _zh_bits = [x for x in (_real_act(prev.get("state")), _real_act(prev.get("action"))) if x]
+            sh["entry_state_cn"] = ("承接上一镜结尾：" + "；".join(_zh_bits)[:60]
+                                    if _zh_bits else "承接上一镜的同一空间与同一批人")
             pd, cd = prev.get("screen_direction", ""), sh.get("screen_direction", "")
             # 2026-12-09 修：原来这里是 `pd != cd → 警告越轴`，判据是反的。
             # 正反打里 A 看右、B 看左本来就是对的（两人对视），方向相反是**正确结果**，
@@ -219,6 +244,20 @@ def apply_continuity(shots: list[dict]) -> None:
                 guidance = (f"same staging and lighting as previous shot; "
                             f"subject {DIR_EN.get(cd, '')}")
         sh["prev_summary"] = prev_summary if prev_summary else ""
+        # 【#329】出口状态：本镜结束时的可见状态（英文，直接进尾帧/视频提示词）。
+        # 同场下一镜的 entry_state 就是它——两头对上，"接着演"才有依据。
+        _cur_en = _real_act((sh.get("_en") or {}).get("action") or "")
+        _cur_state_en = ((sh.get("_en") or {}).get("state") or "").strip()
+        _exit_bits = [x for x in (_cur_state_en, _cur_en) if x]
+        sh["exit_state"] = (f"ends with: {_clip_chars('; '.join(_exit_bits), 90)}"
+                            if _exit_bits else "")
+        _exit_zh = [x for x in (_real_act(sh.get("state")), _real_act(sh.get("action"))) if x]
+        sh["exit_state_cn"] = (f"本镜结束于：{'；'.join(_exit_zh)[:60]}" if _exit_zh else "")
+        if not sh.get("entry_state"):
+            sh["entry_state"] = ("new scene setup: open on a fresh establishing framing, "
+                                 "characters enter the new space" if prev is None
+                                 or prev.get("scene_name") != sh.get("scene_name") else "")
+            sh["entry_state_cn"] = sh.get("entry_state_cn") or "新场景：以建立镜开场，人物进入新空间"
         sh["next_goal"] = (f"sets up next shot: {_clip_chars(shots[i+1].get('action', ''), 60)}"
                            if i + 1 < len(shots) and shots[i+1].get("scene_name") == sh.get("scene_name")
                            else "")

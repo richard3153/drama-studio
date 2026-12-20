@@ -1712,6 +1712,17 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                 : '收场镜（片尾）'}
             </span>
           </div>
+          {/* #329 切入/转出：把上一镜结尾的可见状态摊开，卡片单看也能知道"从哪接上" */}
+          {(s.entry_state_cn || s.exit_state_cn) &&
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: 11,
+              color: 'var(--dim)', margin: '0 0 2px', lineHeight: '15px' }}>
+              <span title={s.entry_state || '上一镜结尾的可见状态'}>
+                切入：{s.entry_state_cn || '—'}
+              </span>
+              <span title={s.exit_state || '本镜结尾的可见状态（下一镜的入口）'}>
+                转出：{s.exit_state_cn || '—'}
+              </span>
+            </div>}
           {s.qc_status === 'fail' &&
             <div className="shot-dialogue" style={{ color: 'var(--err)' }}
               title={(s.qc || {}).issues ? (s.qc.issues || []).join('；') : s.qc_note}>

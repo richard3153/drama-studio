@@ -208,6 +208,11 @@ class Shot(Base):
     prev_summary: Mapped[str] = mapped_column(Text, default="")
     next_goal: Mapped[str] = mapped_column(Text, default="")
     continuity_guidance: Mapped[str] = mapped_column(Text, default="")
+    # 【#329】入口/出口状态（承接的可读化）：entry_state 由上一镜 exit 生成
+    entry_state: Mapped[str] = mapped_column(Text, default="")
+    exit_state: Mapped[str] = mapped_column(Text, default="")
+    entry_state_cn: Mapped[str] = mapped_column(Text, default="")
+    exit_state_cn: Mapped[str] = mapped_column(Text, default="")
     ref_overrides_json: Mapped[str] = mapped_column(Text, default="{}")  # 手动指定参考：{"角色名": path, "__scene__": path}
     motion_json: Mapped[str] = mapped_column(Text, default="{}")  # 运动动作控制：{posture,gesture,expression,gaze,intensity,secondary}
     light_grade: Mapped[str] = mapped_column(String(40), default="")  # 单镜光影/色彩覆盖（空=跟随项目）
@@ -417,6 +422,12 @@ def _migrate():
             ("prev_summary", "TEXT DEFAULT ''"),
             ("next_goal", "TEXT DEFAULT ''"),
             ("continuity_guidance", "TEXT DEFAULT ''"),
+            # 【#329】镜头级"入口/出口"状态：上一镜结尾的可见状态 = 本镜入口，
+            # 本镜结尾 = 下一镜入口。_cn 是给分镜页中文展示用的同一句话。
+            ("entry_state", "TEXT DEFAULT ''"),
+            ("exit_state", "TEXT DEFAULT ''"),
+            ("entry_state_cn", "TEXT DEFAULT ''"),
+            ("exit_state_cn", "TEXT DEFAULT ''"),
             ("ref_overrides_json", "TEXT DEFAULT '{}'"),
             ("motion_json", "TEXT DEFAULT '{}'"),
             ("light_grade", "VARCHAR(40) DEFAULT ''"),

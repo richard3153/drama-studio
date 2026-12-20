@@ -3054,6 +3054,11 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "composition_anchor": s.composition_anchor,
         "prev_summary": s.prev_summary, "next_goal": s.next_goal,
         "continuity_guidance": s.continuity_guidance,
+        # 【#329】入口/出口状态（中英各一份）：分镜页「切入/转出」两行直接读中文版
+        "entry_state": getattr(s, "entry_state", "") or "",
+        "exit_state": getattr(s, "exit_state", "") or "",
+        "entry_state_cn": getattr(s, "entry_state_cn", "") or "",
+        "exit_state_cn": getattr(s, "exit_state_cn", "") or "",
         "ref_overrides": json.loads(getattr(s, "ref_overrides_json", "") or "{}"),
         # 首帧视觉质检：分镜页按 qc_status 标绿/标红，qc_note 直接显示不合格原因
         "qc_status": getattr(s, "qc_status", "") or "",
