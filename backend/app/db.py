@@ -208,6 +208,12 @@ class Shot(Base):
     prev_summary: Mapped[str] = mapped_column(Text, default="")
     next_goal: Mapped[str] = mapped_column(Text, default="")
     continuity_guidance: Mapped[str] = mapped_column(Text, default="")
+    # 【#332】导演思维留痕：cut_reason = 为什么切到这一镜（≤12 字理由）；
+    # scene_intent = 本场戏的意图（核心信息 + 观众情绪，只落在每场第 1 镜）。
+    # 与 camera_motivation（为什么动）分开：执法层只认后者，两者混用会让
+    # "没有运镜由头的推镜"借切镜理由逃过降级。
+    cut_reason: Mapped[str] = mapped_column(Text, default="")
+    scene_intent: Mapped[str] = mapped_column(Text, default="")
     # 【#329】入口/出口状态（承接的可读化）：entry_state 由上一镜 exit 生成
     entry_state: Mapped[str] = mapped_column(Text, default="")
     exit_state: Mapped[str] = mapped_column(Text, default="")
@@ -422,6 +428,8 @@ def _migrate():
             ("prev_summary", "TEXT DEFAULT ''"),
             ("next_goal", "TEXT DEFAULT ''"),
             ("continuity_guidance", "TEXT DEFAULT ''"),
+            ("cut_reason", "TEXT DEFAULT ''"),
+            ("scene_intent", "TEXT DEFAULT ''"),
             # 【#329】镜头级"入口/出口"状态：上一镜结尾的可见状态 = 本镜入口，
             # 本镜结尾 = 下一镜入口。_cn 是给分镜页中文展示用的同一句话。
             ("entry_state", "TEXT DEFAULT ''"),

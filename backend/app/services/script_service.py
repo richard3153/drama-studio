@@ -30,6 +30,7 @@ from .prompt_clean import clean_video_prompt, clean_image_prompt   # 提示词�
 from . import golden_structure as golden   # 爆款结构库（单集节拍表/题材五幕/镜头任务/状态账本）
 from . import director_pass   # #323 导演执法层（运镜弧线/手性/落地/转场/光影）
 from . import shot_language   # #324 逐秒叙事 / 施法编排 / 动作分层 / 运动模糊 / 自发光分层
+from . import director_thinking   # #332 导演思维：写本集/结构化拆解/切镜/单镜四层 prompt
 
 LLM_TEMP = 0.3
 
@@ -149,6 +150,12 @@ SHOT_SCHEMA = {
                    "司机小臂被拽向车窗、肩膀跟着转）。无接触填空串",
         "contact_at": "接触发生在第几秒（数字；无接触填空串）",
         "blocking": "人物在画面中的位置关系（中文，如 左侧男人、右侧女人、中间茶几）",
+        # 【#332】导演思维：切这一刀的理由必须写在卡上，写不出就是"只是好看"的镜头。
+        # 与 camera_motivation 分开——那条是"镜头为什么动"，这条是"为什么切到这一镜"。
+        "why": "切这一刀的理由（中文 ≤12 字，从五问里挑最硬的那条：揭示信息/"
+               "情绪转折/空间关系/节奏打断/观众判断变化；禁止写“好看/氛围/电影感”）",
+        "scene_intent": "本场意图（中文 ≤30 字：这场戏讲什么 + 观众该感受到什么；"
+                        "**只在该场第 1 镜填**，其余留空字符串）",
         # 【2026-12-09】180 度轴线：一场戏里"谁在左谁在右"是**场景级常量**，
         # 每镜都写会互相打架（正是跳轴的来源），所以只让每场第一镜填，程序继承。
         "axis_left": "本场画面左侧固定站谁（**中文角色名**；只在该场第 1 镜填，"
@@ -2157,7 +2164,9 @@ SCRIPT_FORMAT_SYSTEM = (
     + golden.episode_beat_plan(90) + "\n"
     "（若本集按 60s 剪，把 pressure/turn 各压一镜、cliff 提前到 50s 即可，"
     "但 0-3s 钩子与集尾卡点都不可省。）\n"
-    "2分钟竖屏短剧约 800-1200 字，2-4 个场景，结尾必须留强钩子。直接输出剧本文本。"
+    "2分钟竖屏短剧约 800-1200 字，2-4 个场景，结尾必须留强钩子。直接输出剧本文本。\n"
+    # 【#332】导演思维：先定意图（核心信息/观众情绪/立场），再写可拍的动作与空间关系
+    + director_thinking.SCRIPT_BLOCK
 )
 
 
@@ -2951,6 +2960,8 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
     from . import shot_grammar as _gram
     system = (
         f"你是拥有20年资历的影视导演与分镜设计师，为短剧《{project_name}》拆解分镜。\n"
+        # 【#332】导演思维：先定这场戏的意图，再让每一刀都有理由（why）
+        f"{director_thinking.BREAKDOWN_BLOCK}\n\n{director_thinking.CUT_BLOCK}\n\n"
         f"{CUTTING_RULES}\n\n{RHYTHM_RULES}\n\n{_gram.profile_text()}\n\n"
         f"{TRANSITION_GUIDE}\n\n{golden.tasks_guide()}\n"
         f"\n{golden.episode_beat_plan(90)}\n"
@@ -6323,6 +6334,9 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             axis_left=sh.get("axis_left", ""), axis_right=sh.get("axis_right", ""),
             axis_cross=sh.get("axis_cross", ""),
             light_baseline=sh.get("light_baseline", ""),
+            # 【#332】导演思维：切这一刀的理由 + 本场意图（缺字段的老链路安全落空串）
+            cut_reason=(sh.get("cut_reason") or sh.get("why") or "").strip()[:60],
+            scene_intent=(sh.get("scene_intent") or "").strip()[:120],
             contact_kind=sh.get("contact_kind", "") or "",
             contact=sh.get("contact", "") or "",
             contact_at=float(sh.get("contact_at") or 0) or None,

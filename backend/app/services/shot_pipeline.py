@@ -59,6 +59,12 @@ PLAN_SCHEMA = {
         "state": "本镜结束时的持久状态（流血/湿透/攥着某物；无则空串）",
         "transition_in": "hard_cut|match_cut|whip_pan|object_pass|light_flash|dissolve",
         "brief": "这一镜拍什么（中文 ≤25 字：画面主体 + 动作，不写氛围不写形容词）",
+        # 【#332】导演思维：切这一刀的理由。与 camera_motivation（镜头为什么动）分开：
+        # 这条回答"为什么从上一个信息切到这一个信息"，写不出就说明这刀只是好看。
+        "why": "切这一刀的理由（中文 ≤12 字：揭示信息/情绪转折/空间关系/节奏打断/"
+               "观众判断变化；禁止写“好看/氛围/电影感/过渡”）",
+        "scene_intent": "本场意图（中文 ≤30 字：这场戏讲什么 + 观众该感受什么；"
+                        "只在本场第 1 镜填，其余留空串）",
         "posture": {"角色名": "sit|stand|kneel|crouch|lie|run|walk|lean"},
         "axis_left": "画面左侧固定站谁（只在本场第 1 镜填，其余留空串）",
         "axis_right": "画面右侧固定站谁（只在本场第 1 镜填，其余留空串）",
@@ -90,9 +96,12 @@ _PLAN_CHUNK_BLOCKS = 4
 _PLAN_SHOTS_SOFT_MAX = 5
 # 层 2 / 层 3 的上下文与输出预算：4096 足够（规则 2000 token + 剧本 300 + 输出 700）。
 # 刻意不用 8192——8GB 卡上 KV cache 多一倍，模型会往 CPU 掉页，实测 8b+8k 一次调用 5 分钟起。
-_PLAN_CTX = 4096
+# 【#332】导演思维注入后 system 长了约 340 字（≈250 token）：4096 会把尾部的
+# 输出格式要求截掉（Ollama 是从尾部截），所以层 2/层 3 各抬一档到 5120，
+# 仍远低于 8192 的掉页阈值。
+_PLAN_CTX = 5120
 _PLAN_PREDICT = 900
-_DETAIL_CTX = 4096
+_DETAIL_CTX = 4608
 _DETAIL_PREDICT = 420
 
 
@@ -155,10 +164,13 @@ def _plan_system(project_name: str) -> str:
     from . import script_service as S
     from . import shot_grammar as G
     from . import golden_structure as golden
+    from . import director_thinking as DT
     schema = json.dumps(PLAN_SCHEMA, ensure_ascii=False)
     return (
         f"你是拥有20年资历的影视导演，为短剧《{project_name}》做**切镜决策**："
         "把剧本段落拆成镜头表，只决定「切几刀、每刀拍什么、多大景别、镜头动不动」。\n\n"
+        # 【#332】导演思维：每刀必须有理由（why），写不出就说明只是好看
+        f"{DT.CUT_BLOCK}\n\n"
         f"{S.CUTTING_RULES}\n\n{S.RHYTHM_RULES}\n\n{G.profile_text()}\n\n"
         f"{golden.tasks_guide()}\n{golden.episode_beat_plan(90)}\n\n"
         "输出 JSON，结构严格遵守：\n" + schema + "\n"
@@ -177,8 +189,11 @@ def _plan_system(project_name: str) -> str:
 
 
 def _detail_system() -> str:
+    from . import director_thinking as DT
     return (
         "你是短剧的分镜摄影师，只把一个**已经定好的镜头**写成可执行的画面描述。\n"
+        # 【#332】导演思维：用手段写，不用形容词写
+        f"{DT.DETAIL_BLOCK}\n"
         "铁律：\n"
         "- 只输出 JSON；一镜只写一件事，不许把别的镜头的内容写进来\n"
         "- subject_action 写到身体部位级（谁 + 哪个部位 + 做什么 + 朝向），禁止形容词和氛围词；"
@@ -504,10 +519,25 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
             "vfx_type": _as_text(detail.get("vfx_type")) or "none",
             "vfx_note": _as_text(detail.get("vfx_note"), 160),
             "mood_tags": [],
+            # 【#332】导演思维留痕：这一刀的理由与本场意图，落到分镜卡上供人复核
+            "cut_reason": _as_text(plan.get("why"), 40),
+            "scene_intent": _as_text(plan.get("scene_intent"), 80),
             # 供下游诊断：这一镜的画面是 LLM 写的还是 brief 兜底的
             "_detail_ok": 0 if j in failed else 1,
             "_brief": brief,
         })
+
+    # 【#332】切镜自检：没写理由 / 理由像套话的镜，只报告不改——
+    # 理由缺失时由程序替它编一个，正好掩盖"这刀没必要"，所以宁可在日志里点名。
+    try:
+        from . import director_thinking as _dt
+        _lint = _dt.plan_lint(plan_shots)
+        if not _lint["ok"]:
+            print(f"[#332] {scene.get('name')} 切镜理由缺失 {len(_lint['empty'])} 镜"
+                  f"（{_lint['empty'][:8]}）· 套话 {len(_lint['weak'])} 镜（{_lint['weak'][:8]}）",
+                  flush=True)
+    except Exception:
+        pass
 
     return {
         "shots": out_shots,

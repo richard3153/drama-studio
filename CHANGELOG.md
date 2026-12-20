@@ -1,5 +1,26 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#332 导演思维注进三个 LLM 环节（2026-12-20）**：用户给出完整"导演思维"方法论（创作意图 + 视听决策 + 人物调度 + 观众心理 + 现场统筹），要求在「AI 写本集剧本」「结构化拆解」「分镜拆解」三个环节都生效。
+
+  **落点**：新增 `backend/app/services/director_thinking.py`，四块独立 prompt 文本，字数分别是 287 / 243 / 335 / 223 字符（刻意压短——提示词一长，后段会被模型忽略，P9 s20 提示词 716 字符时场景词被顶到第 20 段就是前车之鉴）：
+  | 块 | 注入位置 | 核心内容 |
+  |---|---|---|
+  | `SCRIPT_BLOCK` | `SCRIPT_FORMAT_SYSTEM`（AI 写本集剧本） | 落笔前三问（核心信息/观众情绪/站谁立场）；欲望与阻碍必须可见；动作只写拍得到的东西；关系用空间写；每场留信息差 |
+  | `BREAKDOWN_BLOCK` | `_breakdown_scene` / `_plan_system`（结构化拆解） | 先给这场戏一句意图；场景写"怎么限制人物"，角色写"这场想要什么 + 可重复的身体习惯"，道具只登记真被用上的 |
+  | `CUT_BLOCK` | `_plan_system`（切镜层 2）+ chunk 模式 | 五问必须能答；写不出理由的镜头砍掉或合并；形式服务叙事；关系用构图/站位表达 |
+  | `DETAIL_BLOCK` | `_detail_system`（单镜层 3） | 用手段写不用形容词写（"手指悬在门把上方两寸" 而不是 "他很犹豫"）；空间信息优先；光只写局部光源与方向 |
+
+  **新增两个字段（让"理由"可见、可复核）**：
+  - `why` / `cut_reason`：这一刀为什么切（≤12 字，禁"好看/氛围/电影感"）。与 `camera_motivation` **刻意分开**——后者是"镜头为什么动"、被 `_enforce_motivated_camera` 用来降级无由头运镜；两者混用会让"没有运镜由头的推镜"借切镜理由逃过执法。
+  - `scene_intent`：本场意图（≤30 字，只落每场第 1 镜）。
+  - 落库：`shots` 表新增 `cut_reason` / `scene_intent` 两列（`db.py` 已有自动 `ALTER TABLE ADD COLUMN` 迁移，老库启动即补）；`persist_shots` 同时兼容 `cut_reason` 与 `why` 两种键（chunk 路径给的是 `why`）。
+
+  **切镜自检** `plan_lint()`：零 LLM，报告"没写理由"和"理由像套话"的镜号，只打印不改——理由缺失时由程序替它编一个，正好掩盖了"这刀没必要"。
+
+  **上下文预算**：注入后 `_plan_system` 从约 3.8k 涨到 4.2k 字符，`_PLAN_CTX` 4096 → **5120**、`_DETAIL_CTX` 4096 → **4608**。不改的话 Ollama 从尾部截断，被砍掉的正好是末尾的输出格式要求。两档都仍低于 8192 的掉页阈值（8GB 卡上 8k 会往 CPU 换页，单次调用 5 分钟起）。
+
+  **验证状态**：静态校验通过——`_plan_system` / `_detail_system` / `SCRIPT_FORMAT_SYSTEM` 都含对应文本块，两套 schema 都带 `why` + `scene_intent`，`plan_lint` 对 `[{why:""}]` 正确报 empty。**真机 LLM 实测未做**：此刻 ComfyUI 正用 6.3/8GB 显存跑 P18 视频批次，加载 Ollama 模型会和采样抢卡，留到批次结束后补跑。
+
 - **#331 流程顺序纠正（配音→剪辑→成片）+ 道具设计图补全（2026-12-20）**：用户看 `?stage=export` 时提出两点——"配音之后应该是剪辑流程，最后才是成片，现在顺序好像是反的"、"场景里涉及的道具最好也有专门的道具设计图，避免分镜时道具形象不一致"。
 
   **① 前端阶段顺序**：`frontend/src/App.jsx` 的 `STAGES` 原为 `… → voice → export → edit`（剪辑排在成片之后），侧栏与 `WizardBar` 的 prev/next 全按这个数组走，于是向导会催"先出成片、再去剪辑"。现改为 `voice → edit → export`，并 `npm run build`。校验方式不靠肉眼：读 `dist/assets/index-*.js`，按字节偏移确认 `key:"voice"` < `key:"edit"` < `key:"export"`（实测 770854 < 770897 < 770939）。
