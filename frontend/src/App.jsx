@@ -13,9 +13,11 @@ const STAGES = [
   { key: 'storyboard', ico: '🎞️', lbl: '分镜', enabled: true },
   { key: 'canvas', ico: '🖼️', lbl: '画布', enabled: true },
   { key: 'voice', ico: '🎙️', lbl: '配音', enabled: true },
-  { key: 'export', ico: '📤', lbl: '成片', enabled: true },
-  // #264 剪辑页：分镜出素材之后的粗剪（入出点/整镜变速/叠化）+ 按工程重渲染
+  // #331 流程顺序纠正：配音之后先**剪辑**（粗剪/变速/叠化/音轨对位），
+  // 最后才出**成片**。原来的顺序把「成片」排在「剪辑」前面，
+  // 侧栏与「下一步」都按这个数组走，于是向导会催着用户"先出成片、再去剪辑"。
   { key: 'edit', ico: '✂️', lbl: '剪辑', enabled: true },
+  { key: 'export', ico: '📤', lbl: '成片', enabled: true },
   // #199 十套导演/表演 Skill 的只读面板。不依赖项目，所以下面 StageNav 里单独放行。
   // 导航项宽度只够两个字，标签用「技能」，页内标题才是完整的「导演 / 表演能力库」。
   { key: 'skills', ico: '🧠', lbl: '技能', enabled: true },

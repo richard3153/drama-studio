@@ -385,7 +385,7 @@ async def rechain_from(db, t: TaskRecord, params: dict) -> dict:
 
 
 async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
-    """一键全流程：缺的首帧 → 缺的视频 → TTS → 拼接混音烧字幕成片。"""
+    """一键全流程：缺的首帧 → 缺的视频 → TTS 配音 → 剪辑渲染 → 成片（#331 剪辑移到成片之前）。"""
     eid = params["episode_id"]
     shots = _collect(db, eid)
     no_first = [s for s in shots if not _ok(s.first_frame_path, s.project_id)]
@@ -398,8 +398,9 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
     # 那条视频只占 1/14 ≈ 7% 的进度条（跑 7 分钟几乎不动），补完又跳。
     # 现在按"缺首帧 + 缺视频 + 转场 + TTS + 合成"计，视频段能吃掉它该有的那一大块。
     no_video_est = [s for s in shots if not _ok(s.video_path, s.project_id)]
+    # 步数：缺首帧 + 缺视频 + 转场 + 配音 + 剪辑 + 成片（#331 剪辑独立占一步）
     steps_total = (len(no_first) + len(no_video_est)
-                   + (1 if want_bridge else 0) + 2)
+                   + (1 if want_bridge else 0) + 3)
     step = 0
 
     summary = {}
@@ -430,7 +431,7 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
     if len(no_video) != len(no_video_est):
         # 首帧失败的镜会被排出视频队列，分母跟着实际待办收（只会变小，进度不会倒退）
         steps_total = (len(no_first) + len(no_video)
-                       + (1 if want_bridge else 0) + 2)
+                       + (1 if want_bridge else 0) + 3)
     if no_video:
         update_progress(db, t, step / max(steps_total, 1),
                         f"[全流程] 开始出视频：{len(no_video)} 镜（低显存单条可能 30-60 分钟，无总时长上限）")
@@ -470,6 +471,29 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
             voice_service.tts_episode(db, t, params))
     except Exception as e:
         summary.setdefault("failed", []).append({"stage": "tts", "error": str(e)[:200]})
+
+    update_progress(db, t, (steps_total - 1) / steps_total, "[全流程] 剪辑（EDL 粗剪 + 渲染）")
+    # 【#331】顺序纠正：配音之后先剪辑，最后才出成片。
+    # 旧版 TTS 一完就直接 export_final（按 shots 顺序硬拼 + 台词 + 字幕），
+    # 剪辑页（EDL 入出点/变速/叠化/调色/BGM/片头卡）在整个全流程里一次都没被调用过——
+    # 用户看到的顺序因此是「配音 → 成片」，剪辑变成了成片之后的手工补救。
+    # 现在按 配音 → 剪辑渲染 → 成片 走：剪辑产物落到 export/edit_ep{eid}.mp4，
+    # 成片再在它的基础上叠台词与字幕（见 voice_service.export_final 的剪辑底片分支）。
+    try:
+        from . import edit_edl, edit_render
+        _pid = params.get("project_id") or (shots[0].project_id if shots else None)
+        _doc = edit_edl.build(db, _pid, eid)
+        _doc = edit_edl.save(_pid, eid, _doc)
+        _clips = len(_doc.get("clips") or [])
+        update_progress(db, t, (steps_total - 1) / steps_total,
+                        f"[全流程] 剪辑：EDL {_clips} 段，开始渲染")
+        summary["edit"] = await _scoped(
+            t, (steps_total - 1) / steps_total, 1.0 / max(steps_total, 1), "[全流程] 剪辑渲染",
+            asyncio.to_thread(edit_render.render, db, t,
+                              {"project_id": _pid, "episode_id": eid}))
+    except Exception as e:
+        # 剪辑失败不阻断成片：成片有自己按 shots 拼接的兜底路径
+        summary.setdefault("failed", []).append({"stage": "edit", "error": str(e)[:200]})
 
     update_progress(db, t, (steps_total - 1) / steps_total, "[全流程] 合成成片")
     try:

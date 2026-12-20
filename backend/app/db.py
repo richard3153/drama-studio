@@ -512,7 +512,7 @@ def task_desc(type_: str, params: dict) -> str:
         "batch_transitions": lambda: f"{ep}批量转场镜（场景切换边界双帧过渡）",
         "batch_videos": lambda: f"{ep}批量视频",
         "rechain_from": lambda: f"{ep}向后重链（从 s{from_ or 1} 起）",
-        "full_pipeline": lambda: f"{ep}一键全流程（首帧→视频→配音→成片）",
+        "full_pipeline": lambda: f"{ep}一键全流程（首帧→视频→配音→剪辑→成片）",
         "export_jianying": lambda: f"{ep}导出剪映草稿",
         "export_fcpxml": lambda: f"{ep}导出 FCPXML",
     }

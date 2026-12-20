@@ -3248,6 +3248,63 @@ def shot_refs(sid: int):
                 "props": props_out}
 
 
+@router.post("/episodes/{eid}/props/sync")
+def sync_episode_props(eid: int, dry_run: bool = False):
+    """#331 从本集镜头补登记道具（词表扫描 → 缺的写进 props 表）。
+
+    为什么需要这条：拆解的道具晋升只看 LLM 写在 props 字段里的名字，
+    镜头里反复出现的铁锹/油灯/火把/白骨全都不在库，于是每出一镜底模就重新
+    发明一次它们的形状，跨镜形象不一致。这里按词表把"画面里真的出现、
+    且一个人能拿起来"的实物补进库，并写入固定的英文外观描述（道具圣经）。
+    """
+    from .services import prop_lexicon
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        pid = ep.project_id
+        shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
+                           .order_by(Shot.idx)).all()
+        have = {p.name for p in db.scalars(select(Prop).where(Prop.project_id == pid)).all()}
+        texts = []
+        for sh in shots:
+            texts.append(" ".join(str(getattr(sh, f, "") or "") for f in
+                                  ("subject_action", "blocking", "composition", "props_json",
+                                   "dialogue", "image_prompt", "video_prompt",
+                                   "key_frame_prompt")))
+        hits = prop_lexicon.scan(texts)
+        added, exist = [], []
+        for name, cnt in sorted(hits.items(), key=lambda kv: -kv[1]):
+            if name in have:
+                exist.append(name)
+                continue
+            ap = prop_lexicon.appearance(name)
+            if not ap:
+                continue
+            if not dry_run:
+                row = Prop(project_id=pid, name=name,
+                           description=f"分镜画面道具（本集 {cnt} 镜出现，词表补登记）：形状/材质锁定，"
+                                       "跨镜必须一致，尺寸按实物比例锚",
+                           base_prompt=ap,
+                           prompt_json=json.dumps({"subject": ap, "category": prop_lexicon.category(name)},
+                                                   ensure_ascii=False))
+                db.add(row)
+                have.add(name)
+            added.append({"name": name, "shots": cnt})
+        if not dry_run:
+            db.commit()
+        return {"ok": True, "dry_run": dry_run, "added": added, "already": exist,
+                "hit_total": len(hits)}
+
+
+@router.get("/props/lexicon")
+def props_lexicon():
+    """道具词表（前端提示用）：名称 → 分类，说明"哪些物件会被自动补进库"。"""
+    from .services import prop_lexicon
+    return {"items": [{"name": n, "category": prop_lexicon.category(n)}
+                      for n in prop_lexicon.known_names()]}
+
+
 @router.post("/episodes/{eid}/rebuild-prompts")
 def rebuild_episode_prompts(eid: int):
     """不重跑 LLM，按当前模板/运镜/拍点就地重组装全部镜头提示词。"""

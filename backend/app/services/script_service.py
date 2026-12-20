@@ -3811,6 +3811,25 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
     if _renames:
         prop_notes.setdefault("prop_alias", []).extend(
             f"{k}→{v}" for k, v in sorted(_renames.items()))
+    # 【#331】词表补登记：镜头里"真的出现、却被 LLM 漏在 props 字段外"的可搬实物，
+    # 从这个词表捞回来。没有这一层，资产库里就只剩剧本台词点名的关键道具
+    # （P18 全片只有青铜灯/罗盘），而画面上反复出现的铁锹、油灯、火把、白骨
+    # 每出一镜都被底模重新发明一次形状，跨镜形象必然不一致。
+    # 词表只收"一个人能拿起来放下摔碎"的东西，石门/石棺/石壁这类结构件不收。
+    try:
+        from . import prop_lexicon
+        _lex = prop_lexicon.scan([json.dumps(sh, ensure_ascii=False) for sh in all_shots])
+        for _n, _c in _lex.items():
+            if _n in known or _n in ref_counts:
+                continue
+            ref_counts[_n] = _c
+            prop_notes.setdefault("lexicon", []).append(f"{_n}({_c})")
+        if _lex:
+            print(f"[#331] 词表扫到 {len(_lex)} 件实物：" +
+                  "、".join(f"{k}×{v}" for k, v in sorted(_lex.items(), key=lambda kv: -kv[1])),
+                  flush=True)
+    except Exception as e:
+        print(f"[#331] 词表补登记失败（不影响拆解）：{e}", flush=True)
     promoted = []
     for name, cnt in sorted(ref_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         if name in known:

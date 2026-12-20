@@ -666,6 +666,26 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
     """成片合成：拼接 → 混音 → SRT → NVENC 烧字幕。全同步 ffmpeg，fn 内直接跑。"""
     update_progress(db, t, 0.02, "收集镜头")
     eid, pid = params["episode_id"], params["project_id"]
+
+    # 【#331】剪辑工程版优先：剪辑（edit_render）在配音之后就把"调色/转场/变速/入点效果/
+    # BGM/片头卡 + 台词轨 + 烧录字幕"整条渲完了（final_ep{eid}_edit.mp4）。
+    # 本函数若再从 shots 硬拼一遍，等于把一份更完整的成片丢掉、产出一条更差的。
+    # 所以：有剪辑版 → 直接采用为成片；没有（没跑剪辑/剪辑失败）→ 落回老路径。
+    _ed = _proj_dir(pid) / "export" / f"final_ep{eid}_edit.mp4"
+    if _ed.is_file() and _ed.stat().st_size > 1024:
+        import shutil
+        _out = _proj_dir(pid) / "export" / f"final_ep{eid}.mp4"
+        update_progress(db, t, 0.5, "采用剪辑工程版成片")
+        shutil.copyfile(_ed, _out)
+        _dur = _ffprobe_duration(_out)
+        _srt = _ed.with_suffix(".srt")
+        if not _srt.is_file():
+            _srt = _proj_dir(pid) / "export" / f"final_ep{eid}.srt"
+        update_progress(db, t, 1.0, f"成片完成 {_dur:.1f}s（剪辑工程版）")
+        return {"file": str(_out), "source": "edit", "duration": round(_dur, 2),
+                "segments": 0, "skipped": [], "still_segs": 0,
+                "inserts": 0, "srt": str(_srt) if _srt.is_file() else ""}
+
     shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
                        .order_by(Shot.idx)).all()
     export_dir0 = _proj_dir(pid) / "export"       # 静图段/转场段都落这里，收集阶段就要用
