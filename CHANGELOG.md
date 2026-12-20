@@ -1,5 +1,15 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#339 P20 玄幻仙侠 × 电影写实全链路冒烟：16 处硬缺陷（2026-12-21）**：新建 P20（`xuanhuan_xianxia` + `cinematic_film`，16:9，`lifelike=1`）从建项目跑到成片，25 镜 / 90s，成片 `final_ep8_edit.mp4` 97.45s。逐字段读库 + 逐帧看画面，修掉 16 条：
+
+  **① 生成链路写错（9 条）**：剧本尾部整块复读 → `_trim_degenerate_tail`（2347→1476 字）；剧本题头缺方括号导致解析 0 场景 → `_SCENE_RE_LOOSE`/`_SCENE_HDR_RE`；动作点名角色但 `characters` 为空 → `fix_orphan_action`（s22）；槽位重铸不带题材 → `rebuild_slots` 加 `world_ctx`，道具年代纠正为 `ancient chinese fantasy`；道具 `category` 一律 core → 三选一枚举；双人镜"谁持武器"反转 → `_weapon_owner_clause`；手部微观词把中景退化成手特写 → `_MICRO_HAND_RE`；玄幻负向词漏现代灯具 → `style_vocab` 追加（s9 的玻璃煤油灯）；接续尾帧把人拉进下一镜 → `_continuation_end_frame` 改「人数必须完全相等 + 特写不接非特写」。
+
+  **② 判据写错、自己把画面带歪（7 条）**：`_STRIKE_WORDS` 里裸 `sword`/`blade`/`knife`/`explode` 把「按住断剑剑柄」判成打斗 → i2v 自编挥剑打戏，删裸道具名只认挥击短语；`BEAT_TOKENS["hook"]` 写死 `body caught mid-motion` 逼模型给全身动作 → 改「眼神锁定 + 屏息」；视频提示词缺主体锁定 → 新增 `physics_guard._CAST_LOCK`；局部特写镜进 i2v 必崩 → `shot_service` 新增 `_LOCAL_CLOSEUP_RE` + `_local_closeup_spec`，命中走 ffmpeg 静图推镜（`__fx.mp4`，也可 `motion_json` 人工打标）；`edit_edl.build` canvas 写死 544×960 → 按项目画幅算（P20 → 960×540）；`watchdog.ps1` 探活 3s/判死 6 轮把跑到 85% 的 i2v 强杀 → 10s/8 轮/强杀前查 running；**`export-status` 只认 `final_epN.mp4` 而 EDL 写 `final_epN_edit.mp4`** → 渲染完成后成片页空态、无预览无下载，新增 `_episode_export_paths()` 统一回退解析（状态/成片/混音/SRT 四端点共用）。
+
+  **③ 实测数据**：25 镜首帧 QC **16 pass / 9 fail**；11 句台词 TTS；6 镜视频（s1/s13 静图推镜、s4/s11/s17/s25 `__lc`），960×544@24fps；EDL 25 clips（6 video + 19 still）；成片 97.45s / 2321 帧 / 11 条字幕 / 13.8MB。耗时：首帧 3–5 分钟（双人 merge 8–10）、i2v 5–8 分钟、拆解 20 分钟、静图推镜秒级。
+
+  **④ 能力边界（照实记）**：4 步 turbo + 4 秒 i2v 吃不住「人物静止 + 环境在动」，s11 带主体锁重出后构图保住但脸型仍漂、冷绿转暖橙；s4 剑尖过曝耀斑；韩铎靴子仍是现代工装靴；9 镜 QC fail 属内容级构图（头被裁/主体反转/头身比），本轮未返修。明细 `docs/p20_issue_list.md`，界面图全部重拍至 `docs/screenshots/p20/`（旧 `p17_*`、`settings_*`、`236–245_ui_*` 29 张已删）。
+
 - **#338b 三镜首帧/视频真出 + 两个"提示词与判据打架"的口子（2026-12-21）**：#338 落完代码后按用户要求把 ep5 s1/s9/s13 的首帧和视频真跑了一遍，出的都是新问题，逐个修掉。
 
   **① 近景锚会锁死新构图 → 加可关开关**（`api.ShotGenBody`）
@@ -361,7 +371,7 @@
   - **改了什么**：书架 60/80/90/120 → 198~202（60×30×200 的高）；冰箱 55~75 → 170~190；衣柜 90~210 → 180~240，2/3/4 门 → 200~240；鞋柜 60/80 → 98~102；讲台 → 108~112；文件柜 → 175~185；办公椅 → 107~113；洗衣机/洗碗机 60×60×85 → 82~88；60cm 书桌 58~62 → 72.8~77.2（桌面 60×60 但高 75）；快递袋 25~40 → 43.7~46.4；吧凳 35~45 → 65~75（座高）；停车位宽 220~260 → 停车位 485~515（长 5m，顺手把 zh 从"停车位宽"改成"停车位"）；2400 宽双开门 205~215 → 233~247。
   - **验收**：审计从 38 条冲突（含误报）到 **0 条**；新进程读到 `冰箱 170~190 / 衣柜 180~240 / 书架 198~202 / 停车位 485~515`；提示词注入 `她站在冰箱前 → a refrigerator is 170-190 cm across, taller than a person`、`车停进停车位 → a parking space is 485-515 cm across, one car long`；`character_bible` 拿 `hi` 当"最大尺寸"分档的假设现在成立。
   - **dimensions.com 对账收敛**：重跑 `build_anchors_from_dimcom.py`，洗碗机从 +30.8% 变 **-0.7%/-0.5%**、衣柜 149.9~300 vs 180~240 判"基本一致"、冰箱上限 -7.9%；仍标"偏离>30%"的镜子/打印机/书桌/音箱是"库里是全集区间、dimcom 样本只覆盖子类型"的样本差，不是口径错。
-  - 截图 `docs/screenshots/settings_4_scale_overall_max.png`（筛"冰箱"，来源列写着"整体最大外形取高"）；审计表 `docs/overall_max_audit.csv`。
+  - 截图 `docs/screenshots/p20/p20_settings_4_scale.png`（筛"冰箱"，来源列写着"整体最大外形取高"）；审计表 `docs/overall_max_audit.csv`。
   - **部署注意**：改的是模块常量，必须重启后端才生效。重启会按 `main.py` 的僵尸任务收尸把在跑的 `batch_videos`（#1908）标 `interrupted`，守望脚本随即用原参数「继续」，靠"已有视频跳过"的逻辑从缺的那几镜续跑——实测重启后 1908 自己起来了（`视频 s8（1/5）`），没丢已出的镜头。
 
 - **#321 dimensions.com 实测尺寸自建第 3 批 12 条锚（2026-12-19）**：用户要求「从 dimensions.com 取物品真实规格做成自己的数据」，全程按"抓得到—洗得干净—灌得进—命中提示词"四步验收。
@@ -371,7 +381,7 @@
   - **重复条目事故**：前两版用 `abs(hash(zh))` 生成 id，Python 进程间 hash 加盐 → 带后缀的 id 每次重跑都变，库一度涨到 1049。改用 `md5(zh)[:4]` 后先删光 `dimc_` 前缀条目（-18）回到 1031，重导 → **1043**，再跑一次仍 1043（幂等）。另修「库内已有 dimc_ 条目时被重名逻辑误判跳过」。
   - **结果与注入实测**：斗柜 113~167（7 件）、吊灯 54~170.8（5）、搁架 112.1~147（5）、双盆梳妆台 64.1~102.9（4）、小便器 51.8~97.2（4）、扶手椅 66~90（4）、脚凳 59.2~66（4）、厨房洗手盆 44~56（3）、户外沙发 210~291.8（3）、单人梳妆台 64.1~122.9（2）、吧台洗碗机 81.4~86.5（2）、户外脚凳 59~77（2）；`imported 12 / failed 0 / total 1043`。提示词探针：「她坐在扶手椅上」→ 66-90 cm + `waist-high`、「头顶的吊灯」→ 54-170.8、「墙角立着一只斗柜」→ 113-167、「洗手间的小便器」→ 51.8-97.2。
   - **口径对账**：顺带输出 `docs/dimensions_com_vs_library.csv`（同名 10 类，实测 vs 出厂 + Δ%）。冰箱（84.7~174.9 vs 55~75）、衣柜（149.9~300 vs 90~210）、洗碗机、打印机、书桌的 Δ>30% 属**口径差**（本批取整体最大外形，老条目多取宽/深），非数据错，已在 README 注明。
-  - 产物：`backend/tools/scrape_dimensions_com.py`、`backend/tools/build_anchors_from_dimcom.py`、`docs/dimensions_com_raw.json`（515 条原文）、`docs/dimensions_com_elements.csv`（243 件明细）、`docs/scale_anchors_dimcom.csv`（12 条可再导入）、`docs/dimensions_com_vs_library.csv`；截图 `docs/screenshots/settings_4_scale.png`（1043 条）与 `settings_4_scale_dimcom.png`（筛「扶手椅」显示来源 `dimensions.com 实测 4 件`）。
+  - 产物：`backend/tools/scrape_dimensions_com.py`、`backend/tools/build_anchors_from_dimcom.py`、`docs/dimensions_com_raw.json`（515 条原文）、`docs/dimensions_com_elements.csv`（243 件明细）、`docs/scale_anchors_dimcom.csv`（12 条可再导入）、`docs/dimensions_com_vs_library.csv`；截图 `docs/screenshots/p20/p20_settings_4_scale.png`（1043 条；dimcom 来源列在同页可筛）。
 
 - **#320 CPU 通道并发上限搬进后台配置（热改，2026-12-19）**：承接 #319 的「CPU 通道并发 1」——写死的 `asyncio.Semaphore(1)` 改成后台可配的运行时闸门。
   - **为什么不用 Semaphore**：容量不能热改，重建对象会让持旧句柄的 `release()` 打到旧对象、`acquire()` 打到新对象，计数直接失真。改成 `_light_running` 计数 + `asyncio.Condition`，`light_limit()` 每次派发现读 `settings.yaml`。
@@ -771,7 +781,7 @@ EADME 迁出以保持主文档可读。
 - **全程序自查 + 全界面截图 + 文档补齐（#270，2026-12-15）**：用户要求「检查全部程序，截图每个界面，上传 GitHub 并更新 Readme」。自查全绿，抓到一个**从来没生效过**的真 bug。
   - **自查口径**：`python -m compileall app` 退出码 0；`app` 与 `app.services` 共 66 个模块逐个 import 成功；`npm run build` 通过（33 modules / 1.60s，dist 1.04MB js + 51.7KB css）；后端 156 条路由 vs 前端 22 处 `/api` 字面量对账，未匹配 0；9 个核心 GET + 分轨 Range 下载（`206 bytes 0-1023/15997124`）全通。
   - **pyflakes 抓到的真 bug**：`shot_service.py` 的 QC 分支（约 L5722）引用 `blender_previz`，而那个 `from . import blender_previz` 只写在 `generate_previz3d` 函数体内，于是 `NameError` 被外层 `except` 吞成一行「[qc] 比例回退失败」——也就是说「道具比例失真 → 缩体块重渲 previz」这条定点修复**一直静默失效**。修法：在该分支就地 import。修后 `undefined name` 复查为空，已重启 8766 生效。
-  - **截图**：内置浏览器逐页点左栏导航，1680×1050 实拍 10 张 → `docs/screenshots/236_ui_projects.png` … `245_ui_settings.png`（画布页为「铺满素材」后 54 节点 / 116 连线状态，拍完已清空复原）。
+  - **截图**：内置浏览器逐页点左栏导航，1680×1050 实拍 10 张 → `docs/screenshots/p20/p20_01_projects.png` … `p20_10_radar.png` + `p20_settings_1_models.png` … `p20_settings_7_voice.png`（画布页为「铺满素材」后 54 节点 / 116 连线状态，拍完已清空复原）。
   - **文档**：README 新增「七、剪辑与成片（分镜=粗剪 → 时间线成片）」「最新实测（#264–#269）」「全界面一览」三节，并把 EDL 时间线补进用途流程图与 tags。
 
 - **环境音默认档回调（#269b，2026-12-15）**：用户回「把 duck_db 从 12 回调到 8、ambient.volume 从 0.45 回调到 0.55」。

@@ -10,22 +10,22 @@
 
 ---
 
-## 界面一览（当前版本实拍，2026-12-19）
+## 界面一览（当前版本实拍，2026-12-21）
 
 十个阶段一屏一岗，左侧竖排导航即流水线顺序，点哪步改哪步，任何一步都可重跑。
 
 | 阶段 | 界面 | 这一页干什么 |
 |---|---|---|
-| 🎬 项目 | ![项目中心](docs/screenshots/p17_projects.png) | 建项目、选风格，项目卡带题材与一句话描述 |
-| 📝 剧本 | ![剧本工作台](docs/screenshots/p17_script.png) | 全局风格锁 / 题材词库 / 画幅 / 光影与颜值层；大纲→分集→剧本→结构化拆解，每步可改可重跑 |
-| 🎭 资产 | ![资产库](docs/screenshots/p17_assets.png) | 角色走「三视图+胸像」21:9 长条设计图；场景/道具走设计板。改提示词、换档位、重新渲染都在这 |
-| 🎞️ 分镜 | ![分镜](docs/screenshots/p17_storyboard.png) | 镜头卡＝视频的"运动说明书"：首帧/尾帧/视频/质检/超分/转场/重链逐镜可动 |
-| 🖼️ 画布 | ![无限画布](docs/screenshots/p17_canvas.png) | 节点式工作台：拖素材、连线即关系、改参考图不必回分镜页 |
-| 🎙️ 配音 | ![配音](docs/screenshots/p17_voice.png) | 按角色锁音色、逐句配 TTS，时间轴按镜显示有没有视频 |
-| 📤 成片 | ![成片](docs/screenshots/p17_export.png) | 拼接 + 混音 + 字幕烧录 + BGM 闪避；一键出 mp4 与 SRT |
-| ✂️ 剪辑 | ![剪辑](docs/screenshots/p17_edit.png) | 时间线粗剪（入出点/变速/叠化）→ 特效层 → 分轨导出 → 按工程渲染 |
-| 🧠 技能 | ![技能总览](docs/screenshots/p17_skills.png) | 47 项内置能力的状态账本：实装 / 边界 / 需依赖 / 默认关，一眼看清哪些在跑 |
-| 📡 雷达 | ![研究雷达](docs/screenshots/p17_radar.png) | 每天自动抓 GitHub / arXiv / hf-mirror，先跟本程序比，再判可行性，按适配度排序 |
+| 🎬 项目 | ![项目中心](docs/screenshots/p20/p20_01_projects.png) | 建项目、选风格，项目卡带题材与一句话描述 |
+| 📝 剧本 | ![剧本工作台](docs/screenshots/p20/p20_02_script.png) | 全局风格锁 / 题材词库 / 画幅 / 光影与颜值层；大纲→分集→剧本→结构化拆解，每步可改可重跑 |
+| 🎭 资产 | ![资产库](docs/screenshots/p20/p20_03_assets.png) | 角色走「三视图+胸像」21:9 长条设计图；场景/道具走设计板。改提示词、换档位、重新渲染都在这 |
+| 🎞️ 分镜 | ![分镜](docs/screenshots/p20/p20_04_storyboard.png) | 镜头卡＝视频的"运动说明书"：首帧/尾帧/视频/质检/超分/转场/重链逐镜可动 |
+| 🖼️ 画布 | ![无限画布](docs/screenshots/p20/p20_05_canvas.png) | 节点式工作台：拖素材、连线即关系、改参考图不必回分镜页 |
+| 🎙️ 配音 | ![配音](docs/screenshots/p20/p20_06_voice.png) | 按角色锁音色、逐句配 TTS，时间轴按镜显示有没有视频 |
+| 📤 成片 | ![成片](docs/screenshots/p20/p20_08_export.png) | 拼接 + 混音 + 字幕烧录 + BGM 闪避；一键出 mp4 与 SRT |
+| ✂️ 剪辑 | ![剪辑](docs/screenshots/p20/p20_07_edit.png) | 时间线粗剪（入出点/变速/叠化）→ 特效层 → 分轨导出 → 按工程渲染 |
+| 🧠 技能 | ![技能总览](docs/screenshots/p20/p20_09_skills.png) | 47 项内置能力的状态账本：实装 / 边界 / 需依赖 / 默认关，一眼看清哪些在跑 |
+| 📡 雷达 | ![研究雷达](docs/screenshots/p20/p20_10_radar.png) | 每天自动抓 GitHub / arXiv / hf-mirror，先跟本程序比，再判可行性，按适配度排序 |
 
 ---
 
@@ -34,26 +34,26 @@
 前四项写 `backend/data/settings.yaml`，音色源写 `backend/data/voice_sources.yaml`，比例锚写 `backend/data/scale_anchors.json`。
 
 ### 1. 模型档位
-![配置-模型档位](docs/screenshots/settings_1_models.png)
+![配置-模型档位](docs/screenshots/p20/p20_settings_1_models.png)
 
 生图 `img_qwen_image`（qwen_image 13.5G/high）· 生视频 `MiniMax H3 Turbo`（20G，热态 2–4 分钟/条）·
 采样模式「标准 flow」+ 位移 8 · 参考生图写实 `img_realvisxl` / 动漫 `img_animaginexl` ·
 口型 `vid_talk_infinitetalk` · 放大「自动 ESRGAN 4x」· H3 长边 960 · LTX 长边 768 · 短镜头优先档 3s。
 
 ### 2. LoRA 与加速
-![配置-LoRA](docs/screenshots/settings_2_lora.png)
+![配置-LoRA](docs/screenshots/p20/p20_settings_2_lora.png)
 
 LoRA 根目录扫到 **189** 个；步数蒸馏挂 `lightx2v_I2V_14B_480p … rank64`（4 步）；
 关闭蒸馏时的采样步数 20；注意力后端 PyTorch SD attention（sage 未装，选了会报错）。
 
 ### 3. 任务队列
-![配置-任务队列](docs/screenshots/settings_3_queue.png)
+![配置-任务队列](docs/screenshots/p20/p20_settings_3_queue.png)
 
 显卡任务**串行**（同一时刻只跑一条）；纯 CPU 任务（CPU 抠图 / 音轨识别）走**另一条通道**，
 并发上限可调，当前 **1**（本机实测：3 条并发并不比 1 条快，还抢核让进度乱跳）。
 
 ### 4. 实物比例锚
-![配置-实物比例锚](docs/screenshots/settings_4_scale.png)
+![配置-实物比例锚](docs/screenshots/p20/p20_settings_4_scale.png)
 
 **1043** 条常用物品/建筑/人体的真实尺寸区间（ISO 216、GB 458-2013、GB 50096、邮政纸箱规格，
 外加从 dimensions.com 逐页抓取的 243 件实物尺寸），
@@ -66,7 +66,7 @@ LoRA 根目录扫到 **189** 个；步数蒸馏挂 `lightx2v_I2V_14B_480p … ra
 历史条目有一批按宽/深/座高填过（60cm书架填 60、冰箱填宽 55~75、停车位填宽 250），
 拿它们跟人比大小会把**正确的画法判成画大了**；#322 已按 src 里写明的规格统一换成最大外形：
 
-![配置-实物比例锚（冰箱按整体高度）](docs/screenshots/settings_4_scale_overall_max.png)
+![配置-实物比例锚（冰箱按整体高度）](docs/screenshots/p20/p20_settings_4_scale.png)
 
 - 书架 60/80/90/120×30×200 → 198~202（高 200）；冰箱 → 170~190（高）；衣柜 → 180~240
 - 鞋柜 60/80×35×100 → 98~102；讲台 → 108~112；文件柜 → 175~185；办公椅 → 107~113
@@ -103,7 +103,7 @@ LoRA 根目录扫到 **189** 个；步数蒸馏挂 `lightx2v_I2V_14B_480p … ra
 
 **第 3 批 12 条：dimensions.com 实测尺寸自建**（`docs/scale_anchors_dimcom.csv`，id 前缀 `dimc_`）
 
-![配置-实物比例锚（dimensions.com 新条目）](docs/screenshots/settings_4_scale_dimcom.png)
+![配置-实物比例锚（dimensions.com 新条目）](docs/screenshots/p20/p20_settings_4_scale.png)
 
 抓 `https://www.dimensions.com/sitemap.xml`（11,495 个 URL，`/element/` 10,304），按关键词白名单
 筛出 700 页，解析每页 `meta description` 里成对出现的英寸/cm 整体尺寸，得 515 页可用、**243 件逐件明细**
@@ -118,18 +118,18 @@ LoRA 根目录扫到 **189** 个；步数蒸馏挂 `lightx2v_I2V_14B_480p … ra
 Δ>30% 的行是口径差，不是数据错。
 
 ### 5. 服务与路径
-![配置-服务与路径](docs/screenshots/settings_5_paths.png)
+![配置-服务与路径](docs/screenshots/p20/p20_settings_5_server.png)
 
 ComfyUI `127.0.0.1:8188` · Ollama `127.0.0.1:11434`（模型 `qwen3.5:4b`，走 CPU）· ComfyUI 安装目录与 `extra_model_paths.yaml`。
 
 ### 6. 工作流体检
-![配置-工作流体检](docs/screenshots/settings_6_checkup.png)
+![配置-工作流体检](docs/screenshots/p20/p20_settings_6_workflow.png)
 
 把 ComfyUI「导出(API)」的 JSON 粘进来或选文件，列出引用的模型 / 采样参数 / 与本机文件逐个核对——
 模型改名或换目录导致的"任务莫名失败"基本都能在这里提前发现。
 
 ### 7. 音色源（本地）
-![配置-音色源](docs/screenshots/settings_7_voice.png)
+![配置-音色源](docs/screenshots/p20/p20_settings_7_voice.png)
 
 edge-tts 在线（零显存零费用），**1262 个 · 11 组**（普通话男女、方言、港台、外语…）；
 也可切到自建 GPT-SoVITS / OpenAI 兼容 TTS，地址与协议在本页填。
@@ -369,6 +369,41 @@ identical twins, repeated person, extra person with the same look`。
 另记一个判据盲区：`hand_qc.py` 的 MediaPipe 21 点只测指骨比与指序，测不出"指缝粘连/多指融合"（s2 被拟合成正常骨架），手掌正对镜头时还会直接检不出（s4）。
 
 完整过程：`docs/smoke_p18_ep5_rerun.md`。
+
+---
+
+## 本轮（#339，2026-12-21）P20 玄幻仙侠 × 电影写实：从建项目到成片的 16 处硬缺陷
+
+新建 P20（`genre=xuanhuan_xianxia` + `style_preset=cinematic_film`，16:9，`lifelike=1`，`auto_polish=1`，`beauty_level=raw`），
+一句话 → 大纲（task 2035）→ 剧本（2036）→ 拆解（2037，**25 镜 / 90s**，场景 10「废弃剑冢」10 镜 + 场景 11「剑冢禁地」15 镜）
+→ 资产（角色 45 沈砚 / 46 韩铎 / 47 剑无咎，场景 10/11，道具 15/16/17）→ 25 镜首帧 → TTS（11 句）→ 6 镜视频 → EDL → 成片 **97.45s**。
+全程逐字段读库 + 逐帧看画面，修掉下面 16 条——前 9 条是"生成链路写错"，后 7 条是"判据写错导致自己把画面带歪"：
+
+| # | 现象 | 根因 | 做法 | 实测 |
+|---|---|---|---|---|
+| 1 | ep8 剧本 2347 字，尾部整段复读 | 生成收尾无限重复同一句 | `script_service._trim_degenerate_tail` | 2347 → **1476 字**，场景完整 |
+| 2 | 剧本解析出 **0 场景** | 剧本题头没写方括号，`[场景 N]` 正则不命中 | 新增 `_SCENE_RE_LOOSE` / `_SCENE_HDR_RE` 宽容匹配 | 解析回 2 场景 25 镜 |
+| 3 | s22 动作点名了角色，`characters` 却是空 | 拆解漏填主体 | `shot_consistency.fix_orphan_action` 兜底补主体 | s22 → `["沈砚"]` |
+| 4 | 重铸槽位后道具年代写成"现代都市"，画面出现现代器物 | `rebuild_slots` 不带题材上下文 | 传入 `world_ctx`，年代口径随题材走 | 道具 15 年代纠正为 `ancient chinese fantasy` |
+| 5 | 所有道具 `category` 一律 `core` | 槽位说明没给枚举 | 改成三选一枚举（core / hero / background） | 新板不再一律 core |
+| 6 | 双人镜"谁持武器"反转（韩铎剑指沈砚 → 画面变成沈砚持剑） | 合成提示词按出场顺序塞武器 | `_weapon_owner_clause` + `_slots_for` + `_multi_layout_hint(action=…)` 按动作归属 | s4 恢复「韩铎剑指沈砚下颌」 |
+| 7 | 中景镜被写成"手部特写"（构图退化） | 动作原文里的手部微观词（指尖/指缝）被当成景别 | `_action_short` 加 `_MICRO_HAND_RE` 剥离 | 中景镜不再退化成手特写 |
+| 8 | 剑冢里出现**现代玻璃煤油灯** | 玄幻负向词不含现代灯具 | `style_vocab.xuanhuan_xianxia.negative` 追加 modern lamp / glass shard | 重出场景不再带玻璃灯 |
+| 9 | **接续尾帧把下一镜的人拉进本镜**：s1 单人近景接 s2 双人中景首帧做 end_image，i2v 1.5s 后整幅重画成双人对峙 | 旧判据「人数差 ≤1」放行了单人→双人 | `_continuation_end_frame` 改**人数必须完全相等** + **特写不接非特写** | 全 25 镜只剩 s21→s22（mid→close 推进）会接尾帧 |
+| 10 | s1 手捏残片被 i2v 演成挥剑打戏 | `_STRIKE_WORDS` 里有裸 `sword`/`blade`/`knife`/`explode`，道具名词被当打斗 | 移除裸道具名与 explode，只认挥击/命中短语；补中文拔剑/出鞘/劈下/挑开 | 单测 `_t339_test_act.py` 7 例全过 |
+| 11 | s1 视频仍有侧脸转动 | `BEAT_TOKENS["hook"]` 写死 `body caught mid-motion`，逼模型给全身动作 | 改为 `eyes locked on the trigger object, shoulders tight, breath held`（不预设运动方向） | 不再自编转身 |
+| 12 | 人物在 i2v 里换脸 / 走位 / 凭空进人 | 视频提示词只有动作，没有"人别动"的硬约束 | `physics_guard._CAST_LOCK`：`the same people stay exactly where they are and keep the same pose, face and costume throughout … no new character enters the frame, no cut` | s11 构图与人物保住（脸型仍有漂移，见边界） |
+| 13 | 局部特写（s13 拳头握剑柄 / s9 双脚）一进 i2v 就崩成"白衣人张开双臂站在发光洞穴" | 特写镜没有空间信息，i2v 只能自由发挥 | `shot_service` 新增 `_LOCAL_CLOSEUP_RE` + `_local_closeup_spec`，命中即走 ffmpeg **静图推镜**（`__fx.mp4`）；也可在 `motion_json` 打 `{"local_closeup":true,"zoom":0.03}` 人工标记 | s1/s13 走推镜后四帧验证零漂移 |
+| 14 | 剪辑页预览是竖条，成片却是横幕 | `edit_edl.build` 里 canvas 写死 `{w:544,h:960}` | 按 `Project.aspect_ratio` + `h3_long_side` 反算 | P20 → `960×540`，EDL 25 条（6 video + 19 still） |
+| 15 | 视频跑到 85% 被判"服务重启导致中断"，s1 连废 3 条 | `watchdog.ps1` 探活超时 3s、连判 6 轮就强杀；i2v 忙时后端首字节要 4–8s | 超时 10s、判死 8 轮、强杀前查队列有无 running（有则 hold） | 长任务期间不再自杀 |
+| 16 | 渲染完成后**成片页仍是空态**：没有预览、没有下载 | `export-status` 只认 `final_epN.mp4`，而 EDL 渲染写的是 `final_epN_edit.mp4`；下载端点却指向 `_edit`，状态与产物两套口径 | 新增 `_episode_export_paths()` 统一回退解析（`_edit` 优先），状态/成片/混音/SRT 四个端点共用 | `final_ready/mix_ready/srt_ready` 全 true，成片页出现播放器与 SRT 下载 |
+
+**实测数据（全部本机 8G 卡）**：单镜首帧 3–5 分钟（双人 merge 8–10），i2v 单条 5–8 分钟，拆解 20 分钟，静图推镜秒级；
+EDL 渲染 25 段 → `final_ep8_edit.mp4` 97.45s / 2321 帧 / 960×544@24fps / 13.8MB，烧入 11 条字幕，另有 `_mix.mp4` 与 `.srt`。
+首帧联系表 `docs/screenshots/p20_firstframes_sheet.png`（25 格），成片抽帧 `docs/screenshots/p20/p20_final_sheet.png`（12 格）。
+
+> 本轮能力边界（照实记）：① **4 步 turbo + 4 秒 i2v 吃不住"人物静止 + 环境在动"的双层语义**，s11 带主体锁定重出后构图保住但脸型仍漂、光色由冷绿转暖橙——局部特写这类镜只能走静图推镜；② s4 剑尖处过曝耀斑、韩铎靴子仍是现代工装靴；③ 9 镜 QC fail（s3/s5/s7/s8/s9/s10/s12/s18/s19）是内容级构图问题（头被裁、主体反转、头身比），未在本轮返修；④ 场景 10 边缘仍有椅背残留。
+> 明细与逐镜证据：`docs/p20_issue_list.md`。
 
 ---
 

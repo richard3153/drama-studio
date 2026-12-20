@@ -28,10 +28,29 @@ _STRIKE_WORDS = (
     "摔向", "摔倒", "撞飞", "撞向", "击中", "命中", "挡开", "格挡", "挥刀",
     "拔刀", "刀光", "刺向", "捅向", "开枪", "枪声", "枪口", "射击", "中弹",
     "瞄准", "上膛", "勒住", "掐住", "拽住衣", "扑向",
+    "拔剑", "出鞘", "挥剑", "劈下", "劈向", "劈开", "斩下", "斩向", "挑开",
+    "格开", "剑光", "横扫",
     "punch", "kicks", "kick ", "slap", "fight", "combat", "brawl", "wrestle",
-    "slash", "stab", "sword", "blade", "knife", "gun ", "gun,", "shoot",
-    "firearm", "explosion", "explode", "struck", "strikes", "impact of the",
+    "slash", "stab", "shoot",
+    "firearm", "struck", "strikes", "impact of the",
+    # 【#339】`explode` / `explosion` 也删：P20 s11 的动作节拍是
+    # 「石壁裂缝里绿光 outward 爆开」（"emerald green light explodes outward
+    #  from crack center"），一个特效动词就把整镜判成打斗，视频里塞进
+    # "weight shifted into the strike"，成片变成蹲马步出掌打闪电。
+    # 真爆炸镜仍会命中 撞飞 / 冲击 / blasts / debris 等词。
     "elbow strike", "knee strike", "tackle", "chokes",
+    # 【#339】裸 `sword` / `blade` / `knife` 从表里删掉。P20 实测：s1 的动作是
+    # 「沈砚按住断剑剑柄」（"presses on the broken water ancient sword hilt"），
+    # 一个道具名词 `sword` 就被判成打斗镜，于是视频提示词里塞进
+    # "dynamic mid-strike action pose / weight shifted into the strike /
+    #  clenched fists / cloth and hair whipping"，i2v 后 1.5 秒自己演了一段
+    # 挥剑加剑光的打戏——首帧是"手捏残片"的近景，画面直接被换成别的内容。
+    # 刀剑是玄幻题材的常见道具（几乎每镜都有 sword），必须只认"挥击/命中"的
+    # 动作短语，不能认刀剑这个名词本身。同理删掉 `gun ` / `gun,`（长枪/枪械
+    # 道具名一样会误中；真开枪会命中 shoot / gunshot）。
+    "gunshot", "draws the sword", "draws his sword", "draws her sword",
+    "unsheathes", "sword slash", "slashes", "slices", "hacks at",
+    "thrusts the blade", "strikes with the blade", "sword swing",
     # 【#203b】泛动词收窄：原来这里写的是裸词 "grabs" / "swings" / "spin"。
     # 现场 P9 s3「陈默抓起登记簿撕下一页」的英文是 "Chen Mo grabs the death
     # registration book nearby"，一个 "grabs" 就让整镜被判成打斗，提示词里多出

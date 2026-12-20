@@ -5521,6 +5521,23 @@ def episode_fcpxml_file(eid: int):
     raise HTTPException(404, "FCPXML 尚未导出")
 
 
+def _episode_export_paths(export_dir: Path, eid: int) -> tuple[Path, Path, Path]:
+    """定位成片三件套（成片 / 混音版 / SRT）。
+
+    两条渲染链路产物名不同：「合成成片」写 final_epN.mp4，剪辑页 EDL 渲染写
+    final_epN_edit.mp4（见 edit_edl.render，两者互不覆盖）。原状态接口只认前者，
+    EDL 渲染完成后成片页仍是空态——预览、下载、字幕全部不出现，用户以为没渲染成功。
+    先按 _edit 找（信息更全，带字幕与混音），再退回不带后缀的。
+    """
+    for stem in (f"final_ep{eid}_edit", f"final_ep{eid}"):
+        final = export_dir / f"{stem}.mp4"
+        if final.exists():
+            return final, export_dir / f"{stem}_mix.mp4", export_dir / f"{stem}.srt"
+    return (export_dir / f"final_ep{eid}.mp4",
+            export_dir / f"final_ep{eid}_mix.mp4",
+            export_dir / f"final_ep{eid}.srt")
+
+
 @router.get("/episodes/{eid}/export-status")
 def episode_export_status(eid: int):
     """成片/字幕文件现状（前端刷新用）。"""
@@ -5529,9 +5546,7 @@ def episode_export_status(eid: int):
         if not ep:
             raise HTTPException(404, "剧集不存在")
         export_dir = voice_service.ASSETS_ROOT / str(ep.project_id) / "export"
-        final = export_dir / f"final_ep{eid}.mp4"
-        mixf = export_dir / f"final_ep{eid}_mix.mp4"
-        srt = export_dir / f"final_ep{eid}.srt"
+        final, mixf, srt = _episode_export_paths(export_dir, eid)
         return {"final_ready": final.exists(),
                 "final_file": f"/api/episodes/{eid}/final-file" if final.exists() else "",
                 "mix_ready": mixf.exists(),
@@ -5546,7 +5561,8 @@ def episode_final_file(eid: int):
         ep = db.get(Episode, eid)
         if not ep:
             raise HTTPException(404, "剧集不存在")
-        f = voice_service.ASSETS_ROOT / str(ep.project_id) / "export" / f"final_ep{eid}.mp4"
+        export_dir = voice_service.ASSETS_ROOT / str(ep.project_id) / "export"
+        f, _, _ = _episode_export_paths(export_dir, eid)
     if f.exists():
         return FileResponse(f, media_type="video/mp4")
     raise HTTPException(404, "成片尚未生成")
@@ -5725,7 +5741,8 @@ def episode_final_mix_file(eid: int):
         ep = db.get(Episode, eid)
         if not ep:
             raise HTTPException(404, "剧集不存在")
-        f = voice_service.ASSETS_ROOT / str(ep.project_id) / "export" / f"final_ep{eid}_mix.mp4"
+        export_dir = voice_service.ASSETS_ROOT / str(ep.project_id) / "export"
+        _, f, _ = _episode_export_paths(export_dir, eid)
     if f.exists():
         return FileResponse(f, media_type="video/mp4", filename=f"ep{eid}_mix.mp4")
     raise HTTPException(404, "分轨混音版尚未生成（先合成一次成片）")
@@ -5737,7 +5754,8 @@ def episode_srt_file(eid: int):
         ep = db.get(Episode, eid)
         if not ep:
             raise HTTPException(404, "剧集不存在")
-        f = voice_service.ASSETS_ROOT / str(ep.project_id) / "export" / f"final_ep{eid}.srt"
+        export_dir = voice_service.ASSETS_ROOT / str(ep.project_id) / "export"
+        _, _, f = _episode_export_paths(export_dir, eid)
     if f.exists():
         return FileResponse(f, media_type="text/plain", filename=f"ep{eid}.srt")
     raise HTTPException(404, "字幕尚未生成")

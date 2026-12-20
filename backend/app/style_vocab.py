@@ -566,7 +566,11 @@ GENRE_VOCAB: dict[str, dict[str, list[str]]] = {
                   "giant spirit beast silhouette behind mist",
                   "lightning tribulation column from dark clouds",
                   "level-up light pillar enveloping the body"],
-        "negative": ["modern city buildings, everyday casual clothing"],
+        "negative": ["modern city buildings, everyday casual clothing, "
+                     # 【#339】P20 s1/s9：地下室先验会自己补光源，出来两盏玻璃罩煤油灯
+                     # （黄铜底座 + 玻璃灯罩），玄幻墓室直接穿帮成民国道具。
+                     "glass oil lamp, kerosene lantern, gas lamp, electric lamp, "
+                     "modern lantern, plastic, glass shards"],
     },
     "lishi_quanmou": {  # 历史权谋/家国
         "setting": ["imperial court hall with dragon pillars", "war military tent",

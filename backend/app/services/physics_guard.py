@@ -19,7 +19,18 @@
 
 from __future__ import annotations
 
+import json
 import re
+
+# 【#339】主体锁定句：镜头里有人时，i2v 必须"人不动、只动次要元素"。
+# 现场（P20 s11，近景沈砚站在裂开的石壁旁，3 秒）：action beats 写的是
+# 「裂缝从画面上方裂开 → 绿光 outward 爆开 → 动作落定」，模型为了同时满足
+# 这三拍，把站在原地的沈砚重画成"侧身伸手抓光"——脸、发型、服装全换，
+# 还多出一条黑色飘带。s1（手捏断剑残片的近景）同病：后 1.5 秒变成挥剑打戏。
+# 4 步 turbo 档吃不住"人物不动 + 环境在变"这种双层语义，必须显式锁死主体。
+_CAST_LOCK = ("the same people stay exactly where they are and keep the same pose, face and "
+              "costume throughout, only secondary motion such as breathing, cloth settling, "
+              "drifting dust and light changes, no new character enters the frame, no cut")
 
 # ---------------------------------------------------------------- 动作分类
 
@@ -236,7 +247,15 @@ def apply_video(prompt: str, shot, style_lock: str = "") -> str:
     """
     p = (prompt or "").strip()
     tok = video_tokens(shot)
-    if tok and "weight-bearing" not in p.lower() and "no floating" not in p.lower():
+    # 【#339】有人物的镜追加"主体锁定"（见 _CAST_LOCK 注释）。和物理句插在同一处：
+    # 紧跟 action beats，那是视频模型真正照着演的一段。
+    try:
+        _cast = json.loads(getattr(shot, "characters_json", "") or "[]")
+    except Exception:
+        _cast = []
+    lock = _CAST_LOCK if _cast else ""
+    add = ", ".join(x for x in (tok, lock) if x)
+    if add and "weight-bearing" not in p.lower() and "keep the same pose" not in p.lower():
         m = re.search(r"action beats\s*:", p, re.IGNORECASE)
         if m:
             # 找到 beats 段的结尾（下一个分句段落，通常是镜头/光线指令）
@@ -245,9 +264,9 @@ def apply_video(prompt: str, shot, style_lock: str = "") -> str:
                 i = p.lower().find(stop, m.end())
                 if i > 0:
                     seg_end = min(seg_end, i)
-            p = p[:seg_end].rstrip(" ,") + ", " + tok + ", " + p[seg_end:].lstrip(" ,")
+            p = p[:seg_end].rstrip(" ,") + ", " + add + ", " + p[seg_end:].lstrip(" ,")
         else:
-            p = p + ", " + tok
+            p = p + ", " + add
     if style_lock:
         from .shot_service import _force_style_head  # 复用 #250 的同一把尺子
         _first = style_lock.split(",")[0].strip().lower()

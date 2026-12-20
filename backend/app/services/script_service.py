@@ -97,7 +97,10 @@ CANDIDATE_SCHEMA = {
     }],
     "props": [{
         "name": "道具名（简体中文，如「乘客名单」「车票」，禁止写成 system_list / bus_ticket 这类英文 key）", "description": "叙事功能（中文）",
-        "category": "core=核心叙事道具 / bond=角色连接道具 / ambient=环境氛围道具",
+        "category": "三选一枚举，必须按道具在本场戏里的实际作用判定，不要一律写 core："
+                    "core=推动剧情转折的信物/武器（缺它剧情走不下去）；"
+                    "bond=与某个角色强绑定的随身物（属性/身份标志）；"
+                    "ambient=只做环境陈设、不参与情节（兵器架上的杂剑、桌椅、灯烛等）",
         "subject": "物品本体（英文填写）",
         "purpose": "剧情功能（英文填写）",
         "era": "时代标签（英文填写）",
@@ -838,6 +841,12 @@ def _strip_camera_cue(text: str) -> str:
     return s
 
 
+_MICRO_HAND_RE = re.compile(
+    r"(?:index|middle|ring|little|pinky|fore)?\s*"
+    r"(?:finger\s*tips?|fingertips?|finger\s*pads?|knuckles?|finger\s*joints?)",
+    re.I)
+
+
 def _action_short(text: str, char_names: list[str] | None = None,
                   pronoun: str = "he") -> str:
     """动作短句（≤10 词）：中文角色名换成代词、删残留中文、只留单一时刻。
@@ -855,6 +864,13 @@ def _action_short(text: str, char_names: list[str] | None = None,
             t = t.replace(n, pronoun)
     t = _CHINESE_RE.sub("", t)
     t = re.sub(r"[（(]\s*[)）]", "", t)
+    # 【#339】手部微观词降级：P20 s1/s3 的动作是「右手食指指尖按在剑柄上」
+    # 「双手按在剑柄上，指节泛白」，提示词里是 "index finger tip presses on the hilt"
+    # "knuckles turn white"。这类词等于给模型下"拍手部大特写"的指令，景别词
+    # （medium shot / framed from the waist up）全被它们盖过去：成图前景是半幅巨手，
+    # 人物的头被裁在画框外。手一旦被点名到"指尖/指节"粒度，手就必然占满画幅。
+    # 改成 hand 粒度后动作还在（presses on the hilt / grips the hilt），构图回到人身上。
+    t = _MICRO_HAND_RE.sub(" hand", t)
     t = re.sub(r"\s+", " ", t).strip(" ,;:，；：")
     # 只剩代词/标点/单字（"he"、"he，"）＝ 原句几乎全是中文，翻译没成功
     if len(t.split()) < 2:
@@ -1858,7 +1874,44 @@ def _light_short_grade(light: str, grade_key: str, tod: str = "") -> str:
     return ", ".join(x for x in (t, _clip_words(base, 5), _clip_words(gs, 5)) if x)
 
 
-def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "") -> str:
+def _slots_for(n: int) -> list[str]:
+    return (["left", "right"] if n == 2 else
+            ["left", "center", "right"] if n == 3 else
+            ["left", "left of center", "right of center", "right"])
+
+
+# 【#339】双人镜「谁持武器」必须写死，否则底模按"主角拿剑"的构图先验自己分配。
+# P20 现场：s5 动作是「韩铎拔剑出鞘三分，剑尖刺出逼近沈砚咽喉」，提示词只写了
+# "Han Duo draws sword three inches"，出图却是**沈砚**举剑指着韩铎——主体整体反转，
+# 观众读到的剧情变成"少年反制长老"。
+# 判据取自中文动作句（中文人名在动作文本里是可靠的锚，英文名是 LLM 音译，回指不可靠）：
+# 武器词向左 30 字窗口内最近出现的人名 = 持械者，再按 characters 顺序翻成站位词。
+_WEAPON_WORDS = ("剑", "刀", "匕首", "长枪", "铁枪", "矛", "杖", "拂尘", "弓", "戟", "锤")
+
+
+def _weapon_owner_clause(names: list[str], action: str) -> str:
+    names = [n for n in (names or []) if n]
+    if len(names) < 2 or len(names) > 4 or not action:
+        return ""
+    slots = _slots_for(len(names))
+    for m in re.finditer("|".join(_WEAPON_WORDS), action):
+        window = action[max(0, m.start() - 30):m.start()]
+        owner, best = "", -1
+        for name in names:
+            k = window.rfind(name)
+            if k > best:
+                owner, best = name, k
+        if not owner:
+            continue
+        i = names.index(owner)
+        others = [slots[j] for j in range(len(names)) if j != i]
+        return (f", the weapon is gripped in the hand of the figure at {slots[i]}, "
+                f"the figure at {others[0]} is empty-handed")
+    return ""
+
+
+def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "",
+                       action: str = "") -> str:
     """双人/多人同框的空间锚点（自带前导逗号，模板里直接 {{ layout }}）。
 
     实测：链式双 IPA 已把两张脸都锁住，但提示词没有布局词时底模只画一个人
@@ -1871,6 +1924,8 @@ def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "") -
     n = len(looks)
     if n <= 1:
         return ""
+    # 武器归属只在"look 数与 characters 数一致"时才可信（槽位顺序靠这个对齐）
+    _w = _weapon_owner_clause(names, action) if len(names or []) == n else ""
 
     def _tag(look: str) -> str:
         # 取外貌短语的前两个实词做指代（剔除冠词/介词收尾），如 "male 20s" / "female 30s"
@@ -1908,10 +1963,10 @@ def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "") -
     if n == 2 and _ghost:
         return (f", only {num} people in frame, no other characters, "
                 f"{_tag(looks[0])} in sharp focus in the foreground, "
-                f"{_tag(looks[1])} blurred and shadowed further back in the aisle")
+                f"{_tag(looks[1])} blurred and shadowed further back in the aisle" + _w)
     groups = [f"{_tag(look)} at {slot}" for look, slot in zip(looks, slots)]
     return (f", only {num} people in frame, no other characters, "
-            + ", ".join(groups) + ", clear gaps between them")
+            + ", ".join(groups) + ", clear gaps between them" + _w)
 
 
 async def _chat_json(prompt: str, system: str, *, model: str = "",
@@ -2173,7 +2228,7 @@ async def continue_outline(db, task, params: dict) -> dict:
             text = await OllamaAdapter().chat(prompt, system=SCRIPT_FORMAT_SYSTEM,
                                               model=params.get("model") or effective_model(),
                                               temperature=LLM_TEMP)
-            ep.script_text = text
+            ep.script_text, _ = _trim_degenerate_tail(text)
             ep.status = "script"
             db.commit()
             created.append({"id": ep.id, "idx": ep.idx, "title": ep.title})
@@ -2212,6 +2267,66 @@ SCRIPT_FORMAT_SYSTEM = (
 )
 
 
+def _trim_degenerate_tail(text: str) -> tuple[str, int]:
+    """【#339】砍掉小模型写剧本时的"尾部整块复读"退化。
+
+    P20 首跑实测：qwen3.5:4b 写到第 3 场后开始整块复读
+    （△镜头急速拉远…/韩铎的身影…/【音效】…/沈砚台词/【字幕】 连重复 7 遍），
+    2347 字里 1100 字是同一块的复读——拆解会把它当 7 个独立镜头，
+    直接烧掉 7 次 GPU。
+
+    两级检测：
+    ① 场次块级：用题头行（`3-7 剑冢禁地·内·夜`）切场，从尾部往前，
+       若某场正文前 3 行与上一场完全相同，就判定为复读删掉（题头不同也算同一块，
+       模型复读时会顺手续场号，这是首跑的真实形态）。
+    ② 行块级兜底：某场内部整块复读（长度 4-20 行、含 △ 动作行、前面已出现过）。
+    返回 (新文本, 砍掉的行数)。
+    """
+    lines = (text or "").splitlines()
+    n = len(lines)
+    if n < 12:
+        return text, 0
+    hdr = [i for i, l in enumerate(lines) if _SCENE_HDR_RE.match(l)]
+    if len(hdr) >= 3:
+        ends = hdr[1:] + [n]
+
+        def _sig(k: int) -> str:
+            """场次正文指纹：去 △/标点后取前 40 字。
+            复读时模型会丢掉 △、改几个标点（P20 实测 3-3 有 △、3-4 没有），
+            逐行严格相等会漏判，所以归一化后再比。"""
+            a, b = hdr[k], ends[k]
+            body = "".join(l.strip().lstrip("△").strip() for l in lines[a + 1:b] if l.strip())
+            return re.sub(r"[\s，。、,；;：:！!？?“”\"'…—·]", "", body)[:24]
+
+        drop_from = len(hdr)
+        for k in range(len(hdr) - 1, 0, -1):
+            cur = _sig(k)
+            if len(cur) < 20:
+                break
+            if _sig(k - 1) == cur:
+                drop_from = k
+            else:
+                break
+        if drop_from < len(hdr):
+            cut = hdr[drop_from]
+            return "\n".join(lines[:cut]).rstrip(), n - cut
+    for p in range(20, 3, -1):
+        if n < p * 2:
+            continue
+        tail = lines[n - p:]
+        if sum(1 for t in tail if t.strip()) < 3:
+            continue
+        if not any(t.lstrip().startswith("△") for t in tail):
+            continue
+        for i in range(0, n - 2 * p + 1):
+            if lines[i:i + p] == tail:
+                cut = i + p
+                if cut < n:
+                    return "\n".join(lines[:cut]).rstrip(), n - cut
+                break
+    return text, 0
+
+
 async def write_episode_script(db, task, params: dict) -> dict:
     """分集大纲 → 本集剧本正文（标准格式）。params: {episode_id, model?}"""
     from ..scheduler.queue import update_progress
@@ -2239,10 +2354,12 @@ async def write_episode_script(db, task, params: dict) -> dict:
         raise RuntimeError(
             f"剧本生成失败：模型两次返回都短于 200 字（本次 {len((text or '').strip())} 字），"
             "多半是思考通道把输出预算吃光了，可重试或换 LLM 档")
+    text, degenerate_cut = _trim_degenerate_tail(text)
     ep.script_text = text
     ep.status = "script"
     db.commit()
     return {"episode_id": ep.id, "script_length": len(text),
+            "degenerate_cut_lines": degenerate_cut,
             "scenes_found": len(parse_script(text))}
 
 
@@ -2320,6 +2437,13 @@ def _scene_concept_for(scene_name: str, scenes_rows: dict) -> str:
 _SCENE_RE = re.compile(
     r"^\s*(\d+\s*[-－]\s*\d+|[一二三四五六七八九十]+)\s*[、.．]?\s*"
     r"(.+?)\s*[\[【［]\s*(内|外)\s*[\]】］]\s*[\[【［]\s*(日|夜|晨|黄昏|傍晚|凌晨)\s*[\]】］]\s*$")
+# 【#339】宽松题头：小模型爱写 `3-7 剑冢禁地·内·夜`（缺方括号）。
+# P20 首跑就是这种形态，标准正则全放过 → parse_script 返回 0 场，拆解无从下手。
+_SCENE_RE_LOOSE = re.compile(
+    r"^\s*(\d+\s*[-－]\s*\d+|[一二三四五六七八九十]+)\s*[、.．]?\s*"
+    r"(.+?)\s*[·\-—/｜|]?\s*(内|外)\s*[·\-—/｜|]\s*(日|夜|晨|黄昏|傍晚|凌晨)\s*$")
+# 场次题头行（只认"场号 空格"，用于剧本退化检测切块）
+_SCENE_HDR_RE = re.compile(r"^\s*\d+\s*[-－]\s*\d+[\s、.．]")
 _SFX_RE = re.compile(r"^【音效】\s*(.+)$")
 _SUB_RE = re.compile(r"^【字幕】\s*(.+)$")
 _ACTION_RE = re.compile(r"^△\s*(.+)$")
@@ -2337,7 +2461,7 @@ def parse_script(text: str) -> list[dict]:
         if not line:
             continue
         line = re.sub(r"^\((V\.O\.|O\.S\.)\)\s*", "", line)   # 画外音/独白前缀剥离
-        m = _SCENE_RE.match(line)
+        m = _SCENE_RE.match(line) or _SCENE_RE_LOOSE.match(line)
         if m:
             cur = {"no": m.group(1).replace("－", "-").replace(" ", ""),
                    "name": m.group(2).strip(), "int_ext": m.group(3),
@@ -2509,7 +2633,11 @@ RHYTHM_RULES = (
 # "pivot moment energy"）模型无法转译成画面，只会画成怪异表情 + 头顶发光爆炸。
 # 换成"身体/表情能看到的动作"——同样表达张力，但每一条都能落到像素上。
 BEAT_TOKENS: dict[str, str] = {
-    "hook": "body caught mid-motion, eyes locked on the trigger object",
+    # 【#339】hook 那格原来是 "body caught mid-motion"——整个人被写成"正在运动"。
+    # P20 s1 首帧是「一只手捏着断剑残片」的近景，镜里连全身都不在画内，
+    # i2v 收到"身体在动作中"就往打斗方向自编（后 1.5 秒换成挥剑加剑光）。
+    # 改成不依赖全身、也不预设运动方向的静态张力，特写/近景/全景都成立。
+    "hook": "eyes locked on the trigger object, shoulders tight, breath held",
     "turn": "expression shifting from guarded to decisive, chin lifting",
     "peak": "jaw clenched, brow furrowed, raw emotion breaking through",
     "cliffhanger": "breath held, eyes wide at the brink, body frozen before the reveal",
@@ -6004,7 +6132,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
     "scene": (director_pass.strip_empty_set(_clean(scene_concept))
               if _has_cast else _clean(scene_concept)),
             "characters": (", ".join(_clean(x) for x in char_looks)
-                           + _multi_layout_hint(shot.get("characters"), char_looks)),
+                           + _multi_layout_hint(shot.get("characters"), char_looks,
+                                                action=shot.get("action") or "",)),
             # props 互动句常写成"抓着票 before 跌倒掉落"双时刻 → 首帧只保留前一刻，
             # 否则 SDXL 会把两个时刻画成上下两格同样的脸（2026-11-26 s1 现场）
             "props": _props,
@@ -6014,7 +6143,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             # 多人同框的空间锚点（2026-12-05）：短版模板原来只有外观串没有站位，
             # 三人镜被底模压成并排大头；此槽自带前导逗号，模板里直接 {{ layout }}
             "layout": _multi_layout_hint(shot.get("characters"), char_looks,
-                                                _en_of(shot, "blocking", shot.get("blocking") or "")),
+                                                _en_of(shot, "blocking", shot.get("blocking") or ""),
+                                                action=shot.get("action") or ""),
             "scene_short": _scene_short(scene_concept),
             "props_short": _props_short(_props),
             "light_short": _with_beauty_light(
@@ -6702,13 +6832,15 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
     "scene": (director_pass.strip_empty_set(_clean(scene_concept))
               if _has_cast else _clean(scene_concept)),
             "characters": (", ".join(_clean(x) for x in char_looks)
-                           + _multi_layout_hint(d.get("characters"), char_looks)),
+                           + _multi_layout_hint(d.get("characters"), char_looks,
+                                                action=d.get("action") or "")),
             "props": _props,
             # 短版槽位（与拆解组装同一套规则）：分镜模板只引用这几项
             "style_short": shot_style_short(preset),
             "char_short": _char_short_join,
             "layout": _multi_layout_hint(d.get("characters"), char_looks,
-                                           _en_of(d, "blocking", d.get("blocking", ""))),
+                                           _en_of(d, "blocking", d.get("blocking", "")),
+                                           action=d.get("action") or ""),
             "scene_short": _scene_short(scene_concept),
             "props_short": _props_short(_props),
             "light_short": _with_beauty_light(
@@ -7293,7 +7425,17 @@ async def rebuild_slots(db, task, params: dict):
     schema = ",\n".join(f'    "{f}": "英文短语（无信息填空串）"' for f in fields)
     system = ("你是影视美术指导，负责把一句资产描述拆成结构化设计槽位。"
               "只输出 JSON，键为 slots，值是英文字段；不得编造描述里没有的关键设定。")
-    prompt = (f"资产类型：{etype}\n名称：{params['name']}\n描述：{params['description']}\n\n"
+    # 【#339】把项目题材/画风喂给槽位重铸。不给上下文时 LLM 会按通用先验猜：
+    # P20 玄幻仙侠的「断剑」被写成 "现代都市配历史文物"，道具板信息栏直接标错年代。
+    from ..style_vocab import GENRE_VOCAB
+    from ..style_presets import STYLE_PRESETS as _SP
+    _genre_key = (getattr(project, "genre", "") or "") if project else ""
+    _genre_label = (GENRE_VOCAB.get(_genre_key) or {}).get("label", "") if _genre_key else ""
+    _preset_label = (_SP.get(preset) or {}).get("label", preset)
+    world_ctx = (f"项目题材：{_genre_label or '未指定'}；画风：{_preset_label}\n"
+                 "所有年代/世界观字段必须与上面的题材画风一致："
+                 "玄幻/仙侠/古装题材不得写出现代都市、现代器物或当代服装。\n")
+    prompt = (f"{world_ctx}资产类型：{etype}\n名称：{params['name']}\n描述：{params['description']}\n\n"
               f"填写规则：{SLOT_GUIDE[etype]}\n"
               f"额外要求：{_PREFILL_RULES.get(etype, '')}\n\n"
               f"输出 JSON：\n{{\n  \"slots\": {{\n{schema}\n  }}\n}}")
@@ -7305,7 +7447,7 @@ async def rebuild_slots(db, task, params: dict):
     if not desc or "拆解自动发现" in desc or "需补全槽位" in desc:
         excerpt = _entity_script_excerpt(db, row.project_id, params["name"])
         if excerpt:
-            prompt = (f"资产类型：{etype}\n名称：{params['name']}\n"
+            prompt = (f"{world_ctx}资产类型：{etype}\n名称：{params['name']}\n"
                       f"（描述缺失/占位，以下为剧本正文中该实体出场的片段，从中提取外观与设定信息）\n"
                       f"剧本片段：\n{excerpt}\n\n"
                       f"填写规则：{SLOT_GUIDE[etype]}\n\n"

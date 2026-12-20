@@ -156,7 +156,7 @@ pass 且分数 100，画风不再误报手绘。
 
 ## 8. 界面截图
 
-10 个阶段页 + 7 个配置页签，见 `docs/screenshots/p17_*.png`、`docs/screenshots/settings_*.png`，
+10 个阶段页 + 7 个配置页签，见 `docs/screenshots/p20/p20_*.png`（最新实拍，旧 p17_* 与 settings_* 已由 #339 替换），
 README「界面一览」「后台配置」两节按页签逐张引用。
 
 ## 9. 结论与遗留

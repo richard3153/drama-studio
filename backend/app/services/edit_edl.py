@@ -95,12 +95,20 @@ def build(db, pid: int, eid: int) -> dict:
     shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
                        .order_by(Shot.idx)).all()
     clips = [c for c in (_clip_from_shot(pid, eid, s) for s in shots) if c]
+    # 【#339】画布按项目画幅算，不再写死 544×960。P20 是 16:9 + 960 长边，成片渲染端
+    # 本来就会按视频真实尺寸出 960×544，但剪辑页预览按 544×960 竖屏画框——
+    # 页面上看到的是竖条、导出的却是横幕，两边对不上，用户没法在时间线上判断构图。
     canvas = {"w": 544, "h": 960}
     try:
         from ..db import Project
         p = db.get(Project, pid)
-        if p and (p.aspect or ""):
-            pass                          # 画幅由项目 aspect 决定，渲染时再按项目算
+        asp = (getattr(p, "aspect_ratio", "") or "") if p else ""
+        long_side = int(getattr(p, "h3_long_side", 0) or 0) if p else 0
+        if asp:
+            aw, ah = [int(x) for x in asp.replace("：", ":").split(":")]
+            ls = long_side or 960
+            canvas = {"w": int(round(ls * aw / max(aw, ah) / 2)) * 2,
+                      "h": int(round(ls * ah / max(aw, ah) / 2)) * 2}
     except Exception:
         pass
     doc = {

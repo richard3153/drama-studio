@@ -6467,6 +6467,42 @@ def _still_prop_spec(shot: Shot) -> dict | None:
     return d
 
 
+# 【#339】局部特写镜（只有一只手 / 一截手腕 / 剑柄，脸与头明确在画外）不做 i2v。
+# 现场：P20 s13 首帧是"拳头握断剑剑柄"的极特写，i2v 后第 2 秒变成"白衣人背影
+# 张开双臂站在发光洞穴里"——4 步 turbo 拿到一张没有脸的特写，会本能地把"整个人"
+# 补全进来，连衣服发型都重画。这类镜叙事上要的就是"局部细节 + 呼吸感"，
+# 用静图极轻推镜（zoom 3%）比任何 i2v 都准，而且零显存。
+# 判据只认提示词里的**显式取景句**，不靠猜：
+#   "extreme close-up on a clenched right hand" / "cropped at the wrist" /
+#   "face and head out of frame" / "one hand only, the back of the hand faces the camera"
+_LOCAL_CLOSEUP_RE = re.compile(
+    r"extreme close-up (?:on|of) (?:a |the )?(?:single )?(?:clenched |clutching |closed )?"
+    r"(?:right |left )?(?:hand|fist|fingers|knuckles)"
+    r"|cropped at the wrist|face and head out of frame|head out of frame",
+    re.IGNORECASE,
+)
+
+
+def _local_closeup_spec(shot: Shot) -> dict | None:
+    """局部特写镜 → 返回静图推镜参数（复用定格镜那条 ffmpeg 路径）。
+
+    两条入口：提示词里有显式取景句（自动），或 `motion_json` 里写了
+    `{"local_closeup": true, "zoom": 0.03}`（人工标记——提示词有时写的是
+    "medium full shot" 而首帧实际只拍了一只手，P20 s1 就是这样）。
+    """
+    try:
+        d = json.loads(getattr(shot, "motion_json", "") or "{}")
+    except Exception:
+        d = {}
+    if isinstance(d, dict) and d.get("local_closeup"):
+        return {"zoom": float(d.get("zoom") or 0.03)}
+    blob = " ".join([str(getattr(shot, "image_prompt", "") or ""),
+                     str(getattr(shot, "end_frame_prompt", "") or "")])
+    if not _LOCAL_CLOSEUP_RE.search(blob):
+        return None
+    return {"zoom": 0.03}
+
+
 def split_prop_shot(db, shot: Shot, prop_name: str, main_ratio: float = 0.6) -> dict:
     """把手部动作镜拆成「人物中景 + 道具定格特写」两镜（#304）。
 
@@ -8449,10 +8485,11 @@ def _continuation_end_frame(db, shot):
     判据（全部满足才接）：
       1. 同 episode、idx 紧邻（下一条）；
       2. 同 scene_name（跨场就是导演要的切，不该硬接）；
-      3. 人物有交集、且人数差不超 1（人换了再接就会把 A 硬拉到 B 的脸上；
+      3. 人物有交集、且**人数完全相等**（人换了再接就会把 A 硬拉到 B 的脸上；
          空镜接空镜也允许，同场的空镜链本来就是同一空间）；
       4. 景别跨度 ≤1 档（wide/mid/close）——特写硬接全景会变成"镜头自己撞上去"，
          但 全景→近景、近景→特写 这种正常剪辑语言必须放行（否则几乎永远接不上）；
+         另加：**特写不接非特写**（近→中 属拉远，turbo 档会把主体重画成下镜的人）；
       5. 下镜首帧文件真实存在；
       6. 下镜首帧本身质检没被判 fail —— 拿一张废帧（分格拼版/比例失真/空镜混人）
          做尾帧，等于把废帧的毛病传染进本镜末段。实测 P18 s14 首帧 QC fail
@@ -8469,10 +8506,17 @@ def _continuation_end_frame(db, shot):
         if c1 or c2:
             if not (set(c1) & set(c2)):
                 return None
-            if abs(len(c1) - len(c2)) > 1:
+            # 【#339】人数必须相等。P20 s1 实测：单人近景（手捏断剑残片）接到 s2 的
+            # 双人中景首帧，i2v 后 1.5 秒整幅画面被重画成"两人对峙"，本镜的叙事被吃掉。
+            # 旧判据只挡"人数差 >1"，1 人 → 2 人正好漏过去。
+            if len(c1) != len(c2):
                 return None
         f1, f2 = _size_family(getattr(shot, "shot_size", "")), _size_family(getattr(nxt, "shot_size", ""))
         if f1 and f2 and abs(_SIZE_ORDER[f1] - _SIZE_ORDER[f2]) > 1:
+            return None
+        # 【#339】特写只能接特写：close → mid 是"拉远"，4 步 turbo 档吃不住，末段会
+        # 把主体整个重画（同一现场证据）。推进方向（mid → close）仍然放行。
+        if f1 == "close" and f2 and f2 != "close":
             return None
         if (getattr(nxt, "qc_status", "") or "") == "fail":
             return None
@@ -8499,6 +8543,13 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     if _still:
         return _still_prop_video(db, task, shot, db.get(Project, shot.project_id),
                                  _still, params.get("duration") or shot.duration or 4)
+
+    # 【#339】局部特写镜（只手/手腕/剑柄，头脸在画外）走同一条静图推镜通道，
+    # 理由见 _LOCAL_CLOSEUP_RE 上方的现场记录。
+    _local = _local_closeup_spec(shot)
+    if _local:
+        return _still_prop_video(db, task, shot, db.get(Project, shot.project_id),
+                                 _local, params.get("duration") or shot.duration or 4)
 
     project = db.get(Project, shot.project_id)
     model_key, model = await pick_model("video", params.get("prefer_tier"),

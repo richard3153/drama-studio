@@ -63,6 +63,23 @@ def fix_orphan_action(shots: list[dict]) -> list[tuple]:
             if n not in cast_seen:
                 cast_seen.append(n)
     prev_chars: list[str] = []
+    # 【#339】动作里点名了角色、characters 却是空的镜（P20 ep8 s22「沈砚死死攥住断剑…」）。
+    # 下面两条判据只认"手/握着"这类无主写法，认不出带主语的句子；
+    # 这种镜进首帧会按空镜出图，画面上只剩一把剑，人物整段消失（s19/s24 是真道具镜，
+    # 动作里不点名，所以不会被误补）。
+    for sh in shots or []:
+        names = _as_list(sh.get("characters"))
+        act = str(sh.get("action") or "")
+        if names or not act:
+            continue
+        for cand in cast_seen:
+            if cand and act.lstrip().startswith(cand):
+                sh["characters"] = [cand]
+                slots = sh.get("image_slots")
+                if isinstance(slots, dict) and slots.get("subject_action"):
+                    slots["subject_action"] = act
+                fixed.append((sh.get("idx"), act, f"点名补主体 {cand}"))
+                break
     for i, sh in enumerate(shots or []):
         names = _as_list(sh.get("characters"))
         act = str(sh.get("action") or "")

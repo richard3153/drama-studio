@@ -36,8 +36,20 @@ function Log([string]$msg) {
 }
 
 function Test-Http([string]$url) {
-    try { $r = Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 3; return ($r.StatusCode -eq 200) }
+    # 【#339】3 秒太紧：i2v 跑着的时候整机（GPU 满 + CPU 忙）会让 uvicorn 的
+    # 首字节拖到 4-8 秒，watchdog 连判 6 轮"后端死了"就强杀重启，把跑到 85%
+    # 的视频任务标成「服务重启导致中断」——P20 实测 s1 因此连废两条、s13 刚
+    # 提交就被杀。放宽到 10 秒，并把判死轮数提到 8 轮（见下）。
+    try { $r = Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 10; return ($r.StatusCode -eq 200) }
     catch { return $false }
+}
+
+function Get-RunningTasks {
+    # 队列里还有 running 的任务 = 后端只是"忙"不是"死"，此时绝不能强杀。
+    try {
+        $t = Invoke-RestMethod "http://127.0.0.1:8766/api/tasks?limit=10" -TimeoutSec 10
+        return @($t | Where-Object { $_.status -eq "running" })
+    } catch { return @() }
 }
 
 function Get-State {
@@ -115,7 +127,12 @@ while ($true) {
                 # 进程在、端口不在：可能是冷启动，也可能是僵死的 uvicorn。
                 # 连续 6 轮（≈4.5 分钟）都不响应就强杀重来，否则会永久卡住。
                 $script:beWait = $script:beWait + 1
-                if ($script:beWait -ge 6) {
+                $runNow = Get-RunningTasks
+                if ($runNow.Count -gt 0) {
+                    # 有任务正在跑：后端只是慢，重启等于把几十分钟的视频白扔
+                    Log "[hold] 后端响应慢但队列里有 $($runNow.Count) 条 running（#$($runNow[0].id) $($runNow[0].type)），不强杀"
+                    $script:beWait = 0
+                } elseif ($script:beWait -ge 8) {
                     Log "[kill] 后端进程存在但 8766 不响应，强杀重启"
                     $bp | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
                     $script:beWait = 0
