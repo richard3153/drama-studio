@@ -44,6 +44,53 @@ _CAMERA_CLAUSE = [
 ]
 _MOVING = ("推", "拉", "跟", "横摇", "竖摇", "升降", "环绕", "手持")
 
+# 景别由远到近（与 director_pass.SIZE_ORDER 同一套，重复声明是为了不引循环依赖）
+_SIZE_ORDER = ["远景", "全景", "中景", "近景", "特写"]
+
+
+def _size_idx(v) -> int:
+    v = str(v or "").strip()
+    return _SIZE_ORDER.index(v) if v in _SIZE_ORDER else -1
+
+
+def open_first_size(shots: list[dict]) -> int:
+    """开场镜不许用本场最紧的一级（#337）。
+
+    实测同一套视觉宪法下，两次切镜一次给 `远→全→中→近`（合规）、一次给
+    `特写→全→中→近`（开场跳级）——提示词里的"景别递进"是软约束，采样随机性就能顶翻。
+
+    这里只治"开场就顶到本场最紧"这一种，判据刻意保守：
+    - 本场镜数 ≥3（2 镜的场次没有可比较的铺陈空间）；
+    - 开场镜 == 本场最紧一级；
+    - 本场确实存在比它宽 ≥2 级的镜（说明这场有铺陈，开场镜头不是"全程特写"的特殊戏）。
+    三条全中才放开一级，并写进 qc_note（改了什么要留痕，不能悄悄改）。
+    """
+    by_scene: dict = {}
+    for s in shots:
+        by_scene.setdefault(str(s.get("scene_no") or ""), []).append(s)
+    opened = 0
+    for group in by_scene.values():
+        if len(group) < 3:
+            continue
+        group = sorted(group, key=lambda x: x.get("idx") or 0)
+        first = group[0]
+        fi = _size_idx(first.get("shot_size"))
+        if fi <= 0:
+            continue
+        tightest = max((_size_idx(x.get("shot_size")) for x in group), default=-1)
+        if fi != tightest:
+            continue
+        if not any(_size_idx(x.get("shot_size")) <= fi - 2 for x in group):
+            continue
+        first["shot_size"] = _SIZE_ORDER[fi - 1]
+        first["framing_end"] = ""      # 开场镜放开后不保留原落幅
+        _note = str(first.get("qc_note") or "").strip()
+        _tag = f"景别:开场放开({_SIZE_ORDER[fi]}→{_SIZE_ORDER[fi - 1]})"
+        if _tag not in _note:
+            first["qc_note"] = (_note + " | " + _tag).strip(" |")
+        opened += 1
+    return opened
+
 
 _BODY_WORDS = ("手", "指", "掌", "腕", "脸", "面", "眼", "眉", "唇", "嘴", "颈", "肩",
                "背", "腰", "膝", "脚", "发", "身体", "身影", "人")
@@ -99,7 +146,10 @@ def _strip_camera_clauses(act: str) -> str:
 
 
 def finalize(shots: list[dict]) -> dict:
-    """运镜终审 + 景别单一权威。在所有"改字段"的层之后、组装提示词之前调用一次。"""
+    """运镜终审 + 景别单一权威 + 开场景别闸。在所有"改字段"的层之后、组装提示词之前调用一次。"""
+    # 先做开场镜放开：它改的是 shot_size，必须在下方"framing_start 由 shot_size 派生"之前跑，
+    # 否则派生出来的还是旧景别。
+    opened = open_first_size(shots)
     cam_stripped, frame_fixed, end_cleared = 0, 0, 0
     for s in shots:
         mv = str(s.get("camera_move") or "固定").strip()
@@ -125,13 +175,15 @@ def finalize(shots: list[dict]) -> dict:
             s["framing_start"] = size
             frame_fixed += 1
     return {"cam_clause_stripped": cam_stripped, "frame_aligned": frame_fixed,
-            "end_cleared": end_cleared}
+            "end_cleared": end_cleared, "size_opened": opened}
 
 
 def report(r: dict) -> str:
     if not r:
         return ""
     bits = []
+    if r.get("size_opened"):
+        bits.append(f"开场景别放开 {r['size_opened']} 镜")
     if r.get("cam_clause_stripped"):
         bits.append(f"固定镜动作句剥离运镜 {r['cam_clause_stripped']} 镜")
     if r.get("frame_aligned"):
