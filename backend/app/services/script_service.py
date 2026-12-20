@@ -2944,7 +2944,7 @@ def _entity_concept(entity_row, fallback_name: str) -> str:
 
 
 async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
-                           model: str, on_chunk=None) -> dict:
+                           model: str, on_chunk=None, constitution: str = "") -> dict:
     """单场景 → 镜头 JSON + 本场景新增实体候选（槽位化）。"""
     asset_lines = (
         "【已确认角色资产（镜头 characters 只能引用以下名字或列入 new_characters）】\n" +
@@ -2960,8 +2960,10 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
     from . import shot_grammar as _gram
     system = (
         f"你是拥有20年资历的影视导演与分镜设计师，为短剧《{project_name}》拆解分镜。\n"
+        # 【#333】视觉宪法：整集共用同一套色调/风格 token/画幅/镜头语言基线
+        + (f"{constitution}\n\n" if constitution else "")
         # 【#332】导演思维：先定这场戏的意图，再让每一刀都有理由（why）
-        f"{director_thinking.BREAKDOWN_BLOCK}\n\n{director_thinking.CUT_BLOCK}\n\n"
+        + f"{director_thinking.BREAKDOWN_BLOCK}\n\n{director_thinking.CUT_BLOCK}\n\n"
         f"{CUTTING_RULES}\n\n{RHYTHM_RULES}\n\n{_gram.profile_text()}\n\n"
         f"{TRANSITION_GUIDE}\n\n{golden.tasks_guide()}\n"
         f"\n{golden.episode_beat_plan(90)}\n"
@@ -5153,6 +5155,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         raise RuntimeError("未解析到任何场景题头（应形如“1-1 仓库[内][夜]”）。"
                            "请在剧本页检查格式或重写剧本。")
     assets = _load_asset_lists(db, ep.project_id)
+    # 【#333】视觉宪法：整集只生成一次（画幅/风格 token/色调/镜头语言基线），
+    # 层 2 切镜与 chunk 拆解两个 system 都注入，保证"整集一套视觉策略"而不是每场各自为政。
+    from . import storyboard_skill as _sb
+    _constitution = _sb.constitution(db, project)
 
     all_shots: list[dict] = []
     new_chars, new_scenes, new_props = [], [], []
@@ -5182,9 +5188,12 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                     update_progress(db, task, _b + _s * 0.9 * (done - 1) / max(total, 1),
                                     f"拆解场景 {_si + 1}/{len(scenes)}：{_nm} {label} {done}/{total}")
                 try:
+                    _sec = sum(len(str(b.get("text") or "")) for b in (scene.get("blocks") or [])) / 4.0
                     got = await _pipe.breakdown_scene(scene, assets,
                                                       project.name if project else "",
-                                                      on_progress=_onpipe)
+                                                      on_progress=_onpipe,
+                                                      constitution=_constitution,
+                                                      scene_sec=_sec)
                     if got.get("shots"):
                         for _f in got.get("_detail_failed") or []:
                             prop_notes.setdefault("detail_fallback", []).append(f"{_nm}#{_f}")
@@ -5194,7 +5203,8 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                     print(f"[#301] 流水线失败，回落分段拆解：{_nm} "
                           f"{type(_e).__name__}: {_e}", flush=True)
             return await _breakdown_scene(scene, assets, project.name if project else "",
-                                          model, on_chunk=_onchunk)
+                                          model, on_chunk=_onchunk,
+                                          constitution=_constitution)
 
         data = await _run_scene()
         _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
@@ -5430,6 +5440,20 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     await _assemble_shot_prompts(db, ep.project_id, preset, all_shots, new_chars, new_scenes,
                                  lifelike=lip, lifelike_full=lfull)
     persist_shots(db, ep.id, ep.project_id, all_shots)
+
+    # 【#333】整集 QA：单场 QA 看不出的"全片都在动 / 全是特写"在这层才暴露。
+    # 只报告不改镜——QA 的价值是让人看见代价，不是替导演做决定。
+    try:
+        from . import storyboard_skill as _sbq
+        _total = sum(float(_s.get("duration") or 0) for _s in all_shots)
+        _r = _sbq.qa(all_shots, total_sec=_total)
+        _t = _sbq.format_report(_r, name="整集")
+        if _t:
+            print(_t, flush=True)
+            prop_notes["qa"] = {k: _r[k] for k in ("shots", "sizes", "move_ratio",
+                                                  "no_why", "dup_briefs", "duration_sum")}
+    except Exception as _e:
+        print(f"[#333] QA 跳过：{type(_e).__name__}: {_e}", flush=True)
 
     ep.status = "broken_down"
     db.commit()

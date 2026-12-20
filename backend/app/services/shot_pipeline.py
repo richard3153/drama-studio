@@ -160,7 +160,7 @@ def _assets_text(assets: dict) -> str:
             f"【已确认道具（props 只能填这些名字）】\n{props}")
 
 
-def _plan_system(project_name: str) -> str:
+def _plan_system(project_name: str, constitution: str = "") -> str:
     from . import script_service as S
     from . import shot_grammar as G
     from . import golden_structure as golden
@@ -169,8 +169,10 @@ def _plan_system(project_name: str) -> str:
     return (
         f"你是拥有20年资历的影视导演，为短剧《{project_name}》做**切镜决策**："
         "把剧本段落拆成镜头表，只决定「切几刀、每刀拍什么、多大景别、镜头动不动」。\n\n"
+        # 【#333】视觉宪法：项目级色调/风格 token/画幅/镜头语言基线，整集共用一套
+        + (f"{constitution}\n\n" if constitution else "")
         # 【#332】导演思维：每刀必须有理由（why），写不出就说明只是好看
-        f"{DT.CUT_BLOCK}\n\n"
+        + f"{DT.CUT_BLOCK}\n\n"
         f"{S.CUTTING_RULES}\n\n{S.RHYTHM_RULES}\n\n{G.profile_text()}\n\n"
         f"{golden.tasks_guide()}\n{golden.episode_beat_plan(90)}\n\n"
         "输出 JSON，结构严格遵守：\n" + schema + "\n"
@@ -190,10 +192,13 @@ def _plan_system(project_name: str) -> str:
 
 def _detail_system() -> str:
     from . import director_thinking as DT
+    from . import storyboard_skill as SB
     return (
         "你是短剧的分镜摄影师，只把一个**已经定好的镜头**写成可执行的画面描述。\n"
         # 【#332】导演思维：用手段写，不用形容词写
         f"{DT.DETAIL_BLOCK}\n"
+        # 【#333】三层提示词范式：基础设定 / 氛围画质 / 画面内容，三层不许互相串
+        f"{SB.THREE_LAYER_HINT}\n"
         "铁律：\n"
         "- 只输出 JSON；一镜只写一件事，不许把别的镜头的内容写进来\n"
         "- subject_action 写到身体部位级（谁 + 哪个部位 + 做什么 + 朝向），禁止形容词和氛围词；"
@@ -210,11 +215,12 @@ def _detail_system() -> str:
 
 
 async def _plan_chunk(scene: dict, assets: dict, project_name: str, model: str,
-                      blocks: list[dict], head: str, num_predict: int) -> dict:
+                      blocks: list[dict], head: str, num_predict: int,
+                      constitution: str = "") -> dict:
     from . import script_service as S
     text = S._blocks_text(scene, blocks)
     prompt = (f"剧本场景：\n{text}\n\n{_assets_text(assets)}\n\n{head}请输出本段镜头表 JSON。")
-    return await S._chat_json(prompt, _plan_system(project_name), model=model,
+    return await S._chat_json(prompt, _plan_system(project_name, constitution), model=model,
                               num_ctx=_PLAN_CTX, num_predict=num_predict, retries=1,
                               cache_tag=f"plan:{scene.get('name')}:{head[:40]}",
                               recover_hint=("上次输出被截断。请重新输出**完整闭合**的 JSON："
@@ -347,10 +353,13 @@ def _camera_word(move: str, speed: str) -> str:
 
 
 async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
-                          model: str = "", on_progress: Callable | None = None) -> dict:
+                          model: str = "", on_progress: Callable | None = None,
+                          constitution: str = "", scene_sec: float = 0.0) -> dict:
     """单场景 → 镜头（层 2 表 + 层 3 画面），返回结构与 `_breakdown_scene` 一致。
 
     on_progress(phase: str, done: int, total: int)
+    constitution: 项目级视觉宪法文本（storyboard_skill.constitution）
+    scene_sec: 本场剧本时长估计，用于镜数预算提示（0=不提示）
     """
     from . import script_service as S
 
@@ -375,7 +384,7 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
             if used_sizes:
                 head += f"【已用景别】{'/'.join(used_sizes[-4:])}（本段开头别再用同一级）\n"
         data = await _plan_chunk(scene, assets, project_name, p_model, chunk, head,
-                                num_predict=_PLAN_PREDICT)
+                                num_predict=_PLAN_PREDICT, constitution=constitution)
         shots = data.get("shots")
         if not isinstance(shots, list):
             continue
@@ -541,6 +550,17 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
             print(f"[#332] {scene.get('name')} 切镜理由缺失 {len(_lint['empty'])} 镜"
                   f"（{_lint['empty'][:8]}）· 套话 {len(_lint['weak'])} 镜（{_lint['weak'][:8]}）",
                   flush=True)
+    except Exception:
+        pass
+
+    # 【#333】分镜 QA：景别/运镜分布、重复 brief、时长预算、理由缺失，整场汇总成一条日志。
+    # 同样只报告不改镜——"全片都在动"这类失衡必须让人看见。
+    try:
+        from . import storyboard_skill as _sb
+        _rep = _sb.qa(plan_shots, total_sec=scene_sec)
+        _txt = _sb.format_report(_rep, name=str(scene.get("name") or ""))
+        if _txt:
+            print(_txt, flush=True)
     except Exception:
         pass
 
