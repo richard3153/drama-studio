@@ -3625,6 +3625,19 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 _dn = float(_p.get("scene_denoise") or 0.85)
                 if _is_mid:
                     _dn = float(_p.get("scene_denoise_mid") or 0.92)
+                # 【#347 三轮】画风会顺着 init 传染：场景板是"建立镜头"的定妆照，
+                # 它要是出成写实（SDXL 把 2.5D 厚涂读成照片级），denoise 0.85 留着
+                # 六成结构也留着六成质感，首帧照样写实，QC 判"画风跑偏"，反复重出无解。
+                # 非写实风格族一律把场景锚当"弱锚"用：denoise 抬到 0.92，
+                # 空间骨架还在（透视/货架/柜台位置不变），但质感交回给提示词的 2D 词重画。
+                # 写实族维持 0.85 —— 那张图的质感正是要继承的东西。
+                try:
+                    _fam_init = style_family(getattr(project, "style_preset", None) or "")
+                except Exception:
+                    _fam_init = ""
+                _soft_dn = float(_p.get("scene_denoise_soft_family") or 0.92)
+                if _fam_init and _fam_init != "photo" and _dn < _soft_dn:
+                    _dn = _soft_dn
                 init, denoise, init_from = str(_sinit), _dn, "场景资产图"
         except Exception as _e:
             print(f"[scene-init] s{shot.idx} 失败: {_e}", flush=True)
@@ -6269,10 +6282,20 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     if not _has_ppl:
         # 【#325 P18】空镜里"全身从头到脚留在画内"同样是下单"画一个人"，
         # 全景空镜改成"整个空间从地到顶都可见"；顺手摘掉"角色外观一致"这句。
-        prompt = prompt.replace(
-            "full body from head to feet with headroom above",
-            "the whole empty space visible from floor to ceiling, walls and floor readable, "
-            "nothing cropped")
+        # 【#347】全景锚改写成量化占位后（script_service._SIZE_ANCHOR），这里不能再用
+        # 写死的旧句做 key —— 失配就会把"身体占画高四分之三"留在空镜提示词里，
+        # 反而更强地暗示"画一个人"。改成跟着常量走，旧句保留做兼容（老提示词还在库里）。
+        try:
+            from .script_service import _SIZE_ANCHOR as _SA
+            _full_new = _SA.get("全景", "")
+        except Exception:
+            _full_new = ""
+        for _k in (_full_new, "full body from head to feet with headroom above"):
+            if _k:
+                prompt = prompt.replace(
+                    _k,
+                    "the whole empty space visible from floor to ceiling, walls and floor "
+                    "readable, nothing cropped")
         prompt = prompt.replace(", consistent lighting and character appearance", "")
     if any(k in _fs_h for k in ("特写", "近景", "close-up", "close up", "closeup")) and not _has_ppl:
         prompt = _insert_comp(

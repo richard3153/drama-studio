@@ -547,6 +547,29 @@ def _strip_human_words(look: str) -> str:
     return ", ".join(kept)
 
 
+def _nonhuman_anchor_fix(p: str) -> str:
+    """【#347】非人镜里的人类人体锚要换成它自己的比例锚。
+
+    上游守卫（`prompt_optimizer.hand_guard / proportion_guard`）是为人类写的，
+    会给每一镜追加 `five fingers on each hand` 与 `seven-and-a-half-head-tall adult figure`。
+    这两句落在 2 米高、四肢拉长的灰人镜里，等于**直接对抗**它自己的设定
+    （卡写 `over two meters tall, elongated limbs`），P21 s17 就是被这两句一起
+    拉成"拉长条的瘦人"。只加爪的约束不摘人体锚，等于没修（与 #342 同一种漏法）。
+    """
+    if not p:
+        return p
+    out = re.sub(r"seven-and-a-half-head-tall adult figure", _NH_ANCHOR_MARK, p, flags=re.I)
+    out = re.sub(r"five fingers on each hand", "each claw carrying the digit count of a hand",
+                 out, flags=re.I)
+    # "眼里的高光"是美颜词：无脸/无眼球的怪物镜里它只会把脸往"人"上拉
+    out = re.sub(r"(?:,\s*)?catchlight in eyes", "", out, flags=re.I)
+    out = re.sub(r",\s*,+", ",", out)
+    return out.strip(" ,")
+
+
+_NH_ANCHOR_MARK = "non-human creature proportions consistent with its own design"
+
+
 def _nonhuman_clause(look: str, slots: dict) -> str:
     """【#342】非人角色的"爪"必须写明是有机的。
 
@@ -1862,7 +1885,8 @@ _SIZE_ANCHOR = {
     "远景": ("the figure is tiny and far away in the distance, seen from far, "
            "the character is less than one-fifth of the frame height, "
            "the empty environment fills most of the picture"),
-    "全景": "full body from head to feet with headroom above",
+    "全景": ("full body from head to feet, the body spans about three quarters of the frame "
+           "height, head near the top edge and feet near the bottom edge"),
     "特写": "the subject fills the frame edge to edge, no empty room around it",
 }
 
@@ -7522,11 +7546,15 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         # 【#342】非人爪收口：无论 char_looks 从哪条路径进来（库里的旧串 / _look_of 新算的），
         # 只要最终提示词里出现 claw，就把"有机骨爪"钉死。P21 s17/s18/s20 连续两轮
         # 被判"多出机械手臂 / 灰色机械手"，全部出在这一处没兜住。
-        if (_NONHUMAN_RE.search(r.image_prompt or "")
-                and "no robotic arm" not in (r.image_prompt or "")):
-            r.image_prompt = (f"{r.image_prompt}, the claws and hands are bare bone and living "
-                              "grey skin, organic growth, no metal, no mechanical joints, "
-                              "no robotic arm, no cybernetic parts")
+        # 【#347】非人镜无条件先摘人体锚。**不能放在"还没钉爪"的条件里**：
+        # s17 上一版已经带 `no robotic arm`，于是整段被跳过，七头身成人留在提示词里
+        # （rebuild 三次长度一字不变就是这个原因）。
+        if _NONHUMAN_RE.search(r.image_prompt or ""):
+            r.image_prompt = _nonhuman_anchor_fix(r.image_prompt or "")
+            if "no robotic arm" not in (r.image_prompt or ""):
+                r.image_prompt = (f"{r.image_prompt}, the claws and hands are bare bone and "
+                                  "living grey skin, organic growth, no metal, "
+                                  "no mechanical joints, no robotic arm, no cybernetic parts")
         # 【#342】双时刻动作压成单帧一刻（"00:45 变 00:44" 曾出成并排两个数字）
         r.image_prompt = _freeze_moment(r.image_prompt or "")
         # 重组装同样回写每人外观短句（顺序同 characters_json）

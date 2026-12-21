@@ -421,6 +421,13 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
             "unoccupied interior space, empty set",
             "no people, no human figure, no silhouette, no standing person, no crowd",
             _no_text,
+            # 【#347 三轮】场景板是首帧的底图，它的画风会顺着 init（denoise 0.85）
+            # 一路传染到成片。P21 场景 14 就是在这里出成了写实便利店（货架包装、
+            # 地砖反光都是照片级），导致 s14/s17 两镜被判"画风跑偏"。
+            # 所以反写实句必须在主图上写死，而不是等 QC 去抓。
+            "painted background surfaces with visible brush strokes, flat color blocks "
+            "for shelves and packaging, no photographic shelf goods, no lens bokeh, "
+            "no photorealistic tile reflections",
             tail) if x)
 
     if part == "angle2":

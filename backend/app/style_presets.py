@@ -225,9 +225,15 @@ STYLE_PRESETS = {
     # 每个新风格都在 STYLE_FAMILY 登记族（决定质感尾词与负向），否则会落到 anime 兜底。
     "anime_thick": {
         "category": "动漫卡通", "label": "日系厚涂2.5D",
-        "style_lock": ("japanese 2.5D thick-paint illustration, soft digital brushwork, "
-                       "rich color gradients, glowing rim light, semi-realistic anime rendering"),
-        "motion_hint": "光影缓移、发丝与衣料飘动，半写实质感",
+        # 【#347 三轮】原文里 "semi-realistic anime rendering" 是毒的：SDXL 把半写实
+        # 直接读成"照片级渲染"，P21 场景 14 主图因此出一张写实便利店，首帧再拿它当
+        # init（denoise 0.85）就整条链都变写实，QC 判"画风跑偏"——根不在首帧而在风格词。
+        # 改成"平面底 + 赛璐璐阴影 + 可见笔触"这类 2D 硬锚，并把"不是照片"写进锁里。
+        "style_lock": ("japanese 2.5D thick-paint anime illustration, painterly brushwork "
+                       "clearly visible, flat-color underpainting with cel-shaded shadow "
+                       "blocks, rich color gradients, glowing rim light, "
+                       "deliberate hand-painted illustration, not photorealistic, no camera lens"),
+        "motion_hint": "光影缓移、发丝与衣料飘动，厚涂笔触质感",
     },
     "guoman": {
         "category": "动漫卡通", "label": "国漫新番",

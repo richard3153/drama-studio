@@ -155,7 +155,11 @@ def ensure_shot_guards(txt: str, shot_size: str, n_cast: int, has_blade: bool = 
     add: list[str] = []
     if n_cast and not tight and "both shoulders stay inside the frame" not in low:
         add.append(frame_guard())
-    if n_cast and full_body and "seven-and-a-half-head-tall" not in low:
+    # 【#347】非人镜的比例锚是另一句（`script_service._nonhuman_anchor_fix` 换上去的），
+    # 也要能认领，否则每次重组装都再追加一遍"七头身成人"，然后被再换一次
+    _ratio_claimed = ("seven-and-a-half-head-tall" in low
+                      or "non-human creature proportions" in low)
+    if n_cast and full_body and not _ratio_claimed:
         add.append(proportion_guard(bool(grounded)))
     if has_blade and "no clipped white specular hotspot" not in low:
         add.append(flare_guard())

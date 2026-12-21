@@ -172,7 +172,13 @@ def detect_panels(path: str | Path) -> dict:
         d = (arr[1:] - arr[:-1]).astype(np.int32)
         md = np.abs(d).mean(axis=1)
         cons = np.maximum((d > 0).mean(axis=1), (d < 0).mean(axis=1))
-        cand = (md >= 14) & (cons >= 0.75)
+        # 【#347 实测】P21 s17 第 15 版（单幅全景，天花板与后墙的交界）被这里判成 2 格，
+        # 好图被退回重出。差别在**跨缝的锐度**：真拼版是两张图硬贴，缝上几乎每个像素
+        # 都跳变（逐像素差分中位数 20+）；真实场景的材质交界有 1~3 像素的过渡，
+        # 中位数只有 5 上下（s17 实测 5.7）。均值够大是因为局部高光拉高了尾巴，
+        # 所以必须再看中位数。
+        _med = np.median(d, axis=1)
+        cand = (md >= 14) & (cons >= 0.75) & (_med >= 12)
         idx = np.where(cand)[0]
         res = []
         for i in idx:
@@ -970,6 +976,14 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     elif _crowd and seen_people >= expect_people:
         items.append({"k": "people", "ok": True,
                       "why": f"人群镜：主角 {expect_people} 人在画，背景群众 {seen_people} 人不作硬判"})
+    elif seen_people == expect_people + 1 and any(k in shot_size for k in ("全景", "远景")):
+        # 【#347】单人镜的全景里多出 1 人：镜头卡只登记主体，可同场景的另一个角色
+        # 站在画里完全正常（P21 s17：卡写"怪物"，画面是林默 + 灰人，两人都在便利店）。
+        # 但也不能记满分——单帧分不清"配角在场"和"模型自加路人"。
+        items.append({"k": "people", "ok": True, "st": "unknown",
+                      "why": f"全景多出 1 人（期望 {expect_people}、数到 {seen_people}）："
+                             "若是同场景其他角色在场属正常，需人工确认是不是模型自加"})
+        _unverified.append("people")
     elif expect_people >= 2 and seen_people > expect_people:
         # 【#247】多人镜不因"多出来的人"判死：VL 把背景路人/模型自加的路人算进人数是常态
         # （P11 s7 期望 3 人、VL 数到 4 人，重跑两轮都是 4 人）。主角齐了就算过，
@@ -1008,16 +1022,41 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         # 特写/近景之间、近景/中景之间仍给 1 档（VL 对这两档最不可靠）。
         _WIDE = ("远景", "全景")
         _MID = ("中景",)
+        _size_unknown = False
+        _size_note = ""
         if delta == 1 and expect_people > 0 and (
                 (shot_size in _WIDE and seen_size in _MID)
                 or (shot_size in _MID and seen_size in _WIDE)):
-            ok = False
+            # 【#347 三轮】这里原来一律判死，实测误伤：P21 s14 第 4 版人物从头到脚
+            # 完整入画、占画高 52%、纵深也够，VL 读成"中景"就被判 fail 84，
+            # 可这恰恰是标准全景构图（全 = 人在环境里而且看得清，不是"人必须很小"）。
+            # 改成**用占高仲裁**：全景的人占 25%~78% 都算正常；拿不到占高证据时
+            # 不下结论（记 unknown），而不是直接判死。
+            # 真正"人比景别该有的小"由 ⑨ anatomy 的 body_h < 0.50 拦，那条是量出来的。
+            _bh = -1.0
+            try:
+                _bh = float((q7 or {}).get("body_h"))
+            except Exception:
+                _bh = -1.0
+            if _bh > 0:
+                if 0.25 <= _bh <= 0.78:
+                    _size_note = (f"，人占画高 {_bh:.0%}，落在全景的正常范围"
+                                  "（25%~78%）内")
+                else:
+                    ok = False
+            else:
+                _size_unknown = True
+                _size_note = "，占高未取证，这一档差需人工看"
         # 差一档算通过（VL 判景别本身有漂移，差两档才叫错），但文案要说清，
         # 否则「要全景，画面是中景，ok=true」看起来像自相矛盾。
         why = f"要 {shot_size}，画面是 {seen_size}"
         if ok and delta >= 1:
-            why += f"（相差{_tol if _tol == 1 else '一~两'}档，容差内通过）"
-        items.append({"k": "size", "ok": ok, "why": why})
+            why += _size_note or f"（相差{_tol if _tol == 1 else '一~两'}档，容差内通过）"
+        if _size_unknown:
+            items.append({"k": "size", "ok": True, "st": "unknown", "why": why})
+            _unverified.append("size")
+        else:
+            items.append({"k": "size", "ok": ok, "why": why})
         if not ok:
             issues.append(f"景别偏了：要 {shot_size}，画面接近 {seen_size}")
 
@@ -1154,6 +1193,15 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     if is_empty_shot and (_empty_desc or len(seen_action) < 8):
         items.append({"k": "content", "ok": True,
                       "why": "空镜：VL 未描述画面内容（问的是人物动作），内容判据不适用"})
+    elif _empty_desc and size_is_closeup:
+        # 【#347】特写只拍一个局部，问"人在做什么"必然得到"无主要人物"——
+        # 用它判内容等于拿错尺子。P21 s15 的新版（手按在玻璃上、玻璃有裂纹、五指正常、
+        # 手连着袖口）就是这么被判"画面内容与镜头卡无关"的：图对了，取证问错了对象。
+        # 不判死，但也不许记满分（动作到底有没有做到，2B 答不出来）。
+        items.append({"k": "content", "ok": True, "st": "unknown",
+                      "why": f"特写只拍局部，VL 读作「{seen_action[:12]}」，"
+                             "动作有没有做到需人工看这一帧"})
+        _unverified.append("content")
     elif want and seen_action:
         # 【#326】两边先归一再比：人称（陈九斤 / 成年男人）→「人」，近义动词
         # （拽住 / 拉住 / 抓住）→ 同一动作词。原来的实现是**裸文本** 2-gram 比对，
@@ -1182,6 +1230,15 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         elif not _hit and _age_note:
             items.append({"k": "content", "ok": True,
                           "why": f"{_age_note}；按取证偏差处理，不判内容无关"})
+        elif not _hit and re.search(r"撞|砸|爆|炸|崩|刺穿|穿透|掀翻|击碎|打碎|踹|轰", want):
+            # 【#347】瞬时冲击类动作（撞碎玻璃门、砸开石板、一拳打爆）根本不是"一帧"能装的事：
+            # 首帧合理的画法就是冲击前的那一瞬（对峙、起势、玻璃还没碎），
+            # 真语义要交给 i2v。P21 s17 卡写"身体撞向玻璃门并使其破碎"，
+            # 首帧出成两人对峙被 content 判死 —— 这属于拿错尺子，不是拍错。
+            items.append({"k": "content", "ok": True, "st": "unknown",
+                          "why": f"卡写的是瞬时冲击（{want[:14]}），首帧只能拍到冲击前一瞬，"
+                                 "该语义靠 i2v 补，不在单帧上判死"})
+            _unverified.append("content")
         elif not _hit and len(want) >= 6 and not _generic:
             # 【#347】去掉"描述必须 ≥12 字"的门槛：短描述不等于对。
             # s15 的画面描述"一只拳头朝镜头砸来"只有 10 字，恰恰是最明确的错——
@@ -1439,10 +1496,22 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                               "why": f"外观与资产一致（{_nm}：{_seen['hair'] or '?'} / {_seen['top'] or '?'}）"})
             else:
                 _nm, bad = (best_bad or ({}, ["外观对不上"]))
-                items.append({"k": "identity", "ok": False,
-                              "why": "与资产不像：" + "；".join(bad[:2])})
-                issues.append(f"人物与角色资产不一致（{'；'.join(bad[:2])}），"
-                              "这一帧会让观众认不出是同一个人")
+                if seen_people > expect_people >= 1:
+                    # 【#347】画面里的人比镜头卡登记的多：q6 只报一套外观，
+                    # 很可能报的是"多出来的那个人"。P21 s17 卡上只有怪物（灰发米色风衣），
+                    # 取证报的却是林默（棕发米色风衣），于是判"与资产不像"——
+                    # 图里怪物没错，错的是拿谁去比。这种情况不下结论。
+                    items.append({"k": "identity", "ok": True, "st": "unknown",
+                                  "why": f"画面 {seen_people} 人、卡上 {expect_people} 人，"
+                                         f"取证外观（{_seen.get('hair') or '?'} / "
+                                         f"{_seen.get('top') or '?'}）可能取自另一个角色，"
+                                         "同人比对不成立，需人工看主体长相"})
+                    _unverified.append("identity")
+                else:
+                    items.append({"k": "identity", "ok": False,
+                                  "why": "与资产不像：" + "；".join(bad[:2])})
+                    issues.append(f"人物与角色资产不一致（{'；'.join(bad[:2])}），"
+                                  "这一帧会让观众认不出是同一个人")
     else:
         # 【#347】分两种"没比对"：空镜本来就无人可对（真跳过）；
         # 本镜有角色却没比对（VL 没答 / 资产表空），那是漏查——必须记 unknown。
@@ -1544,9 +1613,15 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     _q1d = q1 if isinstance(q1, dict) else {}
     _vl_style = str(_q1d.get("style") or "").strip()
     _vl_fam = VL_STYLE_FAMILY.get(_vl_style, "")
-    if not expect_style or not _vl_fam:
+    if not expect_style:
         items.append({"k": "style", "ok": True,
-                      "why": f"画风未取证（读作 {_vl_style or '?'}，期望 {expect_style or '未指定'}）"})
+                      "why": f"项目没设风格锁，画风不判（读作 {_vl_style or '?'}）"})
+    elif not _vl_fam:
+        # 【#347】项目有风格锁、VL 却没报出可识别的画风 → 这一项没查，记 unknown
+        items.append({"k": "style", "ok": True, "st": "unknown",
+                      "why": f"画风未取证（读作 {_vl_style or '?'}，期望 {expect_style}），"
+                             "是不是同一部片没查，需人工看"})
+        _unverified.append("style")
     elif _vl_fam == expect_style:
         items.append({"k": "style", "ok": True,
                       "why": f"画风与风格锁一致（{_vl_style}）"})
@@ -1557,6 +1632,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         items.append({"k": "style", "ok": True,
                       "why": f"空镜不做画风判死（读作 {_vl_style}，期望 {expect_style}）"})
     else:
+        # 【#347 真 bug】这里原来只往 issues 里写，**没有 append 对应的 item**——
+        # 于是"画风跑偏"永远进不了 `fail_cats`、永远不让 verdict 变 fail，
+        # 只在 note 里留一句话（P21 s14 第一张新图实测：note 写着"画风与风格锁不一致…"，
+        # verdict 却是 pass 88）。判死必须落成 item，否则等于没判。
+        items.append({"k": "style", "ok": False,
+                      "why": f"画风跑偏：要 {STYLE_FAMILY_CN.get(expect_style, expect_style)}，"
+                             f"画面是 {_vl_style}"})
         issues.append(f"画风与项目风格锁不一致（要{STYLE_FAMILY_CN.get(expect_style, expect_style)}，"
                       f"画面是{_vl_style}），剪进成片会与其它镜头不是同一部片")
 
