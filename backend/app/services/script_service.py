@@ -718,6 +718,16 @@ def _char_short(slots: dict, budget: int = 22) -> str:
     「性别 > 服装 > 发型」分配，服装优先——它是跨镜身份一致性最关键的锚。
     """
     slots = slots or {}
+    # 【#342】非人角色不能走人类的"性别+发型+浅肤色+五官"这套模板。
+    # P21 s17/s18/s20 三镜（怪物）的首帧提示词里出现的正是本函数手搓的
+    # `male, …, light warm skin tone, narrow almond eyes, gray irises`——
+    # 怪物槽位里带 `male`，于是这里给它配了人类肤色和五官，最后画出来是个帅哥；
+    # 库里 `char_looks_json` 明明是对的（non-human entity / skinless grey-white flesh）。
+    # 非人一律走"整串外观 + 骨爪正向约束"，不裁掉身份词。
+    _all_txt = " ".join(str(v) for v in slots.values())
+    if _NONHUMAN_RE.search(_all_txt):
+        _flat = _flatten_slots(slots) or _clean(slots.get("appearance")) or _clean(slots.get("identity"))
+        return _nonhuman_clause(_clip_words(_flat, max(28, budget + 8)), slots)
     ident = [x.strip() for x in _clean(slots.get("identity")).split(",") if x.strip()]
     # 【#302】面部识别锚（肤色 + 痣/疤）先算出来，后面按余量分，
     # 绝不允许被 `_clip_words(..., 22)` 截尾吃掉：这是「同一集里脸上的痣时有时无、
