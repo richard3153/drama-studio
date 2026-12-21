@@ -431,11 +431,22 @@ identical twins, repeated person, extra person with the same look`。
 （`prev.idx == sh.idx - 1` 才用上一镜尾帧接本镜首帧），重排会打断接力。
 剪辑顺序永远是 idx 序，EDL 与成片结构不受影响。
 
-### 五、遗留
+### 五、顺带修掉队列三条（#346）
 
-- 新代码**要重启 8766 才生效**，而当时 P21 视频队列（task 2243）正在跑，重启会打断它；
-- `docs/p21_issue_list.md` 第 19 条（重启打断队列 / 同镜去重误合并 `interrupted` 任务 /
-  任务卡 `running 0.94` 不落状态）仍未修，`scheduler/queue.py` 的 `_dedup_conflict` 待收紧。
+- **死任务不再当门神**：`_dedup_conflict` 原来只看 `status in (running, pending)`，
+  而上个进程被杀后 DB 里留下的 `running` 永远不会自己消失——同一镜头的新任务被
+  `cancelled` 成「已合并」，P21 s20 第七轮就是这么被吞的。现在判活改用**本进程运行时痕迹**
+  （持卡 / 在排队 / 等锁 / `_ticks` 心跳），都没有且 `created_at` 早于本进程启动时刻
+  就是上个进程的骨头，就地纠偏成 `interrupted` 再放行；
+- **残留运行态落定**：启动收尸补写 `finished_at`，卡片不会永远钉在"进行中 0.94"；
+- **`paused` 占位的提示语**：「已合并」→「任务 #X 处于暂停状态，请先继续或取消它」。
+
+重启仍会打断长任务（物理事实，不改行为），但「继续」**等于续跑**：
+`batch_videos` 按 `_ok(video_path)` 跳过已完成的镜，不会从 s1 重来。
+
+### 六、遗留
+
+- 新代码（含 #346）**要重启 8766 才生效**——按既定口径等 P21 视频队列跑完再重启。
 
 ---
 

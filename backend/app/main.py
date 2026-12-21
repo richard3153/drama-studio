@@ -84,13 +84,18 @@ with SessionLocal() as _s:
 # 重跑一次就好的任务。改标 interrupted（前端灰色「已中断」+ 继续按钮），
 # 用「继续」按原 params 重新派发；真正执行报错的任务仍走 failed。
 from sqlalchemy import select as _select  # noqa: E402
-from .db import TaskRecord  # noqa: E402
+from .db import TaskRecord, now as _now  # noqa: E402
 
 with SessionLocal() as _s:
     _stale = _s.scalars(_select(TaskRecord).where(
         TaskRecord.status.in_(["running", "pending"]))).all()
     for _t in _stale:
         _t.status = "interrupted"
+        # 【#346】必须落 finished_at：前端与队列视图靠它判"这条是不是已经收尾"。
+        # 只改 status 不写结束时间，卡片会一直显示"进行中"、进度停在中断时的
+        # 百分比（P21 现场是 0.94），看起来像还在跑却又没进度——就是
+        # "任务卡在 running 0.94 不落状态"的那半个原因。
+        _t.finished_at = _now()
         # 重链有断点就直说从哪镜续，别让人以为要整条重来（#237）
         try:
             _p = json.loads(_t.params_json or "{}")

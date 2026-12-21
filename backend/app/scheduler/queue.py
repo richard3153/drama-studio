@@ -4,6 +4,7 @@ import contextlib
 import json
 import time
 import traceback
+from datetime import datetime, timedelta
 from typing import Awaitable, Callable
 
 from sqlalchemy import event, select, text
@@ -147,6 +148,14 @@ _DEDUP_KEYS = ("shot_id", "episode_id", "character_id", "scene_id", "prop_id",
                "asset_id", "entity_id")
 _active_targets: dict[tuple[str, int], int] = {}
 
+# 【#346】本进程启动时刻（wall clock）：判"这条 running 是上个进程留下的骨头"的硬界。
+# 比时间窗口靠谱——本进程启动前创建的任务不可能是本进程派的，无论它创建多久。
+_BOOT_WALL = datetime.now()
+
+# pending 却既不在队列里、也没有心跳：超过这么多分钟就当成派发流程中途崩掉的骨头。
+# 给 15 分钟是因为正常派发是毫秒级的，批处理子任务也是立刻派发，等不到这么久。
+_STALE_PENDING_MIN = 15
+
 
 def _target_key(t: TaskRecord) -> tuple[str, int] | None:
     """同目标判定键。
@@ -172,27 +181,65 @@ def _target_key(t: TaskRecord) -> tuple[str, int] | None:
     return None
 
 
-def _dedup_conflict(db, t: TaskRecord, key: tuple[str, int]) -> TaskRecord | None:
-    """同一目标已有在跑/排队的同类型任务 → 返回那条（本条不重复执行）。
+def _is_alive(other: TaskRecord) -> bool:
+    """【#346】这条任务在本进程里**真的还在跑**吗（而不是 DB 里挂着一个死状态）。
 
-    登记表是进程内内存表：进程重启后为空；登记项对应任务若已结束（done/failed/
-    cancelled/interrupted）视为过期，直接清掉，不会把后续任务永久挡在门外。
+    旧实现（#326）只看 `other.status in ("running", "pending")`，于是：
+    上个进程被杀 → DB 里留下一条 `running` → 重启后它不可能再被执行，
+    但去重照样把它当"还活着"，同一目标的新任务被 `cancelled` 成
+    「已合并：同一目标的任务 #A 在跑/排队中」——P21 s20 第七轮就是这么被吞的
+    （前端只看到"已合并"，而那条 A 其实早死了）。
+
+    判活的依据必须是**本进程的运行时痕迹**，不是 DB 里的 status：
+
+    - 持卡 `_gpu_holder` / 在排 `_queued_ids` / 等锁 `_waiting` → 真活着；
+    - `_ticks` 有心跳（每次 `_set` 刷新）→ 本进程碰过它，status 可信；
+    - `paused` → 用户主动暂停，进度在 DB 里、点「继续」能接着跑，仍算占位；
+    - 以上都没有，且 `created_at` 早于本进程启动 → **一定是上个进程的骨头**；
+    - 都没有但就是本进程刚创建的（派发窗口期，毫秒级）→ 给个短窗口容忍。
+    """
+    if other.status == "paused":
+        return True
+    if other.id == _gpu_holder or other.id in _queued_ids or other.id in _waiting:
+        return True
+    if other.id in _ticks:
+        return True
+    try:
+        created = other.created_at or datetime.now()
+        if created < _BOOT_WALL:
+            return False                      # 上个进程创建的：不可能还在跑
+        return (datetime.now() - created) < timedelta(minutes=_STALE_PENDING_MIN)
+    except Exception:
+        return True                           # 判不了就别误杀，宁可挡一次
+
+
+def _dedup_conflict(db, t: TaskRecord, key: tuple[str, int]) -> TaskRecord | None:
+    """同一目标已有**真活着**的同类型任务 → 返回那条（本条不重复执行）。
+
+    登记表是进程内内存表：进程重启后为空；登记项对应任务若已结束
+    （done/failed/cancelled/interrupted）视为过期，直接清掉。
+    【#346】DB 里挂着 running/pending 但本进程没有运行时痕迹的（重启残留），
+    就地纠偏成 interrupted 再放行——否则死任务会把新任务永久关在门外。
     """
     other_id = _active_targets.get(key)
     if not other_id or other_id == t.id:
         return None
     other = db.get(TaskRecord, int(other_id))
-    if other is not None and other.status in ("running", "pending"):
-        # 还活着就挡；已经排队很久（在 _queued_ids 里）或正持卡也算活着。
-        # 只有"登记在册、DB 却挂着 pending 超过 30 分钟且既没排队也没持卡"才判过期——
-        # 那是派发流程中途崩掉留下的骨头，不能把后续同镜任务永久关在门外。
-        try:
-            from datetime import datetime, timedelta
-            fresh = (datetime.now() - (other.created_at or datetime.now())) < timedelta(minutes=30)
-        except Exception:
-            fresh = True
-        if fresh or other.id in _queued_ids or _gpu_holder == other.id:
+    if other is not None and other.status in ("running", "pending", "paused"):
+        if _is_alive(other):
             return other
+        # 假活：DB 挂着运行态，本进程却没有任何痕迹 → 就地纠正，别让它当门神
+        if other.status in ("running", "pending"):
+            try:
+                other.status = "interrupted"
+                other.error = ("上个进程留下的残留任务（库里挂着运行态，本进程已无心跳），"
+                               "已自动标为中断；如需继续请点「继续」")
+                other.finished_at = now()
+                db.commit()
+                print(f"[dedup] 任务 #{other.id} 是上个进程的残留（running→interrupted），"
+                      f"不阻挡同目标新任务 #{t.id}")
+            except Exception:
+                db.rollback()
     _active_targets.pop(key, None)
     return None
 
@@ -529,8 +576,14 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
     if _tkey is not None:
         _other = _dedup_conflict(db, t, _tkey)
         if _other is not None:
+            # 【#346】paused 的占位要说清"你得先去处理那条"，否则用户只看到
+            # 「已合并」却找不到是谁在占位（暂停的任务在列表里是灰的，很容易漏）。
+            if _other.status == "paused":
+                _why = f"同一目标的任务 #{_other.id} 处于暂停状态，请先「继续」或取消它"
+            else:
+                _why = f"已合并：同一目标的任务 #{_other.id} 在跑/排队中"
             _set(db, t, status="cancelled", finished_at=now(),
-                 stage=f"已合并：同一目标的任务 #{_other.id} 在跑/排队中",
+                 stage=_why,
                  error=(f"同一目标已有任务 #{_other.id}（{_other.status}），"
                         "本条不重复执行，避免两条同时写同一个产物"))
             await publish("task_update", {"task": task_to_dict(t)})

@@ -1,5 +1,15 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#346 队列三条纠偏：死任务不再当门神、残留运行态落定、重启打断说清口径（2026-12-21）**：P21 s20 第七轮"整条被吞"追到队列层，根因跟去重键无关（#327 已把 `entity_type` 放进键），而在**判活**。
+
+  **① `_dedup_conflict` 判活改用运行时痕迹（`scheduler/queue.py`）**：旧实现只看 `other.status in ("running","pending")`，而上个进程被杀后 DB 里留下的 `running` 永远不会自己消失（asyncio 任务随进程消失，没人改状态）——那条死任务于是成了永久门神，同一镜头的新任务被 `cancelled` 成「已合并：同一目标的任务 #X 在跑/排队中」。新增 `_is_alive()`：持卡 `_gpu_holder` / 在排 `_queued_ids` / 等锁 `_waiting` / `_ticks` 心跳，任一存在才算活；`paused` 单独算"占位"（用户主动暂停，进度在库里，点「继续」能接着跑）。都没有痕迹时用 `_BOOT_WALL`（模块加载时刻的 wall clock）做硬界：`created_at` 早于本进程启动就是上个进程的骨头，**就地纠偏成 `interrupted` 并打日志再放行**，不用等 30 分钟窗口。单测 `_t346_dedup_unit.py` 12 条断言全绿（骨头 running/pending 放行、持卡/心跳/排队/等锁/paused/窗口内挡、四类已结束摘登记）。
+
+  **② 启动收尸补 `finished_at`（`main.py`）**：僵尸任务收尸只改 `status` 与 `error`，没写结束时间，而前端与队列视图靠它判"这条是不是已经收尾"——于是卡片一直显示"进行中"、进度钉在中断那一刻的 0.94，看起来还在跑却又不动。
+
+  **③ `paused` 占位的提示语**：「已合并」改成「任务 #X 处于暂停状态，请先继续或取消它」——paused 任务在列表里是灰的，写"在跑/排队中"会让人找不到是谁在挡。
+
+  **④ 不动的那条**：重启打断长任务是物理事实，不改行为。只确认口径——`batch_videos` 按 `_ok(video_path)` 跳过已完成镜，重派**等于续跑**，不会从 s1 重来。三条记入 `docs/p21_issue_list.md` 第 19/20/21 条。
+
 - **#345 镜头账本 + 零 LLM 结构守卫：把"拆得对不对"变成可判定的结构（2026-12-21）**：评估 GitHub 上的 `cinema-dna-21x9x3`（1.8k star）后选"方案 B"——只内化方法论，不碰它的代码与文案（该仓库**未附加许可证** = 保留所有权利，只能 clean-room 重写）。调研 `docs/cinema_dna_eval.md`，设计 `docs/shot_ledger.md`。
 
   **① 旁挂表 `shot_ledger`（新 `services/shot_ledger.py`）**：主键 `(episode_id, idx)`。为什么不动 `Shot` 表：`persist_shots` 是删光重建、`shot.id` 每次重拆都变，而 `idx` 是集内稳定序号（EDL / 剪辑 / 前端定位全靠它），旁挂后重拆自动对上、零迁移。建表沿用 `entity_state` 的"先查 `sqlite_master` 再建"——无条件 `CREATE TABLE` 会隐式提交当前事务。`save()` 整集覆盖且**只写三项至少一项非空的镜**，老项目不会平白多出 24 行空账；`parse_deps()` 兼容 `"3,5"` / `[3,5]` / `"s3,s5"` / `"第3镜,第5镜"`。
