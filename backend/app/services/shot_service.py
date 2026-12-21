@@ -343,6 +343,11 @@ def negative_for(preset_key: str, genre: str = "", no_hands: bool = False,
     extra = ("extra fingers, fused fingers, six fingers, missing fingers, malformed hands, "
              "oversized hands, giant hand, macro hand, hand filling the frame, "
              "disproportionate hands, deformed wrists, extra limbs, "
+             # 【#347】P21 s15 现场：一只巨拳指节 6 个、没有身体也没有被按的玻璃。
+             # 上面那串 hand 词是"手本身畸形"，缺的是"多出一只手/一条手臂闯进画面"
+             # 与"指节数量"两族，补上。
+             "duplicate hand, second hand, extra arm, another arm entering the frame, "
+             "six knuckles, extra knuckle, hand without forearm, "
              "plastic skin, waxy skin, doll-like skin, airbrushed skin, "
              "double-layer clothing, duplicated objects, floating props, "
              "two of the same object, stray hands, disembodied hand, "
@@ -352,10 +357,17 @@ def negative_for(preset_key: str, genre: str = "", no_hands: bool = False,
         # #305 实测：正向里明明一个 hand 词都没有（S5 拆分镜），图里右下角照样补了一只大前景手。
         # 病灶在负向——上面这串有 15 个 hand/finger 词，等于把"手"这个概念反复喂回注意力。
         # 这类镜（prop_out 拆分镜、无人物空镜）改给一份**不含任何 hand/finger 词**的负向。
+        # 【#347 回归】`anti_over_render_neg` 尾巴里带着 `bad hands`，直接把这条规则破了：
+        # 实测 no_hands 输出里仍有 `bad hands`（见 _t347_prompt_unit）。这里再滤一道，
+        # 凡是含 hand / finger / wrist 的负向项一律摘掉——否则"不写手的正向 + 写手的负向"
+        # 依然会把注意力拉到手的位置上，右下角照样补一只大前景手。
+        _anti = anti_over_render_neg(preset_key, beauty)
+        _anti = ", ".join(x.strip() for x in _anti.split(",")
+                          if not re.search(r"hand|finger|wrist|palm|knuckle", x, re.I))
         out = ("nsfw, lowres, bad anatomy, text, watermark, signature, "
                "jpeg artifacts, worst quality, blurry, deformed, "
                "cropped figure, extra limbs, "
-               + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key, beauty))
+               + NO_PANEL_NEG + (", " + _anti if _anti else ""))
         _ft, _fn = _fam_anchor(preset_key)
         if _ft:
             out = out + (", " + _fn if _fn else "")

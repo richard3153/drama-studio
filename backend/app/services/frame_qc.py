@@ -433,8 +433,9 @@ Q7 = (
     "看这张图，只输出一个 JSON，不要任何分析过程：\n"
     '{"head_h": 画面正中那个人，从下巴到头顶的高度占画面高度的几分之几，0到1的小数，'
     '画面里没有清晰的人物填 -1,'
-    ' "body_h": 同一个人从下巴到脚底的高度占画面高度的几分之几，0到1的小数，'
-    '脚或腿被画面切掉、看不到全身就填 -1}'
+    ' "body_h": 同一个人从下巴到脚底的高度占画面高度的几分之几，0到1的小数；'
+    '**人很小、只占画面一小块也要照实给**（例如坐在远处、只占画高四成就填 0.4），'
+    '只有"脚或腿被画面边缘切掉、看不到全身"才填 -1}'
 )
 
 
@@ -891,6 +892,10 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
     items: list[dict] = []
     issues: list[str] = []
+    # 【#347】未取证清单：该查却没查到的判据（VL 空答、返回 -1）。
+    # 这些不判 fail（2b 偶尔空答，一空答就重出会白烧 8 分钟显卡），但**不许再记满分**，
+    # 也不许再写"ok=True 未取证"这种自相矛盾的记录——"没查"必须看得见。
+    _unverified: list[str] = []
 
     names = _staged_chars(shot)
     expect_people = len(names)
@@ -996,6 +1001,17 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         if expect_people == 0:
             _tol = max(_tol, 2)
         ok = delta <= _tol
+        # 【#347】全景/远景 ↔ 中景 这一档不再互相容差。
+        # P21 s14 写着"全景 full body"，画面是中景、人只占画高 38%，判据却记
+        # "相差1档，容差内通过"。全/中/近三档之间差一档就换了叙事功能（交代空间 vs 演动作），
+        # 而且实测这一档的漂移正是"人和场景比例不协调"的同一处病根。
+        # 特写/近景之间、近景/中景之间仍给 1 档（VL 对这两档最不可靠）。
+        _WIDE = ("远景", "全景")
+        _MID = ("中景",)
+        if delta == 1 and expect_people > 0 and (
+                (shot_size in _WIDE and seen_size in _MID)
+                or (shot_size in _MID and seen_size in _WIDE)):
+            ok = False
         # 差一档算通过（VL 判景别本身有漂移，差两档才叫错），但文案要说清，
         # 否则「要全景，画面是中景，ok=true」看起来像自相矛盾。
         why = f"要 {shot_size}，画面是 {seen_size}"
@@ -1154,13 +1170,22 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         # 阈值仍按**原句**长度判（归一后长度会缩水，拿它量会把"有细节的描述"量成笼统）
         _s_raw = _PUNCT_RE.sub("", seen_action)
         _generic = len(_s_raw) < 14 and bool(re.search(r"站立|站着|站在|静止|不动|看向|看着", _s_raw))
+        # 【#347】"静止词"只有在本镜本来就是静止动作时才准豁免。
+        # 旧实现无条件把"短 + 含静止词"当笼统描述放行，于是 P21 s15（卡写"食指按玻璃划出
+        # 裂痕"，画出来是一只巨拳冲镜头）被记录成「画面：坐在地上的人看向远处（取证描述
+        # 过于笼统，内容判据放行）」—— 动作完全不符也拿 100 分。
+        if _generic and not re.search(r"坐|躺|站|静止|不动|看向|看着|注视|等待", want):
+            _generic = False
         if not _hit and _same_verb:
             items.append({"k": "action", "ok": True,
                           "why": f"近义改写成同一动作（{'、'.join(_same_verb)}）：{seen_action[:24]}"})
         elif not _hit and _age_note:
             items.append({"k": "content", "ok": True,
                           "why": f"{_age_note}；按取证偏差处理，不判内容无关"})
-        elif not _hit and len(want) >= 6 and len(_s_raw) >= 12 and not _generic:
+        elif not _hit and len(want) >= 6 and not _generic:
+            # 【#347】去掉"描述必须 ≥12 字"的门槛：短描述不等于对。
+            # s15 的画面描述"一只拳头朝镜头砸来"只有 10 字，恰恰是最明确的错——
+            # 越短的描述越可能是"只看到一样东西"，而不是"看到了正确的动作"。
             items.append({"k": "content", "ok": False,
                           "why": f"画面内容与镜头卡无关：卡写「{want[:20]}」，画面是「{seen_action[:20]}」"})
             issues.append("画面内容与动作不符：这一帧拍的不是镜头卡写的事（措辞差异除外）")
@@ -1171,6 +1196,14 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             items.append({"k": "action", "ok": True,
                           "why": _why if _hit else
                                  f"{_why}（取证描述过于笼统，内容判据放行）"})
+    elif want and not seen_action and not is_empty_shot:
+        # 【#347】该有动作证却没取到：不能记 pass。
+        # 这一镜有角色、镜头卡也写了动作，VL 却一个字都没答 —— 等于这一项根本没查。
+        # 记 unknown（不计满分、进待复核清单），但不直接判死：2b 偶尔空答，
+        # 一空答就 fail 会白烧一次 8 分钟重出。
+        items.append({"k": "action", "ok": True, "st": "unknown",
+                      "why": f"动作未取证（VL 没答），无法确认拍的是不是「{want[:16]}」，需人工复核"})
+        _unverified.append("action")
     else:
         items.append({"k": "action", "ok": True, "why": seen_action or "未取证"})
 
@@ -1191,12 +1224,15 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     _prop5_real = bool(_prop5) and _prop5.strip().lower() not in (
         "无", "none", "没有", "无道具", "null", "-", "n/a")
     # 【#247】先给默认值：跳过比例判据的分支也要写 evidence，不能留未绑定变量
+    # 【#347】q5 的取证结果**无条件**先读出来：以前只在"镜头卡有道具"分支里读，
+    # 于是"卡上没道具、画面里却有个巨大拳头"的镜连 hand_ok/covers 都拿不到。
     hand_ok, covers, covered = None, "", False
-    if _tmp_props and seen_people != 0 and not _prop_missing and _prop5_real:
-        hand_ok = q5.get("hand_ok")
+    if isinstance(q5, dict):
+        _h5 = q5.get("hand_ok")
+        hand_ok = str(_h5).strip().lower() in ("true", "1", "yes", "是")
         covers = str(q5.get("covers") or "").strip()
-        hand_ok = str(hand_ok).strip().lower() in ("true", "1", "yes", "是")
         covered = bool(re.search(r"整个上身|全身|一半|多半", covers))
+    if _tmp_props and seen_people != 0 and not _prop_missing and _prop5_real:
         # 【#242】量化判据：VL 报"道具高度占人物身高几分之几"，跟资产设定的物理尺寸档位比。
         # 这是把"看着像海报"从主观感受变成数值：一辆 A5 通报上限 0.30，占 0.5 就一定错。
         _ratio = -1.0
@@ -1225,7 +1261,9 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         over_size = bool(_limit and _ratio > 0 and _ratio > max(_limit * 1.5, 0.45)
                          and not size_is_closeup)
         if not q5:
-            items.append({"k": "prop_scale", "ok": True, "why": "比例未取证，跳过"})
+            items.append({"k": "prop_scale", "ok": True, "st": "unknown",
+                          "why": "比例未取证（VL 没答），跳过"})
+            _unverified.append("prop_scale")
         elif (not hand_ok and not _veh) or covered or over_size:
             _bits = []
             if not hand_ok and not _veh:
@@ -1249,11 +1287,53 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                           "why": f"{_prop5 or _tmp_props[0]} 尺寸可手持（遮住：{covers or '很少'}{_r}）"})
     else:
         _why = "本镜没有可判的「道具与人的比例」（空镜或无指定道具）"
-        if expect_props and _prop_missing:
+        # 【#347】镜头卡没写道具、画面里却有个"大到把人盖住"的东西 —— 这依然是比例失真。
+        # P21 s15：本镜道具为空，VL 却报了 item=拳头 / covers=整个上身及以上 / height_ratio=1.0，
+        # 三个信号全指向"一只巨拳占满画面"，而 prop_scale 因为"镜头卡无道具"整段跳过，
+        # 于是这张图拿了 100 分。判据不能只看镜头卡的清单，要看画面里实际出现的大物件。
+        _cov_raw = str(q5.get("covers") or "")
+        _r5 = -1.0
+        try:
+            _r5 = float(q5.get("height_ratio"))
+        except Exception:
+            _r5 = -1.0
+        _veh5 = False
+        try:
+            from .character_bible import prop_size_class as _psc5
+            _veh5 = _psc5(_prop5)[0] == "vehicle"
+        except Exception:
+            _veh5 = False
+        _too_big = bool(_prop5_real and seen_people != 0 and not _veh5
+                        and (re.search(r"整个上身|全身", _cov_raw) or _r5 >= 0.8))
+        # 特写里"东西占满画面"是常态（手部/眼部大特写本来就该占满），尺幅不判；
+        # 但"这个东西不像实物"照判 —— 特写把畸形放大了，恰恰最该拦。
+        _bad_shape = bool(_prop5_real and not hand_ok and not _veh5 and size_is_closeup)
+        if _too_big and size_is_closeup:
+            _too_big = False
+        if _too_big:
+            items.append({"k": "prop_scale", "ok": False,
+                          "why": f"画面里的{_prop5}大到失常：遮住{_cov_raw or '整个人'}"
+                                 f"（占身高 {_r5:.0%}），本镜卡上并没有这件道具"})
+            issues.append(f"比例失真：{_prop5} 占满画面且镜头卡里没有它"
+                          f"（遮住{_cov_raw or '整个人'}），主体尺度失控，必须重出")
+        elif _bad_shape:
+            items.append({"k": "prop_scale", "ok": False,
+                          "why": f"特写里的{_prop5}外形不对（VL 判手型异常），"
+                                 "特写会把畸形放大，这一帧不能用"})
+            issues.append(f"{_prop5} 外形畸形（局部特写放大了它），重出这一帧")
+        elif expect_props and _prop_missing:
             _why = "道具未入画，比例不另判（缺道具已在③扣分）"
         elif expect_props and not _prop5_real:
             _why = "视觉模型没报出道具，比例不另判"
-        items.append({"k": "prop_scale", "ok": True, "why": _why})
+        elif not expect_props and _prop5_real:
+            _why = f"画面里另有{_prop5}，尺度未超（遮住：{_cov_raw or '很少'}），不另判"
+        # 【#347 真 bug】这句原来在 if 链**外面**，于是判了一次 fail 之后又追加一条
+        # "ok=True 本镜没有可判的道具"，同一项在报告里出现两次、一假一真（s15 实测）。
+        # 现在只在没判 fail 的分支里追加。
+        if _too_big or _bad_shape:
+            pass
+        else:
+            items.append({"k": "prop_scale", "ok": True, "why": _why})
 
     # ⑧ 人物与角色资产是否一致（#239 新增）
     # 用户第 N 次反馈"分镜里的人和资产图不像"之后补的：前七项没有一项看脸/衣着，
@@ -1364,8 +1444,16 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                 issues.append(f"人物与角色资产不一致（{'；'.join(bad[:2])}），"
                               "这一帧会让观众认不出是同一个人")
     else:
-        items.append({"k": "identity", "ok": True,
-                      "why": "未做同人比对（空镜/无角色参考图/取证未取到）"})
+        # 【#347】分两种"没比对"：空镜本来就无人可对（真跳过）；
+        # 本镜有角色却没比对（VL 没答 / 资产表空），那是漏查——必须记 unknown。
+        if expect_people > 0:
+            items.append({"k": "identity", "ok": True, "st": "unknown",
+                          "why": "本镜有角色，但同人比对没做成（VL 没答或资产表空），"
+                                 "长得像不像没查，需人工看"})
+            _unverified.append("identity")
+        else:
+            items.append({"k": "identity", "ok": True,
+                          "why": "空镜无角色，不做同人比对"})
 
     # ⑨ 人体比例（#258 新增）：头身比失真
     # 只看"头 / 整个人"这一个比值，且**要求下巴到脚底都在画面里**才判——特写/近景
@@ -1384,6 +1472,47 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     if size_is_closeup:
         items.append({"k": "anatomy", "ok": True,
                       "why": f"{shot_size}构图会切掉身体，头身比不判"})
+    elif any(k in shot_size for k in ("全景", "远景")):
+        # 【#347】全景/远景里"人太小"本身就是错，不能反过来当成"所以不用判比例"的理由。
+        # P21 s14（全景·林默坐地）：人占画高约 38%，判据写的是"人物没占满画高，头身比不判"
+        # —— 把需要判的信号（人小）变成了免除判定的理由，于是这张图 100 分过。
+        # s17 怪物：头顶高过 1.8m 货架、躯干四肢却按 1.7m 人画，纵向拉成"拉长条的瘦人"。
+        _floor = 0.18 if "远景" in shot_size else 0.50
+        _name_cn = "远景" if "远景" in shot_size else "全景"
+        # 可信性校验：先用 head/body 比把"瞎估的数"筛掉（#305 的教训：2B 会编 body_h）
+        _hr_chk = (_hh / max(0.02, _hh + _bh)) if (_hh > 0 and _bh > 0) else -1.0
+        _trust = 0.055 <= _hr_chk <= 0.30
+        if _bh <= 0 or _bh > 1.2 or _hh <= 0:
+            items.append({"k": "anatomy", "ok": True, "st": "unknown",
+                          "why": f"{_name_cn}该拍到全身，但头/身占画高没取到证"
+                                 f"（head={_hh}, body={_bh}），人是否太小无法核对，需人工看这一帧"})
+            _unverified.append("size")
+        elif _trust and _bh < _floor:
+            items.append({"k": "anatomy", "ok": False,
+                          "why": f"人比景别该有的小：{_name_cn}里人物只占画高 {_bh:.0%}"
+                                 f"（应 ≥{_floor:.0%}），人与场景比例不协调"})
+            issues.append(f"人和场景比例不协调：{_name_cn}里人物只占画高 {_bh:.0%}"
+                          f"（该 ≥{_floor:.0%}），空间被放大、人像贴进去的")
+        elif _trust:
+            _hr = _hr_chk
+            _heads = 1.0 / _hr if _hr > 0 else 0.0
+            if _hr > 0.28:
+                items.append({"k": "anatomy", "ok": False,
+                              "why": f"头身比失真：头约占身高 {_hr:.0%}，只有 {_heads:.1f} 头身"})
+                issues.append(f"人体比例失真：头大得离谱（约 {_heads:.1f} 头身，正常 7 头身左右），"
+                              "这种帧在出片之前就该退回")
+            elif _hr < 0.055:
+                items.append({"k": "anatomy", "ok": False,
+                              "why": f"头身比失真：头只占身高 {_hr:.0%}，约 {_heads:.0f} 头身"})
+                issues.append(f"人体比例失真：头小得不像人（约 {_heads:.0f} 头身）")
+            else:
+                items.append({"k": "anatomy", "ok": True,
+                              "why": f"{_name_cn}人物占画高 {_bh:.0%}，头身比正常（约 {_heads:.1f} 头身）"})
+        else:
+            items.append({"k": "anatomy", "ok": True, "st": "unknown",
+                          "why": f"{_name_cn}头/身 = {_hh}/{_bh}（{_hr_chk:.0%}）不像正常头身比，"
+                                 "判定为模型瞎估，比例不判"})
+            _unverified.append("anatomy")
     elif _hh <= 0 or _bh <= 0 or _hh > 0.95 or _bh > 1.2 or _bh < 0.78:
         # 【#305】_bh 抬到 0.78：这一项要判"全身"，人物必须真的占满画高（≥78%）。
         # 0.45 的老阈值放过了两例瞎估——P12 s1（head 0.5 / body 0.7）和 P14 s5
@@ -1444,7 +1573,14 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             and "多条" not in _pose_why_raw and "缺" not in _pose_why_raw:
         _pose_ok = True
     if _pose_ok is None or is_empty_shot:
-        items.append({"k": "pose", "ok": True, "why": "姿势未取证（空镜或模型没答）"})
+        # 【#347】有角色的镜里"模型没答"等于这一项没查（P21 24 镜里 7 镜如此），
+        # 记 unknown 而不是 pass：橡皮人是最容易被放过、又最毁成片的一类。
+        if _pose_ok is None and not is_empty_shot:
+            items.append({"k": "pose", "ok": True, "st": "unknown",
+                          "why": "姿势未取证（VL 没答），手脚有没有反折不知道，需人工看"})
+            _unverified.append("pose")
+        else:
+            items.append({"k": "pose", "ok": True, "why": "姿势未取证（空镜）"})
     elif bool(_pose_ok):
         items.append({"k": "pose", "ok": True, "why": "姿势与人体结构正常"})
     else:
@@ -1480,12 +1616,18 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                           f"这种帧一出特写就露馅，必须重出")
 
     fails = [it for it in items if not it["ok"]]
+    # 【#347】"没查到"不是"查过了没问题"。未取证的判据照样记 0 扣分项，
+    # 单列一份 unknown 清单：不影响 verdict（不判死、不触发重出），但
+    # ① 扣分（每项 6 分，让满分 100 不再是"什么都没查"的奖章）
+    # ② 结论里必须写明"这一项没查"，报告不许再出现"ok=True 未取证"的假通过。
+    _unknown = [it["k"] for it in items
+                if it["ok"] and (it.get("st") == "unknown" or it["k"] in _unverified)]
     verdict = "fail" if fails else ("pass" if len(items) >= 5 else "error")
     # 评分：fail 项按严重度扣（人数/道具/比例扣满，其它扣 10 分）
     score = 100 - sum(18 if it["k"] in ("people", "props", "extra", "prop_scale",
                                         "identity", "content", "anatomy",
                                         "style", "pose", "panel", "hands") else 10
-                      for it in fails)
+                      for it in fails) - 6 * len(set(_unknown))
     score = max(30, min(100, score))
     # 【#241】"先分类、再定点修"（DramaAgent 的做法）：把失败项翻成**修复动作**，
     # 而不是一律"换颗种子重掷"。identity 要动参考图/身份句，prop_scale 要动体块或尺度句，
@@ -1513,7 +1655,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     return {"verdict": verdict, "items": items, "issues": issues, "score": score,
             "repair": repair,
             "fail_cats": [it["k"] for it in fails],
-            "note": "；".join(issues[:3]) or "全部判据通过",
+            "unknown_cats": sorted(set(_unknown)),
+            "unknown_why": [it["why"] for it in items
+                            if it["ok"] and it["k"] in _unknown][:4],
+            "note": "；".join(issues[:3]) or (
+                f"没有判死项，但 {len(set(_unknown))} 项未取证/未比对（"
+                + "、".join(sorted(set(_unknown))) + "），这几项等于没查，别当成通过"
+                if _unknown else "全部判据通过"),
             "evidence": {"people": seen_people, "size": seen_size,
                          "props": seen_props, "has_text": has_text, "text_ok": text_ok,
                          "carrier": carrier, "action": seen_action, "extra": extras,

@@ -446,7 +446,42 @@ identical twins, repeated person, extra person with the same look`。
 
 ### 六、遗留
 
-- 新代码（含 #346）**要重启 8766 才生效**——按既定口径等 P21 视频队列跑完再重启。
+- ~~新代码（含 #346）要重启 8766 才生效~~ → **已于 22:02 / 22:31 / 22:35 三次重启生效**，
+  `GET /api/episodes/9/shot-guard` 从 404 变 200。
+
+### 七、判据层与提示词层的两处系统性放水（#347）
+
+用户逐镜验收 P21 时报了两类错，追下去发现它们共用同一套口径：**判据"查不到就放过"、
+模板自己制造缺陷**。
+
+**判据层（A）——"没查"不许再当"通过"：**
+
+| 现场 | 旧记录 | 新记录 |
+|---|---|---|
+| s15 多手指 / 凭空出现手 | `action ok=True 未取证`、`prop_scale 本镜无道具` → **pass 100** | `prop_scale fail 拳头外形畸形` + 3 项 unknown → **fail 64** |
+| s14 人与场景比例不协调 | `size 相差1档容差内通过`、`anatomy 比例未取证不判` → **pass 100** | `size fail 全景判成中景` + `anatomy unknown` → **fail 84** |
+
+四条改法：**①** 该查没查到（VL 空答 / 返回 -1）打 `st=unknown`、每项扣 6 分、写进
+`unknown_cats`，结论里明说"这几项等于没查"——但不能直接判死（`ok=None` 会被
+`not it["ok"]` 当成 fail，2b 偶尔空答就白烧 8 分钟）；**②** `action` 删掉"描述不足 12 字
+就放行"的后门——越短的描述越可能是"只看到一样东西"，s15 的"一只拳头朝镜头砸来"正是
+10 字被放过；**③** 镜头卡没道具、q5 却报了"遮住整个上身"的东西，照样判比例失真；
+特写里"占满画面"不判尺幅，但特写里手型异常照判；**④** 全景要 `body_h ≥ 0.50`、远景
+`≥ 0.18`，人小不再是"所以不用判比例"的理由，且先用 head/body 比筛掉模型编的数。
+
+**提示词层（B）——模板不再自己制造缺陷：**
+
+- 手部大特写：`hand only` + `fill most of the frame` + 数指头三件套删掉，改成"手连同
+  它按着的表面一起入画、占画幅约三分之一"——没有承载物的手只能画成悬空巨拳；
+- 负向补 `duplicate hand / second hand / extra arm / six knuckles`（原来只防"手本身畸形"，
+  不防"多出一只手闯进画面"）；
+- 全景/远景写量化占位（`about three quarters of the frame height` / `less than one-fifth`）；
+- 非人角色按整项摘掉 `male`、`light warm skin tone`、`narrow almond eyes` 这类人类美颜词
+  ——#342 只加了爪的有机约束没摘词，等于提示词前半是帅哥、后半是骨爪。
+
+回归：`_t347_qc_unit.py` 19 条 + `_t347_prompt_unit.py` 23 条全绿，`_t345` / `_t346`
+未受影响。顺带修掉两个现场真 bug：`prop_scale` 判 fail 后又追加一条 ok（同一项一假一真）、
+`negative_for(no_hands=True)` 输出里仍带 `bad hands`（破了 #305 的规则）。
 
 ---
 

@@ -1,5 +1,33 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#347 判据层不再"查不到就放过"，提示词层不再自己制造缺陷（2026-12-21）**：用户逐镜验收 P21 连报两处画质缺陷——s15「多手指 + 凭空出现一只手」、s14/s17「人和场景比例不协调」——要求"A（判据层）B（提示词层）一起改，改完自动带着新代码重启"。
+
+  **A 档 · 判据层（`services/frame_qc.py`，六处）**
+
+  **① 新增"未取证"清单，不再记假通过**：`judge()` 开头加 `_unverified`，凡是"该查却没查到"的判据（VL 空答、返回 -1）在 item 上打 `st="unknown"` 并进 `_unverified`。**不能直接置 `ok=None`**——`verdict` 是按 `not it["ok"]` 算的，`None` 会被当成 fail，2b 偶尔空答就会白烧一次 8 分钟显卡。改为：不判死、不进 repair，但①每项扣 6 分（满分 100 不再是"什么都没查"的奖章）②返回体新增 `unknown_cats / unknown_why`，`note` 在无 fail 时改写成"没有判死项，但 N 项未取证（…），这几项等于没查，别当成通过"。覆盖 action / pose / identity / anatomy / prop_scale 五处。
+
+  **② action：删掉"描述短就放行"的后门（核心）**：旧实现 `elif not _hit and len(want)>=6 and len(_s_raw)>=12 and not _generic:` 才判 fail，于是**越短的错误描述越安全**——s15 画面是"一只拳头朝镜头砸来"（10 字），卡写"食指按玻璃划出裂痕"，零重合、却因不足 12 字被记成「取证描述过于笼统，内容判据放行」，100 分过。现在门槛降到"有内容就判"；`_generic`（短 + 含静止词）的豁免也收紧成"只有本镜动作本身就是静止/看向时才准用"，否则静止词不再是免死金牌。另加一条：镜头卡有动作、本镜有角色、VL 却一个字没答 → unknown（"无法确认拍的是不是「…」，需人工复核"），不再是 `ok=True why="未取证"`。
+
+  **③ prop_scale：镜头卡没道具，画面里却有"大到盖住人"的东西，照样判死**：旧逻辑只在 `props_json` 非空时读 q5，s15 的 `props_json=[]` 于是整段跳过——而 q5 明明报了 `item=拳头 / covers=整个上身及以上 / height_ratio=1.0`，问了、答了、答案被扔掉。现在 q5 的 `hand_ok / covers` **无条件**先读出来；镜头卡无道具但 `covers` 含「整个上身/全身」或 `height_ratio>=0.8` 且非载具 → fail。特写镜的"占满画面"是常态、尺幅不判，但**特写里 hand_ok=false 照判**（特写会把畸形放大，恰恰最该拦）——s15 就是靠这条从 pass 翻成 fail。
+
+  **④ anatomy：全景/远景"人太小"不再是免死理由**：旧代码 `_bh < 0.78` 直接"比例未取证，头身比不判"，等于把人小本身当成"所以不用判"的借口（s14 人占画高 38% 照样 100 分）。新增 `_is_wide` 分支：全景要 `body_h ≥ 0.50`、远景要 `≥ 0.18`，不足即 fail「人比景别该有的小」。**先用 head/body 比做可信性校验**（0.055–0.30 之外视为 2B 瞎估，跳过并记 unknown），挡住 #305 那类"head 0.5 / body 0.7"的编数。q7 未取到（-1/-1）→ unknown（"全景该拍到全身，但头/身占画高没取到证，人是否太小无法核对"）。
+
+  **⑤ size：全景 ↔ 中景 一档不再互相容差**：s14 记的是"要全景，画面是中景（相差1档，容差内通过）"。全/中/近三档差一档就换了叙事功能（交代空间 vs 演动作），且实测这一档漂移正是"人和场景比例不协调"的同一处病根。特写↔近景、近景↔中景仍给 1 档（VL 对这两档最不可靠）；空镜豁免（没有人物当身高尺）。
+
+  **⑥ 修两个现场真 bug**：其一，`prop_scale` 的 `items.append(ok=True)` 原来写在 if 链**外面**，判了一次 fail 之后又追加一条"本镜没有可判的道具"，同一项在报告里出现两次、一假一真（s15 首跑实测）；其二，`negative_for(no_hands=True)` 输出里仍带 `bad hands`——`anti_over_render_neg` 的尾巴把 #305"不写手的正向 + 不写手的负向"这条规则破了，现在按 `hand|finger|wrist|palm|knuckle` 过滤掉。
+
+  **B 档 · 提示词层**
+
+  **⑦ 手部大特写模板重写（`script_service`）**：`extreme close-up on the hand only` + `the hand and fingers fill most of the frame` + `hand only` 三件套是 s15 那只巨拳的直接来由，三处病根各拆一条——没有承载物（手只能悬空）→ 改成"手连同它按着/握着的表面一起入画，接触点合焦"；"fill most of the frame" → 固定成 `about a third of the frame`；`exactly four fingers and one thumb, five digits total` → 删掉（#295 已经踩过：数指头会让模型真去数，s1/s3/s5 全出三指）。抓握类分支的 `knuckles … fill most of the frame` 同口径改掉。
+
+  **⑧ 负向补两族（`shot_service`）**：`duplicate hand, second hand, extra arm, another arm entering the frame, six knuckles, extra knuckle, hand without forearm`——原表只有"手本身畸形"，缺"多出一只手/一条手臂闯进画面"与"指节数量"。
+
+  **⑨ 全景/远景写量化占位（`SHOT_SIZE_EN`）**：原来只写 `full body visible with breathing room`，模型无从判断"多大算全景"。改为全景 `the character's full body spans about three quarters of the frame height, head near the top edge and feet near the bottom edge`、远景 `less than one-fifth of the frame height`——s13 那条是唯一从没出过比例错的写法。
+
+  **⑩ 非人角色摘人类美颜词（`_strip_human_words`）**：#342 只给爪加了有机约束，没摘掉上游拼进来的 `male, …, light warm skin tone, narrow almond eyes, gray irises`，于是怪物那镜提示词前半是帅哥、后半是骨爪，模型按前半画了个人。按**整项**过滤（不做子串替换，避免误删 `grey-white skin` 这类真实设定），并追加"整只怪物解剖一致"。
+
+  **⑪ 实测与回归**：本地单测两组——`_t347_qc_unit.py` 19 条（把 P21 四个现场缺陷做成可复现输入：s15 巨拳/空答、s14 人小/未取证、s17 瞎估、正常中景不误伤、空镜不误伤、景别两向）、`_t347_prompt_unit.py` 23 条（模板、量化占位、摘词、负向、no_hands 不含 hand 词）。真库重判（重启后对同两张图重跑 QC）：**s15 100 → 64 fail**（`prop_scale` 拳头畸形 + 3 项 unknown）、**s14 100 → 84 fail**（`size` 全景判成中景 + `anatomy` 未取证）。两组既有单测 `_t345_guard_unit.py` / `_t346_dedup_unit.py` 未受影响。
+
 - **#346 队列三条纠偏：死任务不再当门神、残留运行态落定、重启打断说清口径（2026-12-21）**：P21 s20 第七轮"整条被吞"追到队列层，根因跟去重键无关（#327 已把 `entity_type` 放进键），而在**判活**。
 
   **① `_dedup_conflict` 判活改用运行时痕迹（`scheduler/queue.py`）**：旧实现只看 `other.status in ("running","pending")`，而上个进程被杀后 DB 里留下的 `running` 永远不会自己消失（asyncio 任务随进程消失，没人改状态）——那条死任务于是成了永久门神，同一镜头的新任务被 `cancelled` 成「已合并：同一目标的任务 #X 在跑/排队中」。新增 `_is_alive()`：持卡 `_gpu_holder` / 在排 `_queued_ids` / 等锁 `_waiting` / `_ticks` 心跳，任一存在才算活；`paused` 单独算"占位"（用户主动暂停，进度在库里，点「继续」能接着跑）。都没有痕迹时用 `_BOOT_WALL`（模块加载时刻的 wall clock）做硬界：`created_at` 早于本进程启动就是上个进程的骨头，**就地纠偏成 `interrupted` 并打日志再放行**，不用等 30 分钟窗口。单测 `_t346_dedup_unit.py` 12 条断言全绿（骨头 running/pending 放行、持卡/心跳/排队/等锁/paused/窗口内挡、四类已结束摘登记）。

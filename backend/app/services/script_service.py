@@ -206,8 +206,15 @@ MOVING_CAMERA = {"推", "拉", "横摇", "竖摇", "移", "跟", "升降", "环�
 # 2026-11-22 影视语法强化：每条=「术语 + 可见构图后果」双锚点（Domer/AeliaVision
 # 摄影机语言指南方法论）——只给术语时模型随机发挥，后果短语把取景钉死。
 SHOT_SIZE_EN = {
-    "远景": "extreme wide shot, subject small in the environment, environment dominates the frame",
-    "全景": "wide shot, full body visible with breathing room, blocking and spatial context readable",
+    # 【#347】全景/远景加**量化占位**：原来只写 "full body visible with breathing room"，
+    # 模型无从判断"多大算全景"，P21 s14 把一个人画成占画高 38%（贴进场景里的小人），
+    # s17 把怪物纵向拉长、头高过货架。s13 那条 "less than one-fifth of the frame height"
+    # 是唯一从没出过比例错的写法 —— 把比例写成数字，模型才知道往哪放。
+    "远景": "extreme wide shot, the character is less than one-fifth of the frame height, "
+            "environment dominates the frame",
+    "全景": "wide shot, the character's full body spans about three quarters of the frame "
+            "height, head near the top edge and feet near the bottom edge, "
+            "blocking and spatial context readable",
     "中景": "medium shot, framed from the waist up, body language readable",
     "中全景": "cowboy shot, from mid-thigh up, the character fills two thirds of the frame height, hands at the sides",
     "中近景": "medium close-up, framed from the chest up, facial expression prominent",
@@ -517,6 +524,29 @@ _NONHUMAN_RE = re.compile(
     r"pale skin|灰色皮肤|怪物|灰人|无脸|无五官|骨爪|无皮|非人", re.I)
 
 
+_HUMAN_ONLY_SLOT = {
+    "male", "female", "man", "woman", "boy", "girl",
+    "handsome", "beautiful", "pretty", "youthful face", "delicate features",
+    "light warm skin tone", "warm skin tone", "fair skin", "pale skin",
+    "porcelain skin", "porcelain white skin", "glowing skin", "dewy skin",
+    "narrow almond eyes", "almond eyes", "almond-shaped eyes",
+    "gray irises", "grey irises", "black irises", "clear eyes",
+}
+
+
+def _strip_human_words(look: str) -> str:
+    """【#347】非人角色的外观里不许再有"人类美颜词"。
+
+    #342 只做了"给爪加有机约束"，没摘掉上游拼进来的
+    `male, …, light warm skin tone, narrow almond eyes, gray irises`——
+    于是怪物那一镜的提示词前半是帅哥、后半是骨爪，模型按前半画了个人。
+    这里按**整项**过滤（不做子串替换，避免把 `grey-white skin` 这种真实设定删掉）。
+    """
+    parts = [p.strip() for p in (look or "").split(",") if p.strip()]
+    kept = [p for p in parts if p.lower() not in _HUMAN_ONLY_SLOT]
+    return ", ".join(kept)
+
+
 def _nonhuman_clause(look: str, slots: dict) -> str:
     """【#342】非人角色的"爪"必须写明是有机的。
 
@@ -524,12 +554,16 @@ def _nonhuman_clause(look: str, slots: dict) -> str:
     提示词里只有 `long bony silver, grey claws on both hands`，"bony claws"在动漫语料里
     大量对应"机械义肢/赛博爪"，模型于是画出一条带关节的金属手臂。
     这类否定只能正向写（Qwen 的负向节点是 ConditioningZeroOut，写进负向等于没写）。
+
+    【#347】同时摘掉人类美颜词（见 `_strip_human_words`）：只加约束不摘词，等于没修。
     """
     txt = " ".join(str(v) for v in (slots or {}).values())
     if not look or not _NONHUMAN_RE.search(txt):
         return look
+    look = _strip_human_words(look) or look
     return (f"{look}, the claws and hands are bare bone and living grey skin, organic growth, "
-            "no metal, no mechanical joints, no robotic arm, no cybernetic parts")
+            "no metal, no mechanical joints, no robotic arm, no cybernetic parts, "
+            "the whole body reads as one non-human creature with consistent anatomy")
 
 
 _TWOMOMENT_RE = re.compile(
@@ -1487,9 +1521,10 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
         return {
             "char_short": "",
             "framing_short": "extreme close-up on a clenched right hand",
-            "prefix": ("extreme close-up detail shot of a single clenched fist, the fingers "
+            "prefix": ("close-up shot of a single clenched fist, the fingers "
                        "curl tightly into the palm, fingertips hidden inside the palm, "
-                       "knuckles and the back of the right hand fill most of the frame"),
+                       "knuckles and the back of the right hand in sharp focus, "
+                       "the fist occupies about a third of the frame with realistic size"),
             "suffix": ("one hand only, the back of the hand faces the camera, the thumb sits "
                        "along the left edge of the frame, face and head out of frame, "
                        "cropped at the wrist"),
@@ -1522,11 +1557,21 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
         }
     return {
         "char_short": "",
-        "framing_short": "extreme close-up on the hand only",
-        "prefix": ("extreme close-up detail shot of a single hand, exactly four fingers and one thumb, "
-                   "five digits total, the hand and fingers fill most of the frame, "
+        # 【#347】P21 s15 现场：原模板 `extreme close-up on the hand only` +
+        # `the hand and fingers fill most of the frame` + `hand only` 三件套，
+        # 出来是一只没有身体、没有玻璃的巨拳冲向镜头，指节还多了一节。
+        # 三处病根：① 没有任何承载物，手只能悬在空中 → 手必须连同它按着/握着的东西一起入画；
+        # ② "fill most of the frame" 把一只手放大到整幅 → 固定成 1/3，剩下的留给那个物件；
+        # ③ "exactly four fingers and one thumb, five digits total" 是 #295 已经踩过的坑
+        # （数指头会让模型真去数，s1/s3/s5 全出三指），这里同样删掉，交给正向解剖锚。
+        "framing_short": "close-up of the hand pressed against the surface it is touching",
+        "prefix": ("close-up shot of a single hand pressed flat against the surface it touches, "
+                   "the surface is in the same frame as the hand, in focus where they meet, "
+                   "the hand occupies about a third of the frame with realistic size, "
                    "palm and knuckles in sharp focus"),
-        "suffix": "hand only, face and head out of frame, cropped at the wrist",
+        "suffix": ("cropped at the wrist, the face stays out of frame, the hand carries the "
+                   "action it is doing and the surface it touches enters the frame with it, "
+                   "the wrist and forearm connect to the edge of the frame so the hand has a body"),
     }
 
 
