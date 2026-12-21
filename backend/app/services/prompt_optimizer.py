@@ -80,6 +80,44 @@ def frame_guard() -> str:
             "clear headroom above the head, nothing cropped at the top edge")
 
 
+# 【#350】接地姿态的"绝对高度参照"：s14 第 5 版把腿拉长修好了，但人坐着头顶仍高过
+# 整排货架与墙上海报的顶边——照片里坐地的人只到站立成人的腰，货架 1.8m 应该高耸于他。
+# 只写"全身入画、真实体长"够不着这一点：模型没有可比物就按画幅填人。
+GROUNDED_BODY = ("body weight rests on the ground through the contact points, "
+                 "real contact shadow under the body, the folded or curled posture keeps "
+                 "real adult body length, thighs and shins stay at true proportion, "
+                 "no elongated or stretched-out legs, "
+                 "seated or lying on the floor the body rises only to about the waist "
+                 "height of a standing adult, and wherever shelves, counters or wall "
+                 "posters are visible the head stays clearly below their top edge, "
+                 "the shelving towers over the figure")
+# "人比家具还长"这句只在**坐/靠**镜有意义：躺泥水、撞墙前冲的镜里它只是噪声。
+GROUNDED_FURNITURE = ", the figure is not longer than the furniture it sits on or beside"
+GROUNDED_TAIL = GROUNDED_BODY + GROUNDED_FURNITURE
+# 上一版（#349）的串，只用于把已入库的提示词迁移到新口径。
+GROUNDED_BODY_V1 = ("body weight rests on the ground through the contact points, "
+                    "real contact shadow under the body, the folded or curled posture keeps "
+                    "real adult body length, thighs and shins stay at true proportion, "
+                    "no elongated or stretched-out legs")
+GROUNDED_TAIL_V1 = GROUNDED_BODY_V1 + GROUNDED_FURNITURE
+# 迁移只认"完整的旧串"：旧 BODY 是新 BODY 的前缀（新句追加在 `legs` 之后），
+# 直接用 `in` 判断会把已升级的串再替换一次，越替越长（幂等就废了）。
+_LEGACY_TAIL_RE = re.compile(
+    re.escape(GROUNDED_BODY_V1)
+    + r"(, the figure is not longer than the furniture it sits on or beside)?"
+    + r"(?!, seated or lying on the floor)")
+
+
+def migrate_grounded_tail(txt: str) -> str:
+    """把 #349 版接地比例句升级为 #350 版（含绝对高度参照）。幂等。"""
+    t = str(txt or "")
+    if not t:
+        return t
+    def _sub(m):
+        return GROUNDED_TAIL if m.group(1) else GROUNDED_BODY
+    return _LEGACY_TAIL_RE.sub(_sub, t)
+
+
 def proportion_guard(grounded: bool = False) -> str:
     """全身/中景的头身比与落地约束。
 
@@ -90,11 +128,7 @@ def proportion_guard(grounded: bool = False) -> str:
     """
     if grounded:
         return ("seven-and-a-half-head-tall adult figure, correct head-to-body ratio, "
-                "legs and torso balanced, body weight rests on the ground through the contact "
-                "points, real contact shadow under the body, the folded or curled posture keeps "
-                "real adult body length, thighs and shins stay at true proportion, "
-                "no elongated or stretched-out legs, the figure is not longer than the "
-                "furniture it sits on or beside")
+                "legs and torso balanced, " + GROUNDED_TAIL)
     return ("seven-and-a-half-head-tall adult figure, correct head-to-body ratio, "
             "legs and torso balanced, both feet planted with real weight, "
             "the figure keeps life-size height against the counters and shelves around it, "

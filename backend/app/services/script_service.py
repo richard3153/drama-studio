@@ -31,6 +31,7 @@ from . import golden_structure as golden   # 爆款结构库（单集节拍表/�
 from . import director_pass   # #323 导演执法层（运镜弧线/手性/落地/转场/光影）
 from . import shot_language   # #324 逐秒叙事 / 施法编排 / 动作分层 / 运动模糊 / 自发光分层
 from . import director_thinking   # #332 导演思维：写本集/结构化拆解/切镜/单镜四层 prompt
+from . import prompt_optimizer as _po0   # #350 接地比例句的唯一真源（无反向导入，不会循环）
 
 LLM_TEMP = 0.3
 
@@ -574,15 +575,15 @@ def _nonhuman_anchor_fix(p: str) -> str:
 _NH_ANCHOR_MARK = "non-human creature proportions consistent with its own design"
 
 
-# 【#349】接地镜的比例句：站姿的 "both feet planted with real weight" 落在"滑坐在地"
+# 【#349/#350】接地镜的比例句：站姿的 "both feet planted with real weight" 落在"滑坐在地"
 # 的镜里是硬矛盾，模型只能把腿拉长去凑一个站得住的姿势（P21 s14：人比整条收银台还长）。
-_GROUNDED_BODY = ("body weight rests on the ground through the contact points, "
-                  "real contact shadow under the body, the folded or curled posture keeps "
-                  "real adult body length, thighs and shins stay at true proportion, "
-                  "no elongated or stretched-out legs")
-# "人比家具还长"这句只在**坐/靠**镜有意义：躺泥水、撞墙前冲的镜里它只是噪声。
-_GROUNDED_FURNITURE = (", the figure is not longer than the furniture it sits on or beside")
-_GROUNDED_TAIL = _GROUNDED_BODY + _GROUNDED_FURNITURE
+# 文本的**唯一真源在 `prompt_optimizer`**（`proportion_guard` 与这里必须逐字一致，
+# 否则两条路径一边有一边没有，幂等判断就失效）。
+_GROUNDED_BODY = _po0.GROUNDED_BODY
+_GROUNDED_FURNITURE = _po0.GROUNDED_FURNITURE
+_GROUNDED_TAIL = _po0.GROUNDED_TAIL
+# 上一版串的迁移器（追加型守卫自己不会更新已入库的串），见 prompt_optimizer。
+_migrate_grounded = _po0.migrate_grounded_tail
 _STAND_TAIL = "both feet planted with real weight"
 
 # 中文动作原文里真正"身体压在地/靠在家具上"的一族（比 `_GROUNDED_RE` 窄：
@@ -616,6 +617,9 @@ def _grounded_anchor_fix(p: str, shot=None) -> str:
 
     def _norm(t: str) -> str:
         return re.sub(r",\s*,+", ",", t).strip(" ,")
+
+    # 先把上一版（#349）的旧串迁到新口径：追加型守卫不会自己更新，靠这里收口。
+    p = _migrate_grounded(p)
 
     if not _SEAT_CN_RE.search(blob):
         # 中文动作里没有接地语义，只是提示词带了 kneeling/crouching 才让 `_grounded` 为真

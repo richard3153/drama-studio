@@ -1,5 +1,19 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#350 坐在地上的人不该高过货架：接地句缺"绝对高度参照"（2026-12-22）**：#349 把"腿被拉成一条"修掉了，但 s14 第 5 版里人坐在地上，**头顶仍高过身后海报与右侧整排货架的顶边**——人整体被放大了，等于换了种方式失真。
+
+  **病根是"只有相对约束、没有绝对参照"**：`GROUNDED_BODY` 原文全是 `keeps real adult body length / thighs and shins stay at true proportion / no elongated legs / not longer than the furniture`——都在说"人体内部比例对"，没有一个字说"这个东西在真实世界里到底多高"。而全景锚又要求"整个人在画内、上下留白"，两头一夹，模型就按画幅把人填满（QC 也读到"人占画高 70%"）。
+
+  **改法（生成侧，`prompt_optimizer.GROUNDED_BODY`）**：补三句可核对的绝对参照——`seated or lying on the floor the body rises only to about the waist height of a standing adult`、`wherever shelves, counters or wall posters are visible the head stays clearly below their top edge`、`the shelving towers over the figure`。用 `wherever … are visible` 限定，接地特写镜里不会凭空要求货架出现。
+
+  **旧串迁移**：`ensure_shot_guards` 追加型 + `seven-and-a-half-head-tall` 幂等认领，库里已有 V1 串就永不更新。新增 `prompt_optimizer.migrate_grounded_tail()`，正则只认**完整旧串**并在 `, seated or lying on the floor` 前加负向断言——因为旧 BODY 是新 BODY 的**前缀**，用 `in` 判断会越替越长（幂等直接废掉，这坑第一版就踩了，单测 `_t350` 第 2 组锁住）。
+
+  **同源收敛**：`script_service` 不再自己抄一份文本，改为 `_po0.GROUNDED_BODY / GROUNDED_FURNITURE / GROUNDED_TAIL` 引用，单测断言 `is` 同一对象（两处各写一份正是 #349 差点又漂移的地方）。
+
+  **实测**：重启 + rebuild 后 s14 重出 `00007`：**pass 88 / 零 fail**（`size`、`anatomy` 因 q7 取不到占高记 unknown）；画面里人坐地、头顶远低于左右两侧货架顶边，坐长（~405px）小于货架高（~510px）。旧版 `00005` 已删。
+
+  **单测**：新增 `_t350_unit.py` 21 条全绿（绝对参照三句、V1→V2 短/长版迁移、句中迁移、幂等不膨胀、新旧混排、收口函数在迁移之后、两处对象同一）；`_t349_unit.py` 37 条 / `_t347_prompt_unit.py` 34 条仍全绿。
+
 - **#349 人比整条收银台还长：两个提示词病根 + 守卫分档（2026-12-21）**：s14 第 4 版（`00004`，QC 给了 pass 88）里林默滑坐在地、腿被拉成一条，长度超过整条收银台。用户点的是"尺寸比例差异"，查下去病根全在提示词，第一条还是 #347 自己加的。
 
   **① 全景锚写成了站姿专属指令（`script_service._SIZE_ANCHOR / SHOT_SIZE_EN`）**：原文 `the body spans about three quarters of the frame height, head near the top edge and feet near the bottom edge`。蜷缩姿态只占画高四成多，想同时满足"占四分之三 + 头贴上边 + 脚贴下边"，模型只能把腿拉长摊到画幅边——人就这么比收银台长了。改为 `the whole figure from head to feet entirely inside the frame, with margin above the head and below the feet, natural life-size body length in real proportion, never stretched or elongated to reach the frame edges`。
