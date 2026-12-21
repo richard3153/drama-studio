@@ -15,8 +15,20 @@
   · 检不出手 → 只在**本镜明确要求手在画面里**（近景/特写 + 动作词有手）时
     记一条 warn（ok=True 但 why 写明），不扣分、不触发重跑。
 
+【#344】双引擎：BlazePalm 检不出时由 YOLO11n-Pose 兜底
+----------------------------------------------------
+BlazePalm 找的是**手掌**（比整只手刚性、好检），代价是"手掌正对镜头 / 手被道具挡住
+一半 / 远景小手"这三类会**一只都检不出**——#315 上线后的实测盲区。补法不是换模型，
+而是加一个**域外检测器做召回**：`ngc23333/handkeypointsyolov11` 的 YOLO11n-Pose
+（手部框 + 21 点，训练在 X 光片上）对"像不像手"更宽容。它的 21 点点序没有官方语义，
+所以**只借它的框**：框 → 四个正交朝向的 ROI → MediaPipe hand_landmark 回归 → 取
+presence 最高的那份，几何判据仍然全部走 MediaPipe 的点序。
+palm 检出 ≥1 只手时不开 YOLO（避免域外模型误报把正常帧判死），只记"另一引擎多看到
+N 只手"的 warn。
+
 依赖：onnxruntime + opencv + numpy（后端 venv 已有），不占 GPU、不用 torch。
 权重：tools/hand_landmark/{palm_detection_full,hand_landmark_full}.onnx
+      tools/hand_landmark/hand_yolo11n_pose.onnx（可选，缺了就退回单引擎）
 """
 from __future__ import annotations
 
@@ -27,11 +39,23 @@ from pathlib import Path
 import numpy as np
 
 from .vendor.hand_landmark_onnx import HAND_CONNECTIONS, HandLandmark, PalmDetection
+from .vendor.yolo_hand_pose import HandPoseYolo
 
 # 权重目录：先看环境变量，再看仓库内外两个约定位置
 _MODEL_DIRS = [os.environ.get("HAND_LANDMARK_DIR") or "",
                r"D:\WFMJ\tools\hand_landmark",
                str(Path(__file__).resolve().parents[2] / "data" / "models" / "hand")]
+_YOLO_NAME = "hand_yolo11n_pose.onnx"
+# 【#344 实测】X 光域训练的检测器搬到 AI 首帧上是**系统性低分**：112 帧里真正有手的帧
+# 它只给 0.05–0.40，19 帧里 16 帧低于 0.30。所以阈值不能按常规 0.25 设——检测器只做
+# 召回，**把关交给 hand_landmark 的 presence**（框里的东西不是手，landmark 会给低分）。
+_YOLO_CONF = 0.08
+_YOLO_MAX_BOX = 6          # 低阈值下的框数上限，4 朝向 × 6 = 24 次 landmark 推理（一次 batch）
+_YOLO_MIN_W_FRAC = 0.015   # 框宽不到画面 1.5% 的不补检（远景噪点级别）
+# 默认关：见 _detect 的注释与 docs/hand_integration.md（域外召回 0）
+_YOLO_ON = (os.environ.get("HAND_QC_YOLO") or "").strip().lower() in ("1", "on", "true", "yes")
+# 四象限裁片的重叠比例（#344 实测的 0.6 来自 P21：再小会把手切两半，再大裁片退化成全图）
+_TILE_PAD = 0.6
 
 # 指骨拓扑：每指从掌指关节(MCP)到指尖，含 3 段（拇指 2 段 + 掌骨）
 _FINGERS = {"thumb": (1, 2, 3, 4), "index": (5, 6, 7, 8), "middle": (9, 10, 11, 12),
@@ -52,11 +76,27 @@ def _find(name: str) -> str:
 
 
 def available() -> tuple[bool, str]:
-    """权重是否就位，没就位时给一句原因（UI 用来显示"未启用"）。"""
+    """权重是否就位，没就位时给一句原因（UI 用来显示"未启用"）。
+
+    判据只依赖 MediaPipe 两个权重；YOLO 那档是**可选加装**（缺了照样工作，只是
+    少了一条"palm 检不出"的兜底），所以不计入 available 的结论。
+    """
     palm, hand = _find("palm_detection_full.onnx"), _find("hand_landmark_full.onnx")
     if not palm or not hand:
         return False, "手部权重缺失（tools/hand_landmark/ 下缺 palm 或 hand onnx）"
     return True, ""
+
+
+def engines() -> dict:
+    """各档引擎的就位与生效情况，报告/接口用（#344）。"""
+    return {"palm": bool(_find("palm_detection_full.onnx") and _find("hand_landmark_full.onnx")),
+            "tiled": True,
+            "yolo": bool(_find(_YOLO_NAME)),
+            "yolo_on": _YOLO_ON,
+            "yolo_model": _YOLO_NAME,
+            "yolo_effective": False,
+            "yolo_note": "训练域为手部 X 光片，P20/P21 实测 31 只真手 0 命中，默认关",
+            "yolo_license": "权重内嵌 AGPL-3.0（Ultralytics 导出），仅本机使用、不入库"}
 
 
 def _load():
@@ -69,6 +109,21 @@ def _load():
     _sessions["palm"] = PalmDetection(palm_path, providers=["CPUExecutionProvider"])
     _sessions["hand"] = HandLandmark(hand_path, providers=["CPUExecutionProvider"])
     return _sessions["palm"], _sessions["hand"]
+
+
+def _load_yolo():
+    """YOLO 检测器（可选）。加载失败一律当"没有这一档"，不抛给上层。"""
+    if "yolo" in _sessions:
+        return _sessions["yolo"]
+    _sessions["yolo"] = None
+    path = _find(_YOLO_NAME)
+    if not path:
+        return None
+    try:
+        _sessions["yolo"] = HandPoseYolo(path, providers=["CPUExecutionProvider"])
+    except Exception:
+        _sessions["yolo"] = None
+    return _sessions["yolo"]
 
 
 # ---------------------------------------------------------------- 几何工具
@@ -210,26 +265,129 @@ def _iou(a, b) -> float:
     return inter / ua if ua > 1e-6 else 0.0
 
 
-def _detect(img, det_threshold=0.5, presence=0.5, max_hands=4):
+def _palms_from_box(box, score, min_side):
+    """检测框 → 4 个正交朝向的 palm 行（#344）。
+
+    `hand_landmark` 的 ROI 由"框中心 + wrist→MCP 单位向量"决定：单位向量朝哪，手就被
+    旋到哪（MediaPipe 让 wrist→MCP 竖直朝上）。YOLO 只给框，没给朝向，所以四个方向
+    各来一次，谁的手部 presence 高就用谁——一次 batch 四份，CPU 上多花 3×8ms，
+    比猜错朝向（landmark 直接回归到别处）便宜得多。
+    """
+    x1, y1, x2, y2 = box
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    w = max(x2 - x1, y2 - y1, min_side)
+    rows = []
+    for ux, uy in ((0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)):
+        rows.append([score, cx, cy, w,
+                     cx - ux * w / 2.0, cy - uy * w / 2.0,   # wrist 侧
+                     cx + ux * w / 2.0, cy + uy * w / 2.0])  # MCP 侧（朝指尖）
+    return rows
+
+
+def _detect_yolo(img, presence: float = 0.5, max_hands: int = 4) -> tuple[list, int]:
+    """用 YOLO 的框驱动 MediaPipe landmark，补"BlazePalm 一只都检不出"（#344）。
+
+    Returns: (cand 列表, YOLO 原始检出数)。YOLO 未安装时返回 ([], 0) 且不报错。
+    """
+    ym = _load_yolo()
+    if ym is None:
+        return [], 0
+    dets = ym.detect(img, conf=_YOLO_CONF)
+    if not dets:
+        return [], 0
+    raw_n = len(dets)
+    ih = float(img.shape[1]) or 1.0
+    dets = [d for d in dets
+            if (d["box"][2] - d["box"][0]) / ih >= _YOLO_MIN_W_FRAC][:_YOLO_MAX_BOX]
+    if not dets:
+        return [], raw_n
+    _, hand_m = _load()
+    palms, owner = [], []
+    for i, d in enumerate(dets):
+        for row in _palms_from_box(d["box"], d["score"], 8.0):
+            palms.append(row)
+            owner.append(i)
+    land, world, scores, handed = hand_m.predict(img, np.array(palms, dtype=np.float32))
+    best: dict[int, int] = {}
+    for k, oi in enumerate(owner):
+        if oi not in best or float(scores[k]) > float(scores[best[oi]]):
+            best[oi] = k
+    out = []
+    for oi, k in best.items():
+        if float(scores[k]) < presence:
+            continue
+        box = [float(land[k][:, 0].min()), float(land[k][:, 1].min()),
+               float(land[k][:, 0].max()), float(land[k][:, 1].max())]
+        out.append({"score": float(scores[k]), "handed": float(handed[k]),
+                    "land": land[k], "world": world[k], "box": box,
+                    "src": "yolo", "det": round(float(dets[oi]["score"]), 3)})
+    return out, raw_n
+
+
+def _detect_tiled(img, palm_m, hand_m, det_threshold=0.5, presence=0.5,
+                  max_hands=4) -> list:
+    """四象限裁片再跑一遍 BlazePalm（#344 实测最有效的一条召回）。
+
+    `PalmDetection.detect` 把整帧 letterbox 进 192×192，宽画幅里"贴边/占画幅一小块"的
+    手会被压到 10 像素以下，直接掉到检测分辨率之外（README 的 limitations 也写了这条）。
+    把它切成 4 块 60% 重叠的裁片再检，手在裁片里就大了 —— P21 实测：112 帧里
+    **10 帧从"一只都没检出"变成检出**，presence 0.77–0.997，指骨比全在正常区间，
+    没有一帧触发畸形判据（说明补出来的都是真手，不是背景纹理）。
+    同模型、同判据、零新依赖，所以排在 YOLO 之前用。
+    """
+    h, w = img.shape[:2]
+    cw, ch = int(w * _TILE_PAD), int(h * _TILE_PAD)
+    cand = []
+    for ox, oy in ((0, 0), (w - cw, 0), (0, h - ch), (w - cw, h - ch)):
+        sub = img[oy:oy + ch, ox:ox + cw]
+        palms = palm_m.detect(sub, threshold=det_threshold)
+        if not len(palms):
+            continue
+        land, world, scores, handed = hand_m.predict(sub, palms[:max_hands])
+        for i in range(len(scores)):
+            if float(scores[i]) < presence:
+                continue
+            l = land[i].copy()
+            l[:, 0] += ox
+            l[:, 1] += oy
+            box = [float(l[:, 0].min()), float(l[:, 1].min()),
+                   float(l[:, 0].max()), float(l[:, 1].max())]
+            cand.append({"score": float(scores[i]), "handed": float(handed[i]),
+                         "land": l, "world": world[i], "box": box, "src": "tile"})
+    return cand
+
+
+def _detect(img, det_threshold=0.5, presence=0.5, max_hands=4, use_yolo=False,
+            use_tile=True) -> list:
     """检出手 → 过滤低置信 → 去掉"同一只手被检出两次"。
 
     BlazePalm 在密集手势上会对同一只手出两个锚点，两次解码的骨架一正一歪；
     歪的那次会把指骨比量得离谱（P13 s11 实测 index 0.387 就是这么来的）。
     取置信度高的一份，同一区域其余丢弃。
+
+    召回顺序（每一档只在上一档**一只都没检出**时才跑）：
+      ① 全图 BlazePalm（原行为）
+      ② 四象限裁片 BlazePalm（#344，实测补回 10/112 帧，同模型零风险）
+      ③ YOLO11n-Pose 框 → MediaPipe landmark（#344，**默认关**：训练域是手部 X 光片，
+         P20/P21 共 31 只真手 0 命中，112 帧 0 补检，开了只多 180ms，
+         见 docs/hand_integration.md。要试就 use_yolo=True 或设 HAND_QC_YOLO=1）
     """
     palm_m, hand_m = _load()
     palms = palm_m.detect(img, threshold=det_threshold)
-    if len(palms) == 0:
-        return []
-    land, world, scores, handed = hand_m.predict(img, palms[:max_hands])
     cand = []
-    for i in range(len(scores)):
-        if float(scores[i]) < presence:
-            continue
-        box = [float(land[i][:, 0].min()), float(land[i][:, 1].min()),
-               float(land[i][:, 0].max()), float(land[i][:, 1].max())]
-        cand.append({"score": float(scores[i]), "handed": float(handed[i]),
-                     "land": land[i], "world": world[i], "box": box})
+    if len(palms):
+        land, world, scores, handed = hand_m.predict(img, palms[:max_hands])
+        for i in range(len(scores)):
+            if float(scores[i]) < presence:
+                continue
+            box = [float(land[i][:, 0].min()), float(land[i][:, 1].min()),
+                   float(land[i][:, 0].max()), float(land[i][:, 1].max())]
+            cand.append({"score": float(scores[i]), "handed": float(handed[i]),
+                         "land": land[i], "world": world[i], "box": box, "src": "palm"})
+    if not cand and use_tile:
+        cand = _detect_tiled(img, palm_m, hand_m, det_threshold, presence, max_hands)
+    if not cand and (use_yolo or _YOLO_ON):
+        cand, _raw = _detect_yolo(img, presence=presence, max_hands=max_hands)
     cand.sort(key=lambda c: -c["score"])
     keep = []
     for c in cand:
@@ -240,11 +398,13 @@ def _detect(img, det_threshold=0.5, presence=0.5, max_hands=4):
 
 
 def analyze(path: str | Path, *, det_threshold: float = 0.5,
-            presence: float = 0.5, max_hands: int = 4) -> dict:
+            presence: float = 0.5, max_hands: int = 4, use_yolo: bool = False,
+            use_tile: bool = True) -> dict:
     """检出手并量畸形。永不多抛异常的上层请自行包 try。
 
     返回：{"ok": bool, "hands": n, "per_hand": [...], "why": str, "ms": float}
     ok=False 表示**检出畸形**（不是"没检出手"）。
+    `use_yolo=True` 才走 YOLO 那一档（默认关，理由见 _detect 的注释）。
     """
     import time
 
@@ -253,17 +413,28 @@ def analyze(path: str | Path, *, det_threshold: float = 0.5,
     img = cv2.imread(str(path))
     if img is None:
         return {"ok": True, "hands": 0, "per_hand": [], "why": "读不到图", "ms": 0.0}
-    hands = _detect(img, det_threshold, presence, max_hands)
+    hands = _detect(img, det_threshold, presence, max_hands,
+                    use_yolo=use_yolo, use_tile=use_tile)
     if not hands:
-        return {"ok": True, "hands": 0, "per_hand": [], "why": "未检出手掌",
-                "warn": [], "ms": round((time.time() - t0) * 1000, 1)}
+        return {"ok": True, "hands": 0, "per_hand": [],
+                "why": "未检出手掌（全图+四象限裁片）",
+                "warn": [], "engines": engines(),
+                "ms": round((time.time() - t0) * 1000, 1)}
     per, bad, warn = [], [], []
     ih = float(img.shape[1]) or 1.0
+    n_yolo = n_tile = 0
     for h in hands:
         m = _measure_one(h["land"], h["world"])
         m["score"] = round(h["score"], 3)
         m["left_prob"] = round(h["handed"], 3)
         m["box"] = [round(v, 1) for v in h["box"]]
+        # 【#344】这只有没有走兜底、走了哪一档，报告里要能看出来
+        m["src"] = h.get("src") or "palm"
+        if m["src"] == "yolo":
+            n_yolo += 1
+            m["det"] = h.get("det")
+        elif m["src"] == "tile":
+            n_tile += 1
         # 手在画面里太小的时候不做判定：关键点精度随手变小迅速恶化，
         # 量出来的指骨比是"关键点噪音"而不是"手畸形"（远处小人物的手一律跳过）。
         m["w_frac"] = round((h["box"][2] - h["box"][0]) / ih, 3)
@@ -317,8 +488,14 @@ def analyze(path: str | Path, *, det_threshold: float = 0.5,
     why = "手型正常" if ok else "；".join(bad[:3])
     if ok and warn:
         why = "手型正常（" + "；".join(warn[:2]) + "）"
+    if n_tile:
+        why += f"［裁片补检 {n_tile} 只］"
+    if n_yolo:
+        why += f"［YOLO 补检 {n_yolo} 只］"
     return {"ok": ok, "hands": len(per), "per_hand": per, "why": why,
-            "warn": warn[:6], "ms": round((time.time() - t0) * 1000, 1)}
+            "warn": warn[:6], "engines": engines(),
+            "tile_hands": n_tile, "yolo_hands": n_yolo,
+            "ms": round((time.time() - t0) * 1000, 1)}
 
 
 def draw(path: str | Path, out: str | Path, *, det_threshold: float = 0.5) -> dict:
@@ -347,7 +524,9 @@ def draw(path: str | Path, out: str | Path, *, det_threshold: float = 0.5) -> di
         img = cv2.addWeighted(cls, 0.85, img, 0.15, 0)
         m = res["per_hand"][i] if i < len(res["per_hand"]) else {}
         x, y = int(land[:, 0].min()), max(18, int(land[:, 1].min()) - 8)
-        label = "%s p=%.2f x%d" % ("L" if h["handed"] > 0.5 else "R", h["score"], m.get("cross", 0))
+        _tag = "YOLO " if (h.get("src") or "palm") == "yolo" else ""
+        label = "%s%s p=%.2f x%d" % (_tag, "L" if h["handed"] > 0.5 else "R",
+                                     h["score"], m.get("cross", 0))
         cv2.putText(img, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(img, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 120), 1, cv2.LINE_AA)
     cv2.imwrite(str(out), img)

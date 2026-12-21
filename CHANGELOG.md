@@ -1,5 +1,17 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#344 手部检测集成：一个已在用、一个不适用，盲区由"四象限裁片"补掉（2026-12-21）**：按研究雷达口径（可行性 / 适配度 / 许可证三档分开判）过两个点名项目。
+
+  **① `yakhyo/mediapipe-hand-landmark-onnx`（Apache-2.0）→ 已采用**：`hand_qc.py` 从 #315 起就是它（`vendor/hand_landmark_onnx.py`，权重 `palm_detection_full.onnx` 4.6MB + `hand_landmark_full.onnx` 10.9MB 在 `tools/hand_landmark/`），本轮核对实现与上游一致，新增 `engines()` 把「哪一档在跑 / 权重在不在 / 许可证是什么」暴露成接口数据。
+
+  **② 真正的盲区补强是"四象限裁片"，不是换模型**：`PalmDetection.detect` 把整帧 letterbox 进 192×192，宽画幅里手只占一小块时等效像素掉到 10 以下直接掉出检测分辨率。新增 `_detect_tiled()`：全图 0 只手时切 4 块 60% 重叠裁片各再跑一次 BlazePalm，坐标贴回原图，landmark 与几何判据完全不变。P20+P21 共 **191 帧**实测：检出 **66 → 93 帧（+27 / +41%）**，单帧 75 → 144 ms（只在零检出帧付），**由过转败 0 帧**；补回来的都是真手（握剑大特写/两人对峙/动漫托腮手/远景小人物的手，presence 0.97–0.99，指骨比全在区间内）。对照图 `docs/screenshots/p21/p21_hand_tile_qc.jpg`。
+
+  **③ `ngc23333/handkeypointsyolov11`（仓库 MIT，权重内嵌 AGPL-3.0）→ 装上但默认关**：写了纯 numpy+cv2+ort 的解码器 `vendor/yolo_hand_pose.py`（letterbox 640 → `output0 [1,68,8400]` → 置信度 → 硬 NMS → 反变换），**训练域内验证正确**（自带 X 光示例图 score 0.936、框点都准）；但**域外彻底失效**：MediaPipe 官方 3 张真实手照 IoU 最高 0.12、P20+P21 共 31 只真手 0 命中、112 帧 0 补检、放开 conf 0.05 后框喂 landmark 的 presence 仅 0.001–0.44（低分框是噪声，多个贴在画面四角）。→ `use_yolo=False` 默认关（`HAND_QC_YOLO=1` 才跑），开了只多 120ms。21 点点序无官方语义，只借框、不参与任何判据。价值在方法论（labelme→静态 ONNX→纯 numpy 后处理）。
+
+  **④ 合规与下载通道**：AGPL 权重**不入库、不随产物分发**（要真用 YOLO 系列须换非 Ultralytics 导出器）；`raw.githubusercontent.com` / `github.com` SSL 被重置，`ghfast.top` / `raw.gitmirror.com` / `github.moeyy.xyz` DNS 不通，**`gcore.jsdelivr.net/gh/<repo>@main/<path>` 一次拉通 12.2MB**；HF 系仍走 `hf-mirror.com`。补 `tools/fetch_hand_weights.py`（幂等：已存在就 skip 并打 sha256；`--from-dir` 支持离线从已有副本拷；`--no-yolo` 跳过 AGPL 那个）。踩坑：yakhyo 两个权重只挂 **GitHub Releases**，仓库 `weights/` 里只有 `.gitkeep`，所以 jsDelivr 路径 404，国内换机只能走 `--from-dir`。
+
+  **⑤ 雷达回写**：`yakhyo` → accepted、`ngc23333` → deferred（附实测数字与 AGPL 风险）。立项记录 `docs/hand_integration.md`。改动需重启后端生效（重启会打断在跑的 P21 视频队列，`interrupted` 可续跑）。
+
 - **#342 P21 换画风族冒烟：日系厚涂动漫 × 现代都市，19 处缺陷（2026-12-21）**：P20 是「玄幻 × 电影写实」，本轮整个换族（`style_preset=anime_thick` / 现代便利店雨夜），project 21 / ep9「雨夜倒计时与第一个灰人」，24 镜 / 88.0 秒，首帧 **21 / 24 pass**。
 
   **① 题材与时代（换族第一堵墙）**：年代守卫原本只挡"现代词进古装戏"，现代都市戏里照样塞进"古风石板路瓦檐老巷"——`style_vocab.era_family()` + `_era_world_ctx()` 改**双向**硬约束 + `_ERA_MODERN_BAN`；`storyboard_skill.constitution()` 补年代族条款；场景 12 加"雨"会把画面拽向古风，必须同时钉现代城市后街词；场景板招牌伪汉字靠 `_no_text` 压掉。环境物质（泥水/积水/血泊）不再晋升道具（`_AMBIENT_SUBSTANCE_WORDS` / `_is_ambient_substance`）。

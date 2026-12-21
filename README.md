@@ -372,6 +372,57 @@ identical twins, repeated person, extra person with the same look`。
 
 ---
 
+## 本轮（#344，2026-12-21）手部检测集成：一个已在用、一个不适用，盲区由"裁片"补掉
+
+按研究雷达的口径把两个点名项目过了一遍——**可行性 / 适配度 / 许可证**三档分开判，而不是"能跑就接"。
+
+| 项目 | 可行性 | 适配度 | 许可证 | 结论 |
+|---|---|---|---|---|
+| `yakhyo/mediapipe-hand-landmark-onnx` | 高（纯 ONNX，CPU 40–150 ms/帧） | 高（MediaPipe 官方权重导出，点序有定义） | Apache-2.0 | **已采用**（#315 起 `hand_qc.py` 就是它，本轮核对 + 补报告字段） |
+| `ngc23333/handkeypointsyolov11` | 高（YOLO11n-Pose 静态 ONNX，纯 numpy 解码） | **低**（训练集是 300 张手部 **X 光片**） | 仓库 MIT，**权重内嵌 AGPL-3.0** | **装上但默认关**，权重不入库 |
+
+### 一、真正补掉盲区的是"四象限裁片"，不是换模型
+
+`PalmDetection.detect` 把整帧 letterbox 进 192×192，宽画幅里手只占一小块时等效像素掉到 10 以下，
+直接掉出检测分辨率。修法：全图检出 0 只手时，切 4 块 60% 重叠裁片各再跑一次 BlazePalm，
+坐标贴回原图，后续 landmark 与几何判据**完全不变**。
+
+P20+P21 共 **191 帧**首帧实测：
+
+| 档位 | 检出帧数 | 单帧耗时 | 由过转败 |
+|---|---|---|---|
+| 全图 BlazePalm（原行为） | 66 | 75 ms | — |
+| **+ 四象限裁片** | **93（+27 / +41%）** | 144 ms | **0** |
+| + 裁片 + YOLO | 93（YOLO 再补 **0**） | 265 ms | 0 |
+
+补回来的都是真手：握剑大特写（手掌正对镜头，`p20_s3`）、两人对峙各出一只手、动漫脸旁托腮手、雨夜远景小人物的手，
+presence 0.97–0.99，指骨比全在正常区间、无一条畸形判据触发。
+对照图：`docs/screenshots/p21/p21_hand_tile_qc.jpg`（左＝全图 0 只手，右＝裁片补检骨架）。
+
+### 二、YOLO 那个：解码是对的，但它只认 X 光
+
+- 训练域内（仓库自带 X 光示例图）：**score 0.936**，框正好框住手、21 点落在指骨关节上 → 解码没问题；
+- 域外：MediaPipe 官方 3 张真实手照 IoU 最高 **0.12**；P20+P21 共 **31 只真手 0 命中**；112 帧 0 补检；
+- 放开到 conf 0.05 后，框喂给 `hand_landmark` 的 presence 只有 **0.001–0.44**，全被 landmark 否掉（低分框是噪声，多个贴在画面四角）。
+
+所以这一档 `use_yolo=False` 默认关（`HAND_QC_YOLO=1` 才跑），开了只多 120 ms、召回不增。
+它的价值在方法论：labelme 标 21 点 → 静态 ONNX → 纯 numpy 后处理，将来训自己的手部小模型可以照抄。
+
+### 三、落点与开关
+
+`hand_qc._detect` 三档召回（每档只在上一档一只都没检出时才跑）：全图 palm → 四象限裁片（默认开）→ YOLO（默认关）。
+结果新增 `per_hand[i].src`（palm / tile / yolo）、`tile_hands`、`yolo_hands`，`why` 末尾追加「［裁片补检 N 只］」，
+`engines()` 暴露 `palm / tiled / yolo / yolo_on / yolo_note / yolo_license`，QC 报告里直接可读。
+
+雷达已回写：`yakhyo` → **accepted**，`ngc23333` → **deferred**（附实测数字与 AGPL 风险）。
+完整立项记录（含下载通道实测：`raw.githubusercontent.com` SSL 重置，`gcore.jsdelivr.net` 可用）：`docs/hand_integration.md`。
+换机器补权重：`python tools\fetch_hand_weights.py`（权重 15 MB / 12 MB 落在仓库外 `D:\WFMJ\tools\hand_landmark\`，脚本入库、权重不入库）。
+坑：yakhyo 的两个权重只挂 GitHub Releases（仓库 `weights/` 只有 `.gitkeep`），jsDelivr 镜像不了 → 国内用 `--from-dir <已有副本>` 拷。
+
+> 注意：本轮的 `hand_qc` 改动要**重启后端**才在服务里生效；重启时正在跑的 P21 视频队列会被打断（`interrupted`，可续跑）。
+
+---
+
 ## 本轮（#342，2026-12-21）P21 换画风族冒烟：日系厚涂动漫 × 现代都市，19 处缺陷
 
 P20 是「玄幻 × 电影写实」，本轮把画风族整个换掉——**日系 2.5D 厚涂动漫 + 现代都市雨夜**（project 21 / ep9「雨夜倒计时与第一个灰人」，24 镜 / 88.0 秒），验证既有的守卫、QC 判据、模板在新族上还成不成立。结论：**流程能跑通，但写实族攒下的判据在动漫族上大量误杀，时代/道具/非人三块集中翻车**。
