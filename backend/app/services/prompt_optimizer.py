@@ -95,7 +95,12 @@ _TAIL_V2 = (", seated or lying on the floor the body rises only to about the wai
 # 没有占比上限时，全景描一句"上下留白"根本拦不住近景放大。
 _TAIL_V3 = (_TAIL_V2 + ", the head also stays below the top of any counter or checkout desk "
             "beside it, and the whole figure fills at most about one third of the frame height")
-GROUNDED_BODY = GROUNDED_HEAD + _TAIL_V3
+# v4：「最多三分之一」模型仍出 45%（s14 第 10 版）。用户口径是**三分之一以下**，
+# 所以把上限写成"不到三分之一 + 环境主导画面"，给的是构图关系而不是一个可以四舍五入的数。
+_TAIL_V4 = (_TAIL_V2 + ", the head also stays below the top of any counter or checkout desk "
+            "beside it, and the whole figure fills less than one third of the frame height, "
+            "so the store interior and the shelving dominate the frame")
+GROUNDED_BODY = GROUNDED_HEAD + _TAIL_V4
 # "人比家具还长"这句只在**坐/靠**镜有意义：躺泥水、撞墙前冲的镜里它只是噪声。
 GROUNDED_FURNITURE = ", the figure is not longer than the furniture it sits on or beside"
 GROUNDED_TAIL = GROUNDED_BODY + GROUNDED_FURNITURE
@@ -104,11 +109,14 @@ GROUNDED_BODY_V1 = GROUNDED_HEAD
 GROUNDED_TAIL_V1 = GROUNDED_BODY_V1 + GROUNDED_FURNITURE
 GROUNDED_BODY_V2 = GROUNDED_HEAD + _TAIL_V2
 GROUNDED_TAIL_V2 = GROUNDED_BODY_V2 + GROUNDED_FURNITURE
-# 迁移：一次交替匹配所有形态，**长的分支在前**（v1 的 body 是 v2/v3 的前缀）。
+GROUNDED_BODY_V3 = GROUNDED_HEAD + _TAIL_V3
+GROUNDED_TAIL_V3 = GROUNDED_BODY_V3 + GROUNDED_FURNITURE
+# 迁移：一次交替匹配所有形态，**长的分支在前**（v1 的 body 是 v2/v3/v4 的前缀）。
 # 当前形态也在表里（映射到自己），这样才能"整体认领"而不是只吃掉前缀——
 # 否则 `V1_BODY` 会把当前串的开头当成旧串替换，越替越长。
 _LEGACY_TAIL_RE = re.compile("|".join(re.escape(_x) for _x in (
     GROUNDED_TAIL, GROUNDED_BODY,
+    GROUNDED_TAIL_V3, GROUNDED_BODY_V3,
     GROUNDED_TAIL_V2, GROUNDED_BODY_V2,
     GROUNDED_TAIL_V1, GROUNDED_BODY_V1)))
 

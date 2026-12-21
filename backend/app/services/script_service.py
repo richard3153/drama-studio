@@ -217,8 +217,10 @@ SHOT_SIZE_EN = {
     # edge and feet near the bottom edge" —— 站姿专属，遇到滑坐/蜷缩的镜会逼模型拉长身体
     # 去够画幅上下边（"人比收银台还长"）。改成不指定占比、只要求按真实比例不拉伸，
     # 与 `_SIZE_ANCHOR["全景"]` 同一口径。
-    "全景": "wide shot, the character's whole body from head to feet inside the frame with "
-            "margin above and below, life-size proportion, not stretched to the frame edges, "
+    "全景": "wide establishing shot from a distance, the figure is small and occupies less than "
+            "one third of the frame height, the character's whole body from head to feet inside "
+            "the frame with margin above and below, the environment dominating the picture, "
+            "life-size proportion, not stretched to the frame edges, "
             "blocking and spatial context readable",
     "中景": "medium shot, framed from the waist up, body language readable",
     "中全景": "cowboy shot, from mid-thigh up, the character fills two thirds of the frame height, hands at the sides",
@@ -613,6 +615,27 @@ def _footwear_fix(p: str, shot=None) -> str:
 _SEAT_CN_RE = re.compile(r"坐|瘫|蜷|弓着|靠墙|倚|跪|蹲|趴|伏地|撑地|躺|卧")
 _SEAT_FURNITURE_RE = re.compile(r"坐|瘫|蜷|弓着|靠墙|倚")
 
+# 通用全景锚里的占比句（要就地替换的那半句）
+_ANCHOR_THIRD = "the figure is small and takes up less than one third of the frame height"
+# 接地镜的更狠版：四分之一 + 前景空地板（把机位往后推，人自然变小）
+_ANCHOR_QUARTER = ("the figure sits small and low in the frame, about a quarter of the frame "
+                   "height, empty shop floor stretching between the camera and the figure")
+
+
+def _grounded_scale(p: str) -> str:
+    """接地镜把"三分之一"再收紧到"四分之一"（幂等）。
+
+    P21 s14 实测：占比句放在全景锚里、写 "less than one third"，出图仍是 39%
+    （第 14 版）、50%（第 12 版）、45%（第 10 版）—— 模型对"三分之一"这类**上界**
+    当软建议，尤其画面里还有大货架时。坐在地上的人必须明显低于身边柜台台面，
+    所以这一族直接降一档，并补"前景空地板"给它一个把人推远的理由。
+    """
+    if not p or _ANCHOR_QUARTER in p:
+        return p
+    if _ANCHOR_THIRD in p:
+        return p.replace(_ANCHOR_THIRD, _ANCHOR_QUARTER, 1)
+    return p
+
 
 def _grounded_anchor_fix(p: str, shot=None) -> str:
     """把已写进提示词的站姿比例句换成接地版（幂等）。
@@ -652,6 +675,12 @@ def _grounded_anchor_fix(p: str, shot=None) -> str:
         return p
     if not _is_grounded({"action": blob}):
         return p
+    # 【#351 第五轮】"缩到三分之一以下"对**坐/靠一族**还要再狠一档：
+    # 通用全景锚写的是"三分之一"，实测落地仍是 39%~50%（模型把"三分之一"当软建议），
+    # 而一个坐在地上的人，视觉上本来就该明显矮于身边的柜台台面。
+    # 所以接地镜把前段的占比句就换成"四分之一 + 前景空地板"，把机位往后退。
+    if str(getattr(shot, "shot_size", "") or "") in _FEET_VISIBLE_SIZES:
+        p = _grounded_scale(p)
     tail = _GROUNDED_TAIL if _SEAT_FURNITURE_RE.search(blob) else _GROUNDED_BODY
     has_long = _GROUNDED_TAIL in p
     has_body = (not has_long) and (_GROUNDED_BODY in p)
@@ -1990,9 +2019,17 @@ _SIZE_ANCHOR = {
     # 模型唯一的解法是**把腿拉长摊开**——于是出了"人比整条收银台还长"（P21 s14 第 4 版）。
     # 现在只要求"整个人在画内、上下有留白、不被拉长去够边"，不再规定占画高多少：
     # 站姿自然落在六成上下，坐姿/跪姿按真实折叠比例走，模型没有拉长的动机。
-    "全景": ("the whole figure from head to feet entirely inside the frame, with margin above "
-             "the head and below the feet, natural life-size body length in real proportion, "
-             "never stretched or elongated to reach the frame edges"),
+    # 【#351】占比句必须放在**景别锚里**（提示词最前面），不能只写在尾巴上：
+    # s14 第 10 版把"不到三分之一"写在末尾，模型直接忽略，出图人占 45% 且脚被裁出画外。
+    # 长提示词的后段会被忽略（P9 s20 的旧账），所以定量约束要跟着景别词一起出现。
+    # 【#351 第四轮】"about one third"写在句中还被当成软建议（第 12 版实测占 50%）。
+    # 改法：把"人小"提到**句首、紧跟景别词**，并换成"less than one third"这种上界表述；
+    # 同时把"远景机位"（seen from a distance）作为语境，模型才会把镜头往后拉。
+    "全景": ("the figure is small and takes up less than one third of the frame height, the whole "
+             "figure from head to feet entirely inside the frame with margin above the head and "
+             "below the feet, the store interior and shelving dominate the picture, natural "
+             "life-size body length in real proportion, never stretched or elongated to reach the "
+             "frame edges"),
     "特写": "the subject fills the frame edge to edge, no empty room around it",
 }
 
