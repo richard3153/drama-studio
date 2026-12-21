@@ -265,7 +265,12 @@ PRESET_VOCAB: dict[str, dict[str, list[str]]] = {
                   "rim-lit glossy highlights"],
         "atmosphere": ["dramatic colored key light", "soft gradient background"],
         "fx": ["glowing rim light bloom", "floating light particles"],
-        "negative": ["flat cel shading, photorealistic photograph"],
+        # 【#342】P21 s3 实测：空镜（无人物/无参考图、只靠文字）时，原来这条负向
+        # 挡不住 Qwen 把巷子画成写实照片（QC 判「要 2D 动画、画面是写实」）。
+        # 补足「实拍/真皮/毛孔/纪录片/沥青照片」这一族（同 guofeng_3d #320 的教训）。
+        "negative": ["flat cel shading, photorealistic photograph, live-action film still, "
+                     "DSLR photo, real human skin texture, visible pores, documentary footage, "
+                     "realistic asphalt photo texture, 3d render, octane render"],
     },
     "guoman": {
         "style": ["chinese donghua animation style", "semi-realistic cel shading",
@@ -680,6 +685,31 @@ GENRE_LABELS: dict[str, str] = {
     "zhongtian": "种田致富", "zongcai": "霸总甜宠/闪婚", "danvzhu": "大女主复仇/打脸",
     "gongdou": "宫斗重生", "mengbao": "萌宝团宠", "qihuan_naodong": "奇幻脑洞/系统流",
 }
+
+
+def era_family(genre_key: str) -> str:
+    """【#342】项目年代族：modern / period / any。
+
+    年代守卫过去只在镜头层（prompt_optimizer._premodern）按画面线索判断，
+    资产槽位层完全没判：P21（奇幻脑洞·现代都市）的「雨伞」被 LLM 槽位写成
+    `classic black oil-paper umbrella … brass ribs`（油纸伞 + 铜伞骨），
+    现代外卖员撑古装伞。这里从题材 setting/wardrobe 词表判年代族，
+    让拆解宪法与槽位重铸都能拿到同一个判据。
+    """
+    spec = GENRE_VOCAB.get(genre_key or "") or {}
+    bag = " ".join(str(x) for k in ("setting", "wardrobe")
+                   for x in (spec.get(k) or [])).lower()
+    if not bag:
+        return "any"
+    if any(w in bag for w in ("modern", "city", "urban", "apartment", "office", "school",
+                              "hospital", "street", "subway", "convenience", "smartphone",
+                              "car", "internet", "campus", "neon", "factory", "dormitory")):
+        return "modern"
+    if any(w in bag for w in ("ancient", "imperial", "dynasty", "sect", "palace", "temple",
+                              "jianghu", "martial", "immortal", "cultivation", "medieval",
+                              "warrior", "wuxia")):
+        return "period"
+    return "any"
 
 
 def style_genre_positive(genre_key: str,

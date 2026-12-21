@@ -80,8 +80,18 @@ def frame_guard() -> str:
             "clear headroom above the head, nothing cropped at the top edge")
 
 
-def proportion_guard() -> str:
-    """全身/中景的头身比与落地约束。"""
+def proportion_guard(grounded: bool = False) -> str:
+    """全身/中景的头身比与落地约束。
+
+    【#342】`grounded=True`（躺/跪/坐/撑地）时不能写 "both feet planted"：
+    P21 s4 的卡是「陈老躺在泥水坑里」，提示词却被追加了
+    `both feet planted with real weight`，与"躺着"直接对抗，模型只能二选一。
+    接地镜改成"体重压在接触面上、有接触阴影"，同样能压住"悬空/没重量"。
+    """
+    if grounded:
+        return ("seven-and-a-half-head-tall adult figure, correct head-to-body ratio, "
+                "legs and torso balanced, body weight rests on the ground through the contact "
+                "points, real contact shadow under the body")
     return ("seven-and-a-half-head-tall adult figure, correct head-to-body ratio, "
             "legs and torso balanced, both feet planted with real weight")
 
@@ -92,28 +102,97 @@ def flare_guard() -> str:
             "no lens flare blob")
 
 
+_GROUNDED_RE = re.compile(
+    r"(撑地|伏地|躺|卧|跪|蹲|坐地|趴|lies on|lying|prone|kneels?|kneeling|crouch|"
+    r"sits on the (floor|ground)|sprawled|slumped)", re.I)
+
+
+def _grounded(d: dict | None) -> bool:
+    """【#342】这一镜的主体是不是"不站着"（躺/跪/坐/撑地）。
+
+    和 `shot_service._GROUNDED_RE` 同一套词：那边挡的是"接地镜拿站立图当尾帧"，
+    这边挡的是"接地镜被追加双脚落地"。两处判据同源，避免一边松一边紧。
+    """
+    if not isinstance(d, dict):
+        return False
+    blob = " ".join(str(d.get(k) or "") for k in
+                    ("action", "subject_action", "blocking", "posture", "composition"))
+    return bool(_GROUNDED_RE.search(blob))
+
+
+_GROUNDED_LEG = ("body weight rests on the ground through the contact points, "
+                 "real contact shadow under the body")
+
+
+def fix_grounded_stance(txt: str) -> str:
+    """【#342】把已存在的 "both feet planted with real weight" 换成接地版。
+
+    幂等段认领（"seven-and-a-half-head-tall"）会让 `ensure_shot_guards` 认为
+    "比例段已补齐"而不再追加，于是躺/跪镜里那句"双脚落地"会永远留在库里
+    （P21 s4 就是重建后仍带 `both feet planted`）。这里就地改写，不靠追加。
+    """
+    t = str(txt or "")
+    if "both feet planted with real weight" not in t.lower():
+        return t
+    return re.sub(r"both feet planted with real weight", _GROUNDED_LEG, t, flags=re.I)
+
+
+def ensure_shot_guards(txt: str, shot_size: str, n_cast: int, has_blade: bool = False,
+                       premodern: bool = True, grounded: bool | None = None) -> str:
+    """逐段幂等补齐构图/比例/高光/时代约束，返回要追加的逗号串（已齐则空串）。
+
+    为什么按段去重、而不是像 #340 那样用 `period-accurate` 一个词认领：
+    现代题材**不该有** `look_guard`，若仍用 `has_look_guard()` 当"已补齐"的标记，
+    现代镜每次调用都会被判定"还没补齐"，于是每跑一次组装就多粘一遍 frame/proportion。
+    这里每段自带认领词，缺哪段补哪段。
+    """
+    size = shot_size or ""
+    low = (txt or "").lower()
+    tight = any(k in size for k in ("特写", "大特写"))
+    # 【#342】"七头身 + 双脚落地"只对真正看得到全身的景别成立。近景/中景写"双脚落地"
+    # 会诱导模型把画幅拉到全身（P21 s5 近景脸上被追加了 `both feet planted with real weight`）。
+    full_body = any(k in size for k in ("全景", "远景", "全身", "大全景"))
+    add: list[str] = []
+    if n_cast and not tight and "both shoulders stay inside the frame" not in low:
+        add.append(frame_guard())
+    if n_cast and full_body and "seven-and-a-half-head-tall" not in low:
+        add.append(proportion_guard(bool(grounded)))
+    if has_blade and "no clipped white specular hotspot" not in low:
+        add.append(flare_guard())
+    if premodern and "period-accurate" not in low:
+        add.append(look_guard())
+    return ", ".join(add)
+
+
 def has_look_guard(text: str) -> bool:
     return "period-accurate" in (text or "").lower()
 
 
-def shot_guards(shot_size: str, n_cast: int, has_blade: bool = False) -> str:
+def shot_guards(shot_size: str, n_cast: int, has_blade: bool = False,
+                premodern: bool = True, grounded: bool = False) -> str:
     """按镜位挑要补的约束，返回逗号串（无则空串）。
 
     - 有人 + 非特写 → 头别裁（特写本来就要裁，硬加会把构图顶回去）
     - 有人 + 近景/中景/全景/远景 → 头身比与落地
     - 有刀剑 → 高光别爆
-    - 一律 → 时代感（空镜也要：玻璃煤油灯就是空镜里冒出来的）
+    - **仅前现代题材** → 时代感（空镜也要：玻璃煤油灯就是空镜里冒出来的）
+
+    【#342 现代题材误伤】`look_guard()` 曾被无条件追加，于是现代都市题材（外卖员、便利店）
+    也被要求 `period-accurate ancient Chinese wardrobe … cloth boots, no sneakers`，
+    等于让模型给当代角色穿古装布靴、禁运动鞋。时代词必须由 `_premodern()` 判定后才加。
     """
     size = shot_size or ""
     tight = any(k in size for k in ("特写", "大特写"))
+    full_body = any(k in size for k in ("全景", "远景", "全身", "大全景"))
     parts: list[str] = []
     if n_cast and not tight:
         parts.append(frame_guard())
-    if n_cast and any(k in size for k in ("近景", "中景", "全景", "远景")):
-        parts.append(proportion_guard())
+    if n_cast and full_body:
+        parts.append(proportion_guard(bool(grounded)))
     if has_blade:
         parts.append(flare_guard())
-    parts.append(look_guard())
+    if premodern:
+        parts.append(look_guard())
     return ", ".join(parts)
 
 
@@ -219,15 +298,37 @@ def fix_era_wear(txt: str) -> str:
     return out
 
 
+# 现代题材强信号词：命中即判"非前现代"，优先于古代线索（#342）。
+# 【为什么需要】P21 现代都市冒烟里，便利店分镜含 `wardrobe racks`——`wardrobe` 里就含着
+# `robe`，被 `_premodern` 的子串匹配误判成古装题材，进而触发 `fix_era_wear` 与 `look_guard`。
+_MODERN_CUES = (
+    "手机", "智能手机", "电动车", "外卖", "便利店", "霓虹", "地铁", "公交", "空调",
+    "办公室", "电脑", "键盘", "汽车", "红绿灯", "电梯", "超市", "电梯间", "电视机",
+    "phone", "smartphone", "neon", "convenience store", "supermarket", "office",
+    "laptop", "computer", "keyboard", "elevator", "subway", "traffic light",
+    "air condition", "scooter", "delivery rider", "fluorescent light",
+)
+# 古代线索用词边界，避免 robe ⊂ wardrobe、tomb ⊂ tomboy 这类子串误判。
+_PREM_ANCIENT = re.compile(
+    r"古代|古装|仙侠|玄幻|武侠|王朝|江湖|宗门|剑冢|"
+    r"\b(ancient|medieval|dynasty|sect|sects|cultivator|cultivators|immortal|"
+    r"puttees|robe|robes|sword tomb)\b", re.I)
+
+
 def _premodern(shot: dict) -> bool:
-    """这一镜是否属于前现代（古装/玄幻/民国等）题材——决定要不要清现代鞋型词。"""
+    """这一镜是否属于前现代（古装/玄幻/民国等）题材——决定要不要清现代鞋型词。
+
+    【#342】两条判定纪律：
+    1. 现代强信号词优先：出现手机/便利店/霓虹等，直接判"非前现代"，不看古代线索；
+    2. 古代线索一律走词边界正则（`\\\\brobe\\\\b`），不再用裸子串——`wardrobe` 曾把便利店判成古装。
+    """
     blob = " ".join(str(shot.get(k) or "") for k in
                     ("scene_name", "image_prompt", "characters", "props",
                      "shot_size", "atmosphere"))[:4000]
-    cues = ("古代", "古装", "仙侠", "玄幻", "武侠", "王朝", "江湖", "宗门", "剑冢",
-            "ancient", "medieval", "dynasty", "sect", "tomb", "sword tomb", "immortal",
-            "cultivator", "robe", "puttees")
-    return any(c.lower() in blob.lower() for c in cues)
+    low = blob.lower()
+    if any(c.lower() in low for c in _MODERN_CUES):
+        return False
+    return bool(_PREM_ANCIENT.search(blob))
 
 
 def enforce(shots: list[dict], preset: str = "") -> dict:
@@ -267,8 +368,14 @@ def enforce(shots: list[dict], preset: str = "") -> dict:
                 if _fixed != txt:
                     sh[field] = _fixed
                     txt = _fixed
-            if kind == "image" and not has_look_guard(txt):
-                _g = shot_guards(_size, n_people, _blade)
+            if kind == "image":
+                if _grounded(sh):
+                    _fixg = fix_grounded_stance(txt)
+                    if _fixg != txt:
+                        sh[field] = _fixg
+                        txt = _fixg
+                _g = ensure_shot_guards(txt, _size, n_people, _blade,
+                                        premodern=_premodern(sh), grounded=_grounded(sh))
                 if _g:
                     sh[field] = f"{txt}, {_g}"
                     txt = sh[field]

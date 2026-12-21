@@ -57,6 +57,20 @@ def constitution(db, project) -> str:
                  "运镜必须有画面内的由头，写不出由头就是固定镜")
     parts.append("剪辑基线：每刀回答「为什么现在切」，理由写进 why；"
                  "写不出理由的镜头合并或删除")
+    # 【#342】年代族硬约束：现代戏不许混古装器物，古装戏不许混现代器物。
+    # 过去这条只写在槽位重铸里且只有单向（防玄幻出手机），
+    # 于是现代都市戏里 LLM 自由发挥出油纸伞、铜器、古鞋。
+    try:
+        from ..style_vocab import era_family as _ef
+        _fam = _ef(getattr(project, "genre", "") or "")
+        if _fam == "modern":
+            parts.append("年代族：当代现实（现代都市）——人物、道具、陈设一律是当下真实器物；"
+                         "严禁油纸伞/铜器/竹简/灯笼/汉服/布靴/油灯等前现代物件")
+        elif _fam == "period":
+            parts.append("年代族：前现代（古装/玄幻/年代）——严禁手机/电脑/汽车/霓虹/电器"
+                         "等现代器物与现代服装")
+    except Exception:
+        pass
     return "【视觉宪法·本片】" + "｜".join(parts)
 
 

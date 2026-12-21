@@ -16,16 +16,16 @@
 
 | 阶段 | 界面 | 这一页干什么 |
 |---|---|---|
-| 🎬 项目 | ![项目中心](docs/screenshots/p20/p20_01_projects.png) | 建项目、选风格，项目卡带题材与一句话描述 |
-| 📝 剧本 | ![剧本工作台](docs/screenshots/p20/p20_02_script.png) | 全局风格锁 / 题材词库 / 画幅 / 光影与颜值层；大纲→分集→剧本→结构化拆解，每步可改可重跑 |
-| 🎭 资产 | ![资产库](docs/screenshots/p20/p20_03_assets.png) | 角色走「三视图+胸像」21:9 长条设计图；场景/道具走设计板。改提示词、换档位、重新渲染都在这 |
-| 🎞️ 分镜 | ![分镜](docs/screenshots/p20/p20_04_storyboard.png) | 镜头卡＝视频的"运动说明书"：首帧/尾帧/视频/质检/超分/转场/重链逐镜可动 |
-| 🖼️ 画布 | ![无限画布](docs/screenshots/p20/p20_05_canvas.png) | 节点式工作台：拖素材、连线即关系、改参考图不必回分镜页 |
-| 🎙️ 配音 | ![配音](docs/screenshots/p20/p20_06_voice.png) | 按角色锁音色、逐句配 TTS，时间轴按镜显示有没有视频 |
-| 📤 成片 | ![成片](docs/screenshots/p20/p20_08_export.png) | 拼接 + 混音 + 字幕烧录 + BGM 闪避；一键出 mp4 与 SRT |
-| ✂️ 剪辑 | ![剪辑](docs/screenshots/p20/p20_07_edit.png) | 时间线粗剪（入出点/变速/叠化）→ 特效层 → 分轨导出 → 按工程渲染 |
-| 🧠 技能 | ![技能总览](docs/screenshots/p20/p20_09_skills.png) | 47 项内置能力的状态账本：实装 / 边界 / 需依赖 / 默认关，一眼看清哪些在跑 |
-| 📡 雷达 | ![研究雷达](docs/screenshots/p20/p20_10_radar.png) | 每天自动抓 GitHub / arXiv / hf-mirror，先跟本程序比，再判可行性，按适配度排序 |
+| 🎬 项目 | ![项目中心](docs/screenshots/p21/p21_01_projects.png) | 建项目、选风格，项目卡带题材与一句话描述 |
+| 📝 剧本 | ![剧本工作台](docs/screenshots/p21/p21_02_script.png) | 全局风格锁 / 题材词库 / 画幅 / 光影与颜值层；大纲→分集→剧本→结构化拆解，每步可改可重跑 |
+| 🎭 资产 | ![资产库](docs/screenshots/p21/p21_03_assets.png) | 角色走「三视图+胸像」21:9 长条设计图；场景/道具走设计板。改提示词、换档位、重新渲染都在这 |
+| 🎞️ 分镜 | ![分镜](docs/screenshots/p21/p21_04_storyboard.png) | 镜头卡＝视频的"运动说明书"：首帧/尾帧/视频/质检/超分/转场/重链逐镜可动 |
+| 🖼️ 画布 | ![无限画布](docs/screenshots/p21/p21_05_canvas.png) | 节点式工作台：拖素材、连线即关系、改参考图不必回分镜页 |
+| 🎙️ 配音 | ![配音](docs/screenshots/p21/p21_06_voice.png) | 按角色锁音色、逐句配 TTS，时间轴按镜显示有没有视频 |
+| 📤 成片 | ![成片](docs/screenshots/p21/p21_08_export.png) | 拼接 + 混音 + 字幕烧录 + BGM 闪避；一键出 mp4 与 SRT |
+| ✂️ 剪辑 | ![剪辑](docs/screenshots/p21/p21_07_edit.png) | 时间线粗剪（入出点/变速/叠化）→ 特效层 → 分轨导出 → 按工程渲染 |
+| 🧠 技能 | ![技能总览](docs/screenshots/p21/p21_09_skills.png) | 47 项内置能力的状态账本：实装 / 边界 / 需依赖 / 默认关，一眼看清哪些在跑 |
+| 📡 雷达 | ![研究雷达](docs/screenshots/p21/p21_10_radar.png) | 每天自动抓 GitHub / arXiv / hf-mirror，先跟本程序比，再判可行性，按适配度排序 |
 
 ---
 
@@ -34,26 +34,26 @@
 前四项写 `backend/data/settings.yaml`，音色源写 `backend/data/voice_sources.yaml`，比例锚写 `backend/data/scale_anchors.json`。
 
 ### 1. 模型档位
-![配置-模型档位](docs/screenshots/p20/p20_settings_1_models.png)
+![配置-模型档位](docs/screenshots/p21/p21_settings_1_models.png)
 
 生图 `img_qwen_image`（qwen_image 13.5G/high）· 生视频 `MiniMax H3 Turbo`（20G，热态 2–4 分钟/条）·
 采样模式「标准 flow」+ 位移 8 · 参考生图写实 `img_realvisxl` / 动漫 `img_animaginexl` ·
 口型 `vid_talk_infinitetalk` · 放大「自动 ESRGAN 4x」· H3 长边 960 · LTX 长边 768 · 短镜头优先档 3s。
 
 ### 2. LoRA 与加速
-![配置-LoRA](docs/screenshots/p20/p20_settings_2_lora.png)
+![配置-LoRA](docs/screenshots/p21/p21_settings_2_lora.png)
 
 LoRA 根目录扫到 **189** 个；步数蒸馏挂 `lightx2v_I2V_14B_480p … rank64`（4 步）；
 关闭蒸馏时的采样步数 20；注意力后端 PyTorch SD attention（sage 未装，选了会报错）。
 
 ### 3. 任务队列
-![配置-任务队列](docs/screenshots/p20/p20_settings_3_queue.png)
+![配置-任务队列](docs/screenshots/p21/p21_settings_3_queue.png)
 
 显卡任务**串行**（同一时刻只跑一条）；纯 CPU 任务（CPU 抠图 / 音轨识别）走**另一条通道**，
 并发上限可调，当前 **1**（本机实测：3 条并发并不比 1 条快，还抢核让进度乱跳）。
 
 ### 4. 实物比例锚
-![配置-实物比例锚](docs/screenshots/p20/p20_settings_4_scale.png)
+![配置-实物比例锚](docs/screenshots/p21/p21_settings_4_scale.png)
 
 **1043** 条常用物品/建筑/人体的真实尺寸区间（ISO 216、GB 458-2013、GB 50096、邮政纸箱规格，
 外加从 dimensions.com 逐页抓取的 243 件实物尺寸），
@@ -66,7 +66,7 @@ LoRA 根目录扫到 **189** 个；步数蒸馏挂 `lightx2v_I2V_14B_480p … ra
 历史条目有一批按宽/深/座高填过（60cm书架填 60、冰箱填宽 55~75、停车位填宽 250），
 拿它们跟人比大小会把**正确的画法判成画大了**；#322 已按 src 里写明的规格统一换成最大外形：
 
-![配置-实物比例锚（冰箱按整体高度）](docs/screenshots/p20/p20_settings_4_scale.png)
+![配置-实物比例锚（冰箱按整体高度）](docs/screenshots/p21/p21_settings_4_scale.png)
 
 - 书架 60/80/90/120×30×200 → 198~202（高 200）；冰箱 → 170~190（高）；衣柜 → 180~240
 - 鞋柜 60/80×35×100 → 98~102；讲台 → 108~112；文件柜 → 175~185；办公椅 → 107~113
@@ -103,7 +103,7 @@ LoRA 根目录扫到 **189** 个；步数蒸馏挂 `lightx2v_I2V_14B_480p … ra
 
 **第 3 批 12 条：dimensions.com 实测尺寸自建**（`docs/scale_anchors_dimcom.csv`，id 前缀 `dimc_`）
 
-![配置-实物比例锚（dimensions.com 新条目）](docs/screenshots/p20/p20_settings_4_scale.png)
+![配置-实物比例锚（dimensions.com 新条目）](docs/screenshots/p21/p21_settings_4_scale.png)
 
 抓 `https://www.dimensions.com/sitemap.xml`（11,495 个 URL，`/element/` 10,304），按关键词白名单
 筛出 700 页，解析每页 `meta description` 里成对出现的英寸/cm 整体尺寸，得 515 页可用、**243 件逐件明细**
@@ -118,18 +118,18 @@ LoRA 根目录扫到 **189** 个；步数蒸馏挂 `lightx2v_I2V_14B_480p … ra
 Δ>30% 的行是口径差，不是数据错。
 
 ### 5. 服务与路径
-![配置-服务与路径](docs/screenshots/p20/p20_settings_5_server.png)
+![配置-服务与路径](docs/screenshots/p21/p21_settings_5_server.png)
 
 ComfyUI `127.0.0.1:8188` · Ollama `127.0.0.1:11434`（模型 `qwen3.5:4b`，走 CPU）· ComfyUI 安装目录与 `extra_model_paths.yaml`。
 
 ### 6. 工作流体检
-![配置-工作流体检](docs/screenshots/p20/p20_settings_6_workflow.png)
+![配置-工作流体检](docs/screenshots/p21/p21_settings_6_workflow.png)
 
 把 ComfyUI「导出(API)」的 JSON 粘进来或选文件，列出引用的模型 / 采样参数 / 与本机文件逐个核对——
 模型改名或换目录导致的"任务莫名失败"基本都能在这里提前发现。
 
 ### 7. 音色源（本地）
-![配置-音色源](docs/screenshots/p20/p20_settings_7_voice.png)
+![配置-音色源](docs/screenshots/p21/p21_settings_7_voice.png)
 
 edge-tts 在线（零显存零费用），**1262 个 · 11 组**（普通话男女、方言、港台、外语…）；
 也可切到自建 GPT-SoVITS / OpenAI 兼容 TTS，地址与协议在本页填。
@@ -369,6 +369,66 @@ identical twins, repeated person, extra person with the same look`。
 另记一个判据盲区：`hand_qc.py` 的 MediaPipe 21 点只测指骨比与指序，测不出"指缝粘连/多指融合"（s2 被拟合成正常骨架），手掌正对镜头时还会直接检不出（s4）。
 
 完整过程：`docs/smoke_p18_ep5_rerun.md`。
+
+---
+
+## 本轮（#342，2026-12-21）P21 换画风族冒烟：日系厚涂动漫 × 现代都市，19 处缺陷
+
+P20 是「玄幻 × 电影写实」，本轮把画风族整个换掉——**日系 2.5D 厚涂动漫 + 现代都市雨夜**（project 21 / ep9「雨夜倒计时与第一个灰人」，24 镜 / 88.0 秒），验证既有的守卫、QC 判据、模板在新族上还成不成立。结论：**流程能跑通，但写实族攒下的判据在动漫族上大量误杀，时代/道具/非人三块集中翻车**。
+
+首帧：**21 / 24 pass**（s17 / s18 / s20 三镜为「怪物」镜，仍 fail，见末尾遗留）。视频 / 配音 / 成片在本轮继续跑。
+
+### 一、题材与时代（换族第一堵墙）
+
+| # | 缺陷 | 修法 |
+|---|---|---|
+| 1 | 年代守卫是**单向**的：只挡"现代词进古装戏"，现代都市戏里照样能塞进"古风石板路瓦檐老巷" | `style_vocab.era_family()` + `script_service._era_world_ctx()` **双向**硬约束，新增 `_ERA_MODERN_BAN`；`storyboard_skill.constitution()` 补年代族条款 |
+| 2 | 场景 12「暴雨夜巷口」加"雨"后被整体拽向古风石板路 | 现代城市后街词必须与雨词同时钉；场景板 `design_board.scene_part_prompt` main 分支加 `_no_text`（招牌伪汉字） |
+| 3 | 环境物质（泥水 / 积水 / 血泊）被晋升成**道具**，于是镜里被当成"要摆在手上的东西" | `_AMBIENT_SUBSTANCE_WORDS` / `_is_ambient_substance()` 拦截 |
+
+### 二、天气与道具状态
+
+| # | 缺陷 | 修法 |
+|---|---|---|
+| 4 | 室外雨夜**缺降雨词**（场景名带"雨"但提示词里没有 rain） | `_RAIN_CUE` / `_RAIN_TOKEN_RE` / `_weather_guard()`，拆解与 rebuild 两路径各挂一次；只对 `int_ext='外'` 生效，室内反向清 |
+| 5 | 伞**没撑开**（参考图是收拢状态，动作是"撑伞"，两者互相抵消） | `_umbrella_guard` 从"追加"改为**就地改写**（`folding umbrella` → `an open black umbrella`，`holding an umbrella` → `holding an open umbrella up over the head`）；同时 `_prop_main_ref` 在动作含"撑"且道具名含伞时**剔除该参考图** |
+| 6 | QC 把**雨伞**判成"像大尺寸海报" | `prop_size_class` 加 `_UMBRELLA_WORDS` + umbrella 档（0.62），`prop_scale_clause` 撑开/收拢两版 |
+| 7 | QC 把**电动车**判成"单手举不起来" | vehicle 档（0.95）+ vehicle 版比例句 + `frame_qc` 对 vehicle 跳过 `hand_ok`/`covered`，`_limit` 提到 1.30 → s2 重判 pass |
+
+### 三、构图与景别
+
+| # | 缺陷 | 修法 |
+|---|---|---|
+| 8 | 躺/跪/坐镜被追加"双脚落地" | `prompt_optimizer._GROUNDED_RE` / `_grounded()` / `fix_grounded_stance()`；各 guard 全支持 `grounded`，rebuild 里先就地改写脏文本（幂等段认领会跳过守卫） |
+| 9 | 多人镜**第二人动作丢失**（陈老撑伞整条消失） | `_action_short(keep_multi=)` 按分号切段 + `_split_by_names()` + `_shot_action()`（双人各 ≤12 词、总预算 28 词） |
+| 10 | 空镜特写永远出**全景**（三级叠加） | ①`_empty_shot_framing` 三分支（有道具→macro；物质在动→extreme close-up on the patch of ground；其余→the detail that carries this beat）；②`_closeup_scene()` 把场景概念降级为 `a dark blurred interior behind the detail`；③`shot_service._soft_closeup_skip` 空镜特写跳过场景弱锚；④`shot_service._scene_skip` 空镜特写**不注入完整场景词**（这是 s24 连出四轮全景的真根因——前三级都被这一层覆盖回去了） |
+| 11 | 空镜特写主体是**电子屏**时仍写"the detail that carries this beat" | `_empty_shot_framing` 加 screen 分支：点名"一块屏本身、只有一块屏在画面里、禁止可读货架" |
+| 12 | 双时刻动作被画成**并排两个数字** | `_TWOMOMENT_RE` + `_freeze_moment()` 统一压成 `reads 00:44`（变化归 i2v，单帧只取一刻） |
+
+### 四、角色与画风
+
+| # | 缺陷 | 修法 |
+|---|---|---|
+| 13 | 非人角色吃**人类美颜词**（"俊美青年 + 机械手臂掐脖子"） | `_beauty_short_for` 加非人判据（monster/creature/faceless/claw/bony/无脸/骨爪…）→ 返回空串 |
+| 14 | 骨爪被画成**机械臂**（"bony claws"在动漫语料里大量对应赛博义肢） | `_NONHUMAN_RE` + `_nonhuman_clause()`，并在 rebuild 的**最终提示词收口处**再兜一次（`char_looks` 可能是库里旧串，`_look_of` 改不到它） |
+| 15 | QC 把**有机骨爪**判成"机械手 / 机械手是人工的"，连判两轮 | `frame_qc` 对非人镜整体放过"手/臂/爪/指/机械/金属"类多余物；pose 判据只在"四肢数量异常"时才判死 |
+| 16 | 同色系被当成**换衣**（期望"米"，VL 读作"卡其"→"认不出是同一个人"） | `frame_qc` 加同色系豁免（米/卡其/浅棕/驼/沙 一族，灰/银/白一族，棕/褐/咖啡一族） |
+| 17 | 动漫族空镜滑向写实 | `style_vocab.anime_thick` 负向扩到含 `live-action film still / DSLR photo / real human skin texture / visible pores / documentary footage / 3d render / octane render` |
+
+### 五、工程侧
+
+| # | 缺陷 | 修法 |
+|---|---|---|
+| 18 | 同一段提示词在库里**重复两遍** | `persist_shots` 四字段与 rebuild 写回前都过 `_dedupe_saved()` |
+| 19 | **重启后端会打断队列**：在跑的任务变 `interrupted`，且"同镜去重"会把新任务合并到一条已 `interrupted` 的旧任务上（s20 的第七轮就这样被吞掉），另外重启后偶发任务卡在 `running 0.94` 不落状态 | 本轮先记入 `docs/p21_issue_list.md` 第 19 条；去重判据需从"30 分钟内 pending 也算活着"收紧为"只认真正 running/pending"，与状态落库一并下一轮改 |
+
+### 六、界面
+
+十个阶段 + 配置七页签全部重拍（`docs/screenshots/p21/`），首帧联系表 `p21_firstframes_sheet.png`。
+
+完整缺陷清单与逐镜验收：`docs/p21_issue_list.md`。
+
+**遗留（需拍板）**：s17 / s18 / s20 三镜的角色段在 `image_prompt` 里仍是"人类帅哥"串，与库里的 `char_looks_json`（正确的无脸灰皮怪物串）**脱节**——`characters` / `char_short` 槽的渲染路径还有一处绕过了 `char_looks`，首帧照帅哥画、QC 靠参考图勉强判过。定位到 `reassemble_episode_prompts` 的槽位装配区，尚未收口。
 
 ---
 

@@ -512,6 +512,43 @@ def _flatten_slots(entity: dict) -> str:
     return ", ".join(v for k in keys if (v := _clean(entity.get(k))))
 
 
+_NONHUMAN_RE = re.compile(
+    r"monster|creature|faceless|no face|no facial|undead|corpse|claw|bony|"
+    r"pale skin|灰色皮肤|怪物|灰人|无脸|无五官|骨爪|无皮|非人", re.I)
+
+
+def _nonhuman_clause(look: str, slots: dict) -> str:
+    """【#342】非人角色的"爪"必须写明是有机的。
+
+    P21 s17/s18/s20 三镜（怪物）连续两轮被 QC 判"多出机械手臂 / 灰色机械手"：
+    提示词里只有 `long bony silver, grey claws on both hands`，"bony claws"在动漫语料里
+    大量对应"机械义肢/赛博爪"，模型于是画出一条带关节的金属手臂。
+    这类否定只能正向写（Qwen 的负向节点是 ConditioningZeroOut，写进负向等于没写）。
+    """
+    txt = " ".join(str(v) for v in (slots or {}).values())
+    if not look or not _NONHUMAN_RE.search(txt):
+        return look
+    return (f"{look}, the claws and hands are bare bone and living grey skin, organic growth, "
+            "no metal, no mechanical joints, no robotic arm, no cybernetic parts")
+
+
+_TWOMOMENT_RE = re.compile(
+    r"(?:change[sd]?\s+)?from\s+([0-9]{1,3}[:：][0-9]{2})\s+(?:to|into)\s+([0-9]{1,3}[:：][0-9]{2})",
+    re.I)
+
+
+def _freeze_moment(p: str) -> str:
+    """【#342】把"从 A 变到 B"的双时刻句压成单帧能画的一刻（取终值）。
+
+    P21 s24 的镜头卡写的是 `numbers on electronic screen change from 00:45 to 00:44`，
+    单帧出图被画成"一块牌子上并排两个数字 00:45 / 00:44"——这帧真走进成片就是个笑话。
+    单帧只能是一刻，变化交给 i2v；所以这里统一改写成 `reads B`。
+    """
+    if not p:
+        return p
+    return _TWOMOMENT_RE.sub(lambda m: f"reads {m.group(2)}", p)
+
+
 def _look_of(slots: dict, base_prompt: str = "") -> str:
     """角色外貌取词：槽位优先，槽位为空则回落到角色基础设定词。
 
@@ -519,7 +556,7 @@ def _look_of(slots: dict, base_prompt: str = "") -> str:
     所以这里必须有兜底，并把 base_prompt 截断成可读片段（去掉画风/版式词）。"""
     look = _flatten_slots(slots or {})
     if look:
-        return look
+        return _nonhuman_clause(look, slots)
     bp = (base_prompt or "").strip()
     if not bp:
         return ""
@@ -529,7 +566,7 @@ def _look_of(slots: dict, base_prompt: str = "") -> str:
     skip = ("style", "render", "reference sheet", "concept art", "character design",
             "8k", "highres", "masterpiece", "game cg", "unreal")
     keep = [x for x in parts if x and not any(s in x.lower() for s in skip)]
-    return ", ".join(keep[:6])
+    return _nonhuman_clause(", ".join(keep[:6]), slots or {"_bp": bp})
 
 
 _TAIL_STOP = {"with", "and", "of", "in", "on", "at", "under", "over", "for", "to",
@@ -635,6 +672,14 @@ def _beauty_short_for(level: str, names: list, chars: dict) -> str:
     try:
         from ..beauty import subject_tokens
         slots = (chars.get(names[0]) or {}) if len(names) == 1 else {}
+        # 【#342】非人角色不许吃人类美颜词：P21 s18（怪物骨爪扣喉）的槽位里带着
+        # `male`，`subject_tokens` 于是给出 "handsome, sharp refined features,
+        # luminous skin" —— 结果这一镜的提示词前半段是帅哥、后半段是骨爪，
+        # 模型交了一张"俊美青年 + 机械手臂掐脖子"（QC：多出机械手臂 / 头大 2.6 头身）。
+        _txt = " ".join(str(v) for v in (slots or {}).values()).lower()
+        if re.search(r"monster|creature|faceless|no face|no facial|undead|corpse|"
+                     r"claw|bony|pale skin|灰色皮肤|怪物|灰人|无脸|无五官|骨爪|无皮|非人", _txt):
+            return ""
         return subject_tokens(level, slots, short=True)
     except Exception:
         return ""
@@ -848,14 +893,31 @@ _MICRO_HAND_RE = re.compile(
 
 
 def _action_short(text: str, char_names: list[str] | None = None,
-                  pronoun: str = "he") -> str:
+                  pronoun: str = "he", keep_multi: bool = True) -> str:
     """动作短句（≤10 词）：中文角色名换成代词、删残留中文、只留单一时刻。
     底模不认中文，"林越 grips..." 里的名字只会变成噪声 token。
 
     【#202】代词按角色性别传（女角色要 she），并把"删完中文只剩标点"这种
     残句清成空串——翻译层失败时动作句会回退中文，删中文后剩下 "he，"
     这种串进提示词，比没有动作更糟。
+
+    【#342】双人镜的第二人动作不能被 10 词上限吃掉。P21 s1 的 ACT 是
+    「林默站在画面左侧俯视；陈老站在画面右侧，撑开雨伞面向林默」，
+    裁剪后只剩 "Lin Mo stands on the left side ... leaning forward to look down"，
+    陈老的手和那把伞整条消失，出图就是"一个人站着、旁边杵着个折伞的老头"。
+    双人 ACT 按分号切段各取一句，拼起来保留两个主语各自的动作。
     """
+    _names = [str(n) for n in (char_names or []) if str(n).strip()]
+    if keep_multi and len(_names) > 1:
+        _segs = [x.strip() for x in re.split(r"[;；]", str(text or "")) if x.strip()]
+        if len(_segs) > 1:
+            _outs = []
+            for _i, _seg in enumerate(_segs[:len(_names)]):
+                _one = _action_short(_seg, [_names[_i]], pronoun, keep_multi=False)
+                if _one:
+                    _outs.append(_one)
+            if len(_outs) > 1:
+                return _clip_words(", ".join(_outs), 24)
     t = _strip_camera_cue(_clean(single_moment(text or "")))
     if not t:
         return ""
@@ -881,6 +943,82 @@ def _action_short(text: str, char_names: list[str] | None = None,
 _PRONOUN_RE = re.compile(
     r"\b(he|she|they|his|her|their|man|men|woman|women|character|characters|"
     r"figure|figures|person|persons|people|crowd|group|kid|child|children)s?\b", re.I)
+
+
+_PROPER_RE = re.compile(r"\b([A-Z][a-z]{1,12}\s+[A-Z][a-z]{1,12})\b")
+
+
+def _split_by_names(text: str, names: list[str]) -> list[str]:
+    """按角色名在句中出现的先后切段（每人一段）。
+
+    【#342】多人镜的动作句一旦拍点化就按逗号切碎，`pick_beat(trigger)` 只取第一拍，
+    第二个人连同他手里的道具整条丢失（P21 s1 陈老撑伞消失）。这里回到"名字"这个
+    稳定锚点：谁先出现谁先开场，切出来的段各自还带自己的动作。
+
+    中文名对不上英文译名（库里存 `陈老`、提示词里是 `Chen Lao`）时退一步：
+    把"连续两个首字母大写的词"当人名候选，取前 N 个切段——译名总是这么生成的。
+    """
+    t = str(text or "")
+    marks: list[tuple[int, str]] = []
+    for n in (names or []):
+        n = str(n or "").strip()
+        if not n:
+            continue
+        i = t.find(n)
+        if i >= 0:
+            marks.append((i, n))
+    if len(marks) < 2:
+        marks = []
+        _seen: set[str] = set()
+        for m in _PROPER_RE.finditer(t):
+            nm = m.group(1)
+            if nm in _seen:
+                continue
+            _seen.add(nm)
+            marks.append((m.start(), nm))
+            if len(marks) >= len([x for x in (names or []) if str(x).strip()]):
+                break
+    marks.sort()
+    # 只取前 len(names) 个标记，避免句尾复述主角时多切一段
+    marks = marks[:len([x for x in (names or []) if str(x).strip()])]
+    if len(marks) < 2:
+        return []
+    segs = []
+    for k, (i, _n) in enumerate(marks):
+        j = marks[k + 1][0] if k + 1 < len(marks) else len(t)
+        seg = t[i:j].strip(" ,;，；。")
+        if seg:
+            segs.append(seg)
+    return segs
+
+
+def _shot_action(best: str, beats: list[dict] | None, char_names: list[str] | None,
+                 pronoun: str = "he") -> str:
+    """首帧动作句：单人走 `_action_short`，双人保留每人各自一句。
+
+    「两个人在一个画面里」不等于「两个人的动作都写进去了」：P21 s1 的卡是
+    「林默前倾俯视；陈老在他右边撑开伞」，成品只有林默，陈老像个路人杵着，
+    伞也折着——因为第二句在拍点化时就被丢掉了。
+    """
+    names = [str(n) for n in (char_names or []) if str(n).strip()]
+    if len(names) > 1:
+        full = " ".join(str((b or {}).get("text") or "") for b in (beats or [])).strip() or best
+        segs = _split_by_names(full, names)
+        if len(segs) > 1:
+            outs = []
+            for _seg in segs:
+                _one = _action_short(_seg, [], pronoun, keep_multi=False)
+                if _one:
+                    # 每人最多 12 词（两人合计 24，压得住 CLIP 预算），
+                    # 截断后剃掉尾部悬空虚词，避免 "leaning forward to" 这种半句
+                    _w = _one.split()[:12]
+                    while _w and _w[-1].strip(",;:").lower() in _TAIL_STOP:
+                        _w.pop()
+                    if len(_w) >= 2:
+                        outs.append(" ".join(_w))
+            if len(outs) > 1:
+                return _clip_words(", ".join(outs), 28)
+    return _action_short(best, names, pronoun)
 
 
 _ENV_REACTIONS = (
@@ -1742,7 +1880,37 @@ def _empty_prompt_clean(prompt: str, n_people: int) -> str:
     return out
 
 
-def _empty_shot_framing(framing: str, n_people: int, props=None) -> str:
+# 【#342】"物质自己在动"的动作词：泥/水/血/火星/尘/雨帘/纸片这类被搅动的碎片，
+# 空镜特写要贴着它们拍，不能退成环境全景。
+_SUBSTANCE_ACT_RE = re.compile(
+    r"splash|spray|spatter|scatter|suspend|suspends|settle|drip|drift|swirl|flutter|"
+    r"tumble|rolls?|spill|ripple|shatter|burst|flare|vibrat|"          # 英文
+    r"溅|洒|扬|飘|散|浮|坠|滴|晃|碎|翻涌|腾起|蒸|洒落",                 # 中文（中文槽也传进来）
+    re.I)
+
+
+def _closeup_scene(scene_concept: str, framing: str, n_people: int, int_ext: str = "") -> str:
+    """【#342】空镜特写不许把整条场景概念写进提示词。
+
+    P21 s24 是「便利店电子屏数字跳变·特写」，场景锚写着
+    `unattended convenience store interior, neat rows of fully stocked shelves`，
+    模型照着这条交了一张收银台+货架全景（QC：要特写、画面接近全景；画风还滑成写实照片）。
+    `detail view` 这类景别词压不过一条完整的空间描述——空镜特写只需要
+    "那块表面 + 光"，地点退成虚化背景，由前后镜交代。
+    """
+    txt = str(scene_concept or "")
+    if n_people or not txt:
+        return txt
+    if not re.search(r"\bclose-?up\b|detail view|tight insert|特写", str(framing or ""), re.I):
+        return txt
+    bg = "a dark blurred street behind the detail" if str(int_ext or "").strip() == "外" \
+        else "a dark blurred interior behind the detail"
+    # 注意：这里不能带 "close-up/detail view" 字样——下游 `_scene_short` 会再改一次，
+    # 拼出 `an detail view detail of the place` 这种坏词（P21 s24 实测）。
+    return f"{bg}, the location itself is out of focus and not readable"
+
+
+def _empty_shot_framing(framing: str, n_people: int, props=None, action: str = "") -> str:
     """空镜不许用 close-up 当景别。
 
     【#303 现场】P14 s9 是「空镜·末班站台特写」，提示词因此写成
@@ -1759,10 +1927,42 @@ def _empty_shot_framing(framing: str, n_people: int, props=None) -> str:
     if n_people or not framing:
         return framing
     if re.search(r"\bclose-?up\b|\bmedium\b", framing, re.I):
+        _is_close = bool(re.search(r"\bclose-?up\b", framing, re.I))
         if props:
             return ("macro close-up on the object surface, the object fills the frame edge to edge, "
                     "shallow depth of field, the surroundings fall out of focus")
-        return "detail shot of the empty space, no people, the place itself is the subject"
+        if not _is_close:
+            # 空镜"中景"：留一点空间，但不给广角全景。
+            return ("medium detail view of the spot where this beat happens, one surface or object "
+                    "dominates the frame, the space beyond it falls out of focus, "
+                    "no wide establishing view of the location")
+        # 【#342】没有任何道具、但画面主体是**物质在动**（泥点溅起 / 水花 / 火星 / 尘埃）时，
+        # "detail shot of the empty space, the place itself is the subject" 会把场景整条画出来：
+        # P21 s3 是「泥点溅起·特写」，模型交了一张整条雨巷的广角（QC 判"要特写、画面接近全景"）。
+        # 空镜的"特写"必须落在**那块地面**上，并且明确禁止广角街景。
+        if _SUBSTANCE_ACT_RE.search(str(action or "")):
+            return ("extreme close-up on the patch of ground where the motion happens, the stirred "
+                    "substance and the flying particles fill most of the frame at arm's length, the "
+                    "wet surface texture fills the lower half edge to edge, the background dissolves "
+                    "into a soft out-of-focus wall, no wide street view, no readable architecture")
+        # 【#342】空镜特写的主体是**电子屏**时，必须点名"那块屏"本身。
+        # P21 s24 是「便利店电子屏数字跳变·特写」，"the detail that carries this beat"
+        # 这种泛化说法让模型把整个便利店画了出来（QC：要特写、画面接近全景）；
+        # 一次真机出图更离谱——画成一块巨大的"头顶双屏"，两个数字并排。
+        if re.search(r"\bscreen\b|\bdisplay\b|\bmonitor\b|屏|数字", str(action or ""), re.I):
+            return ("extreme close-up on one small electronic display panel, the panel itself fills "
+                    "the middle of the frame, its glowing digits are the only thing in focus, the "
+                    "plastic housing edge is visible around the digits, everything else dissolves "
+                    "into soft green bokeh, no wide view of the room, no readable shelves, "
+                    "only one screen in frame")
+        # 【#342】剩下的空镜特写（没有道具、动作也不是物质飞散）仍然不能退回
+        # "the place itself is the subject"——P21 s24 是「电子屏数字跳变·特写」，
+        # 那句话把它画成了室内全景（QC：要特写、画面接近全景）。
+        # 空镜说"特写"必须是**承载这个 beat 的那块表面**，空间只能虚着暗示。
+        return ("extreme close-up on the detail that carries this beat, that detail fills most of "
+                "the frame at arm's length, its surface is legible edge to edge, the space behind "
+                "it dissolves into soft out-of-focus depth, no wide view of the room, "
+                "no readable architecture beyond the immediate foreground")
     return framing
 
 
@@ -1808,7 +2008,7 @@ def _restore_tool_subject(action_zh: str, action_en: str, props, props_db,
     return action_en
 
 
-def _two_shot_framing(framing: str, n_people: int, props=None) -> str:
+def _two_shot_framing(framing: str, n_people: int, props=None, action: str = "") -> str:
     """双人「特写」改写成「双人特写 two-shot」。
 
     【#303 现场】P14 s16 镜头卡写的是「特写」，画面里却要同时装下周城和苏芮——
@@ -1817,7 +2017,7 @@ def _two_shot_framing(framing: str, n_people: int, props=None) -> str:
     双人特写本来就该是 "two-shot"：两个头肩占满画幅，不是把两个人拍成远景。
     """
     if n_people < 2 or not framing:
-        return _empty_shot_framing(framing, n_people, props)
+        return _empty_shot_framing(framing, n_people, props, action)
     if re.search(r"\bclose-?up\b", framing, re.I) and "medium" not in framing.lower():
         return framing.replace("close-up", "close-up two-shot").replace("closeup", "close-up two-shot")
     return framing
@@ -4097,6 +4297,11 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
             prop_notes.setdefault("ambient_structure", []).append(
                 f"{name}({cnt})")
             continue
+        # 【#342】地面/空气里的物质（泥水/积水/血迹/烟雾/垃圾）不是道具：
+        # 不可拿取的东西一旦成 core 道具，会白出一张设计板并作为参考图注入首帧。
+        if _is_ambient_substance(name):
+            prop_notes.setdefault("ambient_substance", []).append(f"{name}({cnt})")
+            continue
         # 【#327】手持镜里被攥/举/托的道具，只出现一次也是叙事道具（断玉只被掏出来一次，
         # 按"出现≥2次"的旧口径会连人带玉一起丢掉，镜头里就剩空手做动作）。
         if cnt >= 2 or _is_text_paper_prop(name) or _held_in_action(all_shots, name):
@@ -4176,6 +4381,28 @@ _BODY_VFX_WORDS = ("青纹", "剑纹", "血纹", "魔纹", "纹路", "利爪", "
 def _is_body_vfx_prop(name: str) -> bool:
     n = (name or "").strip()
     return bool(n) and any(w in n for w in _BODY_VFX_WORDS)
+
+
+# 【#342】环境物质不是道具。P21 ep9 现场：镜头里写了「泥水」，全片出现 2 次，
+# 于是被晋升成 core 道具候选 —— 如果用户全选确认，资产库会多出一张「泥水设计板」，
+# 首帧还会把它当道具参考图注入（一摊泥水当信物摆）。
+# 判据：不可拿取、无边界、属于地面/空气/天气的物质。它们属于场景槽位 elements。
+_AMBIENT_SUBSTANCE_WORDS = (
+    "泥水", "积水", "雨水", "水洼", "水渍", "血迹", "血泊", "血污", "油污",
+    "灰尘", "尘土", "烟尘", "烟雾", "雾气", "薄雾", "蒸汽", "水汽", "灰烬",
+    "垃圾", "碎玻璃", "纸屑", "落叶", "污渍", "霉斑", "锈迹", "裂痕",
+)
+_AMBIENT_SUBSTANCE_EN = ("muddy water", "puddle", "rainwater", "blood pool", "stain",
+                         "dust cloud", "mist", "steam", "ash", "trash", "debris")
+
+
+def _is_ambient_substance(name: str) -> bool:
+    n = (name or "").strip()
+    if not n:
+        return False
+    nl = n.lower()
+    return (any(w in n for w in _AMBIENT_SUBSTANCE_WORDS)
+            or any(w in nl for w in _AMBIENT_SUBSTANCE_EN))
 
 
 # 手持动词：道具在这句里被"拿/托/举"，哪怕全片只出现一次也是叙事道具，不能当陈设丢掉
@@ -5687,7 +5914,7 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     lip = bool(project.lifelike) if project else True
     lfull = bool(getattr(project, "lifelike_full", 0)) if project else False
     await _assemble_shot_prompts(db, ep.project_id, preset, all_shots, new_chars, new_scenes,
-                                 lifelike=lip, lifelike_full=lfull)
+                                 lifelike=lip, lifelike_full=lfull, episode_id=ep.id)
     persist_shots(db, ep.id, ep.project_id, all_shots)
 
     # 【#333】整集 QA：单场 QA 看不出的"全片都在动 / 全是特写"在这层才暴露。
@@ -6030,9 +6257,63 @@ def _rig_of_row(row) -> dict | None:
     return d if isinstance(d, dict) and d else None
 
 
+_RAIN_CUE = ("暴雨", "大雨", "小雨", "雨夜", "雨幕", "下着雨", "淋雨", "雨水", "雷雨")
+_RAIN_TOKEN_RE = re.compile(r"\b(rain|rainy|rainfall|downpour|drizzle|shower|rain\s?streaks?)",
+                            re.I)
+
+
+def _weather_guard(prompt: str, int_ext: str, rainy: bool) -> str:
+    """【#342】室外镜的降雨持续性守卫（只补词，不改别的）。
+
+    只对**室外**生效：室内镜的天气由 `_gate_weather_on_save` 反向清掉，
+    两边口径必须互斥，否则刚补上就被门禁删。
+    """
+    p = str(prompt or "")
+    if not rainy or str(int_ext or "").strip() != "外":
+        return p
+    if _RAIN_TOKEN_RE.search(p):
+        return p
+    return (f"{p}, heavy rain falling through the frame, visible rain streaks in the air, "
+            "soaked wet ground mirroring the light, rain splashing off surfaces")
+
+
+_UMBRELLA_OPEN_CN = ("撑开雨伞", "撑伞", "撑开伞", "打开伞", "举伞", "伞撑开")
+
+
+def _umbrella_guard(prompt: str, cn_text: str) -> str:
+    """【#342】"撑开雨伞"必须真的撑开。
+
+    P21 s1 的卡写着「陈老撑开雨伞面向林默」，翻译器只给了 `holding an umbrella`，
+    道具槽又是折伞设定（`a compact black folding umbrella`），出图就是一把折着的伞，
+    暴雨里撑着把收好的伞——动作与道具都没错，语义整体错了。
+    这里只在中文写了"撑开/撑/打开"且英文没写 open 时补一句姿态。
+    """
+    p = str(prompt or "")
+    cn = str(cn_text or "")
+    if not p or not any(k in cn for k in _UMBRELLA_OPEN_CN):
+        return p
+    if "umbrella" not in p.lower():
+        return p
+    # 【#342 二修】只"追加"没用：同一段提示词里还留着两处折伞事实——
+    # ① 道具槽 `a compact black folding umbrella`（设定给的是折伞），
+    # ② 动作句 `holding an umbrella`（状态被翻译丢掉）。
+    # 追加句的权重压不过这两处，P21 s1 第三版依旧画一把折着的伞（刚剔了参考图也一样）。
+    # 所以这里就地改写：把 folding 改成 open，把动作句补成"举过头顶"。
+    out = re.sub(r"(?i)\b(?:a|an|the)\s+(?:\w+\s+){0,3}?folding umbrella\b",
+                 "an open black umbrella", p)
+    out = re.sub(r"(?i)holding an umbrella\b(?![^,]{0,14}\bopen\b)",
+                 "holding an open umbrella up over the head", out)
+    if re.search(r"\bopen(ed)?\b[^,]{0,24}\bumbrella|umbrella\b[^,]{0,30}\b(open|spread|unfolded)|open black umbrella",
+                 out, re.I):
+        return out
+    return (f"{out}, the umbrella is held open overhead, its canopy spread above the character, "
+            "the shaft gripped in one raised hand")
+
+
 async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
                                  new_chars: list[dict], new_scenes: list[dict],
-                                 lifelike: bool = True, lifelike_full: bool = False):
+                                 lifelike: bool = True, lifelike_full: bool = False,
+                                 episode_id: int | None = None):
     """每镜头首帧/尾帧/视频提示词组装（M2.6 源码级增强版）。
 
     流程（借鉴 Jellyfish shot_video_prompt_pack + ArcReel 模板引擎）：
@@ -6053,6 +6334,19 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         _gate_vfx_indoor(_sh)
     _proj = db.get(_Proj, project_id)
     _genre = (getattr(_proj, "genre", "") if _proj else "") or ""
+    # 【#342】本集是否"在雨里"：优先看剧本正文，其次看场景名。
+    _rainy_episode = False
+    try:
+        _script_txt = ""
+        if episode_id:
+            from ..db import Episode as _Ep
+            _ep = db.get(_Ep, episode_id)
+            _script_txt = (_ep.script_text or "") if _ep else ""
+        _rainy_episode = bool(
+            any(k in _script_txt for k in _RAIN_CUE)
+            or any("雨" in str(sh.get("scene_name") or "") for sh in shots))
+    except Exception:
+        _rainy_episode = False
     # 全片光影/色彩预设（RHTV 节点底部那类滤镜层）：只写提示词，不耗 token、不调云端
     _proj_grade = (getattr(_proj, "light_grade", "") if _proj else "") or ""
     # 【#307】颜值档：glow/fresh/raw。glow 时人物镜要"美型脸 + 亮面主光 + 眼神光"，
@@ -6114,6 +6408,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         shot["characters"] = _uniq_names(shot.get("characters"))
         char_looks = [_look_of(chars.get(n, {}), base_looks.get(n, '')) for n in shot["characters"]]
         char_looks = [x for x in char_looks if x]
+        # 【#342】兜底再过一道非人爪约束：char_looks 可能是库里旧串，_look_of 改不到它
+        char_looks = [_nonhuman_clause(x, {"_self": x}) for x in char_looks]
         # 【#325 P18 现场】"这一镜有没有人"必须看 characters，不能看 char_looks。
         # 拆解刚跑完时资产行还没确认（`confirm-candidates` 在后），char_looks 全空，
         # 20 个有人物的镜头被整段当成**空镜**：
@@ -6198,8 +6494,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             "style_lock": s["style_lock"] if _has_cast else style_lock_for("scene", preset),
             # #323：含人物的镜头不许带"空场/无人"词（unoccupied interior space / empty set）。
     # 这类词与人形互相抵消，是"人物锁不住"的稳定来源之一。
-    "scene": (director_pass.strip_empty_set(_clean(scene_concept))
-              if _has_cast else _clean(scene_concept)),
+    "scene": (_closeup_scene(_clean(scene_concept),
+                                     slots_en.get("framing_start") or slots_en.get("shot_size", ""),
+                                     len(shot.get("characters") or []), shot.get("int_ext", ""))
+                      if not _has_cast else director_pass.strip_empty_set(_clean(scene_concept))),
             "characters": (", ".join(_clean(x) for x in char_looks)
                            + _multi_layout_hint(shot.get("characters"), char_looks,
                                                 action=shot.get("action") or "",)),
@@ -6214,7 +6512,11 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             "layout": _multi_layout_hint(shot.get("characters"), char_looks,
                                                 _en_of(shot, "blocking", shot.get("blocking") or ""),
                                                 action=shot.get("action") or ""),
-            "scene_short": _scene_short(scene_concept),
+            "scene_short": _scene_short(_closeup_scene(
+                _clean(scene_concept),
+                slots_en.get("framing_start") or slots_en.get("shot_size", ""),
+                len(shot.get("characters") or []), shot.get("int_ext", ""))
+                if not _has_cast else _clean(scene_concept)),
             "props_short": _props_short(_props),
             "light_short": _with_beauty_light(
                 _light_short_grade(_en_of(shot, "light", slots_en.get("light", "")),
@@ -6226,7 +6528,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                     _framing_angle_short(
                         slots_en.get("framing_start") or slots_en.get("shot_size", ""),
                         shot.get("camera_angle", "")),
-                    len(shot.get("characters") or []), _props),
+                    len(shot.get("characters") or []), _props,
+                    " ".join(str(x or "") for x in (
+                        shot.get("composition"), shot.get("action"),
+                        shot.get("blocking"), shot.get("subject_action")))),
                 " ".join(str(x or "") for x in (shot.get("composition"), shot.get("action"),
                                                 shot.get("blocking"), shot.get("subject_action"))),
                 shot.get("shot_size", "")),
@@ -6286,9 +6591,9 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         vars_ff = dict(common)
         _act_ff = ", ".join(x for x in (_posture_phrase(_posture, shot.get("characters") or [], slots_en.get("shot_size", "")),
                                         _bind_subject(
-            _action_short(_best_action(pick_beat(beats, "trigger"),
-                                       _en_of(shot, "action", slots_en.get("subject_action", ""))),
-                          shot.get("characters"), _pn),
+            _shot_action(_best_action(pick_beat(beats, "trigger"),
+                                      _en_of(shot, "action", slots_en.get("subject_action", ""))),
+                         beats, shot.get("characters"), _pn),
             shot.get("characters"), slots_en.get("shot_size", ""), _pn)) if x)
         # 【#286 真 bug】动作翻译/拍点两头都空时，_act_ff 会变成空串，整条首帧提示词里
         # **一个主语都没有**（P14 s29/s32 实测："close-up, key object centered, sharp detail"
@@ -6320,13 +6625,19 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         # S22 掏芯片）模型会把手当主体放大（实测出一只占满下半幅的巨手）。
         # 触发条件放宽到"有接触或手里有道具"，因为动作原文常常只写 push/hold、不写 hand。
         _sz_ff = slots_en.get("shot_size", "") or ""
+        # 【#342】`slots_en["shot_size"]` 已经是**英文**（"wide shot, full body visible…"），
+        # 下面用中文景别做的排除条件（特写/大特写/远景/全景）拿它比对永远不成立，
+        # 于是全景镜也被灌 `framed from the waist up`——P21 s1（全景）实测同时出现
+        # "wide shot" 与 "framed from the waist up"，模型只认后者，全景被画成半身。
+        # 排除条件必须读中文原值。
+        _sz_cn = str(shot.get("shot_size") or "")
         _prop_out = str(shot.get("contact_kind") or "") == "prop_out"
         if _prop_out:
             # 拆分出来的人物镜：手在身侧、空着，动作里明确"低头看地面"
             vars_ff["action"] = ", ".join(x for x in (
                 vars_ff.get("action") or "",
                 "looking down at the ground") if x)
-        if (not any(k in _sz_ff for k in ("特写", "大特写", "远景", "全景"))
+        if (not any(k in _sz_cn for k in ("特写", "大特写", "远景", "全景"))
                 and not _prop_out   # 道具出画镜不写"腰以上"（会和中全景打架）
                 and not _handish   # 已退回中全景时不能再写"腰以上"，两句会打架
                 # 【#306】远景/全景更不能写"腰以上"：S1 提示词里同时有
@@ -6446,6 +6757,15 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             shot.get("image_prompt", ""),
             slots_en.get("framing_start") or shot.get("shot_size", ""),
             n_cast=len(shot.get("characters") or []))
+
+        # 【#342】天气持续性守卫：整集在暴雨里的戏，室外镜不许"雨停了"。
+        # P21 ep9 现场：1-1/1-2 两场 12 个外景镜里 s1–s4、s9 提示词只有场景锚的
+        # `puddles`（湿地面），没有一句降雨——"暴雨夜巷口"出成了"雨后夜巷口"。
+        # 拆解 LLM 写不写雨完全随机，靠它自觉等于放弃；这里按本集剧本 + 内外景补。
+        shot["image_prompt"] = _weather_guard(
+            shot.get("image_prompt", ""), shot.get("int_ext", ""), _rainy_episode)
+        shot["image_prompt"] = _umbrella_guard(
+            shot.get("image_prompt", ""), str(shot.get("subject_action") or ""))
 
         # 2) 尾帧：动作收束（aftermath）
         if shot.get("needs_end_frame"):
@@ -6604,6 +6924,21 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         print(f"[#334] 体检跳过：{type(_e).__name__}: {_e}", flush=True)
 
 
+def _dedupe_saved(txt: str) -> str:
+    """入库前过一遍段落去重。
+
+    【#342】出图口（shot_service 约 4335 行）一直有 dedupe 兜底，但**库里存的是脏文本**：
+    P21 24 镜的 image_prompt 全带 `warm skin, warm skin`（颜值层肤色句 + _face_marks 肤色锚
+    各写一次）。界面卡、提示词复检、导出的提示词文件看到的都是重复词，用户会以为提示词层
+    没修好。入库前统一去一次，出图口径不变、显示口径也干净。
+    """
+    try:
+        from .prompt_clean import dedupe_prompt
+        return dedupe_prompt(str(txt or ""))
+    except Exception:
+        return txt
+
+
 def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
     """镜头卡落库（故事板数据层）：重建本集 shots（重拆即覆盖，保留已生成首尾帧路径）。"""
     from ..db import Shot
@@ -6656,10 +6991,10 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             characters_json=json.dumps(_uniq_names(sh.get("characters", [])), ensure_ascii=False),
             props_json=json.dumps(_uniq_names(sh.get("props", [])), ensure_ascii=False),
             dialogue=sh.get("dialogue", ""), sfx=sh.get("sfx", ""),
-            image_prompt=_gate_weather_on_save(sh.get("image_prompt", ""), sh),
-            end_frame_prompt=_gate_weather_on_save(sh.get("end_frame_prompt", ""), sh),
-            video_prompt=_gate_weather_on_save(sh.get("video_prompt", ""), sh),
-            key_frame_prompt=sh.get("key_frame_prompt", ""),
+            image_prompt=_dedupe_saved(_gate_weather_on_save(sh.get("image_prompt", ""), sh)),
+            end_frame_prompt=_dedupe_saved(_gate_weather_on_save(sh.get("end_frame_prompt", ""), sh)),
+            video_prompt=_dedupe_saved(_gate_weather_on_save(sh.get("video_prompt", ""), sh)),
+            key_frame_prompt=_dedupe_saved(sh.get("key_frame_prompt", "")),
             action_beats_json=json.dumps(sh.get("action_beats", []), ensure_ascii=False),
             atmosphere=sh.get("atmosphere", ""),
             mood_tags_json=json.dumps(sh.get("mood_tags", []), ensure_ascii=False),
@@ -6719,6 +7054,17 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                       .order_by(Shot.idx)).all()
     if not rows:
         return 0
+    # 【#342】本集是否"在雨里"（同拆解路径口径）
+    _rainy_ep = False
+    try:
+        from ..db import Episode as _Ep2
+        _ep2 = db.get(_Ep2, episode_id)
+        _txt2 = (_ep2.script_text or "") if _ep2 else ""
+        _rainy_ep = bool(
+            any(k in _txt2 for k in _RAIN_CUE)
+            or any("雨" in str(getattr(x, "scene_name", "") or "") for x in rows))
+    except Exception:
+        _rainy_ep = False
     chars = {c.name: json.loads(c.prompt_json or "{}")
              for c in db.scalars(select(Character)
                                  .where(Character.project_id == project_id)).all()}
@@ -6853,6 +7199,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         d["characters"] = _uniq_names(d.get("characters"))
         char_looks = [_look_of(chars.get(n, {}), base_looks.get(n, '')) for n in d["characters"]]
         char_looks = [x for x in char_looks if x]
+        # 【#342】兜底再过一道非人爪约束
+        char_looks = [_nonhuman_clause(x, {"_self": x}) for x in char_looks]
         _has_cast = bool(d["characters"])   # #325 有人与否看 characters，不看外观槽
         _lf, _q = _dedupe_pair(
             lifelike_tokens(preset, human=_has_cast, pose=False,
@@ -6898,8 +7246,11 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "style_lock": s["style_lock"] if _has_cast else style_lock_for("scene", preset),
             # #323：含人物的镜头不许带"空场/无人"词（unoccupied interior space / empty set）。
     # 这类词与人形互相抵消，是"人物锁不住"的稳定来源之一。
-    "scene": (director_pass.strip_empty_set(_clean(scene_concept))
-              if _has_cast else _clean(scene_concept)),
+    "scene": (_closeup_scene(_clean(scene_concept),
+                                     r.framing_start or r.shot_size or "",
+                                     len(d.get("characters") or []),
+                                     getattr(r, "int_ext", "") or "")
+                      if not _has_cast else director_pass.strip_empty_set(_clean(scene_concept))),
             "characters": (", ".join(_clean(x) for x in char_looks)
                            + _multi_layout_hint(d.get("characters"), char_looks,
                                                 action=d.get("action") or "")),
@@ -6910,7 +7261,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "layout": _multi_layout_hint(d.get("characters"), char_looks,
                                            _en_of(d, "blocking", d.get("blocking", "")),
                                            action=d.get("action") or ""),
-            "scene_short": _scene_short(scene_concept),
+            "scene_short": _scene_short(_closeup_scene(
+                _clean(scene_concept), r.framing_start or r.shot_size or "",
+                len(d.get("characters") or []), getattr(r, "int_ext", "") or "")
+                if not _has_cast else _clean(scene_concept)),
             "props_short": _props_short(_props),
             "light_short": _with_beauty_light(
                 _light_short_grade(_en_of(d, "light", r.light or ""),
@@ -6921,7 +7275,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "framing_short": _apply_hand_safe(
                 _two_shot_framing(
                     _framing_angle_short(r.framing_start or r.shot_size or "", r.camera_angle or ""),
-                    len(d.get("characters") or []), d.get("props") or []),
+                    len(d.get("characters") or []), d.get("props") or [],
+                    " ".join(str(x or "") for x in (r.composition, d.get("action"),
+                                                    d.get("blocking"), r.subject_action))),
                 " ".join(str(x or "") for x in (r.composition, d.get("action"),
                                                 d.get("blocking"), r.subject_action)),
                 r.shot_size or ""),
@@ -6970,9 +7326,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                             + " " + _en_of(d, "subject_action", ""),
                             " ".join(str(x or "") for x in (d.get("action"), r.subject_action))),
                                              _bind_subject(
-                _action_short(_best_action(pick_beat(d["action_beats"], "trigger"),
-                                           _en_of(d, "action", d["action"])),
-                              d.get("characters"), _pn),
+                _shot_action(_best_action(pick_beat(d["action_beats"], "trigger"),
+                                          _en_of(d, "action", d["action"])),
+                             d["action_beats"], d.get("characters"), _pn),
                 d.get("characters"), r.shot_size or "", _pn)) if x),
             "motion": _motion_image_tokens(d.get("motion") or {}),
             "lens": _en_lens(d.get("focal_length", "")),
@@ -7036,6 +7392,12 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         r.image_prompt = director_pass.fit_framing(
             r.image_prompt, r.framing_start or r.shot_size or "",
             n_cast=len(d.get("characters") or []))
+        # 【#342】重组装路径同样要过天气持续性守卫（与拆解路径同一判据），
+        # 否则「重组装提示词」点一次就把补上的降雨词弄丢。
+        r.image_prompt = _weather_guard(
+            r.image_prompt, getattr(r, "int_ext", "") or "", _rainy_ep)
+        r.image_prompt = _umbrella_guard(
+            r.image_prompt, str(getattr(r, "subject_action", "") or ""))
         # 【#334】重组装也必须过手部体检：这条路径不经过 _assemble_shot_prompts，
         # 漏掉就会出现"重建了提示词但畸形手照旧"（首版实测正是如此）。
         from . import prompt_optimizer as _po
@@ -7043,16 +7405,34 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             r.image_prompt = f"{r.image_prompt}, {_po.hand_guard()}"
         # 【#340】重组装同样要补构图/比例/时代三层约束——这条路径不经过 enforce，
         # 漏掉就出现"提示词重建了但现代工装靴、头顶被裁照旧"（与 #334 手部同一种漏法）。
-        if not _po.has_look_guard(r.image_prompt or ""):
-            _blade = any("剑" in str(x) or "刀" in str(x) for x in (d.get("props") or []))
-            _g = _po.shot_guards(r.shot_size or "", len(d.get("characters") or []), _blade)
-            if _g:
-                r.image_prompt = f"{r.image_prompt}, {_g}"
+        # 【#342】时代词只在 `_premodern` 为真时加：现代都市题材（外卖员/便利店）曾被
+        # 无条件追加 `period-accurate ancient Chinese wardrobe … no sneakers`，等于让当代角色穿古装布靴。
+        _pm = _po._premodern(d)
+        _gnd = _po._grounded(d)
+        if _gnd:
+            # 躺/跪/坐镜里残留的"双脚落地"要就地改写，否则段认领会让守卫跳过它
+            r.image_prompt = _po.fix_grounded_stance(r.image_prompt or "")
+        _blade = any(re.search(r"剑|刀|sword|blade", str(x), re.I) for x in (d.get("props") or []))
+        _g = _po.ensure_shot_guards(r.image_prompt or "", r.shot_size or "",
+                                    len(d.get("characters") or []), _blade, premodern=_pm,
+                                    grounded=_gnd)
+        if _g:
+            r.image_prompt = f"{r.image_prompt}, {_g}"
         # 【#340】前现代题材的鞋型串帮词（`a foot in a shoe` → 布靴）：enforce 只在
         # 拆解路径跑，这条重组装路径得自己过一遍，否则 s9 出图仍是现代工装靴。
-        _wear = _po.fix_era_wear(r.image_prompt or "") if _po._premodern(d) else (r.image_prompt or "")
+        _wear = _po.fix_era_wear(r.image_prompt or "") if _pm else (r.image_prompt or "")
         if _wear != (r.image_prompt or ""):
             r.image_prompt = _wear
+        # 【#342】非人爪收口：无论 char_looks 从哪条路径进来（库里的旧串 / _look_of 新算的），
+        # 只要最终提示词里出现 claw，就把"有机骨爪"钉死。P21 s17/s18/s20 连续两轮
+        # 被判"多出机械手臂 / 灰色机械手"，全部出在这一处没兜住。
+        if (_NONHUMAN_RE.search(r.image_prompt or "")
+                and "no robotic arm" not in (r.image_prompt or "")):
+            r.image_prompt = (f"{r.image_prompt}, the claws and hands are bare bone and living "
+                              "grey skin, organic growth, no metal, no mechanical joints, "
+                              "no robotic arm, no cybernetic parts")
+        # 【#342】双时刻动作压成单帧一刻（"00:45 变 00:44" 曾出成并排两个数字）
+        r.image_prompt = _freeze_moment(r.image_prompt or "")
         # 重组装同样回写每人外观短句（顺序同 characters_json）
         r.char_looks_json = json.dumps(char_looks or [], ensure_ascii=False)
         if len(d.get("characters") or []) == 2:
@@ -7210,6 +7590,12 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         r.exit_state_cn = d.get("exit_state_cn", "") or ""
         # 注意：prompt_template_id 已在上方按"单镜自定义 > 默认"写为 tid_x，
         # 此处不得再用 tid_ff 无条件覆盖（否则单镜特殊模板被重组操作抹掉）。
+    # 【#342】重组装同样要把重复段清掉（`warm skin, warm skin` 这类）：
+    # 出图口有 dedupe 兜底，但库里存脏文本时界面卡与提示词复检都会误报。
+    for r in rows:
+        r.image_prompt = _dedupe_saved(r.image_prompt or "")
+        r.video_prompt = _dedupe_saved(r.video_prompt or "")
+        r.end_frame_prompt = _dedupe_saved(r.end_frame_prompt or "")
     db.commit()
     return len(dicts)
 
@@ -7493,6 +7879,41 @@ def _entity_script_excerpt(db, project_id: int, name: str, max_lines: int = 30) 
     return "\n".join(lines)
 
 
+_ERA_MODERN_WORDS = ("modern", "city", "urban", "apartment", "office", "school", "hospital",
+                     "street", "subway", "convenience", "smartphone", "car", "internet",
+                     "campus", "neon", "factory", "dormitory")
+_ERA_PERIOD_WORDS = ("ancient", "imperial", "dynasty", "sect", "palace", "temple", "jianghu",
+                     "martial", "immortal", "cultivation", "medieval", "warrior", "wuxia")
+# 现代族题材的硬禁清单：只写"现代"不够，模型会把「伞」升级成「油纸伞」。
+_ERA_MODERN_BAN = ("oil-paper umbrella", "paper umbrella", "brass ribs", "bronze vessel",
+                   "bamboo slip", "paper lantern", "hanfu", "ancient costume", "silk robe",
+                   "cloth boots", "puttees", "horse-drawn", "oil lamp", "wooden hairpin",
+                   "油纸伞", "铜器", "竹简", "灯笼", "汉服", "古装")
+
+
+def _era_family(genre_key: str) -> str:
+    """项目年代族：modern / period / any（统一走 style_vocab.era_family）。"""
+    from ..style_vocab import era_family as _ef
+    return _ef(genre_key)
+
+
+def _era_world_ctx(genre_key: str, genre_label: str, preset_label: str) -> str:
+    """槽位重铸的世界观上下文：年代约束**双向**。"""
+    fam = _era_family(genre_key)
+    head = f"项目题材：{genre_label or '未指定'}；画风：{preset_label}\n"
+    if fam == "modern":
+        return (head + "年代族：现代现实（当代都市）。所有年代/世界观字段必须是当下真实世界的器物——"
+                "手机、电动车、便利店、白炽灯/霓虹灯、现代服装与现代鞋靴、现代建筑材料。"
+                "**严禁**出现任何古装或前现代器物：" + "、".join(_ERA_MODERN_BAN[:12]) + "；"
+                "「伞」只能写 modern folding umbrella / black nylon umbrella with metal shaft，"
+                "不得写 oil-paper；金属件写 stainless steel / aluminum，不得写 brass / bronze。\n")
+    if fam == "period":
+        return (head + "年代族：前现代（古装/玄幻/民国等）。所有年代/世界观字段必须与题材一致："
+                "玄幻/仙侠/古装题材不得写出现代都市、现代器物（手机/汽车/霓虹/电灯）或当代服装。\n")
+    return (head + "所有年代/世界观字段必须与上面的题材画风一致：玄幻/仙侠/古装题材不得写出现代都市、"
+            "现代器物或当代服装；现代都市题材不得写油纸伞/铜器/古装等前现代器物。\n")
+
+
 async def rebuild_slots(db, task, params: dict):
     """旧资产槽位重铸：从「名称+描述」按方法论模板反推结构化槽位（本地 LLM）。"""
     from ..db import Character, Scene, Prop, Project
@@ -7517,9 +7938,11 @@ async def rebuild_slots(db, task, params: dict):
     _genre_key = (getattr(project, "genre", "") or "") if project else ""
     _genre_label = (GENRE_VOCAB.get(_genre_key) or {}).get("label", "") if _genre_key else ""
     _preset_label = (_SP.get(preset) or {}).get("label", preset)
-    world_ctx = (f"项目题材：{_genre_label or '未指定'}；画风：{_preset_label}\n"
-                 "所有年代/世界观字段必须与上面的题材画风一致："
-                 "玄幻/仙侠/古装题材不得写出现代都市、现代器物或当代服装。\n")
+    # 【#342】年代守卫必须是**双向**的。原来只写了「玄幻/仙侠不得写现代」，
+    # 于是反向闸门完全敞开：P21（奇幻脑洞·现代都市）的「雨伞」被写成
+    # "classic black oil-paper umbrella … brass ribs"（油纸伞+铜伞骨），
+    # 现代外卖员撑一把古装伞。这里按题材 setting 判年代族，两个方向都给硬约束。
+    world_ctx = _era_world_ctx(_genre_key, _genre_label, _preset_label)
     prompt = (f"{world_ctx}资产类型：{etype}\n名称：{params['name']}\n描述：{params['description']}\n\n"
               f"填写规则：{SLOT_GUIDE[etype]}\n"
               f"额外要求：{_PREFILL_RULES.get(etype, '')}\n\n"
@@ -7536,6 +7959,21 @@ async def rebuild_slots(db, task, params: dict):
                       f"（描述缺失/占位，以下为剧本正文中该实体出场的片段，从中提取外观与设定信息）\n"
                       f"剧本片段：\n{excerpt}\n\n"
                       f"填写规则：{SLOT_GUIDE[etype]}\n\n"
+                      f"输出 JSON：\n{{\n  \"slots\": {{\n{schema}\n  }}\n}}")
+    else:
+        # 【#342】非占位描述也要喂剧本片段。P21 ep9 的「怪物」描述只写了
+        # "便利店门外的灰人本体，动作迟缓"，LLM 于是按名字通用先验画成一个
+        # 獠牙肌肉野人（皮背心+破洞牛仔裤）；而剧本原文是"灰人炸裂成碎片、
+        # 在空中重组、更高大狰狞、面目全非、面部完全对称、利爪"。
+        # 造型归剧本不归名字——有出场片段就必须给 LLM 看。
+        excerpt = _entity_script_excerpt(db, row.project_id, params["name"])
+        if excerpt:
+            prompt = (f"{world_ctx}资产类型：{etype}\n名称：{params['name']}\n"
+                      f"描述：{params['description']}\n"
+                      f"（以下为剧本中该实体出场的原文片段，造型/材质/体量以剧本为准，"
+                      f"不要按名字的通用印象发挥）\n剧本片段：\n{excerpt}\n\n"
+                      f"填写规则：{SLOT_GUIDE[etype]}\n"
+                      f"额外要求：{_PREFILL_RULES.get(etype, '')}\n\n"
                       f"输出 JSON：\n{{\n  \"slots\": {{\n{schema}\n  }}\n}}")
 
     update_progress(db, task, 0.1, "调用本地 LLM 反推槽位")

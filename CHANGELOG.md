@@ -1,5 +1,19 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#342 P21 换画风族冒烟：日系厚涂动漫 × 现代都市，19 处缺陷（2026-12-21）**：P20 是「玄幻 × 电影写实」，本轮整个换族（`style_preset=anime_thick` / 现代便利店雨夜），project 21 / ep9「雨夜倒计时与第一个灰人」，24 镜 / 88.0 秒，首帧 **21 / 24 pass**。
+
+  **① 题材与时代（换族第一堵墙）**：年代守卫原本只挡"现代词进古装戏"，现代都市戏里照样塞进"古风石板路瓦檐老巷"——`style_vocab.era_family()` + `_era_world_ctx()` 改**双向**硬约束 + `_ERA_MODERN_BAN`；`storyboard_skill.constitution()` 补年代族条款；场景 12 加"雨"会把画面拽向古风，必须同时钉现代城市后街词；场景板招牌伪汉字靠 `_no_text` 压掉。环境物质（泥水/积水/血泊）不再晋升道具（`_AMBIENT_SUBSTANCE_WORDS` / `_is_ambient_substance`）。
+
+  **② 天气与道具状态**：室外雨夜缺降雨词 → `_RAIN_CUE` / `_RAIN_TOKEN_RE` / `_weather_guard()` 双路径挂载，只对 `int_ext='外'` 生效，室内反向清；"伞"的参考图是收拢状态而动作是撑伞，两者互相抵消 → `_umbrella_guard` 改**就地改写**（`folding umbrella` → `an open black umbrella`），并在动作含"撑"时**剔除伞的参考图**；QC 把雨伞判成"大尺寸海报"、把电动车判成"单手举不动" → `prop_size_class` 新增 umbrella(0.62) / vehicle(0.95) 两档 + 对应比例句 + vehicle 跳过 `hand_ok`。
+
+  **③ 构图与景别（空镜特写四层叠加）**：`_empty_shot_framing` 三分支（道具→macro；物质在动→地面微距；其余→承载 beat 的细节）+ 新增 screen 分支（点名"一块屏"，禁止可读货架）；`_closeup_scene()` 把场景降级为 `a dark blurred interior behind the detail`；`shot_service._soft_closeup_skip` 空镜特写跳过场景弱锚；**`shot_service._scene_skip`** 空镜特写不注入完整场景词——这一层才是 s24 连出四轮全景的真根因，前三层都被它覆盖回去了。双时刻动作（`00:45 变 00:44`）被画成并排两个数字 → `_TWOMOMENT_RE` + `_freeze_moment()` 压成 `reads 00:44`。
+
+  **④ 角色与画风**：非人角色吃人类美颜词（"俊美青年 + 机械手臂掐脖子"）→ `_beauty_short_for` 加非人判据返回空串；骨爪被画成机械臂（"bony claws"在动漫语料里大量对应赛博义肢）→ `_NONHUMAN_RE` + `_nonhuman_clause()`，并在 rebuild 的**最终提示词收口处**再兜一次；QC 把**有机骨爪**判成"机械手是人工的"连判两轮 → 非人镜整体放过"手/臂/爪/指/机械/金属"类多余物，pose 只在"四肢数量异常"时判死；同色系（米/卡其/浅棕）被当成换衣 → 三族同色系豁免；`anime_thick` 负向扩到 `live-action film still / DSLR photo / visible pores / 3d render` 等。
+
+  **⑤ 工程侧**：`_dedupe_saved()` 治提示词重复段；本轮实测两个队列缺陷记入 issue 第 19 条——重启后端会打断在跑任务（变 `interrupted`），"同镜去重"仍会把新任务合并到已 `interrupted` 的旧任务上（s20 第七轮被吞），重启后偶发任务卡在 `running 0.94` 不落状态，去重判据需从"30 分钟内 pending 也算活着"收紧为只认真正 running/pending。
+
+  **⑥ 遗留**：s17 / s18 / s20 三镜（怪物镜）的角色段在 `image_prompt` 里仍是"人类帅哥"串，与库里正确的 `char_looks_json` 脱节——`characters` / `char_short` 槽还有一处渲染路径绕过 `char_looks`，首帧照帅哥画、QC 靠参考图勉强判过。
+
 - **#341 P20 第四轮：韩铎角色板重出 + 血字正面特写补镜（25 → 26 镜，2026-12-21）**：#340 留的三条边界里前两条落地，成片 97.45s → **99.49s**。
 
   **① 韩铎三视图板重出（#340 只改了 DB，没重出板）**

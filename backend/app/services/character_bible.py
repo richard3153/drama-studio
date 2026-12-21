@@ -240,6 +240,14 @@ def bible_expect(bible: dict) -> dict:
 # 没有写尺寸时才退回到类目先验。
 _ROD_WORDS = ("baton", "棍", "棒", "stick", "rod", "umbrella", "伞", "pole", "杆",
               "pipe", "管", "sword", "刀", "knife", "枪", "rifle")
+# 【#342】撑开的伞是"伞面"不是"细杆"：直径 90–110cm 的伞面在画面里本来就占到
+# 人物身高的六成（P21 s1 因此被判"道具比例失真，像海报"）。收拢的伞才按杆件算。
+_UMBRELLA_WORDS = ("umbrella", "伞", "parasol", "阳伞")
+# 【#342】载具不是"手持道具"：电动车/摩托/自行车本来就该占人大半个身高，
+# 落到 hand 档（上限 16%）会把"人站车边"判成"一手举起一辆车"。
+_VEHICLE_WORDS = ("electric bicycle", "electric scooter", "e-bike", "ebike", "motorcycle",
+                  "moped", "scooter", "bicycle", "bike", "电动车", "电动自行车", "摩托车",
+                  "踏板车", "自行车", "三轮车")
 _PANEL_WORDS = ("poster", "海报", "banner", "横幅", "board", "告示", "billboard",
                 "map", "地图", "flag", "旗")
 _SHEET_WORDS = ("report", "通报", "document", "文件", "letter", "信", "photo", "照片",
@@ -293,6 +301,18 @@ def prop_size_class(text: str) -> tuple[str, float]:
         except Exception:
             pass
     is_rod = any(w in t for w in _ROD_WORDS)
+    is_umbrella = any(w in t for w in _UMBRELLA_WORDS)
+    is_vehicle = any(w in t for w in _VEHICLE_WORDS)
+    if is_vehicle and not is_umbrella:
+        # 【#342】电动车全长 ~170cm、车把到地 ~100cm，人站边上大致到腰胸，
+        # 占身高 70–95% 都合法；上限 0.95，只拦"画成卡车/两层楼"这种。
+        return "vehicle", 0.95
+    if is_umbrella:
+        # 【#342】伞有"收拢/撑开"两种体量，都合法，不能按杆件 45cm 的门槛一刀切：
+        # 收拢折伞 24–34cm（握在手里），撑开伞面直径 ~100cm（罩住上半身）。
+        # VL 只会报"占身高多少"，拿它跟细杆上限比必然误杀——上限放到 0.62，
+        # 真撑开也不过六成身高；超过这个数才是伞画成门板。
+        return "umbrella", 0.62
     if dim:
         if dim >= 45:
             return ("rod" if is_rod else "large"), (0.85 if is_rod else 0.55)
@@ -347,6 +367,24 @@ def prop_scale_clause(subject: str) -> str:
                 f"about one third of the character's body height, held in two hands at chest "
                 "height, never covering the whole torso and never bigger than the character's "
                 "shoulders")
+    if cls == "umbrella":
+        # 【#342】伞必须自己一支：落到下面 large 分支会写成"双手抱的大平板"，
+        # 模型就真去画一块板子。撑开/收拢两种体量分开描述，各自给上限。
+        _open = bool(re.search(r"\bopen(ed)?\b|unfolded|撑开|打开", txt, re.I))
+        if _open:
+            return (f"{noun}{_dim_txt} is an open umbrella, its canopy diameter is roughly "
+                    "the width of the character's shoulders to arms' span, held overhead by "
+                    "one hand at the shaft, the canopy arches above the head and never "
+                    "stands as wide as a doorway")
+        return (f"{noun}{_dim_txt} is a folded umbrella held in one hand by the shaft, "
+                "roughly forearm length, pointing down or tucked under the arm, it never "
+                "rises above the character's chest")
+    if cls == "vehicle":
+        # 【#342】载具只能"人站边上/人骑在上面"，不能写成手持物。
+        return (f"{noun}{_dim_txt} is a full-size two-wheeled vehicle, its handlebars reach about "
+                "the character's chest and its length about the character's own height, the "
+                "character stands beside it or sits on it, the vehicle is never lifted off the "
+                "ground and never held in one hand")
     if cls == "rod":
         return (f"{noun}{_dim_txt} is a long slim object held by its grip in one hand, it extends "
                 "along the arm and never stands as wide as a panel")

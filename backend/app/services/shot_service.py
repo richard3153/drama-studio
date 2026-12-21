@@ -3261,6 +3261,20 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 插在画风两段之后、景别之前：先定"在哪儿"，再定"拍多大"。
     try:
         _sp_txt, _ = _scene_env_split(db, shot)
+        # 【#342】空镜特写不注入完整场景词：P21 s24（电子屏数字·特写）就是被这一句
+        # `unattended convenience store interior, neat rows of fully stocked shelves`
+        # 顶成"收银台 + 两排货架"全景的——上游 `_closeup_scene` 已把场景降级成
+        # "a dark blurred interior behind the detail"，这里再把完整场景插进来就白改了。
+        _scene_skip = False
+        try:
+            _cj = json.loads(getattr(shot, "characters_json", "") or "[]")
+            _scene_skip = (not _cj) and any(
+                k in str(getattr(shot, "shot_size", "") or "") for k in ("特写", "近景"))
+        except Exception:
+            _scene_skip = False
+        if _sp_txt and _scene_skip:
+            print(f"[#342] s{shot.idx} 空镜特写跳过场景词注入", flush=True)
+            _sp_txt = ""
         if _sp_txt:
             _parts = [x.strip() for x in (prompt or "").split(",") if x.strip()]
             _idx = next((i for i, x in enumerate(_parts)
@@ -3693,8 +3707,16 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 【#204k】最后一档兜底：只要还有资产图，就不该落到纯文生图。
     # denoise 0.93 表示"只借同一个车厢的材质、光源方向和色调"，构图几乎完全交给提示词——
     # 它不锁构图，但能保证特写里的座椅纹路、车窗冷光、顶灯暖调跟全景同一套。
+    #
+    # 【#342】但**空镜特写**必须跳过这一档：P21 s24 是「便利店电子屏数字跳变·特写」，
+    # 场景弱锚把场景板（收银台+两排货架的全景）当 init，denoise 0.93 也压不住那张图里的
+    # 空间布局，连出两版都是同一张收银台全景（QC 三次判"要特写、画面接近全景"）。
+    # 空镜特写本来就没有人要对脸，构图必须完全由提示词决定。
+    _soft_closeup_skip = bool(
+        _nchar_all == 0
+        and any(k in str(getattr(shot, "shot_size", "") or "") for k in ("特写", "近景")))
     if not init and frame_type == "first" and _p.get("scene_init") is not False \
-            and _nchar_all <= 1:
+            and _nchar_all <= 1 and not _soft_closeup_skip:
         try:
             _soft = _scene_init_image(db, shot, save_root, qw, qh)
             if _soft:
@@ -4646,6 +4668,17 @@ def _prop_main_ref(db, shot: Shot, limit: int = 1) -> list[str]:
         names = json.loads(shot.props_json or "[]") \
             if isinstance(shot.props_json, str) else (shot.props_json or [])
         names = [str(x).strip() for x in names if str(x).strip()][:limit]
+        if not names:
+            return []
+        # 【#342】"道具状态与参考图冲突"：道具板画的是**收拢**的伞，而这一镜的动作是
+        # 「撑开雨伞」——把折伞板喂进去，模型只会照着板子画一把折着的伞举在胸前
+        # （P21 s1 连出两版都是这样：雨在、两人站位对、伞折着）。
+        # 参考图表达的是"这东西长什么样"，不表达"它此刻是什么状态"；状态只能由文字说。
+        _act_cn = " ".join(str(getattr(shot, k, "") or "") for k in
+                           ("subject_action", "composition", "blocking", "state"))
+        _open_act = bool(re.search(r"撑开|撑起|撑着|撑伞|打开.{0,3}伞|展开.{0,3}伞", _act_cn))
+        if _open_act:
+            names = [n for n in names if "伞" not in n]
         if not names:
             return []
         ff = str(getattr(shot, "first_frame_path", "") or "")

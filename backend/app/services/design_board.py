@@ -396,6 +396,11 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
         _scale = ""
 
     if part == "main":
+        # 【#342】招牌/价签上的文字必须锁死成"不可读"：P21 场景 12 主图上
+        # SDXL 在霓虹招牌里画满伪汉字（"录怡公堂"），一眼假。
+        # 场景板的招牌文字没有任何叙事功能，能读反而是 bug。
+        _no_text = ("signage and shelf labels shown as soft abstract shapes, "
+                    "no legible characters, no readable lettering")
         # 建立镜头：全空间的"定妆照"，后面所有格都以它为视觉基准
         # 【#280c】风格锁必须放**句首**：P13 这个位置在句中（第 8 位以后），实测
         # anime_2d 项目的场景主图出成了 UE5 写实渲染——空镜首帧以它为底图，
@@ -415,6 +420,7 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
             era_anchor, elems, _scale, light, (f"mood: {mood}" if mood else ""),
             "unoccupied interior space, empty set",
             "no people, no human figure, no silhouette, no standing person, no crowd",
+            _no_text,
             tail) if x)
 
     if part == "angle2":

@@ -1085,6 +1085,19 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # 否则每一镜都要因为"画面里有盏灯"被判死。
     _LIGHT_CARRIER = re.compile(r"火把|油灯|灯笼|蜡烛|烛台|灯台|火盆|壁灯|提灯|马灯|灯")
     extras = [e for e in extras if not _LIGHT_CARRIER.search(str(e or ""))]
+    # 【#342】非人角色的「爪」不算多余物、也不算"人工机械件"。
+    # P21 s20（怪物骨爪扣喉·特写）连续两轮被判"多出机械手 / 机械手是人工的"，
+    # 而提示词里早就写了 `the claws are bare bone and living grey skin, organic growth,
+    # no metal, no mechanical joints, no robotic arm`，真机出图也确实是有机灰皮骨爪。
+    # VL 把"灰色细长爪"读成机械手是它的固有偏差，对非人镜只能整体放过，
+    # 否则每一轮都在这条上误杀（宁可放过，不误杀）。
+    _CLAW_WORD = re.compile(r"手|臂|爪|指|机械|金属|人工")
+    _nonhuman_shot = bool(re.search(
+        r"monster|creature|faceless|claw|bony|怪物|灰人|无脸|骨爪",
+        str(getattr(shot, "char_looks_json", "") or "")
+        + str(getattr(shot, "characters_json", "") or "")))
+    if extras and _nonhuman_shot:
+        extras = [e for e in extras if not _CLAW_WORD.search(str(e or ""))]
     # 【#274】镜头卡正文里点到的东西不算多余。P12 s1 的动作就是"牛奶瓶从货架滑落"，
     # 但 props 列表为空（牛奶是摆设不是核心道具），于是「倒牛奶瓶」被判成多余物。
     # 判据放宽：这个词在 subject_action/blocking/composition/state 里出现过就放过。
@@ -1192,6 +1205,19 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         except Exception:
             _ratio = -1.0
         _limit = float(expect_prop_ratio or 0)
+        # 【#342】载具（电动车/摩托/自行车）不走"一只手拿得住"这条判据：
+        # P21 s2 人站车边、车到腰、比例完全正确，VL 仍答 hand_ok=no、
+        # 判"一只手拿不住 → 像大尺寸海报"，把一张对的图判死。
+        # 载具的长度本来就可以超过人体身高，上限放到 1.30，hand_ok/covered 都不参与。
+        _veh = False
+        try:
+            from .character_bible import prop_size_class as _psc
+            _veh = _psc(_prop5 or (_tmp_props[0] if _tmp_props else ""))[0] == "vehicle"
+        except Exception:
+            _veh = False
+        if _veh:
+            _limit = max(_limit, 1.30)
+            covered = False
         # 容差：特写镜里道具本来就占画面大（镜头怼着票面拍），不能按全景的比例尺判。
         # 所以取 max(1.5×上限, 0.45) 当阈值——0.45 以下一律不判错，避免误杀真实特写。
         # 【#247】特写/近景一律不算"占身高"：画面里没有完整人体，VL 只能拿局部估比例，
@@ -1200,9 +1226,9 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                          and not size_is_closeup)
         if not q5:
             items.append({"k": "prop_scale", "ok": True, "why": "比例未取证，跳过"})
-        elif not hand_ok or covered or over_size:
+        elif (not hand_ok and not _veh) or covered or over_size:
             _bits = []
-            if not hand_ok:
+            if not hand_ok and not _veh:
                 _bits.append("一只手拿不住")
             if covered:
                 _bits.append(f"遮住{covers}")
@@ -1210,9 +1236,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                 _bits.append(f"占身高 {_ratio:.0%}（上限 {_limit:.0%}）")
             why = f"道具尺寸不合理（{_prop5 or _tmp_props[0]}：" + "，".join(_bits) + "）"
             items.append({"k": "prop_scale", "ok": False, "why": why})
-            issues.append(f"道具比例失真：{_prop5 or _tmp_props[0]} 看着像大尺寸海报"
+            # 【#342】措辞按档位走：只有真的"大板/海报"档才说海报，伞/纸/小件说
+            # "比实物锚偏大"——以前所有档位共用一句"看着像大尺寸海报"，
+            # 一把雨伞被判"像海报"，看报告的人只会以为判据坏了。
+            _what = "看着像大尺寸海报" if _limit >= 0.5 else "比实物比例锚偏大"
+            issues.append(f"道具比例失真：{_prop5 or _tmp_props[0]} {_what}"
                           f"（{'，'.join(_bits)}），"
-                          "把道具画成海报的帧在出片之前就该被退回去")
+                          "按实物尺寸重出这一帧再进入出片")
         else:
             _r = f"，占身高 {_ratio:.0%}" if _ratio > 0 else ""
             items.append({"k": "prop_scale", "ok": True,
@@ -1292,6 +1322,17 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                         if key == "hair_color" or (want & {"灰", "蓝", "褐", "棕", "深"}):
                             soft.append(f"{label}偏深（要{'/'.join(sorted(want))}，画面读作黑）")
                             continue
+                    # 【#342】同色系不算换衣：P21 s20 怪物风衣期望"米"，VL 读作"卡其"，
+                    # 连判两轮"这一帧会让观众认不出是同一个人"。米/卡其/浅棕/驼/沙在
+                    # 卡其色系里是同一个读法，判死它没有意义。
+                    _NEAR = ({"米", "卡其", "浅棕", "驼", "杏", "沙", "浅黄", "奶"},
+                             {"灰", "银", "白"}, {"棕", "褐", "咖啡", "赭"})
+                    _w_all = "".join(sorted(want))
+                    _s_all = _seen[sk] or ""
+                    if any(any(x in _w_all for x in g) and any(x in _s_all for x in g)
+                           for g in _NEAR):
+                        soft.append(f"{label}同色系（要{'/'.join(sorted(want))}，画面读作{_s_all}）")
+                        continue
                     bad.append(f"{label}要{'/'.join(sorted(want))}，画面是{_seen[sk] or '?'}")
                 garments = [g for g in (_ch.get("garments") or []) if g]
                 _gcn = [g for g in (_ch.get("garment_cn") or []) if g]
@@ -1395,6 +1436,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # 手臂反折、双脚悬空、手穿过道具、多一条腿。这些都不改变头身比，⑨ 全过。
     _q4d = q4 if isinstance(q4, dict) else {}
     _pose_ok = _q4d.get("pose_ok")
+    # 【#342】非人镜的"姿势"判据同样要松：VL 会把有机骨爪的指节读成"机械手是人工的"
+    # 而判 pose false，可这恰恰是设定本身。非人镜只在"四肢数量异常"时才算真错。
+    _pose_why_raw = str(_q4d.get("pose_why") or "")
+    if _nonhuman_shot and _pose_ok is not None and not bool(_pose_ok) \
+            and _CLAW_WORD.search(_pose_why_raw) and "数量" not in _pose_why_raw \
+            and "多条" not in _pose_why_raw and "缺" not in _pose_why_raw:
+        _pose_ok = True
     if _pose_ok is None or is_empty_shot:
         items.append({"k": "pose", "ok": True, "why": "姿势未取证（空镜或模型没答）"})
     elif bool(_pose_ok):

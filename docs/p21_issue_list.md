@@ -1,0 +1,164 @@
+# P21 日系厚涂动漫 冒烟问题清单（#342）
+
+项目：project 21 / episode 9「雨夜倒计时与第一个灰人」，`genre=qihuan_naodong` +
+`style_preset=anime_thick`（2.5D 厚涂动漫），16:9，`lifelike=0`，`auto_polish=1`，24 镜 / 88.0s。
+
+> 本轮是**换画风族**的冒烟（前四轮都是写实/电影）：写实族的守卫、QC 判据、场景板口径
+> 在"2D 动画 + 现代都市"这个组合上有没有效，是本轮要验的东西。
+> 结论：**15 处缺陷**，其中 6 处是"只在动漫族/现代都市题材才暴露"的新问题。
+
+## 一、题材与年代（现代都市 × 动漫族）
+
+1. **年代守卫是单向的** — 原来只挡"现代器物进古代戏"（`_ERA_MODERN_BAN`），
+   反方向没人管：现代都市剧本（外卖员 / 便利店 / 电动车）会被写作层补成古风。
+   新增 `style_vocab.era_family()` 与 `script_service._era_world_ctx()`，双向硬约束；
+   `storyboard_skill.constitution()` 同步补年代族条款。
+   > 现场：场景 12「暴雨夜巷口」重出时，加了雨词就被拽成"石板路 + 瓦檐木窗"的古风老巷，
+   > 与现代外卖员设定直接冲突（`p21_scene12_board_643311831.png`，弃用）。
+2. **场景板的招牌会写伪汉字** — 巷口霓虹招牌出成"录怡公堂"。
+   `design_board.scene_part_prompt` 的 main 分支补 `_no_text`。
+3. **动漫族空镜会滑向写实照片** — P21 s3（泥点溅起·特写）画成写实巷景，
+   QC 判"要 2D 动画、画面是写实"。
+   `style_vocab.anime_thick` 负向从 `flat cel shading, photorealistic photograph` 扩到
+   含 `live-action film still / DSLR photo / real human skin texture / visible pores /
+   documentary footage / realistic asphalt photo texture / 3d render`
+   （同 `guofeng_3d` 在 #320 踩过的坑）。
+
+## 二、天气与道具状态
+
+4. **室外雨夜镜没有雨** — 拆解 LLM 写不写降雨完全随机，s1–s4、s9 的提示词里只有场景锚的
+   `puddles`，"暴雨夜巷口"出成"雨后夜巷口"。
+   新增 `_RAIN_CUE` / `_RAIN_TOKEN_RE` / `_weather_guard(prompt, int_ext, rainy)`，
+   在 `_assemble_shot_prompts`（拆解）与 `reassemble_episode_prompts`（重组装）各挂一次；
+   `_rainy_episode` = 剧本文本含雨词 或 场景名含"雨"，只对 `int_ext="外"` 生效
+   （室内由 `_gate_weather_on_save` 反向清，两边口径互斥）。
+5. **QC 把撑开的雨伞判成"大尺寸海报"** — 伞面直径本就占身高六成，落 `rod` 档（上限 45cm）
+   必死。`character_bible.prop_size_class` 新增 `umbrella` 档（0.62）与
+   `prop_scale_clause` 的撑开/收拢两版文案；`frame_qc` 的失败措辞按档位分句
+   （以前所有档位共用"看着像大尺寸海报"，一把伞被判海报，看报告的人只会以为判据坏了）。
+6. **伞"没撑开"（三处叠加）** — 卡片写着「陈老撑开雨伞」，出图是一把折伞举在胸前。
+   - 翻译把"撑开"丢了，动作句只剩 `holding an umbrella`；
+   - 道具槽是折伞设定 `a compact black folding umbrella`；
+   - 道具参考图也是**收拢状态**的伞板，Qwen 对参考图的跟随强于文字。
+   修法：`_umbrella_guard` 从"追加一句"改成**就地改写**（`folding umbrella` → `an open
+   black umbrella`，`holding an umbrella` → `holding an open umbrella up over the head`）；
+   同时 `shot_service._prop_main_ref` 在动作含 `撑开|撑起|撑着|撑伞|打开伞|展开伞` 且道具名含"伞"时
+   **剔除该道具参考图**。连出三版折伞（`00004/00005/00006`）之后，第四版才真的撑开。
+
+## 三、QC 判据误杀（动漫族 + 现代道具才暴露）
+
+7. **电动车被判"一只手拿不住"** — s2 人站车边、车到腰、比例完全正确，QC 仍 fail：
+   `hand_ok=no` + "占身高 70%（上限 16%）"。
+   `prop_size_class` 新增 `vehicle` 档（电动车/摩托/自行车/三轮车，上限 0.95），
+   `prop_scale_clause` 给 vehicle 版文案（"人站边上或骑在上面，绝不单手举起"）；
+   `frame_qc` 对 vehicle 跳过 `hand_ok` / `covered` 两条判据，比例上限放到 1.30
+   （车长本来就可以超过人体身高）。修完 s2 重跑 QC → pass 100。
+
+## 四、空镜特写（三个层级连着错）
+
+8. **空镜特写被写成"空场地的细节"** — 无道具的空镜特写只会拿到
+   `detail shot of the empty space, the place itself is the subject`，
+   模型交一张整条巷子的广角（s3：要特写、画面接近全景）。
+   `_empty_shot_framing` 按"画面主体"分三支：
+   ① 有道具 → macro close-up on the object surface（#340 已修）；
+   ② 无道具但**物质在动**（泥点/水花/火星，`_SUBSTANCE_ACT_RE`）→ extreme close-up on
+   the patch of ground where the motion happens，并明写 `no wide street view`；
+   ③ 其余空镜特写 → extreme close-up on the detail that carries this beat。
+   空镜"中景"另给一支 medium detail view（留一点空间，但不下全景）。
+9. **场景锚把空镜特写拉回全景** — 提示词里 `unattended convenience store interior,
+   neat rows of fully stocked shelves` 一条完整空间描述，`detail view` 压不过它
+   （s24：电子屏数字跳变·特写，出成收银台 + 两排货架全景）。
+   新增 `_closeup_scene()`：空镜 + 特写时把场景概念降级为
+   `a dark blurred interior/street behind the detail, the location itself is out of focus`，
+   地点交由前后镜交代；两条路径的 `scene` 与 `scene_short` 槽都接这个函数。
+   > 踩坑：初版串里带 `close-up` 字样，被下游 `_scene_short` 二次改写后拼出
+   > `an detail view detail of the place` 这种坏词，所以降级串里不能再出现景别词。
+10. **场景弱锚锁死空镜特的构图（根因）** — 空镜（`_nchar_all <= 1`）兜底会拿场景板当 init、
+    denoise 0.93。denoise 再高也压不住 init 图里的空间布局：s24 连出两版都是同一张收银台全景。
+    `shot_service` 新增 `_soft_closeup_skip`：**空镜 + 特写/近景 不走场景弱锚**，
+    构图完全交给提示词。
+
+## 五、角色一致性
+
+11. **多人镜第二个人的动作整条消失** — s1「林默前倾 / 陈老撑伞」出图只有林默在动。
+    `_action_short` 加 `keep_multi`（按分号切段）；新增 `_split_by_names`（中文名对不上
+    英文译名时退化为"连续两个首字母大写词"当人名）与 `_shot_action(best, beats, char_names,
+    pronoun)`（双人各取 ≤12 词、总预算 28 词）；拆解与重组装两条路径都改调 `_shot_action`。
+12. **非人角色吃了人类美颜词** — s18（怪物骨爪扣喉）的槽位里带 `male`，
+    `beauty.subject_tokens` 于是给出 `handsome, sharp refined features, luminous skin`，
+    提示词前半段是帅哥、后半段是骨爪，出图变成"俊美青年 + 机械手臂掐脖子"
+    （QC：多出机械手臂 / 头大 2.6 头身）。
+    `_beauty_short_for` 加非人判据（monster/creature/faceless/claw/bony/无脸/骨爪…）→ 返回空串。
+13. **躺/跪/坐镜被追加"双脚落地"** — 体位守卫的接地版缺失。
+    `prompt_optimizer` 新增 `_GROUNDED_RE` / `_grounded()` / `_GROUNDED_LEG` /
+    `fix_grounded_stance()`；`proportion_guard / ensure_shot_guards / shot_guards`
+    全部支持 `grounded` 参数，reassemble 里先就地改写已有脏文本（幂等段认领会跳过守卫）。
+
+## 六、其它
+
+14. **环境物质被晋升成道具** — 泥水/积水/血泊进了 `props_json`，于是镜里被当成"要摆在手上的道具"。
+    `_AMBIENT_SUBSTANCE_WORDS` / `_is_ambient_substance()` 拦截。
+15. **同一段提示词在库里重复两遍** — `persist_shots` 四字段与 reassemble 写回前都过一次
+    `_dedupe_saved()`。
+
+## 六点五、第六轮补的三条（收口层）
+
+16. **非人角色的骨爪被画成机械臂** — 提示词里只有 `long bony silver-grey claws`，
+    "bony claws"在动漫语料里大量对应赛博义肢，模型于是画出一条带关节的金属手臂；
+    s18 更离谱——"机械手臂在脖子上"。这类否定只能正向写（Qwen 负向节点是
+    ConditioningZeroOut，写进负向等于没写）。
+    解法：`_NONHUMAN_RE` + `_nonhuman_clause()`，并在 reassemble 的**最终提示词收口处**
+    再兜一次——`char_looks` 有可能是库里旧串，`_look_of` 改不到它，只有落到
+    `image_prompt` 上才算数。
+17. **s24 空镜特写仍被拖成全景的第二层根因** — `shot_service` 在 3262 行附近有
+    "场景词补注入"：`_scene_env_split()` 把完整场景词（`unattended convenience store
+    interior, neat rows of fully stocked shelves`）插到第 3 段，正好覆盖掉上游
+    `_closeup_scene()` 的降级。已加 `_scene_skip`：空镜（`characters_json` 为空）
+    且景别含"特写/近景" → 不注入。
+18. **双时刻动作被画成"并排两个数字"** — 镜头卡写的是
+    `numbers on electronic screen change from 00:45 to 00:44`，单帧出图交了一张
+    "一块牌子上并排 00:45 / 00:44"的怪图。单帧只能是一刻，变化归 i2v：
+    `_TWOMOMENT_RE` + `_freeze_moment()` 统一改写成 `reads 00:44`；
+    同时 `_empty_shot_framing` 增加"电子屏"分支，把主体从泛化的
+    "the detail that carries this beat" 改成"一块屏本身、只有一块屏在画面里"。
+
+## 七、验收（本轮）
+
+| 镜 | 景别 | 内外 | QC | 备注 |
+|---|---|---|---|---|
+| s1 | 全景 | 外 | pass | 全部判据通过（100 分） |
+| s2 | 全景 | 外 | pass | 全部判据通过（100 分） |
+| s3 | 特写 | 外 | pass | 全部判据通过（100 分） |
+| s4 | 全景 | 外 | pass | 全部判据通过（100 分） |
+| s5 | 近景 | 外 | pass | 全部判据通过（100 分） |
+| s6 | 中景 | 外 | pass | 全部判据通过（100 分） |
+| s7 | 特写 | 外 | pass | 全部判据通过（100 分） |
+| s8 | 近景 | 外 | pass | 全部判据通过（100 分） |
+| s9 | 特写 | 外 | pass | 全部判据通过（100 分） |
+| s10 | 全景 | 外 | pass | 全部判据通过（100 分） |
+| s11 | 全景 | 外 | pass | 全部判据通过（100 分） |
+| s12 | 近景 | 外 | pass | 全部判据通过（100 分） |
+| s13 | 远景 | 内 | pass | 全部判据通过（100 分） |
+| s14 | 全景 | 内 | pass | 全部判据通过（100 分） |
+| s15 | 特写 | 内 | pass | 全部判据通过（100 分） |
+| s16 | 特写 | 内 | pass | 全部判据通过（100 分） |
+| s17 | 全景 | 内 | **fail** | 人数不对：期望 1 人，画面有 0 人（主角没入画或被遮挡）；角色没入画：这一镜要的人没有出现在画面里；画风与项目风格锁不一致（要2D 动画，画面是写实），剪进 |
+| s18 | 近景 | 内 | **fail** | 画面里多出镜头卡没写的东西：机械手臂；姿势与人体结构不对（手部异常），这种帧一动起来就是橡皮人 |
+| s19 | 全景 | 内 | pass | 全部判据通过（100 分） |
+| s20 | 特写 | 内 | **fail** | 画面内容与动作不符：这一帧拍的不是镜头卡写的事（措辞差异除外） |
+| s21 | 特写 | 内 | pass | 全部判据通过（100 分） |
+| s22 | 中景 | 内 | pass | 全部判据通过（100 分） |
+| s23 | 特写 | 内 | pass | 全部判据通过（100 分） |
+| s24 | 特写 | 内 | pass | 全部判据通过（100 分） |
+
+合计 **21 / 24** pass；fail 三镜 s17 / s18 / s20 均为「怪物」镜，根因是 `image_prompt` 的角色段与库里的 `char_looks_json` 脱节（详见「八、遗留」）。
+
+## 八、遗留
+
+- **伞这类"参考图状态 ≠ 动作状态"的道具**目前只特判了"伞"。可开合/可变形的道具
+  （箱、门、笔记本、折叠椅）都会撞同一堵墙，泛化方案是把"状态"从参考图里剥离、
+  只在文字里表达——尚未实现。
+- **双时刻动作**目前只在收口层"取终值"，本质是妥协：真要拍出"数字跳动"，
+  应当在拆解期就拆成 before/after 两镜，或交给 i2v 的 motion 描述。
+- **小体型非人角色（2.6 头身）**：骨爪约束能挡住机械臂，但"头大得离谱"仍靠
+  `proportion_guard` 的词面约束，怪物类角色的头身比没有量化判据。
