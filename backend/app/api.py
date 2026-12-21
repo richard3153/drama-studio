@@ -3328,6 +3328,26 @@ def prompts_optimize(body: dict):
     return {"ok": bool(out), "prompt": out}
 
 
+@router.get("/episodes/{eid}/shot-guard")
+def episode_shot_guard(eid: int, strict: int | None = None):
+    """【#345】镜头账本守卫：零 LLM 校验结构不变量，返回 errors/warns/stats + 人读报告。
+
+    与视觉 QC 分工：QC 看"这张图画得对不对"，这里看"这集拆得对不对"——
+    依赖成环、景别限制被违反、目的镜没写可见证据、承接断链、道具凭空出现。
+
+    `strict`：不传 = 自动（本集账本有行才检查"目的镜缺可见证据"；
+    老项目重拆前账本为空，那一项全是噪音）。
+    """
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        from .services import shot_guard as guard
+        res = guard.check(db, eid, strict=None if strict is None else bool(strict))
+        res["report"] = guard.report(res)
+        return res
+
+
 @router.post("/episodes/{eid}/rebuild-prompts")
 def rebuild_episode_prompts(eid: int):
     """不重跑 LLM，按当前模板/运镜/拍点就地重组装全部镜头提示词。"""

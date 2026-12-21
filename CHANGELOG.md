@@ -1,5 +1,21 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#345 镜头账本 + 零 LLM 结构守卫：把"拆得对不对"变成可判定的结构（2026-12-21）**：评估 GitHub 上的 `cinema-dna-21x9x3`（1.8k star）后选"方案 B"——只内化方法论，不碰它的代码与文案（该仓库**未附加许可证** = 保留所有权利，只能 clean-room 重写）。调研 `docs/cinema_dna_eval.md`，设计 `docs/shot_ledger.md`。
+
+  **① 旁挂表 `shot_ledger`（新 `services/shot_ledger.py`）**：主键 `(episode_id, idx)`。为什么不动 `Shot` 表：`persist_shots` 是删光重建、`shot.id` 每次重拆都变，而 `idx` 是集内稳定序号（EDL / 剪辑 / 前端定位全靠它），旁挂后重拆自动对上、零迁移。建表沿用 `entity_state` 的"先查 `sqlite_master` 再建"——无条件 `CREATE TABLE` 会隐式提交当前事务。`save()` 整集覆盖且**只写三项至少一项非空的镜**，老项目不会平白多出 24 行空账；`parse_deps()` 兼容 `"3,5"` / `[3,5]` / `"s3,s5"` / `"第3镜,第5镜"`。
+
+  **② 九项零 LLM 校验（新 `services/shot_guard.py`）**：依赖自环 / 依赖不存在 / 依赖成环（DFS 回边，报出环上镜号）/ 顺序违规（warn，拓扑能修）/ `size_limit` 与 `shot_size` 冲突 / `reveal·insert` 没写 `visible_evidence` / 承接断链（同场内上一镜有 `exit_state` 本镜 `entry_state` 空）/ 道具凭空出现 / `gate()` 生成前置闸（依赖镜没出首帧）。原则沿用 `storyboard_skill`：**只报告不改写**。`parse_size_limit()` 支持 `禁/不许/不要/不得/避免/别给` 与 `只准/只能/只拍/只许/仅限/仅`，斜杠并列（"只准中景/近景"）的后半段补进允许集，但只补"出现在允许首项之后"的，避免把"不许特写"里的特写误算成允许。
+
+  **③ 降噪（本轮最花时间的一处）**：真库一跑，P21 的 24 镜里 **14 个** `reveal/insert` 都报"没写可见证据"——这字段本轮才有，不是模型漏填，纯噪音。加 `strict: bool | None = None`，`None` 时按"**本集账本有没有数据**"自动判定（重拆过的集才开这两项）。"道具凭空出现"同样归到 strict，并加"上一镜 props 非空"前提（定场空镜之后新道具登场是正常剧情引入）。报告头追加"（未启用：本集还没按账本重拆）"，`stats` 增 `ledger_active / evidence_check`。
+
+  **④ 拆镜侧接入（`shot_pipeline` / `script_service`）**：`PLAN_SCHEMA` 加 `depends_on / visible_evidence / size_limit`，`_PLAN_PREDICT` 900 → 1024，`_PLAN_CTX` 保持 6144。层 2 是逐场拆的，模型的 `depends_on` 是**场内号**，`_deps_global(raw, base, n_local, self_local)` 映射成集内全局号 `base + n`；**超出本场范围的原样保留**，交给 guard 报"本集没有 sN"，不猜。全局拼接循环从手搓 `len(all_shots)+1` 改 `enumerate(data["shots"], 1)`。`persist_shots` 末尾写账本 + 立刻跑一次 guard 打日志（**失败不阻塞拆解**，否则一条依赖号写错就废掉几分钟的 LLM 时间）。
+
+  **⑤ 队列拓扑（`pipeline_service.batch_videos`）**：`order_shots()` 是**稳定**拓扑——没有任何依赖声明时**原样返回**（老项目行为 100% 不变），有依赖时只保证被依赖者先出、其余保持 idx 升序，成环则剩余按 idx 追加。**`batch_frames` 刻意不重排**：它是链式接力（`prev.idx == sh.idx - 1` 才用上一镜尾帧接本镜首帧），重排会打断接力。剪辑顺序永远是 idx 序，EDL 与成片结构不受影响。
+
+  **⑥ API**：`GET /api/episodes/{eid}/shot-guard`（`?strict=0/1` 可强制开关），返回 `errors / warns / stats / report`。
+
+  **⑦ 实测**：单测 `_t345_guard_unit.py` 16 组断言全绿（含景别解析 4 例、拓扑只验约束不验固定序列、strict 两向）；真库 `_t345_live.py`（P21/ep9/24 镜）空账本 0 error 0 warn → 注入「s2 禁全景」「s1 依赖 2,99」正确报错 + 拓扑提序 + `gate()` 报缺失 → 清空完全复原。**踩坑**：用 `| Select-Object -First N` 截断 Python 输出会提前关管道并**杀掉进程**，脚本后半段的清理没跑到，注入的测试账本残留在真库——跑会改数据的脚本一律重定向到文件再读。
+
 - **#344 手部检测集成：一个已在用、一个不适用，盲区由"四象限裁片"补掉（2026-12-21）**：按研究雷达口径（可行性 / 适配度 / 许可证三档分开判）过两个点名项目。
 
   **① `yakhyo/mediapipe-hand-landmark-onnx`（Apache-2.0）→ 已采用**：`hand_qc.py` 从 #315 起就是它（`vendor/hand_landmark_onnx.py`，权重 `palm_detection_full.onnx` 4.6MB + `hand_landmark_full.onnx` 10.9MB 在 `tools/hand_landmark/`），本轮核对实现与上游一致，新增 `engines()` 把「哪一档在跑 / 权重在不在 / 许可证是什么」暴露成接口数据。

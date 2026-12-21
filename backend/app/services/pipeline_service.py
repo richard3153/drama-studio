@@ -192,6 +192,19 @@ async def batch_videos(db, t: TaskRecord, params: dict) -> dict:
     with_end = params.get("with_end_frame")
     with_end = True if with_end is None else bool(with_end)
     shots = _collect(db, eid)
+    # 【#345】按镜头账本的 depends_on 做稳定拓扑：只保证"被依赖的镜先出视频"，
+    # 没有任何依赖声明时**原样返回**（老项目行为完全不变）。
+    # 为什么只排在视频这一层：batch_frames 有"接力上一镜末帧"的链式重绘，
+    # 重排会破坏 prev.idx == sh.idx-1 的接续关系；而视频之间没有链路依赖。
+    try:
+        from . import shot_ledger as _ledger, shot_guard as _guard
+        _ordered = _guard.order_shots(shots, _ledger.load(db, eid))
+        if [s.idx for s in _ordered] != [s.idx for s in shots]:
+            print(f"[#345] 视频排队按依赖重排：{[s.idx for s in shots]} → {[s.idx for s in _ordered]}",
+                  flush=True)
+        shots = _ordered
+    except Exception as e:
+        print(f"[#345] 依赖排序失败（保持 idx 序）：{type(e).__name__} {e}", flush=True)
     todo = []
     end_todo = []
     for s in shots:

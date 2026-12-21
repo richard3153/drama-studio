@@ -5706,7 +5706,9 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         if dropped:
             update_progress(db, task, 0.62,
                             f"运镜降级：{dropped} 镜无由头，改固定（{scene['name']}）")
-        for shot in data["shots"]:
+        _base_idx = len(all_shots)          # 【#345】本场第一镜的全局 idx 起点
+        _n_local = len(data["shots"])
+        for _li, shot in enumerate(data["shots"], 1):
             # 这几个字段一律先归一成 str：LLM 会给出 list（如 camera_dir 给
             # ["左","前"]），直接 .strip()/in 判断就 TypeError。
             move = (_s(shot.get("camera_move")) or "固定").strip()
@@ -5782,6 +5784,12 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 "props": shot.get("props", []),
                 "dialogue": _s(shot.get("dialogue")),
                 "sfx": _s(shot.get("sfx")),
+                # 【#345】镜头账本三字段（层 2 产出 → persist_shots 写 shot_ledger）。
+                # depends_on 在这里就映射成全局 idx：层 2 是逐场拆的，它写的"第 3 镜"
+                # 是本场第 3 镜，不是全集第 3 镜；不映射会让账本指向完全无关的镜。
+                "visible_evidence": _s(shot.get("visible_evidence"))[:60],
+                "size_limit": _s(shot.get("size_limit"))[:40],
+                "depends_on": _deps_global(shot.get("depends_on"), _base_idx, _n_local, _li),
                 "atmosphere": _s(shot.get("atmosphere")),
                 "mood_tags": shot.get("mood_tags", []),
                 "vfx_type": _s(shot.get("vfx_type")) or "none",
@@ -6949,6 +6957,25 @@ def _dedupe_saved(txt: str) -> str:
         return txt
 
 
+def _deps_global(raw, base: int, n_local: int, self_local: int) -> list[int]:
+    """层 2 的 `depends_on` 是"**本场**第几镜"（每场 no 从 1 起），
+    而镜头账本用全局 idx（跨场连续编号，`"idx": len(all_shots) + 1`）。
+
+    所以这里做一次映射：场内号 n → 全局 base + n。超出本场范围的号
+    （模型偶尔直接写全局号，或引用上一场）原样保留，交给 `shot_guard`
+    报「本集没有 sN」，不在这里猜。
+    """
+    from .shot_ledger import parse_deps
+    out: list[int] = []
+    for n in parse_deps(raw):
+        if n == self_local:
+            continue
+        g = base + n if 1 <= n <= n_local else n
+        if g != base + self_local and g not in out:
+            out.append(g)
+    return out
+
+
 def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
     """镜头卡落库（故事板数据层）：重建本集 shots（重拆即覆盖，保留已生成首尾帧路径）。"""
     from ..db import Shot
@@ -7032,6 +7059,20 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
                 row.status = "video_ready" if row.video_path else "first_ready"
         db.add(row)
     db.commit()
+
+    # 【#345】镜头账本：三字段旁挂到 shot_ledger（(episode_id, idx) 主键，重拆后按 idx 自动对上）。
+    # 落库失败不能挡住拆解——账本只是"约束的载体"，丢了等于没有约束，不影响出图。
+    try:
+        from . import shot_ledger as _ledger
+        n = _ledger.save(db, episode_id, project_id,
+                         [_ledger.from_shot_dict(sh) for sh in shots])
+        print(f"[#345] 镜头账本写入 {n} 行（依赖/可见证据/景别限制）", flush=True)
+        # 立刻校验一次：结构性错误在"拆完"这一刻就报，不必等出图后被 QC 兜
+        from . import shot_guard as _guard
+        _res = _guard.check(db, episode_id)
+        print(_guard.report(_res), flush=True)
+    except Exception as e:
+        print(f"[#345] 账本写入/校验失败（不影响出图）：{type(e).__name__} {e}", flush=True)
 
 
 # ---------- 6. 就地重组装提示词（不重跑 LLM，改模板/改运镜后秒级生效） ----------
