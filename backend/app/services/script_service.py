@@ -586,6 +586,27 @@ _GROUNDED_TAIL = _po0.GROUNDED_TAIL
 _migrate_grounded = _po0.migrate_grounded_tail
 _STAND_TAIL = "both feet planted with real weight"
 
+# 【#351】脚在画内的镜要穿鞋：设定卡里根本没写鞋，"赤脚"就成了一种合法解。
+_SHOE_WORDS_RE = re.compile(r"shoe|shoes|boot|boots|sneaker|loafer|sandal|footwear|slipper",
+                            re.I)
+_BAREFOOT_RE = re.compile(r"赤脚|光脚|赤足|裸足|barefoot|bare feet|袜", re.I)
+_FEET_VISIBLE_SIZES = ("全景", "远景")
+
+
+def _footwear_fix(p: str, shot=None) -> str:
+    """全景/远景里补一句"穿与服装配套的鞋"（幂等）。"""
+    if not p or shot is None:
+        return p
+    if str(getattr(shot, "shot_size", "") or "") not in _FEET_VISIBLE_SIZES:
+        return p
+    if _SHOE_WORDS_RE.search(p):
+        return p
+    blob = " ".join(str(getattr(shot, k, "") or "") for k in
+                    ("subject_action", "composition", "state"))
+    if _BAREFOOT_RE.search(blob) or _BAREFOOT_RE.search(p):
+        return p
+    return f"{p}, the feet are covered by shoes that match the outfit, no bare feet"
+
 # 中文动作原文里真正"身体压在地/靠在家具上"的一族（比 `_GROUNDED_RE` 窄：
 # 后者还认提示词里的 kneeling/crouching，那对"撞向垃圾桶""撞向墙壁"这类
 # 站立前冲镜是误伤，只配短版"地面承重"，不该拿到"不比家具长"那句）。
@@ -7628,6 +7649,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _wear = _po.fix_era_wear(r.image_prompt or "") if _pm else (r.image_prompt or "")
         if _wear != (r.image_prompt or ""):
             r.image_prompt = _wear
+        # 【#351】赤脚收口：林默的设定卡只写"黑色雨衣 + 蓝工装裤"，从来没写鞋，
+        # 于是全景镜偶尔画成赤脚（s14 `00009` 就是光脚坐地）。脚在画内的镜补一句
+        # 与服装配套的鞋；剧情真需要赤脚（洗澡/受伤/床戏）时不加。
+        r.image_prompt = _footwear_fix(r.image_prompt or "", r)
         # 【#342】非人爪收口：无论 char_looks 从哪条路径进来（库里的旧串 / _look_of 新算的），
         # 只要最终提示词里出现 claw，就把"有机骨爪"钉死。P21 s17/s18/s20 连续两轮
         # 被判"多出机械手臂 / 灰色机械手"，全部出在这一处没兜住。

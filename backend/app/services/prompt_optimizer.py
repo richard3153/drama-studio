@@ -80,41 +80,46 @@ def frame_guard() -> str:
             "clear headroom above the head, nothing cropped at the top edge")
 
 
-# 【#350】接地姿态的"绝对高度参照"：s14 第 5 版把腿拉长修好了，但人坐着头顶仍高过
-# 整排货架与墙上海报的顶边——照片里坐地的人只到站立成人的腰，货架 1.8m 应该高耸于他。
-# 只写"全身入画、真实体长"够不着这一点：模型没有可比物就按画幅填人。
-GROUNDED_BODY = ("body weight rests on the ground through the contact points, "
+# 【#350/#351】接地姿态的"绝对高度参照"：#349 把腿拉长修好了，但 s14 第 5 版人坐着头顶
+# 仍高过整排货架与墙上海报的顶边；#350 补了"腰高/低于货架顶边"，#351 发现第 7 版里
+# 人坐着还是高过收银台台面——**只有相对描述、没有画幅占比上限**，模型就按近景把人放大。
+# 结构：`GROUNDED_HEAD` 是 v1 起没变过的稳定前缀（迁移靠它定位），后面是版本尾巴。
+GROUNDED_HEAD = ("body weight rests on the ground through the contact points, "
                  "real contact shadow under the body, the folded or curled posture keeps "
                  "real adult body length, thighs and shins stay at true proportion, "
-                 "no elongated or stretched-out legs, "
-                 "seated or lying on the floor the body rises only to about the waist "
-                 "height of a standing adult, and wherever shelves, counters or wall "
-                 "posters are visible the head stays clearly below their top edge, "
-                 "the shelving towers over the figure")
+                 "no elongated or stretched-out legs")
+_TAIL_V2 = (", seated or lying on the floor the body rises only to about the waist height "
+            "of a standing adult, and wherever shelves, counters or wall posters are visible "
+            "the head stays clearly below their top edge, the shelving towers over the figure")
+# v3：补"台面线"与"占比上限"。s14 第 7 版占画高 62%，坐地人头顶压过收银台台面（210px）——
+# 没有占比上限时，全景描一句"上下留白"根本拦不住近景放大。
+_TAIL_V3 = (_TAIL_V2 + ", the head also stays below the top of any counter or checkout desk "
+            "beside it, and the whole figure fills at most about one third of the frame height")
+GROUNDED_BODY = GROUNDED_HEAD + _TAIL_V3
 # "人比家具还长"这句只在**坐/靠**镜有意义：躺泥水、撞墙前冲的镜里它只是噪声。
 GROUNDED_FURNITURE = ", the figure is not longer than the furniture it sits on or beside"
 GROUNDED_TAIL = GROUNDED_BODY + GROUNDED_FURNITURE
-# 上一版（#349）的串，只用于把已入库的提示词迁移到新口径。
-GROUNDED_BODY_V1 = ("body weight rests on the ground through the contact points, "
-                    "real contact shadow under the body, the folded or curled posture keeps "
-                    "real adult body length, thighs and shins stay at true proportion, "
-                    "no elongated or stretched-out legs")
+# 历史版本串，只用于把已入库的提示词迁移到当前口径。
+GROUNDED_BODY_V1 = GROUNDED_HEAD
 GROUNDED_TAIL_V1 = GROUNDED_BODY_V1 + GROUNDED_FURNITURE
-# 迁移只认"完整的旧串"：旧 BODY 是新 BODY 的前缀（新句追加在 `legs` 之后），
-# 直接用 `in` 判断会把已升级的串再替换一次，越替越长（幂等就废了）。
-_LEGACY_TAIL_RE = re.compile(
-    re.escape(GROUNDED_BODY_V1)
-    + r"(, the figure is not longer than the furniture it sits on or beside)?"
-    + r"(?!, seated or lying on the floor)")
+GROUNDED_BODY_V2 = GROUNDED_HEAD + _TAIL_V2
+GROUNDED_TAIL_V2 = GROUNDED_BODY_V2 + GROUNDED_FURNITURE
+# 迁移：一次交替匹配所有形态，**长的分支在前**（v1 的 body 是 v2/v3 的前缀）。
+# 当前形态也在表里（映射到自己），这样才能"整体认领"而不是只吃掉前缀——
+# 否则 `V1_BODY` 会把当前串的开头当成旧串替换，越替越长。
+_LEGACY_TAIL_RE = re.compile("|".join(re.escape(_x) for _x in (
+    GROUNDED_TAIL, GROUNDED_BODY,
+    GROUNDED_TAIL_V2, GROUNDED_BODY_V2,
+    GROUNDED_TAIL_V1, GROUNDED_BODY_V1)))
 
 
 def migrate_grounded_tail(txt: str) -> str:
-    """把 #349 版接地比例句升级为 #350 版（含绝对高度参照）。幂等。"""
+    """把历史版本的接地比例句升级为当前版本（含绝对高度参照 + 占比上限）。幂等。"""
     t = str(txt or "")
     if not t:
         return t
     def _sub(m):
-        return GROUNDED_TAIL if m.group(1) else GROUNDED_BODY
+        return GROUNDED_TAIL if m.group(0).endswith(GROUNDED_FURNITURE) else GROUNDED_BODY
     return _LEGACY_TAIL_RE.sub(_sub, t)
 
 
