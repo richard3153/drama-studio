@@ -506,6 +506,20 @@ identical twins, repeated person, extra person with the same look`。
 **非写实族把场景锚降级为弱锚（denoise 0.85 → 0.92）**，写实族维持 0.85。改完三镜全部 pass
 （s14 88 / s15 88 / s17 76，零 fail 项）。
 
+**第四轮（#349）——QC 给了 pass 88，人却比整条收银台还长。**
+s14 里林默滑坐在地、腿被拉成一条，长度超过整条收银台。这次判据没报错（`size` 判人占画高 52% 合格），
+错在生成侧提示词，两条都出在自己手里：
+
+| 病根 | 原文 | 现在的写法 |
+|---|---|---|
+| 全景锚写成站姿专属 | `the body spans about three quarters of the frame height, head near the top edge and feet near the bottom edge` | 整个人在画内、上下留白、真实体长、**不为够边而拉伸**（蜷着只占四成高也合法） |
+| 接地判据漏了"滑坐在地" | `_GROUNDED_RE` 只有"坐地"，匹配不到"坐**在**地" → 判成站姿 → 追加 `both feet planted with real weight` | 补 `蜷/弓着/坐在地上/倒在…/瘫坐/滑坐/靠墙坐/席地`；两处同源词表一起补 |
+| 追加型守卫改不动存量串 | `ensure_shot_guards` 幂等追加，库里已有旧句 → `_ratio_claimed` 为真 → rebuild 三次一字不变 | 收口新增 `_grounded_anchor_fix`，就地升降档/还原误伤，任意方向幂等 |
+
+守卫现在**分两档**：坐/靠/蜷一族才拿"人不比所坐的家具长"，躺/跪/蹲只拿"地面承重 + 真实体长"
+（s4 躺泥水坑、s11 撞垃圾桶、s19 撞墙这些镜里家具句只是噪声）；站姿版另加"与柜台/货架的真实身高关系"。
+实测 s14 重出 `00005`：**pass 94**、零 fail，人蜷腿坐地、长度不到收银台一半。
+
 ---
 
 按研究雷达的口径把两个点名项目过了一遍——**可行性 / 适配度 / 许可证**三档分开判，而不是"能跑就接"。

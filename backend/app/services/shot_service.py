@@ -8543,9 +8543,15 @@ _SIZE_FAMILY = {"远": "wide", "全景": "wide", "中": "mid", "近": "mid", "�
 _SIZE_ORDER = {"wide": 0, "mid": 1, "close": 2}
 
 # 【#340】"主体在地面/低位"的识别词，用于挡掉"低位 → 站立"的接续尾帧。
+# 【#349】"坐地" 这个两字词漏掉了最常用的写法："滑坐在地""瘫坐在地上""靠墙坐下"——
+# 词里是"坐在"不是"坐地"，正则匹配不到，于是 P21 s14（背靠墙壁滑坐在地、蜷缩成弓形）
+# 被当成站姿，追加了 `both feet planted with real weight`，与画面直接对抗。
+# 补成"坐在…地/靠墙坐/瘫坐/蜷缩/弓着"一族；蹲/跪/趴/躺原本就有。
 _GROUNDED_RE = re.compile(
-    r"(撑地|伏地|躺|卧|跪|蹲|坐地|趴|lies on|lying|prone|kneels?|kneeling|crouch|"
-    r"sits on the (floor|ground)|sprawled|slumped)", re.I)
+    r"(撑地|伏地|躺|卧|跪|蹲|趴|蜷|弓着|"
+    r"坐地|坐在地上|坐在地板|坐在.{0,4}地|瘫坐|滑坐|靠墙坐|倚坐|盘腿坐|席地|"
+    r"lies on|lying|prone|kneels?|kneeling|crouch|sits? on the (floor|ground)|"
+    r"slumps? (down|against)|sprawled|slumped|curled up)", re.I)
 
 
 def _size_family(text: str) -> str:

@@ -281,6 +281,33 @@ B⑩（非人角色摘人类美颜词，s17 提示词里的 `male / light warm s
 的占高仲裁经常只能记 unknown。这是 2B 取证模型的能力边界，不影响 verdict，但让"人是不是太小"
 这一项长期落空——后续考虑改用像素级人体检测（已有 `hand_qc` 的引擎可复用）。
 
+## 九点九、人比整条收银台还长（#349，2026-12-21）
+
+s14 第 4 版（`00004`，QC 还给了 pass 88）里林默滑坐在地，腿被拉成一条、长度超过整条收银台。
+用户点的是"尺寸比例差异"，病根却在提示词里，而且第一条是自己上一轮加的：
+
+**① 全景锚是站姿专属指令。** `_SIZE_ANCHOR["全景"]` 原文 `the body spans about three quarters of
+the frame height, head near the top edge and feet near the bottom edge`。蜷着的人只占画高四成多，
+要同时满足"占四分之三 + 头贴上边 + 脚贴下边"，模型唯一的解法是把腿拉长摊到画幅边。
+已改为"整个人在画内、上下留白、真实体长、**不为够边而拉伸**"。
+
+**② 接地判据漏了"滑坐在地"。** `_GROUNDED_RE` 只有"坐地"两字，"背靠墙壁**滑坐在地**"（词里是
+"坐在"）匹配不到，于是被当站姿，追加 `both feet planted with real weight`——和画面直接对抗。
+已补 `坐在地上/坐在地板/坐在.{0,4}地/瘫坐/滑坐/靠墙坐/倚坐/盘腿坐/席地/蜷/弓着/…`，
+`prompt_optimizer` 与 `shot_service` 两处同源词表一起补。
+
+**③ 守卫分两档，别把"家具句"洒到所有接地镜上。** 坐/靠/蜷一族才加
+`the figure is not longer than the furniture it sits on or beside`；躺/跪/蹲只加地面承重与真实体长
+（s4 躺泥水坑、s11 撞垃圾桶、s19 撞墙这些镜里"不比家具长"只是噪声）。实测分档：
+s4 → 短版、s11/s19 → 站姿、s14 → 长版。站姿版另加"与柜台/货架保持真实身高关系"。
+
+**④ 追加型守卫改不动存量串。** `ensure_shot_guards` 按段幂等追加，库里 s14 的 image_prompt 早就带着
+上一版追加的"双脚落地"，`_ratio_claimed` 因此为真、新句再也不追加（rebuild 三次一字不变）。
+`reassemble_episode_prompts` 收口新增 `_grounded_anchor_fix(p, shot)`，就地替换/升降档/还原误伤，幂等。
+
+**实测**：重启 + rebuild 后 s14 重出 `00005`，**pass 94**、零 fail；画面里人坐在地上蜷腿、长度不到
+收银台一半，与货架高度关系正确。24 镜提示词扫描无 `three quarters` 残留。
+
 ## 十、界面截图清单（`docs/screenshots/p21/`）
 
 | 文件 | 内容 |

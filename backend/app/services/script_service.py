@@ -212,8 +212,12 @@ SHOT_SIZE_EN = {
     # 是唯一从没出过比例错的写法 —— 把比例写成数字，模型才知道往哪放。
     "远景": "extreme wide shot, the character is less than one-fifth of the frame height, "
             "environment dominates the frame",
-    "全景": "wide shot, the character's full body spans about three quarters of the frame "
-            "height, head near the top edge and feet near the bottom edge, "
+    # 【#349】原来写 "spans about three quarters of the frame height, head near the top
+    # edge and feet near the bottom edge" —— 站姿专属，遇到滑坐/蜷缩的镜会逼模型拉长身体
+    # 去够画幅上下边（"人比收银台还长"）。改成不指定占比、只要求按真实比例不拉伸，
+    # 与 `_SIZE_ANCHOR["全景"]` 同一口径。
+    "全景": "wide shot, the character's whole body from head to feet inside the frame with "
+            "margin above and below, life-size proportion, not stretched to the frame edges, "
             "blocking and spatial context readable",
     "中景": "medium shot, framed from the waist up, body language readable",
     "中全景": "cowboy shot, from mid-thigh up, the character fills two thirds of the frame height, hands at the sides",
@@ -568,6 +572,75 @@ def _nonhuman_anchor_fix(p: str) -> str:
 
 
 _NH_ANCHOR_MARK = "non-human creature proportions consistent with its own design"
+
+
+# 【#349】接地镜的比例句：站姿的 "both feet planted with real weight" 落在"滑坐在地"
+# 的镜里是硬矛盾，模型只能把腿拉长去凑一个站得住的姿势（P21 s14：人比整条收银台还长）。
+_GROUNDED_BODY = ("body weight rests on the ground through the contact points, "
+                  "real contact shadow under the body, the folded or curled posture keeps "
+                  "real adult body length, thighs and shins stay at true proportion, "
+                  "no elongated or stretched-out legs")
+# "人比家具还长"这句只在**坐/靠**镜有意义：躺泥水、撞墙前冲的镜里它只是噪声。
+_GROUNDED_FURNITURE = (", the figure is not longer than the furniture it sits on or beside")
+_GROUNDED_TAIL = _GROUNDED_BODY + _GROUNDED_FURNITURE
+_STAND_TAIL = "both feet planted with real weight"
+
+# 中文动作原文里真正"身体压在地/靠在家具上"的一族（比 `_GROUNDED_RE` 窄：
+# 后者还认提示词里的 kneeling/crouching，那对"撞向垃圾桶""撞向墙壁"这类
+# 站立前冲镜是误伤，只配短版"地面承重"，不该拿到"不比家具长"那句）。
+_SEAT_CN_RE = re.compile(r"坐|瘫|蜷|弓着|靠墙|倚|跪|蹲|趴|伏地|撑地|躺|卧")
+_SEAT_FURNITURE_RE = re.compile(r"坐|瘫|蜷|弓着|靠墙|倚")
+
+
+def _grounded_anchor_fix(p: str, shot=None) -> str:
+    """把已写进提示词的站姿比例句换成接地版（幂等）。
+
+    为什么要在收口处替换、而不是只改 `proportion_guard`：`ensure_shot_guards` 是**追加**型，
+    库里 s14 的 image_prompt 早就带着上一版追加的 `both feet planted with real weight`，
+    `_ratio_claimed` 因此为真、不会再追加新句，于是"改了生成函数、rebuild 三次一字不变"。
+    这里按本镜动作判接地，命中就把旧句整段换掉。
+
+    分两档：动作原文属于坐/靠/蜷一族才加"不比所坐的家具长"；躺/跪/蹲只加地面承重
+    与真实体长（P21 s4 躺泥水、s11/s19 站立前冲，都不该出现"家具"字样）。
+    """
+    if not p:
+        return p
+    if not shot:
+        return p
+    try:
+        from .prompt_optimizer import _grounded as _is_grounded
+    except Exception:
+        return p
+    blob = " ".join(str(getattr(shot, k, "") or "") for k in
+                    ("subject_action", "blocking", "state", "action"))
+
+    def _norm(t: str) -> str:
+        return re.sub(r",\s*,+", ",", t).strip(" ,")
+
+    if not _SEAT_CN_RE.search(blob):
+        # 中文动作里没有接地语义，只是提示词带了 kneeling/crouching 才让 `_grounded` 为真
+        # （P21 s11 撞垃圾桶、s19 撞墙，真实动作是站立前冲）。把上一轮写进去的接地尾巴
+        # 还原成站姿，否则"不比所坐的家具长"会落到撞墙镜上。
+        for t in (_GROUNDED_TAIL, _GROUNDED_BODY):
+            if t in p:
+                return _norm(p.replace(t, _STAND_TAIL, 1))
+        return p
+    if not _is_grounded({"action": blob}):
+        return p
+    tail = _GROUNDED_TAIL if _SEAT_FURNITURE_RE.search(blob) else _GROUNDED_BODY
+    has_long = _GROUNDED_TAIL in p
+    has_body = (not has_long) and (_GROUNDED_BODY in p)
+    if has_long:
+        if tail == _GROUNDED_TAIL:
+            return p
+        return _norm(p.replace(_GROUNDED_TAIL, _GROUNDED_BODY, 1))
+    if has_body:
+        if tail == _GROUNDED_BODY:
+            return p
+        return _norm(p.replace(_GROUNDED_BODY, _GROUNDED_TAIL, 1))
+    if _STAND_TAIL in p:
+        return _norm(p.replace(_STAND_TAIL, tail))
+    return _norm(f"{p}, {tail}")
 
 
 def _nonhuman_clause(look: str, slots: dict) -> str:
@@ -1885,8 +1958,16 @@ _SIZE_ANCHOR = {
     "远景": ("the figure is tiny and far away in the distance, seen from far, "
            "the character is less than one-fifth of the frame height, "
            "the empty environment fills most of the picture"),
-    "全景": ("full body from head to feet, the body spans about three quarters of the frame "
-           "height, head near the top edge and feet near the bottom edge"),
+    # 【#349】第二版写的是 "the body spans about three quarters of the frame height,
+    # head near the top edge and feet near the bottom edge" —— 这是**站姿专属**的指令，
+    # 一旦本镜是「背靠墙壁滑坐在地、身体蜷缩成弓形」，它就变成了硬矛盾：
+    # 蜷着的人只占画高四成多，要满足"占四分之三、头贴上边、脚贴下边"，
+    # 模型唯一的解法是**把腿拉长摊开**——于是出了"人比整条收银台还长"（P21 s14 第 4 版）。
+    # 现在只要求"整个人在画内、上下有留白、不被拉长去够边"，不再规定占画高多少：
+    # 站姿自然落在六成上下，坐姿/跪姿按真实折叠比例走，模型没有拉长的动机。
+    "全景": ("the whole figure from head to feet entirely inside the frame, with margin above "
+             "the head and below the feet, natural life-size body length in real proportion, "
+             "never stretched or elongated to reach the frame edges"),
     "特写": "the subject fills the frame edge to edge, no empty room around it",
 }
 
@@ -7557,6 +7638,12 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                                   "no mechanical joints, no robotic arm, no cybernetic parts")
         # 【#342】双时刻动作压成单帧一刻（"00:45 变 00:44" 曾出成并排两个数字）
         r.image_prompt = _freeze_moment(r.image_prompt or "")
+        # 【#349】接地姿态的比例锚收口：`ensure_shot_guards` 只负责"追加"，
+        # 而库里已经躺着上一版追加的 `both feet planted with real weight`——
+        # 只改生成函数不改存量串，等于每次 rebuild 都把"双脚落地"留着，
+        # 和"滑坐在地"直接对抗（s14 的腿就是这么被拉长的）。
+        # 这里就地换成接地版：体重压在接触面、折叠姿态保持真实体长。
+        r.image_prompt = _grounded_anchor_fix(r.image_prompt or "", r)
         # 重组装同样回写每人外观短句（顺序同 characters_json）
         r.char_looks_json = json.dumps(char_looks or [], ensure_ascii=False)
         if len(d.get("characters") or []) == 2:

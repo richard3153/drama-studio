@@ -91,9 +91,14 @@ def proportion_guard(grounded: bool = False) -> str:
     if grounded:
         return ("seven-and-a-half-head-tall adult figure, correct head-to-body ratio, "
                 "legs and torso balanced, body weight rests on the ground through the contact "
-                "points, real contact shadow under the body")
+                "points, real contact shadow under the body, the folded or curled posture keeps "
+                "real adult body length, thighs and shins stay at true proportion, "
+                "no elongated or stretched-out legs, the figure is not longer than the "
+                "furniture it sits on or beside")
     return ("seven-and-a-half-head-tall adult figure, correct head-to-body ratio, "
-            "legs and torso balanced, both feet planted with real weight")
+            "legs and torso balanced, both feet planted with real weight, "
+            "the figure keeps life-size height against the counters and shelves around it, "
+            "never taller than a person standing next to that furniture")
 
 
 def flare_guard() -> str:
@@ -102,9 +107,14 @@ def flare_guard() -> str:
             "no lens flare blob")
 
 
+# 【#349】补"坐在…地 / 靠墙坐 / 瘫坐 / 滑坐 / 蜷缩"一族：原来只有"坐地"两字，
+# 而实际写法是"背靠墙壁滑坐在地"（"坐在"不是"坐地"），于是 s14 被当成站姿追加了
+# `both feet planted with real weight`。与 `shot_service._GROUNDED_RE` 保持同一套词。
 _GROUNDED_RE = re.compile(
-    r"(撑地|伏地|躺|卧|跪|蹲|坐地|趴|lies on|lying|prone|kneels?|kneeling|crouch|"
-    r"sits on the (floor|ground)|sprawled|slumped)", re.I)
+    r"(撑地|伏地|躺|卧|跪|蹲|趴|蜷|弓着|"
+    r"坐地|坐在地上|坐在地板|坐在.{0,4}地|瘫坐|滑坐|靠墙坐|倚坐|盘腿坐|席地|"
+    r"lies on|lying|prone|kneels?|kneeling|crouch|sits? on the (floor|ground)|"
+    r"slumps? (down|against)|sprawled|slumped|curled up)", re.I)
 
 
 def _grounded(d: dict | None) -> bool:

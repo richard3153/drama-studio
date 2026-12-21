@@ -1,5 +1,21 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#349 人比整条收银台还长：两个提示词病根 + 守卫分档（2026-12-21）**：s14 第 4 版（`00004`，QC 给了 pass 88）里林默滑坐在地、腿被拉成一条，长度超过整条收银台。用户点的是"尺寸比例差异"，查下去病根全在提示词，第一条还是 #347 自己加的。
+
+  **① 全景锚写成了站姿专属指令（`script_service._SIZE_ANCHOR / SHOT_SIZE_EN`）**：原文 `the body spans about three quarters of the frame height, head near the top edge and feet near the bottom edge`。蜷缩姿态只占画高四成多，想同时满足"占四分之三 + 头贴上边 + 脚贴下边"，模型只能把腿拉长摊到画幅边——人就这么比收银台长了。改为 `the whole figure from head to feet entirely inside the frame, with margin above the head and below the feet, natural life-size body length in real proportion, never stretched or elongated to reach the frame edges`。
+
+  **② 接地判据漏了"滑坐在地"（`_GROUNDED_RE` 两处同源）**：只有"坐地"两字，`背靠墙壁滑坐在地` 里是"坐**在**"，正则匹配不到 → 判成站姿 → 追加 `both feet planted with real weight`，与画面直接对抗。补 `蜷|弓着|坐在地上|坐在地板|坐在.{0,4}地|瘫坐|滑坐|靠墙坐|倚坐|盘腿坐|席地|slumps? (down|against)|curled up`。
+
+  **③ 比例守卫分两档（`prompt_optimizer.proportion_guard`）**：接地版加"折叠/蜷缩姿态保持真实成人体长、大腿小腿真实比例、腿不拉长"；**"人不比所坐的家具长"只给坐/靠一族**——躺/跪/蹲镜里那句是噪声。站姿版加"与柜台/货架保持真实身高关系、不高于站在旁边的人"。
+
+  **④ 追加型守卫改不动存量串（根因，`script_service`）**：`ensure_shot_guards` 按段幂等追加，库里 s14 的 `image_prompt` 已带上一版追加的"双脚落地"，`_ratio_claimed` 为真、新句永不追加（"改了生成函数、rebuild 三次一字不变"就是这么来的）。`reassemble_episode_prompts` 收口新增 `_grounded_anchor_fix(p, shot)`：按中文动作判档，长版↔短版升降、误伤还原站姿、任意方向幂等。
+
+  **⑤ 误伤还原**：`_GROUNDED_RE` 还认提示词里的 `kneeling/crouching`，s11（撞垃圾桶）、s19（撞墙）真实动作是站立前冲，却被上一轮写进接地尾巴。新函数在中文动作不含接地语义时把尾巴还原成 `both feet planted`，避免"不比所坐的家具长"落到撞墙镜上。
+
+  **⑥ 实测**：24 镜提示词扫描——4 镜接地命中，分档 s4 短版 / s11·s19 站姿 / s14 长版，无 `three quarters` 残留。s14 重出 `00005`：**pass 94**、零 fail（旧版 pass 88 但人比收银台长）；画面人蜷腿坐地、长度不到收银台一半、与货架高度关系正确。
+
+  **⑦ 单测**：`_t349_unit.py` 25 → **37 条**全绿（新增两档分档、幂等、长版降级、短版升级、撞墙镜还原六组）；`_t347_prompt_unit.py` 34 条全绿（两条旧断言改成新口径，并断言**不含** `three quarters` 防回退）。
+
 - **#348 三镜重出后的四处误伤 + 一条画风传染链（2026-12-21）**：#347 落地重启后跑 s14/s15/s17 三镜首帧，新图本身明显变好（s15 从"巨拳"变成"五指正常的手按在裂开的玻璃上、手占画幅三分之一"；s17 从"纵向拉伸的怪物"变成"2.2m 灰人咆哮对峙、四肢比例自洽"），但 QC 报出四类与画面不符的结论，逐条查证后修掉。
 
   **① 分格判据误报（真 bug，`frame_qc.detect_panels`）**：s17 第 15 版是单幅全景，却被判"检测到 1 条横分隔带、画面被切成约 2 格"，好图进了 reseed。命中点是 `hbars=[[133,133]]`——只有一行宽，来自**接缝判据** `_seam`，位置正是天花板与后墙的交界。差别在跨缝的**锐度**：真拼版是两张图硬贴，缝上几乎每个像素都跳变（逐像素差分中位数 20+）；真实材质交界有 1~3 像素过渡，中位数只有 5 上下（s17 实测 5.7）。均值够大只是局部高光拉高了尾巴。加一条 `np.median(d) >= 12` 的锐度门槛，三张图复测全部回到 1 格。
