@@ -1,5 +1,33 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#340 P20 第三轮返修：9 镜逐镜重出 + 8 步档实测 + 时代感守卫（2026-12-21）**：#339 留的三条边界逐条打掉，**9 镜 × 3 轮 + s4 = 10 张首帧全部 QC pass 100**，成片重渲 97.45s。
+
+  **① 9 镜失败的根因在"模板拼装层"，不在出图模型（6 条）**
+  `_carry_state` 的 `_KEEP_V` 收了 `blood`，把上一镜的表情句（`still blood on lips, eyes burning with determination`）整段搬进 s5 的拔剑物理镜 → 新增 `_FACEY`（lips/mouth/eyes/gaze/brows/teeth/expression/stare）与 `_PROPISH`（holding/grip/wet/bandage/wrapped），段内含面部词又无手持物即丢弃；
+  `_bind_subject` 只认代词不认人名，`Shen Yan is enveloped…` 被当成"无主语的环境事件"硬塞 `he reacts with a visible startle`（与血气裹身反向）→ 加「句中已有角色名」判据，`_reaction_phrase` 兜底改返回空串；
+  `_trim_state` 按字符硬截留下 `still both hands grip the sword hilt while dark red` → 加连词切断表（while/whereas/because/and/with/but/which/that/as，位置 ≥3 词才切）；
+  体位串与动作反向（s5 拔剑写 `running`、s8 半蹲写 `both standing`、s12 跃起写 `standing`）→ 新增 `_posture_ok(phrase, action_en, action_cn)` 冲突即丢，clash 表覆盖 蹲/跪/坠/浮/悬/跃/纵身/拔剑；
+  **s19 空镜出成"一个人抱着巨大木板/石碑"**：拆解给纯道具镜挂了沈砚，模板又按"有人"分支走 → `characters_json`/`char_looks_json`/`solo_prompts_json` 清空 + `_empty_shot_framing` 在有道具时给 `macro close-up on the object surface, the object fills the frame edge to edge`；
+  s7 全景里人被画到最左只占 1/10 高度 → 改中景 + `composition_anchor` 写「Shen Yan fills the middle of the frame from the knees up」。
+  另外 s12「悬浮抛接断剑」两版都画成两人站着举剑：模板的"谁持械/谁空手"句把它写成持械对峙 → 改 `a broken blade tumbles end over end in mid-air between them`，动作改"跃起掷出"，追加 `no green glowing cracks on the walls`，第 7 版 pass。
+
+  **② 时代感与高光守卫（代码层新增，`prompt_optimizer`）**
+  `look_guard()`（period-accurate ancient Chinese wardrobe and props, hand-forged iron, hemp rope, aged leather, cloth boots / no modern shoes, no sneakers, no rubber soles, no zippers, no wristwatch, no backpack, no plastic buckles）、`frame_guard()`（整个头 + 双肩在画内、头上有留白）、`proportion_guard()`（7.5 头身、双脚落地）、`flare_guard()`（soft highlight rolloff on metal, no clipped white specular hotspot on the blade, no lens flare blob）、`shot_guards(shot_size, n_cast, has_blade)` 选择器、`_premodern(shot)` 前现代题材判定与 `fix_era_wear(txt)` 鞋型清洗；`enforce()` 内幂等补齐。
+  **自己踩的坑**：`fix_era_wear` 第一版把负向清单里的 `no sneakers / no rubber soles / no zippers` 一并改写成 `no cloth boots`，同一句里既有正向 `cloth boots` 又有 `no cloth boots`（s7/s12 各 3 次），等于让模型"既穿布靴又别穿布靴" → 补 `_is_negated()`，命中位置前 18 字符内有 `no/not/without/avoid` 就原样保留。
+  角色 46 韩铎 `prompt_json.clothing` 的 `black leather boots` 改 `black cloth boots with wrapped puttees, layered cloth soles`；s4 追加 flare_guard + 握柄句（`the hand wraps the hilt completely with all five fingers, the pommel sits inside the closed palm`）→ 新图耀斑消失、五指控柄、深色布靴。
+
+  **③ 两条"判据/映射写错"（2 条）**
+  `detect_panels` 把 s9 石台台沿（贯通全幅的横向硬边，y=423/514，cons=0.96，上段亮度~105、下段~20）判成"约 2 格拼版" → `_seam` 加两条过滤：缝下 12 行均值 <45 且缝在中线以下 → 前景遮挡；上下 12 行行亮度轮廓相关 ≥0.55 → 同一场景。改后 `detect_panels` 返回 `panels=1`，QC 重跑 pass。
+  `VIDEO_WF_BY_MODEL` 缺 `vid_h3_turbo8` 键 → 静默回落 Wan 模板，报 `模板中不存在节点 class_type=MiniMaxH3ImageToVideo`；补映射 + `REF_VIDEO_MODELS` 三元组。
+  新增 `_GROUNDED_RE` 接续守卫：s4 近景 2 人接 s5 全景 2 人（景别只差一档，旧判据放行），i2v 用 4 秒把半躺撑地的沈砚拉起来站好、剑也没了 → 本镜主体在地面支撑（撑地/躺/跪/蹲/crouch/lying）一律不接尾帧，硬切。
+
+  **④ s11 换 8 步档：实测更差，已回退**
+  新建 `video_h3_turbo8.json`（steps 8，其余 17 节点同构）实测 28 分钟：**偏色提前到第 2 帧、暖橙更重、末帧脸完全换成另一人**，比 4 步版更差。已把 `video_path` 回退到 `p20_s11_video_00003__lc.mp4`（4 步），8 步档保留但不作为推荐档。
+
+  **⑤ 实测与产出**：9 镜共 3 轮、11 次出图、2 次重排 QC；首帧单镜 3–5 分钟（双人 merge 8–10）、8 步 i2v 28 分钟、4 步 8 分钟；EDL reset 后重渲 `final_ep8_edit.mp4` 97.45s / 2321 帧 / 960×544@24fps / 13.8MB。截图 17 张重拍（`docs/screenshots/p20/p20_01…p20_10` + `p20_settings_1…7`），新增三张问题对比 `p20_issue_s4_video_3ver.png`（旧/flf/新）、`p20_issue_s11_4s_vs_8s.png`、`p20_issue_s12_first_2ver.png`；25 格首帧联系表重拼（无红标）。
+
+  **⑥ 边界**：8 步不是解药（身份漂移更快）；s10「垂直下坠」单帧仍表现为"站在石台举剑"，语义只能靠 i2v 补；韩铎角色三视图板仍是旧靴，只有逐镜首帧受 look_guard 保护；局部特写进 i2v 仍只能靠静图推镜绕开。
+
 - **#339 P20 玄幻仙侠 × 电影写实全链路冒烟：16 处硬缺陷（2026-12-21）**：新建 P20（`xuanhuan_xianxia` + `cinematic_film`，16:9，`lifelike=1`）从建项目跑到成片，25 镜 / 90s，成片 `final_ep8_edit.mp4` 97.45s。逐字段读库 + 逐帧看画面，修掉 16 条：
 
   **① 生成链路写错（9 条）**：剧本尾部整块复读 → `_trim_degenerate_tail`（2347→1476 字）；剧本题头缺方括号导致解析 0 场景 → `_SCENE_RE_LOOSE`/`_SCENE_HDR_RE`；动作点名角色但 `characters` 为空 → `fix_orphan_action`（s22）；槽位重铸不带题材 → `rebuild_slots` 加 `world_ctx`，道具年代纠正为 `ancient chinese fantasy`；道具 `category` 一律 core → 三选一枚举；双人镜"谁持武器"反转 → `_weapon_owner_clause`；手部微观词把中景退化成手特写 → `_MICRO_HAND_RE`；玄幻负向词漏现代灯具 → `style_vocab` 追加（s9 的玻璃煤油灯）；接续尾帧把人拉进下一镜 → `_continuation_end_frame` 改「人数必须完全相等 + 特写不接非特写」。

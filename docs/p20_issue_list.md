@@ -1,9 +1,80 @@
-# P20 玄幻·电影写实 冒烟问题清单（#339）
+# P20 玄幻·电影写实 冒烟问题清单（#339 首轮 / #340 返修）
 
 项目：project 20 / episode 8，`genre=xuanhuan_xianxia` + `style_preset=cinematic_film`，16:9，`lifelike=1`，`auto_polish=1`，
 `beauty_level=raw`，`transition_fx=fadeblack`，`grid_storyboard=1`。25 镜 / 90s，成片 `final_ep8_edit.mp4` 97.45s。
 
-## 已修复（代码）
+> **#340 返修结论（先看这段）**：9 镜 QC fail 已全部逐镜重出并 **pass 100**（s3/s5/s7/s8/s9/s10/s12/s18/s19），s4 也重出（耀斑/握柄/靴子）；
+> s11 换 8 步档**实测更差**已回退 4 步；韩铎靴与 s4 耀斑用提示词守卫解决。下面第 17 条起是 #340 的记录。
+
+## #340 返修（2026-12-21）
+
+17. **承接串把上一镜的表情搬进物理镜** — `script_service._carry_state` 的 `_KEEP_V` 含 `blood`，
+    于是 s5「拔剑对峙」的提示词里出现 `still blood on lips, eyes burning with determination`
+    （来自 s4 的"嘴角溢血、眼神燃起决绝火光"）。新增 `_FACEY`（lips/mouth/eyes/gaze/brows/eyebrows/
+    teeth/cheeks/eyelids/expression/stare/glare）与 `_PROPISH`（holding/grip/clutch/carrying/wearing/wet/
+    torn/bandage/wrapped/draped/stained）：段内有面部词且无手持/衣物对象 → 丢弃。
+18. **`_bind_subject` 不认人名** — `_PRONOUN_RE` 只认 he/she，`Shen Yan is enveloped in dark red qi`、
+    `Shen Yan drops vertically` 被当成"无主语的环境事件"，硬塞 `he reacts with a visible startle,
+    weight shifting back`（与血气裹身/垂直下坠反向）。加「句中已有角色名」判据；`_reaction_phrase`
+    兜底改为返回空串（认不出环境事件就不写）；尾部拼接加 `.rstrip(" ,")`。
+19. **`_trim_state` 截断留悬空连词** — s8 被截成 `still both hands grip the sword hilt while dark red`。
+    加连词切断表（while/whereas/because/and/with/but/which/that/as，位置 ≥3 词才切）。
+20. **体位短语与动作冲突** — s5 拔剑镜写 `running`、s8 半蹲写 `both standing`、s12 跃起抛剑写 `standing`。
+    新增 `_posture_ok(phrase, action_en, action_cn)`：standing ↔ 蹲/跪/坠/浮/悬/跃/纵身/拔剑，
+    running ↔ 拔剑/对峙/坠落，lying down ↔ stands/squat/hovers；冲突即丢弃。
+21. **s19 空镜混人被出成"人抱大木板"** — 拆解给纯道具镜挂了沈砚。清空 `characters_json` /
+    `char_looks_json` / `solo_prompts_json`；`_empty_shot_framing(framing, n_people, props)` 在有道具时
+    返回 `macro close-up on the object surface, the object fills the frame edge to edge, shallow depth
+    of field, the surroundings fall out of focus`。第 5 版 pass（断剑斜插、血字清晰）。
+22. **s7 主体缩到画面最左 1/10 高度** — 景别写"全景"但叙事主体是人。改中景 +
+    `composition_anchor`：`Shen Yan fills the middle of the frame from the knees up`。第 5 版 pass。
+23. **s12「悬浮抛接」画不出来** — 模板的 `the weapon is gripped in the hand of the figure at left,
+    the figure at right is empty-handed` 把它写成持械对峙；`hovers` 在单帧里落不了地。
+    改 `a broken blade tumbles end over end in mid-air between the two figures, the figure at left has
+    just released it with one arm still extended forward, the figure at right reaches up with both hands
+    to catch it`；动作改"跃起掷出"；追加 `no green glowing cracks on the walls`。第 7 版 pass。
+24. **`detect_panels` 把石台台沿判成分格缝** — s9 双脚踩台沿，缝是贯通全幅的横向硬边
+    （y=423/514，md=36.0，cons=0.96，上段亮度~105、下段~20）。`_seam` 加两条过滤：① 缝下 12 行均值 <45
+    且缝在中线以下 → 前景遮挡；② 上下各 12 行的行亮度轮廓相关 ≥0.55 → 同一场景。
+    本地实测 `detect_panels → {"panels": 1}`，后端重跑 QC pass。
+25. **`VIDEO_WF_BY_MODEL` 缺 `vid_h3_turbo8`** — 静默回落 `i2v_wan21_480p.json`，报
+    `模板中不存在节点 class_type=MiniMaxH3ImageToVideo`（`comfyui_adapter.py:323`）。补映射 +
+    `REF_VIDEO_MODELS` 三元组；新增 `backend/workflows/video_h3_turbo8.json`（steps 8，17 节点同构）。
+26. **`fix_era_wear` 把负向清单一起改了** — 第一版把 `no sneakers / no rubber soles / no zippers`
+    改写成 `no cloth boots`，同句里既有 `cloth boots` 又有 `no cloth boots`（s7/s12 各 3 次），
+    等于"既穿布靴又别穿布靴"。补 `_is_negated()`：命中位置前 18 字符内有 `no/not/without/avoid` 即原样保留。
+27. **重组装路径不走 `enforce` 所以守卫补不上** — `rebuild-prompts` 走 `script_service` 另一条组装链，
+    s9 出图前 `a foot in a shoe` 没被替换成布靴。在该路径按 `shot_size`/人数/是否有剑手工调
+    `shot_guards`，并按 `_premodern` 调 `fix_era_wear`。
+28. **韩铎靴子现代工装靴** — 角色 46 `prompt_json.clothing` 的 `black leather boots` 改
+    `black cloth boots with wrapped puttees, layered cloth soles`，并逐镜 look_guard 兜底。s4 新版为深色布靴绑腿。
+29. **s4 剑尖过曝耀斑 + 剑柄悬掌外** — 追加 `flare_guard`（soft highlight rolloff on metal /
+    no clipped white specular hotspot on the blade / no lens flare blob）与握柄句
+    （the hand wraps the hilt completely with all five fingers, the pommel sits inside the closed palm）。
+    新图耀斑消失、五指控柄，pass 100。
+30. **s4 视频接尾帧把半躺的人拉起来** — s4 近景 2 人接 s5 全景 2 人，景别只差一档，旧判据放行，
+    i2v 用 4 秒把撑地的沈砚拉到韩铎对面站好、剑也没了。新增 `_GROUNDED_RE`：本镜主体在地面支撑
+    （撑地/躺/跪/蹲/crouch/lying/slumped）一律不接尾帧，硬切。三版对比见
+    `p20/p20_issue_s4_video_3ver.png`（上=旧有耀斑 / 中=接尾帧崩坏 / 下=新，构图守住且无耀斑）。
+31. **s11 换 8 步档：更差，已回退** — 4 步版冷绿→暖橙偏色出现在第 3–4 帧；8 步版**第 2 帧就偏橙、
+    末帧脸完全换成另一人**，耗时 28 分钟（4 步的 3.5 倍）。`video_path` 回退 `p20_s11_video_00003__lc.mp4`。
+    对比图 `p20/p20_issue_s11_4s_vs_8s.png`（上=4 步 / 下=8 步）。结论：H3 turbo 8 步不做推荐档。
+
+### 返修后验收数据
+
+| 项 | 值 |
+|---|---|
+| 九镜首帧 | s3 `00003` / s5 `merge_00004` / s7 `00005` / s8 `00004` / s9 `00004` / s10 `00003` / s12 `00007` / s18 `00003` / s19 `00005` —— **9/9 pass 100** |
+| s4 首帧 | `merge_00002`（耀斑消失、五指控柄、布靴）pass 100 |
+| s4 视频 | `p20_s4_video_00003__lc.mp4`（不接尾帧，构图守住、无火光爆斑） |
+| s11 视频 | 回退 `p20_s11_video_00003__lc.mp4`（4 步） |
+| 出图次数 | 9 镜 3 轮共 11 次 + s4 1 次；QC 重排 2 次 |
+| 成片 | 重渲 `final_ep8_edit.mp4` 97.45s / 2321 帧 / 960×544@24fps / 13.8MB |
+| 截图 | 17 张重拍（10 页 + 配置 7 页签），首帧联系表与成片抽帧重拼，新增 3 张对比图 |
+
+---
+
+## 已修复（代码，#339 首轮）
 
 1. **剧本尾部整块复读** — `script_service._trim_degenerate_tail`：按场次题头 + 24 字归一化指纹从尾部删重复场；
    ep8 剧本 2347 字 → 1476 字，结尾停在 3-3。
@@ -58,16 +129,29 @@
 
 ## 已记录、本轮未改（能力/素材边界）
 
+> #340 后仍成立的边界已整理到下面「#340 后仍存在的边界」，本节保留 #339 首轮的原始记录。
+
 - **4 步 turbo + 4 秒 i2v 吃不住「人物静止 + 环境在动」的双层语义**：s11 带 `_CAST_LOCK` 重出后构图与人物保住，
   但脸型仍漂、光色由冷绿转为暖橙。结论：这类镜只能走静图推镜，或换全步数档重采样。
+  *（#340 实测：换 8 步更差，见第 31 条。）*
 - 断剑残片与掌心接触处「刃口穿掌」：`hand_qc` 只数指头，不判握持通透性。
 - 韩铎靴子呈现代工装靴轮廓（古装穿帮），来自角色 clothing 槽的 `black leather boots`。
 - 双人镜第二人外观未写进 `image_prompt`（合成路线走 solo_prompts，画面正确但文本记录不完整）。
 - 场景「废墟室内」先验必补家具：场景 10 三次重出后仍有椅背残留（已把 `no furniture` 前置到 base_prompt 开头）。
 - s4 视频剑尖处过曝耀斑。
 - **9 镜 QC fail 未返修**：s3 / s5 / s7 / s8 / s9 / s10 / s12 / s18 / s19，问题集中在头部被裁、
-  主体反转、头身比失衡（腿过长）、现代灯具残留。
+  主体反转、头身比失衡（腿过长）、现代灯具残留。 → **#340 已全部返修，9/9 pass**（见第 17–23 条）。
 - s25 双人仰视推镜脸型轻微漂移。
+
+### #340 后仍存在的边界
+
+- **8 步档不是解药**：H3 turbo steps 8 的身份漂移比 4 步更快、偏色更早，已从推荐档移除。
+- **s10「垂直下坠」单帧画不出来**：首帧只能是"站在石台上双手举剑"，下坠语义靠 i2v 补；
+  QC 判据也无法从单帧区分"站"与"正在坠落"。
+- **韩铎角色三视图板未重出**：`p20_portrait46_sheet_1682240233.png` 仍是现代工装靴，只有逐镜首帧受
+  `look_guard` 保护；后续做角色板一致性对比时会看到这个落差。
+- **局部特写进 i2v 仍只能走静图推镜**（`__fx.mp4`），这是模型能力边界，非提示词可解。
+- **纸面/血字类道具的字形**仍不稳定：s19 的"血字"近看是笔画化乱码，需正面特写单出一镜才可控。
 
 ## 本轮验收数据
 
@@ -81,6 +165,8 @@
 | 成片 | `final_ep8_edit.mp4` 97.45s / 2321 帧 / 960×544@24fps / 13.8MB，11 条字幕，另出 `_mix.mp4` 与 `.srt` |
 | 耗时 | 单镜首帧 3–5 分钟（双人 merge 8–10），i2v 单条 5–8 分钟，拆解 20 分钟，静图推镜秒级 |
 
-证据图（`docs/screenshots/`）：`p20_firstframes_sheet.png`（25 镜首帧联系表）、
-`p20/p20_final_sheet.png`（成片 12 格抽帧）、`p20/p20_issue_s1_video_drift1.png`（尾帧接续崩坏）、
-`p20/p20_issue_s1_video_drift2.png`（strike 误判 → 挥剑打戏）、`p20/p20_issue_s11_video_drift.png`（无人锁定 → 蹲马步出掌）。
+证据图（`docs/screenshots/`）：`p20_firstframes_sheet.png`（25 镜首帧联系表，**#340 已重拼，全 pass 无红标**）、
+`p20/p20_final_sheet.png`（成片 12 格抽帧，**#340 已按新成片重拼**）、`p20/p20_issue_s1_video_drift1.png`（尾帧接续崩坏）、
+`p20/p20_issue_s1_video_drift2.png`（strike 误判 → 挥剑打戏）、`p20/p20_issue_s11_video_drift.png`（无人锁定 → 蹲马步出掌）、
+`p20/p20_issue_s4_video_3ver.png`（s4 视频三版：旧 / 接尾帧崩坏 / 新）、
+`p20/p20_issue_s11_4s_vs_8s.png`（s11 四步 vs 八步）、`p20/p20_issue_s12_first_2ver.png`（s12 首帧抛接前后）。

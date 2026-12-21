@@ -372,6 +372,40 @@ identical twins, repeated person, extra person with the same look`。
 
 ---
 
+## 本轮（#340，2026-12-21）P20 第三轮返修：9 镜逐镜重出 + 8 步档实测 + 时代感守卫
+
+#339 交付时留了三条边界（9 镜 QC fail、s11 换脸偏色、韩铎现代靴 / s4 剑尖耀斑）。本轮把这 12 条逐条打掉，
+**9 镜 × 3 轮 + s4 = 10 张首帧全部 QC pass 100**，s11 的 8 步档实测结论是"更差"，已回退。
+
+| # | 现象 | 根因 | 做法 | 实测 |
+|---|---|---|---|---|
+| 1 | s5「拔剑对峙」承接串被写成 `still blood on lips, eyes burning with determination` | `_carry_state` 的 `_KEEP_V` 收了 `blood`，把上一镜的**表情**整段搬进物理镜 | 新增 `_FACEY`（lips/mouth/eyes/gaze/brows/teeth/expression/stare…）与 `_PROPISH`（holding/grip/wet/bandage…），段内带面部词又无手持物 → 丢弃 | s5 pass 100 |
+| 2 | s7/s10 明明是「沈砚血气裹身」「沈砚垂直下坠」，却被硬塞 `he reacts with a visible startle` | `_bind_subject` 只认代词，`Shen Yan is …` 被当成"无主语的环境事件" | 加「句中已有角色名」判据；`_reaction_phrase` 兜底改返回空串（认不出就不写） | s7/s10 pass 100 |
+| 3 | s8 承接被截成 `still both hands grip the sword hilt while dark red` | `_trim_state` 按字符硬截，留下悬空连词 | 连词切断表（while/whereas/because/and/with/but/which/that/as，位置 ≥3 词才切） | s8 pass 100 |
+| 4 | s5 拔剑镜写 `running`、s8 半蹲写 `both standing`、s12 跃起抛剑写 `standing` | 体位是拆解模型随手给的，与动作反向 | 新增 `_posture_ok(phrase, action_en, action_cn)`：standing ↔ 蹲/跪/坠/浮/悬/跃/纵身/拔剑，running ↔ 拔剑/对峙/坠落，冲突即丢 | s5/s8/s12 体位串全清 |
+| 5 | s19 空镜要「断剑表面血字特写」，出成全景 + **一个人抱着巨大木板/石碑** | 拆解给纯道具镜挂了沈砚；空镜模板只按"有人/没人"分叉 | `characters_json` 等三列清空 + `_empty_shot_framing` 在有道具时给 `macro close-up on the object surface, object fills the frame edge to edge` | s19 第 5 版 pass 100（断剑斜插、血字清晰） |
+| 6 | s7 全景里人被画到最左、只占 1/10 高度，古剑独占前景 | 景别写"全景"但叙事主体是人 | 改中景 + `composition_anchor` 写「Shen Yan fills the middle of the frame from the knees up」 | 第 5 版 pass 100，人为主体、双手扣柄、血气裹肩 |
+| 7 | s12「悬浮抛接断剑」两版都画成两人站着举剑 + 右壁绿发光裂纹 | 模板的"谁持械/谁空手"句把它写成持械对峙；`hovers` 在 SDXL 单帧里落不了地 | 持械句改 `a broken blade tumbles end over end in mid-air between them`，动作改"跃起掷出"，追加 `no green glowing cracks on the walls` | 第 7 版 pass 100：剑在空中翻滚、左人一臂前伸、右人双手接 |
+| 8 | s9「双脚踩石台边缘」被判"约 2 格拼版" | 台沿是一条贯穿全幅的横向硬边（y=423/514，cons=0.96），`detect_panels` 当成缝 | `_seam` 加两条：缝下 12 行均值 <45 且缝在中线以下 → 前景遮挡；上下 12 行行亮度轮廓相关 ≥0.55 → 同一场景 | `detect_panels` 返回 `panels=1`，QC 重跑 pass 100 |
+| 9 | 韩铎靴子一直是**现代工装靴** | 角色 `prompt_json.clothing` 写的是 `black leather boots` | 改 `black cloth boots with wrapped puttees, layered cloth soles` + `look_guard()` 逐镜兜底 | s4 新版为深色布靴绑腿 |
+| 10 | s4 剑尖有纯白过曝耀斑、剑柄悬在掌外 | 提示词里没有任何高光/握持约束 | `flare_guard()`（soft highlight rolloff, no clipped white specular hotspot）+ 握柄句（all five fingers wrap the hilt, pommel inside the palm） | s4 新版耀斑消失、五指控柄、pass 100 |
+| 11 | s11 换成 8 步档想修"换脸 + 冷绿转暖橙" | —— | 新建 `video_h3_turbo8.json`（steps 8，其余 17 节点同构），`VIDEO_WF_BY_MODEL` 登记 `vid_h3_turbo8` | **实测更差**：偏色提前到第 2 帧、暖橙更重、末帧脸完全换成另一人。已回退 4 步版 |
+| 12 | 首次提交 8 步任务直接 failed：`模板中不存在节点 class_type=MiniMaxH3ImageToVideo` | `VIDEO_WF_BY_MODEL` 没有 `vid_h3_turbo8` 键，静默回落 Wan 模板 | 补映射 + `REF_VIDEO_MODELS` 三元组 | 任务正常跑完 |
+| 13 | s4 换了新首帧后重出视频，**半躺的沈砚被 4 秒拉起来站好，剑也没了** | 接续尾帧判据只看人数/景别：s4 近景 2 人、s5 全景 2 人，差一档 → 放行，于是 i2v 被要求"走到下一构图" | `_continuation_end_frame` 加 `_GROUNDED_RE`：本镜主体在地面支撑（撑地/躺/跪/蹲/crouch/lying）一律不接尾帧，硬切 | 重出后构图守住 |
+
+**另一个自己踩的坑（值得记）**：`fix_era_wear` 的第一版把负向清单里的 `no sneakers / no rubber soles / no zippers`
+一并改写成 `no cloth boots`，于是同一句里既有正向 `cloth boots` 又有 `no cloth boots`（s7/s12 各出现 3 次），
+等于让模型"既穿布靴又别穿布靴"。补 `_is_negated()`：命中位置前 18 字符内有 `no/not/without/avoid` 就原样保留，只换演员描述。
+
+**实测数据（本机 8G 卡）**：单镜首帧 3–5 分钟（双人 merge 8–10），8 步 i2v ≈ 4 步的 3.5 倍（本次 28 分钟 vs 8 分钟）；
+9 镜共 3 轮、11 次出图、2 次重排 QC，s4 首帧与视频各 1 次；EDL reset 后重渲成片 97.45s / 2321 帧 / 960×544@24fps / 13.8MB；
+`docs/screenshots/p20_firstframes_sheet.png` 25 格已重拼（全 pass，无红标），`docs/screenshots/p20/p20_final_sheet.png` 按新成片重拼，
+17 张界面图重拍，新增三张对比：`p20_issue_s4_video_3ver.png`（旧耀斑 / 接尾帧崩坏 / 新）、`p20_issue_s11_4s_vs_8s.png`、`p20_issue_s12_first_2ver.png`。
+
+> 边界（照实记）：① **8 步不是解药**——H3 turbo 在 steps 8 下身份漂移更快、偏色更早，往后不再提供该档作推荐；② s10「垂直下坠」在单帧里仍表现为"站在石台上举剑"，语义只能靠 i2v 补；③ 韩铎角色三视图板仍是旧靴，只有逐镜首帧受 look_guard 保护；④ 局部特写进 i2v 的崩坏只能靠静图推镜绕开；⑤ 血字类道具的字形近看仍偏笔画化，须单独出正面特写镜。
+
+---
+
 ## 本轮（#339，2026-12-21）P20 玄幻仙侠 × 电影写实：从建项目到成片的 16 处硬缺陷
 
 新建 P20（`genre=xuanhuan_xianxia` + `style_preset=cinematic_film`，16:9，`lifelike=1`，`auto_polish=1`，`beauty_level=raw`），

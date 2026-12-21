@@ -56,6 +56,67 @@ def hand_guard(style_lock: str = "") -> str:
             "hands consistent with body pose, no extra limbs")
 
 
+def look_guard() -> str:
+    """构图/比例/时代三层正向约束（#340）。
+
+    三条都是 P20 逐帧验收出来的具体穿帮，不是泛泛的"画好一点"：
+    - **头被裁**：中景卡写了 "framed from the waist up"，模型仍常把头顶切掉（s3/s15 只留脖子以下）。
+      正向必须显式要求"整个头和双肩在画内 + 头上有留白"，负向压不住这个。
+    - **头身比失衡**：全景/中景的双人镜反复出现"腿过长、上身短"（s8）。写死 7.5 头身 + 脚落地有重量。
+    - **时代乱入**：韩铎的 `black leather boots` 被画成现代工装靴（橡胶底、粗缝线、金属扣眼），
+      剑冢里还出现过玻璃煤油灯。这类词模型有强先验，只能在正向点名"符合年代的布靴/麻绳/锻铁"，
+      并把现代鞋服列成负向一起说。
+
+    三条合一句，长度可控（约 30 词）：CLIP/T5 对尾部词的权重本来就低，拆成三段更吃不到。
+    """
+    return ("period-accurate ancient Chinese wardrobe and props, hand-forged iron, hemp rope, "
+            "aged leather, cloth boots, no modern shoes, no sneakers, no rubber soles, "
+            "no zippers, no wristwatch, no backpack, no plastic buckles")
+
+
+def frame_guard() -> str:
+    """有人镜的"头别裁掉"约束：整个头 + 双肩在画内，头上有留白。"""
+    return ("the whole head and both shoulders stay inside the frame, "
+            "clear headroom above the head, nothing cropped at the top edge")
+
+
+def proportion_guard() -> str:
+    """全身/中景的头身比与落地约束。"""
+    return ("seven-and-a-half-head-tall adult figure, correct head-to-body ratio, "
+            "legs and torso balanced, both feet planted with real weight")
+
+
+def flare_guard() -> str:
+    """金属刀剑的高光别爆：s4 剑尖处是一团纯白耀斑。"""
+    return ("soft highlight rolloff on metal, no clipped white specular hotspot on the blade, "
+            "no lens flare blob")
+
+
+def has_look_guard(text: str) -> bool:
+    return "period-accurate" in (text or "").lower()
+
+
+def shot_guards(shot_size: str, n_cast: int, has_blade: bool = False) -> str:
+    """按镜位挑要补的约束，返回逗号串（无则空串）。
+
+    - 有人 + 非特写 → 头别裁（特写本来就要裁，硬加会把构图顶回去）
+    - 有人 + 近景/中景/全景/远景 → 头身比与落地
+    - 有刀剑 → 高光别爆
+    - 一律 → 时代感（空镜也要：玻璃煤油灯就是空镜里冒出来的）
+    """
+    size = shot_size or ""
+    tight = any(k in size for k in ("特写", "大特写"))
+    parts: list[str] = []
+    if n_cast and not tight:
+        parts.append(frame_guard())
+    if n_cast and any(k in size for k in ("近景", "中景", "全景", "远景")):
+        parts.append(proportion_guard())
+    if has_blade:
+        parts.append(flare_guard())
+    parts.append(look_guard())
+    return ", ".join(parts)
+
+
 def build_system(role: str, context: str, task: str,
                  constraints: list[str] | None = None, fmt: str = "") -> str:
     """五段式 system 构造器（角色 / 上下文 / 任务 / 限制 / 输出格式）。
@@ -127,6 +188,48 @@ def lint(prompt: str, *, kind: str = "image", n_people: int = 0,
     return {"ok": not issues, "chars": len(p), "issues": issues}
 
 
+_FOOTWEAR = (
+    (r"a foot in (?:a |the )?(?:shoe|boot)s?", "a foot in a cloth boot"),
+    (r"\b(?:sneakers?|running shoes?|work boots?|rubber soles?|zippers?)\b", "cloth boots"),
+)
+
+
+def _is_negated(s: str, pos: int) -> bool:
+    """命中位置是否处在否定短语里（`no sneakers` / `without zippers`）。
+
+    【#340 现场】负向清单里本来就有 `no sneakers / no rubber soles / no zippers`，
+    早先一刀替换把这三项改成了 `no cloth boots`，与正向的 `cloth boots` 自相
+    矛盾（出图时脚上既要求布靴又禁止布靴，s7/s12 提示词各出现 3 次）。负向
+    短语不动，只换演员描述里的鞋型。
+    """
+    head = s[:pos].lower()
+    tail = head[-18:]
+    return bool(re.search(r"(?:\bno|\bnot|\bwithout|\bavoid)\b[^,.;]{0,14}$", tail))
+
+
+def fix_era_wear(txt: str) -> str:
+    """前现代题材的鞋型/配件串帮词 → 古代同义（#340）。
+
+    【P20 s9 现场】脚部特写的模板固定句是 `a foot in a shoe`，一出图就是两只
+    现代工装靴。这里只在脚本侧换词，不动模板——模板也被 3D/国风项目复用。
+    """
+    out = str(txt or "")
+    for pat, rep in _FOOTWEAR:
+        out = re.sub(pat, lambda m: m.group(0) if _is_negated(m.string, m.start()) else rep, out)
+    return out
+
+
+def _premodern(shot: dict) -> bool:
+    """这一镜是否属于前现代（古装/玄幻/民国等）题材——决定要不要清现代鞋型词。"""
+    blob = " ".join(str(shot.get(k) or "") for k in
+                    ("scene_name", "image_prompt", "characters", "props",
+                     "shot_size", "atmosphere"))[:4000]
+    cues = ("古代", "古装", "仙侠", "玄幻", "武侠", "王朝", "江湖", "宗门", "剑冢",
+            "ancient", "medieval", "dynasty", "sect", "tomb", "sword tomb", "immortal",
+            "cultivator", "robe", "puttees")
+    return any(c.lower() in blob.lower() for c in cues)
+
+
 def enforce(shots: list[dict], preset: str = "") -> dict:
     """整集提示词体检 + 手部约束补齐（两处组装链路共用）。
 
@@ -148,10 +251,28 @@ def enforce(shots: list[dict], preset: str = "") -> dict:
     guard, bad = 0, []
     for sh in shots or []:
         n_people = 1 if visual_has_people(sh) else 0
+        # 【#340】构图/比例/时代三层约束：按镜位与道具挑，一次补齐（幂等，靠 period-accurate 认领）。
+        _size = str(sh.get("shot_size") or sh.get("framing_start") or "")
+        _props = sh.get("props") or []
+        _blade = any(re.search(r"剑|刀|sword|blade|saber|scimitar", str(x), re.I) for x in _props)
         for field, kind in (("image_prompt", "image"), ("video_prompt", "video")):
             txt = str(sh.get(field) or "")
             if not txt:
                 continue
+            # 【#340】穿帮鞋型：局部脚部特写的模板固定句是 "a foot in a shoe"，
+            # 一出图就是现代运动鞋/皮鞋（P20 s9 左右各一只工装靴）。
+            # 前现代题材把它落到布靴，时代描述与 look_guard 同口径。
+            if _premodern(sh):
+                _fixed = fix_era_wear(txt)
+                if _fixed != txt:
+                    sh[field] = _fixed
+                    txt = _fixed
+            if kind == "image" and not has_look_guard(txt):
+                _g = shot_guards(_size, n_people, _blade)
+                if _g:
+                    sh[field] = f"{txt}, {_g}"
+                    txt = sh[field]
+                    guard += 1
             r = lint(txt, kind=kind, n_people=n_people,
                      style_lock=lock if kind == "image" else "")
             codes = [c for c, _ in r["issues"]]

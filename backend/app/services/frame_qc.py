@@ -183,6 +183,26 @@ def detect_panels(path: str | Path) -> dict:
             lo, hi = max(0, i - 6), min(len(md), i + 7)
             if md[i] < md[lo:hi].max() - 1e-6:
                 continue
+            # 【#340】同一场景内的结构边不是接缝。
+            # P20 s9 是"双脚踩在石台边缘"的特写：台沿是一条贯穿全幅的横向硬边，
+            # 跨行差分够大、方向一致，被 _seam 判成 2 格拼版，好图被退回重出。
+            # 判据：缝下方是一条暗的、几乎没有内容的带（前景遮挡），且落在画面下 40%
+            # → 是"台面/桌沿挡住画面下缘"，不是两格拼版（真拼版的下格有内容）。
+            _below_mean = float(arr[i + 1:i + 13].mean()) if i + 12 < len(arr) else 255.0
+            if _below_mean < 45 and mid >= 0.55 * len(arr):
+                continue
+            _a = arr[max(0, i - 12):i]
+            _b = arr[i + 1:i + 13]
+            if len(_a) >= 4 and len(_b) >= 4:
+                _va = _a.mean(axis=1)
+                _vb = _b.mean(axis=1)
+                if _va.std() > 1e-6 and _vb.std() > 1e-6:
+                    try:
+                        _r = float(np.corrcoef(_va, _vb)[0, 1])
+                    except Exception:
+                        _r = 0.0
+                    if _r >= 0.55:
+                        continue
             res.append((mid, mid))
         return res
 

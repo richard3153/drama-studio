@@ -911,7 +911,13 @@ def _reaction_phrase(action: str, pronoun: str = "he") -> str:
     for keys, phrase in _ENV_REACTIONS:
         if any(k in low for k in keys):
             return phrase.replace("{p}", pronoun)
-    return f"{pronoun} reacts with a visible startle, weight shifting back"
+    # 【#340】认不出环境事件就**不加**通用反应。
+    # 旧兜底 `he reacts with a visible startle, weight shifting back` 是在动作句
+    # 确实没有人物主语时补的"他对此有反应"，但这条路径经常在有人物、有明确动作
+    # 的镜头上被触发（P20 s7 血气裹身、s10 垂直下坠），于是提示词里出现
+    # "下坠" 与 "受惊后仰" 并存，QC 判内容不符、首帧画成一张惊脸。
+    # 宁可不写，也不写反。
+    return ""
 
 
 def _bind_subject(action: str, char_names: list[str] | None, size_raw: str = "",
@@ -939,6 +945,14 @@ def _bind_subject(action: str, char_names: list[str] | None, size_raw: str = "",
         return t
     if _PRONOUN_RE.search(t):
         return t
+    # 【#340】句中已有角色名就是有主语了，不该再补"他对此作出反应"。
+    # P20 s7 的提示词成了
+    # `Shen Yan is enveloped in a layer of dark red blood qi with a clear outline,
+    #  he reacts with a visible startle, weight shifting back`——
+    # 名字没被 `_PRONOUN_RE` 认出来，于是被当成"无主语的环境事件"，硬塞一句受惊后仰，
+    # 与"血气裹身、身体前倾"反向，QC 判内容不符、首帧画成一张惊脸。
+    if any(str(n).strip() and str(n).strip() in t for n in names):
+        return t
     # 多人镜不绑：layout 槽已经给出"two people in frame, male 30s left..."的站位，
     # 再补一句 "they reacting in frame" 只是重复占预算（实测 s3 出成
     # "lin mo turns head sharply to left, they reacting in frame"）。
@@ -949,7 +963,7 @@ def _bind_subject(action: str, char_names: list[str] | None, size_raw: str = "",
     # 【2026-12-08 二修】"he reacting in frame" 太抽象——模型拿它没得可画，
     # 只能摆一个"迎战"姿势来凑"反应"。改成按环境事件给**具体反应**：
     # 门开 → 转身看向门；灯闪 → 抬头；有声音 → 僵住转头。
-    return f"{t}, {_reaction_phrase(t, pronoun)}"
+    return f"{t}, {_reaction_phrase(t, pronoun)}".rstrip(" ,")
 
 
 _STATE_VISUAL = ("hold", "holding", "grip", "gripping", "clutch", "sit", "sitting", "seated",
@@ -1056,7 +1070,17 @@ def _trim_state(t: str, max_words: int = 9) -> str:
         ws = ws[:max_words]
         while ws and ws[-1].lower() in _STOP_TAIL:
             ws.pop()
-        out = [" ".join(ws)]
+        # 【#340】截断不能留悬空从句：P20 s8 拼出
+        # `still both hands grip the sword hilt while dark red`——"while dark red"
+        # 是半句话，模型会当成颜色指令乱上色。从最后一个连词处切断。
+        _CONJ = ("while", "whereas", "because", "and", "with", "but", "which", "that", "as")
+        cut = None
+        for _i, _w in enumerate(ws):
+            if _w.lower() in _CONJ and _i >= 3:
+                cut = _i
+        if cut:
+            ws = ws[:cut]
+        out = [" ".join(ws)] if ws else []
     return ", ".join(out)
 
 
@@ -1403,6 +1427,32 @@ def _best_action(beat: str, full: str) -> str:
     return b
 
 
+def _posture_ok(phrase: str, action_en: str, action_cn: str = "") -> str:
+    """体位短语与本镜动作冲突时丢弃（#340）。
+
+    【P20 现场】s5 是"拔剑、剑尖指咽喉"，提示词里却是
+    `wide shot, …, running, Han Duo pulls the long sword three inches out`——
+    体位的 run 是拆解模型随手给的，与"拔剑对峙"反向，QC 判内容不符。
+    s8 半蹲撑地却写 `both standing`，s12 悬浮抛剑却写 `standing`，同一种撞车。
+    """
+    if not phrase or not (action_en or action_cn):
+        return phrase
+    low = f"{action_en} {action_cn}".lower()
+    clash = (
+        ("standing", r"(squat|kneel|crouch|lying|lies|drops?|dropping|falls?|falling|"
+                     r"jumps?|jumping|leaps?|leaping|springs?|hops?|"
+                     r"hovers?|hovering|floats?|floating|suspended|半蹲|蹲|跪|坠|浮|悬|跃|纵身)"),
+        ("standing", r"\bpulls? the (long )?sword\b"),
+        ("running", r"(pulls?|draws?|grips?|gripping|points?|holds?|squat|drops?|"
+                    r"falls?|hovers?|拔剑|对峙|坠落|悬)"),
+        ("lying down", r"(stands?|standing|squat|hovers?)"),
+    )
+    for key, pat in clash:
+        if phrase.strip().lower().endswith(key) and re.search(pat, low):
+            return ""
+    return phrase
+
+
 def _posture_phrase(posture: dict[str, str], names: list[str], size: str = "") -> str:
     """体位短句：单人直接给 sitting；多人逐人给 one sitting, one standing。
 
@@ -1502,9 +1552,20 @@ def _carry_state(prev_state: str | None, cur_state: str | None = None,
     _FRAMEY = re.compile(r"\b(only|frame|capture|in shot|fills the frame|composition|"
                          r"close-?ups?|medium shot|wide shot|extreme wide|two-shot|"
                          r"framed from|in frame|at center|centered)\b", re.I)
+    # 【#340】面部表情不进承接。P20 s5 的承接串成了
+    # `still blood on lips, eyes burning with determination`：上一镜写了"嘴角溢血、
+    # 眼神燃起决绝火光"，`_KEEP_V` 认领了 blood 于是整段被搬进本镜——可这一镜拍的是
+    # 拔剑对峙，模型却先画一张带血的怒脸，QC 直接判"内容与动作不符"。
+    # 规则：段里出现面部词且没有手持/衣物/伤情对象 → 属于表情，丢弃。
+    _FACEY = re.compile(r"\b(lips?|mouth|eyes?|gaze|brows?|eyebrows?|teeth|cheeks?|"
+                        r"eyelids?|expression|stares?|glare|glares?)\b", re.I)
+    _PROPISH = re.compile(r"\b(holding|holds|grip\w*|clutch\w*|carrying|wearing|wear|"
+                          r"wet|damp|torn|bandage\w*|wrapped|draped|stained)\b", re.I)
     _segs_keep = []
     for _sg in [x.strip() for x in t.split(",") if x.strip()]:
         if _FRAMEY.search(_sg):
+            continue
+        if _FACEY.search(_sg) and not _PROPISH.search(_sg):
             continue
         if _POSE_V.search(_sg) and not _KEEP_V.search(_sg):
             continue
@@ -1681,7 +1742,7 @@ def _empty_prompt_clean(prompt: str, n_people: int) -> str:
     return out
 
 
-def _empty_shot_framing(framing: str, n_people: int) -> str:
+def _empty_shot_framing(framing: str, n_people: int, props=None) -> str:
     """空镜不许用 close-up 当景别。
 
     【#303 现场】P14 s9 是「空镜·末班站台特写」，提示词因此写成
@@ -1689,10 +1750,18 @@ def _empty_shot_framing(framing: str, n_people: int) -> str:
     占满画面的**人脸大特写**——空镜的 close-up 在模型语料里几乎只对应"人脸特写"，
     负向里的 people/face 压不住（Qwen 对负向本来就钝）。
     空镜要"特写"，正确说法是"空场地的细节"（长椅、站牌、积水），不是 close-up。
+
+    【#340】但空镜里**有道具**时，写"空场地的细节"会把画面推成环境全景：
+    P20 s19 是「断剑表面血字迸光」的道具特写，模板给了 "detail shot of the empty space,
+    the place itself is the subject"，模型交了一张整条洞窟的远景，QC 判"要特写、画面接近全景"。
+    有道具的时候，景别要落到**物件表面**上。
     """
     if n_people or not framing:
         return framing
     if re.search(r"\bclose-?up\b|\bmedium\b", framing, re.I):
+        if props:
+            return ("macro close-up on the object surface, the object fills the frame edge to edge, "
+                    "shallow depth of field, the surroundings fall out of focus")
         return "detail shot of the empty space, no people, the place itself is the subject"
     return framing
 
@@ -1739,7 +1808,7 @@ def _restore_tool_subject(action_zh: str, action_en: str, props, props_db,
     return action_en
 
 
-def _two_shot_framing(framing: str, n_people: int) -> str:
+def _two_shot_framing(framing: str, n_people: int, props=None) -> str:
     """双人「特写」改写成「双人特写 two-shot」。
 
     【#303 现场】P14 s16 镜头卡写的是「特写」，画面里却要同时装下周城和苏芮——
@@ -1748,7 +1817,7 @@ def _two_shot_framing(framing: str, n_people: int) -> str:
     双人特写本来就该是 "two-shot"：两个头肩占满画幅，不是把两个人拍成远景。
     """
     if n_people < 2 or not framing:
-        return _empty_shot_framing(framing, n_people)
+        return _empty_shot_framing(framing, n_people, props)
     if re.search(r"\bclose-?up\b", framing, re.I) and "medium" not in framing.lower():
         return framing.replace("close-up", "close-up two-shot").replace("closeup", "close-up two-shot")
     return framing
@@ -6157,7 +6226,7 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                     _framing_angle_short(
                         slots_en.get("framing_start") or slots_en.get("shot_size", ""),
                         shot.get("camera_angle", "")),
-                    len(shot.get("characters") or [])),
+                    len(shot.get("characters") or []), _props),
                 " ".join(str(x or "") for x in (shot.get("composition"), shot.get("action"),
                                                 shot.get("blocking"), shot.get("subject_action"))),
                 shot.get("shot_size", "")),
@@ -6209,7 +6278,7 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         ) and "特写" not in str(shot.get("shot_size") or "")
         _fr = _hand_safe_framing(
             _two_shot_framing(_en_size(slots_en.get("shot_size", "")),
-                              len(shot.get("characters") or [])), _handish)
+                              len(shot.get("characters") or []), _props), _handish)
         _comp = _clean(", ".join(x for x in [
             _en_of(shot, "composition", slots_en.get("composition", "")),
             shot.get("composition_anchor", "")] if x))
@@ -6852,7 +6921,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "framing_short": _apply_hand_safe(
                 _two_shot_framing(
                     _framing_angle_short(r.framing_start or r.shot_size or "", r.camera_angle or ""),
-                    len(d.get("characters") or [])),
+                    len(d.get("characters") or []), d.get("props") or []),
                 " ".join(str(x or "") for x in (r.composition, d.get("action"),
                                                 d.get("blocking"), r.subject_action)),
                 r.shot_size or ""),
@@ -6895,7 +6964,11 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 与拆解组装同一套规则（_bind_subject / _strip_dup_size）：
             # 重组装是"就地重算全部镜头提示词"的入口，两处不一致的话，
             # 点了「重组装提示词」也改不动主语缺失和景别重复（2026-12-08 实测踩到）
-            "action": ", ".join(x for x in (_posture_phrase(_posture, d.get("characters") or [], r.shot_size or ""),
+            "action": ", ".join(x for x in (
+                _posture_ok(_posture_phrase(_posture, d.get("characters") or [], r.shot_size or ""),
+                            _en_of(d, "action", d.get("action") or "")
+                            + " " + _en_of(d, "subject_action", ""),
+                            " ".join(str(x or "") for x in (d.get("action"), r.subject_action))),
                                              _bind_subject(
                 _action_short(_best_action(pick_beat(d["action_beats"], "trigger"),
                                            _en_of(d, "action", d["action"])),
@@ -6968,6 +7041,18 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         from . import prompt_optimizer as _po
         if (d.get("characters") or []) and not _po.has_hand_guard(r.image_prompt or ""):
             r.image_prompt = f"{r.image_prompt}, {_po.hand_guard()}"
+        # 【#340】重组装同样要补构图/比例/时代三层约束——这条路径不经过 enforce，
+        # 漏掉就出现"提示词重建了但现代工装靴、头顶被裁照旧"（与 #334 手部同一种漏法）。
+        if not _po.has_look_guard(r.image_prompt or ""):
+            _blade = any("剑" in str(x) or "刀" in str(x) for x in (d.get("props") or []))
+            _g = _po.shot_guards(r.shot_size or "", len(d.get("characters") or []), _blade)
+            if _g:
+                r.image_prompt = f"{r.image_prompt}, {_g}"
+        # 【#340】前现代题材的鞋型串帮词（`a foot in a shoe` → 布靴）：enforce 只在
+        # 拆解路径跑，这条重组装路径得自己过一遍，否则 s9 出图仍是现代工装靴。
+        _wear = _po.fix_era_wear(r.image_prompt or "") if _po._premodern(d) else (r.image_prompt or "")
+        if _wear != (r.image_prompt or ""):
+            r.image_prompt = _wear
         # 重组装同样回写每人外观短句（顺序同 characters_json）
         r.char_looks_json = json.dumps(char_looks or [], ensure_ascii=False)
         if len(d.get("characters") or []) == 2:

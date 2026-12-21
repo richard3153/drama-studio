@@ -64,6 +64,10 @@ VIDEO_WF_BY_MODEL = {
     "vid_wan22_flf_q4": "i2v_first_last.json",
     "vid_h3_int8": "video_h3_i2v.json",
     "vid_h3_turbo": "video_h3_turbo.json",
+    # 【#340】H3 Turbo 8 步档：同一套底模 + 同一份 LoRA，只把采样步数 4→8，
+    # 用来压换脸/偏色这类"收敛不够"的问题。漏登记会回落到 VIDEO_WF（Wan2.1），
+    # 加载后直接报"模板中不存在节点 class_type=MiniMaxH3ImageToVideo"。
+    "vid_h3_turbo8": "video_h3_turbo8.json",
     # 【#204】LTX-2.3 22B distilled（本地权重）单阶段 i2v：25fps、原生音频 latent，
     # 模板由 ComfyUI blueprint `image_to_video_ltx_2_3` 简化而来（去掉了需要
     # ltx-2.3-spatial-upscaler 的二阶段上采样，本机没有那份权重）。
@@ -77,7 +81,7 @@ DEFAULT_VIDEO_MODEL = "vid_wan21_480p"   # 兜底常量；实际以 settings.mod
 #   · vid_wan22_flf_q4 → WanFirstLastFrameToVideo（首尾帧强制双帧，16fps，High/LowNoise 双模型 4 步）
 # 单帧 i2v 模板（i2v_wan21_480p.json / video_h3_i2v.json 里尾帧是可断开的）也能双帧，但
 # 转场链路要求两端都锁帧 + 1–2s 短帧，只在这两档上做过验证，其它档不进面板。
-REF_VIDEO_MODELS = ("vid_h3_turbo", "vid_wan22_flf_q4")
+REF_VIDEO_MODELS = ("vid_h3_turbo", "vid_h3_turbo8", "vid_wan22_flf_q4")
 
 
 def default_video_model() -> str:
@@ -8470,6 +8474,11 @@ def _cast_of(shot) -> list[str]:
 _SIZE_FAMILY = {"远": "wide", "全景": "wide", "中": "mid", "近": "mid", "特写": "close", "大特写": "close"}
 _SIZE_ORDER = {"wide": 0, "mid": 1, "close": 2}
 
+# 【#340】"主体在地面/低位"的识别词，用于挡掉"低位 → 站立"的接续尾帧。
+_GROUNDED_RE = re.compile(
+    r"(撑地|伏地|躺|卧|跪|蹲|坐地|趴|lies on|lying|prone|kneels?|kneeling|crouch|"
+    r"sits on the (floor|ground)|sprawled|slumped)", re.I)
+
 
 def _size_family(text: str) -> str:
     t = str(text or "")
@@ -8519,6 +8528,14 @@ def _continuation_end_frame(db, shot):
         if f1 == "close" and f2 and f2 != "close":
             return None
         if (getattr(nxt, "qc_status", "") or "") == "fail":
+            return None
+        # 【#340】本镜主体处于低位/地面支撑姿态时不接尾帧。
+        # P20 s4 现场：近景「沈砚仰头靠在石壁、双手撑地撑起上半身，韩铎俯视持剑」，
+        # 下镜 s5 是全景「两人站立拔剑对峙」。人数相等、景别只差一档，旧判据放行，
+        # 结果 i2v 用 4 秒把半躺的人拉起来站到韩铎对面，剑也不见了——构图整个被重画。
+        # 低位 → 站立是最容易崩的转场，这种镜宁可硬切（切本来就符合剪辑语言）。
+        if _GROUNDED_RE.search(f"{getattr(shot, 'subject_action', '') or ''} "
+                               f"{getattr(shot, 'state', '') or ''}"):
             return None
         fp = (nxt.first_frame_path or "").strip()
         if not fp or not Path(fp).exists():
