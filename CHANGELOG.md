@@ -1,5 +1,20 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#341 P20 第四轮：韩铎角色板重出 + 血字正面特写补镜（25 → 26 镜，2026-12-21）**：#340 留的三条边界里前两条落地，成片 97.45s → **99.49s**。
+
+  **① 韩铎三视图板重出（#340 只改了 DB，没重出板）**
+  `POST /api/regenerate`（`entity_type=character`、`entity_id=46`）→ task 2109 `asset_compose`，`img_qwen_image` / compose A / `turn21x9`，3–5 分钟出图：`p20_portrait46_sheet_1978683041.png`（三视图 + 胸像）与 `p20_portrait46_face_1978683041.png`。板上已是**深色布靴 + 布绑腿 + 布底**，正面/侧面/背面一致，`face_lock_path` 自动指向新胸像；`p20_03_assets.png` 重拍（显示"渲染 2 次 · 2 图"）。
+
+  **② s19 血字偏笔画化 → 在 s19 之后插一镜正面特写（idx 20）**
+  按用户「纸面文字须单独出正面特写镜」口径，新镜 `平视` / `固定` / 2s / `insert_cut` / `task=reveal`，`characters_json` 等人物三列留空，只拍剑身平面。
+  **配音错位风险与规避**：`shots` 表没有音频列，vo 按 idx 拼名 `p20_e8_sN_voM.mp3`；先把 3 个文件**倒序**重命名（21→22、22→23、23→24），再 `update idx = idx + 1 where idx >= 20`。EDL 逐条核对：s22「怎么办……」→`s22_vo0.mp3`、s23「血祭开锋，引狼入室」→`s23_vo0.mp3`、s24（沈砚）「怎么办……」→`s24_vo0.mp3`，全部对上。
+  两个版本实测：第 1 版（保留 cave 环境 + `blade surface fills the frame edge to edge`）字满铺剑面、笔画完整、QC pass；第 2 版（删环境、只留剑面、加 `no ground/no oil lamp`）反而把剑横在地上、环境占比更大并带出 `green glowing cracks`（s12 已明令禁止）→ **回退第 1 版** `p20_s20_first_00003_.png`。
+
+  **③ 重渲与产出**：EDL reset 后 26 clips（6 video + 20 still），`/edl/render` task 2112 → `final_ep8_edit.mp4` **99.49s / 2369 帧 / 960×544@24fps / 14.0MB**（+2.04s 即新镜时长）；
+  26 格首帧联系表 `docs/screenshots/p20_firstframes_sheet.png` 重拼（1280×1260，全 pass 无红标）；成片 12 格 `p20/p20_final_sheet.png` 重拼（1600×675，抽帧点 4.15/12.44/…/95.34s）；assets / storyboard / edit / export 4 张界面图重拍替换。
+
+  **④ 边界**：SDXL 极近特写有构图惯性，即使写 `fills the frame edge to edge` 仍会把道具"放在地上"并带出环境，做不到真正满幅微距；血字是拟古字形非可读汉字句（笔画完整度达标、语义不可读）；成片时长变化后，凡以旧时长写死的脚本（`_t340_final_sheet.py` 的 `DUR`、对比图抽帧点）都要同步改。
+
 - **#340 P20 第三轮返修：9 镜逐镜重出 + 8 步档实测 + 时代感守卫（2026-12-21）**：#339 留的三条边界逐条打掉，**9 镜 × 3 轮 + s4 = 10 张首帧全部 QC pass 100**，成片重渲 97.45s。
 
   **① 9 镜失败的根因在"模板拼装层"，不在出图模型（6 条）**
