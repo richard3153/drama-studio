@@ -1733,19 +1733,33 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
     # 【#293】「攥住某人的手腕」不是单只手：拆成单拳会丢掉被抓的那只腕，
     # 观众看到的是一只凭空攥紧的拳头（P14 s13 实测）。单独一档：两只手都在画内，
     # 一只手扣在另一只手腕上，手指绕腕一圈——也顺带绕开了"数手指"。
-    _wrist_grab = bool(re.search(r"(攥|抓|握|掐)住.{0,6}手腕|手腕被(攥|抓|握|掐)", z))
+    # 【#359f P23 s2 现场】原动词表只有 攥/抓/握/掐，剧本写的是「利爪**扣**住林尘的手腕」，
+    # 于是掉进下面的 `_grip` 分支变成「一只攥紧的拳头」——画面正中一只巨拳，
+    # 被抓的人被裁出画外。扣/钳/箍/锁/擒/扼 同样是"我的手扣住他人的腕"，必须同档。
+    _wrist_grab = bool(re.search(r"(攥|抓|握|掐|扣|钳|箍|锁|擒|扼|拽)住.{0,8}手腕|"
+                                 r"手腕被(攥|抓|握|掐|扣|钳|箍|锁|擒|扼)", z))
     # 【#293】纸类/牌类道具拍背面时，得让模型真的翻过去：正面那行「工牌」字样
     # 属于正面信息，背面是编号/磁条（用户口径：正反面不能混）。
     _back_side = bool(re.search(r"背面|反面|翻过来|翻转", z))
     if _wrist_grab:
+        # 【#359f】原句 "the two hands fill the frame" 把两只手放大到占满画面（P23 s2
+        # 出来一只占 45% 的巨拳），且没有任何"属于谁的身体"的线索。
+        # 【#359j 第二版现场】手缩到 1/4 之后暴露出更根本的问题：**这个底模画不了手**。
+        # s2 第二版是一只编织在一起、指节连通、爪子从腕部长出来的"握手怪手"——
+        # 双人手腕特写属于"手越多越糊"的构图。导演口径：交代"扣住手腕"这种**关系动作**，
+        # 用近景双人（上半身同框、手在中部下侧）比手部大特写可靠得多；特写留给情绪。
+        # 所以这一档不再走"只有手"，而是抬到近景，并保留人物外观串（拦住白衣泄漏）。
         return {
-            "char_short": "",
-            "framing_short": "extreme close-up on two hands, one gripping the other's wrist",
-            "prefix": ("extreme close-up detail shot of two hands only: one hand clamps down "
-                       "on the other person's wrist, fingers wrapped all the way around the "
-                       "wrist, the held wrist tense, tendons visible, the two hands fill the frame"),
-            "suffix": ("both hands only, faces and heads out of frame, cropped at both forearms, "
-                       "no extra fingers"),
+            "char_short": None,          # None = 保留原外观串（衣服/性别锚不能丢）
+            "part_only": False,
+            "framing_short": "medium close-up on the two people, waist up",
+            "prefix": ("medium close-up on the two people from the waist up, both upper "
+                       "bodies and faces inside the frame, one clawed hand clamped around "
+                       "the other person's wrist between them at chest height, the grip "
+                       "clearly readable, both hands small in the frame and visibly "
+                       "attached to their own arms"),
+            "suffix": ("no floating limbs, anatomically correct hands, both people attached "
+                       "to their own bodies"),
         }
     # 【#323】双手（握/捧/托/掐）：手性必须写死。旧版把"双手握住 X"压成
     # "a single clenched fist"，于是 s3 与 s6 各猜一只手，左右手与正反面互相翻转——
@@ -1756,6 +1770,7 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
         _obj = "the object" if not _hasprop else "the prop"
         return {
             "char_short": "",
+            "part_only": True,
             "framing_short": "close-up on both hands holding the prop",
             "prefix": ("close-up detail shot of both hands gripping the prop in front of the "
                        "body, the backs of both hands turned toward the camera, exactly five "
@@ -1768,6 +1783,7 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
     if _foot:
         return {
             "char_short": "",
+            "part_only": True,
             "framing_short": "extreme close-up on the feet only",
             "prefix": "extreme close-up detail shot of a foot in a shoe, the foot fills the frame",
             "suffix": "feet only, face and head out of frame, cropped at the ankle",
@@ -1779,6 +1795,7 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
         # 不写这一句，模型每镜自己挑手，跨镜就会出现左右手/正反面翻转。
         return {
             "char_short": "",
+            "part_only": True,
             "framing_short": "extreme close-up on a clenched right hand",
             "prefix": ("close-up shot of a single clenched fist, the fingers "
                        "curl tightly into the palm, fingertips hidden inside the palm, "
@@ -1803,6 +1820,7 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
                      "no logo or title printed on this side")
         return {
             "char_short": "",
+            "part_only": True,
             "framing_short": "medium close-up on the hand and the object it holds",
             # 【#295】原 prefix 写「hand and object fill most of the frame」——9:16 竖幅上
             # 这句直接把一只手放大到占满整幅，用户看到的是"巨手 + 工牌悬在掌心"（s3/s5/s26）。
@@ -2599,7 +2617,7 @@ def _weapon_owner_clause(names: list[str], action: str) -> str:
 
 
 def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "",
-                       action: str = "") -> str:
+                       action: str = "", part_only: bool = False) -> str:
     """双人/多人同框的空间锚点（自带前导逗号，模板里直接 {{ layout }}）。
 
     实测：链式双 IPA 已把两张脸都锁住，但提示词没有布局词时底模只画一个人
@@ -2612,6 +2630,12 @@ def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "",
     n = len(looks)
     if n <= 1:
         return ""
+    # 【#359f P23 s2 现场】部位特写（只手/腕/脚）里画面没有脸，却还被塞进
+    # "only two people in frame, male 20s at left, fanged serpent at right, clear gaps"
+    # 和轴线站位——两句互相打架，出来就是"一只巨拳 + 两个被裁掉半身的人"。
+    # 这类镜的构图已经在 framing/action 里写死了，站位句一律不写。
+    if part_only:
+        return ""
     # 武器归属只在"look 数与 characters 数一致"时才可信（槽位顺序靠这个对齐）
     _w = _weapon_owner_clause(names, action) if len(names or []) == n else ""
 
@@ -2619,6 +2643,21 @@ def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "",
         # 取外貌短语的前两个实词做指代（剔除冠词/介词收尾），如 "male 20s" / "female 30s"
         stops = {"with", "in", "on", "the", "a", "an", "of", "and", "wearing", "holding"}
         words = [w for w in (look or "").replace(",", " ").split() if w]
+        # 【#359g P23 s2 现场】墨瞳的 looks 以 "fanged serpent demon" 开头，
+        # 取前两词就成了 "fanged serpent"——**性别丢了**，同一角色 s1 出女形、s2 出男形。
+        # 性别/物种是跨镜唯一的一致性锚，优先级提到"前两词"之上。
+        _sex = next((w for w in words
+                     if w.strip(".,").lower() in {"female", "male", "woman", "man",
+                                                  "girl", "boy", "succubus"}), "")
+        _kind = next((w for w in words
+                      if w.strip(".,").lower() in {"serpent", "demon", "beast", "dragon",
+                                                   "fox", "ghost", "spirit", "wolf"}), "")
+        if _sex and _kind and _sex != _kind:
+            return f"{_sex} {_kind}"
+        if _sex:
+            return _sex
+        if _kind:
+            return _kind
         out = []
         for w in words:
             if w.lower() in stops:
@@ -7203,6 +7242,30 @@ def _weather_guard(prompt: str, int_ext: str, rainy: bool) -> str:
 
 
 _UMBRELLA_OPEN_CN = ("撑开雨伞", "撑伞", "撑开伞", "打开伞", "举伞", "伞撑开")
+# 【#359i P23 s2 现场】废墟/荒野是**近地外景**，画面里不该出现"云海 + 明月 + 仙山"。
+# 仙侠风格锁里剔过 "sea of clouds"，但剔词只是"不再说"，模型仍会按题材先验自己补上：
+# s1（同一场）是夜雨泥地，s2 变成云海明月——同一场戏的光与天光都不连续。
+# 所以对这类近地外景补一句否定，把天空压回"阴沉/夜色"。
+_CLOUD_NEG = (", overcast night sky with heavy low cloud, the sky dark and storm-lit, "
+              "no sea of clouds, no floating peaks in the distance, no moon")
+_LOW_GROUND_RE = re.compile(r"废|荒|野|战场|山道|林间|村|镇|墓|洞|谷底")
+
+
+def _sky_guard(prompt: str, scene_text: str, int_ext: str) -> str:
+    """近地外景把天空写死成"低压阴云夜色"，不给仙侠陈词留口子。
+
+    【#359i 第二版现场】只写否定（no sea of clouds）没用：s2 第二版照样是云海 + 明月 +
+    悬浮山峰。底模对否定的响应远弱于题材先验，所以这里改成**正向描述**（heavy low cloud /
+    dark storm light）再带两句否定，让它画的是一个具体的天，而不是"不要画什么"。
+    """
+    p = str(prompt or "")
+    if str(int_ext or "").strip() != "外" or not p:
+        return p
+    if "heavy low cloud" in p.lower():
+        return p
+    if not _LOW_GROUND_RE.search(str(scene_text or "")):
+        return p
+    return p + _CLOUD_NEG
 
 
 def _umbrella_guard(prompt: str, cn_text: str) -> str:
@@ -7415,6 +7478,12 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         # 【#202】同上：代词按性别（女 she / 男 he），别把女角色写成 he
         _pn = _pronoun_en(chars, shot.get("characters"))
 
+        # 【#359f】部位特写在 common 之前就要判出来：characters/layout 两个槽在下面先组装，
+        # 等 _pv 算完再塞 flag 已经晚了（实测 s2 仍带着 "only two people ... at right"）。
+        _pv_pre = _part_shot_vars(
+            str(shot.get("action") or shot.get("subject_action") or ""),
+            shot.get("shot_size") or slots_en.get("shot_size", "") or "")
+        _part_pre = bool(_pv_pre and _pv_pre.get("part_only", True))
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
             "style_lock": s["style_lock"] if _has_cast else style_lock_for("scene", preset),
@@ -7424,9 +7493,12 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                                      slots_en.get("framing_start") or slots_en.get("shot_size", ""),
                                      len(shot.get("characters") or []), shot.get("int_ext", ""))
                       if not _has_cast else director_pass.strip_empty_set(_clean(scene_concept))),
-            "characters": (", ".join(_clean(x) for x in char_looks)
+            # 【#359f】部位特写不写人物外观串：画面里没有脸，一长串 looks 只会把整人拽进画。
+            "characters": ("" if _part_pre
+                           else ", ".join(_clean(x) for x in char_looks)
                            + _multi_layout_hint(shot.get("characters"), char_looks,
-                                                action=shot.get("action") or "",)),
+                                                action=shot.get("action") or "",
+                                                part_only=False)),
             # props 互动句常写成"抓着票 before 跌倒掉落"双时刻 → 首帧只保留前一刻，
             # 否则 SDXL 会把两个时刻画成上下两格同样的脸（2026-11-26 s1 现场）
             "props": _props,
@@ -7437,7 +7509,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             # 三人镜被底模压成并排大头；此槽自带前导逗号，模板里直接 {{ layout }}
             "layout": _multi_layout_hint(shot.get("characters"), char_looks,
                                                 _en_of(shot, "blocking", shot.get("blocking") or ""),
-                                                action=shot.get("action") or ""),
+                                                action=shot.get("action") or "",
+                                                part_only=_part_pre),
             "scene_short": _scene_short(_closeup_scene(
                 _clean(scene_concept),
                 slots_en.get("framing_start") or slots_en.get("shot_size", ""),
@@ -7600,9 +7673,13 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             str(shot.get("action") or shot.get("subject_action") or ""),
             _sz_cn)
         if _pv:
-            vars_ff["char_short"] = _pv["char_short"]
+            if _pv.get("char_short") is not None:
+                vars_ff["char_short"] = _pv["char_short"]
             vars_ff["framing_short"] = _pv["framing_short"]
             vars_ff["task"] = ""
+            # 【#359f】部位特写：不写多人站位/轴线/外观串（见 _multi_layout_hint 注释）
+            shot["_part_only"] = bool(_pv.get("part_only"))
+            shot["_obj_only"] = True
             vars_ff["action"] = ", ".join(x for x in (
                 _pv["prefix"], vars_ff.get("action") or "", _pv["suffix"]) if x)
             # 【#295】部位特写里只留**动作真正拿着**的那件道具。
@@ -7720,6 +7797,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             shot.get("image_prompt", ""), shot.get("int_ext", ""), _rainy_episode)
         shot["image_prompt"] = _umbrella_guard(
             shot.get("image_prompt", ""), str(shot.get("subject_action") or ""))
+        # 【#359i】近地外景的天空词守卫（同一场戏不许一会儿云海明月、一会儿夜雨泥地）
+        shot["image_prompt"] = _sky_guard(
+            shot.get("image_prompt", ""), str(shot.get("scene_name") or ""),
+            shot.get("int_ext", ""))
 
         # 2) 尾帧：动作收束（aftermath）
         if shot.get("needs_end_frame"):
@@ -8275,6 +8356,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                                  d.get("action", ""), d.get("blocking", ""))
         # 【#202】本镜主角的代词：动作句/补绑句/反应短语三处共用，跟角色性别走
         _pn = _pronoun_en(chars, d.get("characters"))
+        # 【#359f】部位特写在 common 之前就要判出来：characters/layout 两个槽在下面先组装，
+        # 等 _pv 算完再塞 flag 已经晚了（实测 s2 仍带着 "only two people ... at right"）。
+        _pv_pre = _part_shot_vars(str(d.get("action") or ""), r.shot_size or "")
+        _part_pre = bool(_pv_pre and _pv_pre.get("part_only", True))
         common = {
             # 空镜（无角色入镜）按场景适配风格锁，禁止人像专用词进入无人画面
             "style_lock": s["style_lock"] if _has_cast else style_lock_for("scene", preset),
@@ -8285,16 +8370,19 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                                      len(d.get("characters") or []),
                                      getattr(r, "int_ext", "") or "")
                       if not _has_cast else director_pass.strip_empty_set(_clean(scene_concept))),
-            "characters": (", ".join(_clean(x) for x in char_looks)
+            # 【#359f】部位特写不写外观串与站位（同 _multi_layout_hint 注释）
+            "characters": ("" if _part_pre
+                           else ", ".join(_clean(x) for x in char_looks)
                            + _multi_layout_hint(d.get("characters"), char_looks,
                                                 action=d.get("action") or "")),
             "props": _props,
             # 短版槽位（与拆解组装同一套规则）：分镜模板只引用这几项
             "style_short": shot_style_short(preset),
             "char_short": _char_short_join,
-            "layout": _multi_layout_hint(d.get("characters"), char_looks,
+            "layout": _multi_layout_hint(d.get("characters"), char_looks, 
                                            _en_of(d, "blocking", d.get("blocking", "")),
-                                           action=d.get("action") or ""),
+                                           action=d.get("action") or "",
+                                           part_only=_part_pre),
             "scene_short": _scene_short(_closeup_scene(
                 _clean(scene_concept), r.framing_start or r.shot_size or "",
                 len(d.get("characters") or []), getattr(r, "int_ext", "") or "")
@@ -8411,9 +8499,13 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         # 【#292】与拆解组装同一处口径：部位特写不写外观锚词，只写"一只手"。
         _pv2 = None if _bv2 else _part_shot_vars(str(d.get("action") or ""), r.shot_size or "")
         if _pv2:
-            v["char_short"] = _pv2["char_short"]
+            if _pv2.get("char_short") is not None:
+                v["char_short"] = _pv2["char_short"]
             v["framing_short"] = _pv2["framing_short"]
             v["task"] = ""
+            # 【#359f】重组装路径同样：部位特写不写多人站位/轴线/外观串
+            d["_part_only"] = bool(_pv2.get("part_only"))
+            d["_obj_only"] = True
             v["action"] = ", ".join(x for x in (
                 _pv2["prefix"], v.get("action") or "", _pv2["suffix"]) if x)
         else:
@@ -8454,6 +8546,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             r.image_prompt, getattr(r, "int_ext", "") or "", _rainy_ep)
         r.image_prompt = _umbrella_guard(
             r.image_prompt, str(getattr(r, "subject_action", "") or ""))
+        r.image_prompt = _sky_guard(
+            r.image_prompt,
+            getattr(r, "scene_name", "") or "", getattr(r, "int_ext", "") or "")
         # 【#334】重组装也必须过手部体检：这条路径不经过 _assemble_shot_prompts，
         # 漏掉就会出现"重建了提示词但畸形手照旧"（首版实测正是如此）。
         from . import prompt_optimizer as _po
@@ -9033,6 +9128,16 @@ def _nonhuman_slots_fix(slots: dict, name: str, excerpt: str) -> dict:
     if (not cloth) or _neg.search(cloth):
         out["clothing"] = ("bare scaled body, iridescent dark scales covering chest, "
                            "arms and tail")
+    # 【#359g P23 s1/s2 现场】非人角色被"人形化"修好后冒出一个新病：**性别跨镜漂移**。
+    # 剧本里墨瞳一次都没被叫"她/女"，`_HUMAN_WORDS` 又会把 female/male 从 identity 剃掉，
+    # 于是模型每镜自己挑——s1 出女形、s2 出男形，同一集里同一个角色换了个性别。
+    # 站位 tag 也跟着只有 "fanged serpent"，连性别的线索都不剩。
+    # 口径：形态可以做非人，性别必须**恒定**。剧本没写性别时取资产板已确立的默认（女形），
+    # 剧本明写雌/母/女 或 雄/公 时以剧本为准。这条锚放在剥离之后加，绕开 _HUMAN_WORDS。
+    _seg = excerpt or ""
+    _sex = "male" if re.search(r"雄|公蛇|公妖|雄性", _seg) else "female"
+    _id = re.sub(r"^(female|male)\s+", "", str(out.get("identity") or ""))
+    out["identity"] = f"{_sex} {_id}"[:160]
     return out
 
 

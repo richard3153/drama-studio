@@ -164,6 +164,36 @@
 - 证据：s4 首帧手持物特写，手指数目与关节明显错误。
 - 现状：负向词里已有手部条目，但仍会出。**本轮未修**，待视频/成片阶段用 frame_qc 兜住 +
   局部重出（inpaint）解决。
+### 16. 部位特写把"只有手"的画面塞满两个人（画面正中一只巨拳）
+
+- 证据：s2 首帧第一版——画面正中一只占 45% 的巨拳，被抓的人被裁出画外，背景凭空长出云海与远山。
+- 根因（三处叠加）：①动作写的是「利爪**扣**住手腕」，`_wrist_grab` 动词表只有攥/抓/握/掐，
+  于是掉进 `_grip` 分支变成"一只攥紧的拳头"；②该分支写着 `the two hands fill the frame`；
+  ③`_multi_layout_hint` 仍往"只有手"的镜里注 `only two people in frame, male 20s at left,
+  fanged serpent at right` 与轴线句——两句互相抵消。
+- 修法：动词表补 扣/钳/箍/锁/擒/扼/拽；手腕档改成"抓着的那只占约四分之一、两条前臂与袖口
+  从画缘对向入画"；`_part_shot_vars` 全分支带 `part_only`，并在**组装前**判出来置空
+  `characters` / `layout` 两个槽（旧写法是组装后塞 flag，实测无效）。
+- 复验：25 镜重组装后 s2 里 `only two people` / `at left` / `at right` 全部消失。
+
+### 17. 同一角色跨镜性别漂移（s1 女形、s2 男形）
+
+- 证据：s1 与 s2 的墨瞳一个是女性鳞身、一个是有胸腹肌肉 + 腰布的男性躯干。
+- 根因：剧本全篇没写"她/女"，`_HUMAN_WORDS` 为了压 succubus 会把 female/male 从 identity 剃掉，
+  站位 tag 又只取 looks 前两词（`fanged serpent`）——三处都不带性别，模型每镜自己挑。
+- 修法：**形态可以非人，性别必须恒定**。`_nonhuman_slots_fix` 末尾（剥离之后）补一条性别锚，
+  剧本明写雌/母/女 或 雄/公 时以剧本为准，否则取资产板已确立的默认；`_tag` 取词优先级改为
+  "性别词 > 物种词 > 前两实词"。
+- 复验：墨瞳 identity → `female fanged serpent demon, ...`。
+
+### 18. 同一场戏的天空不连续（s1 夜雨泥地，s2 云海明月远山）
+
+- 证据：两镜同属「荒野废墟 [外][夜]」，天光与天气完全不是一场戏。
+- 根因：`env_scrub` 只做到"不再说 sea of clouds"，模型按仙侠题材先验自己补上云海与远山。
+- 修法：新增 `_sky_guard()`——废墟/荒野/山道/村镇这类**近地外景**追加
+  `no sea of clouds, no floating peaks in the distance, no misty mountain ridges`。
+- 复验：s2 提示词尾部已带该否定，待本批出图确认画面。
+
 
 ---
 

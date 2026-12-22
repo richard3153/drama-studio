@@ -1,5 +1,15 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#359f–#359i 部位特写/性别漂移/云海三处（同轮续修，2026-12-23）**：首帧第 7 批逐张看片后发现三类"提示词自己打架"的缺陷。
+
+  **f 部位特写把两个人一起塞进"只有手"的画面**：s2 的卡是「墨瞳的利爪扣住林尘的手腕」（特写），组装时先按 `_grip` 走了"一只攥紧的拳头"，还把 `only two people in frame, male 20s at left, fanged serpent at right, clear gaps between them` 与轴线句一起注进去——两句互相抵消，出图是**画面正中一只占 45% 的巨拳 + 两个被裁掉半身的人**。三处同修：①`_wrist_grab` 动词表补 `扣/钳/箍/锁/擒/扼/拽`（剧本写"扣住"，旧表只有攥/抓/握/掐，于是掉进了单拳分支）；②手腕档的构图从 "the two hands fill the frame" 改成"抓着的那只占约四分之一、两条前臂与袖口从画缘对向入画"；③部位特写判定 `_part_shot_vars` 的每个分支都带 `part_only`，`characters`/`layout` 两个槽在**组装前**（不是组装后）就判出来并置空——旧的写法是 `_pv` 算完才塞 flag，那时槽已经拼好了，实测 s2 仍带着 `only two people ... at right`。
+
+  **g 非人角色的性别跨镜漂移**：墨瞳在 s1 是女形、s2 是男形（胸腹肌肉 + 腰布）。根因是三级丢失：剧本全篇没叫她"她/女"，`_HUMAN_WORDS` 又会把 female/male 从 identity 剃掉（为了压 succubus），站位 tag 只取 looks 前两词（`fanged serpent`）。口径：**形态可以非人，性别必须恒定**——`_nonhuman_slots_fix` 末尾在剥离之后补一条性别锚，剧本明写雌/母/女或雄/公时以剧本为准，否则取资产板已确立的默认；`_multi_layout_hint._tag` 的取词优先级提到"性别词 > 物种词 > 前两实词"。
+
+  **i 同一场戏的天空不连续**：s1 是夜雨泥地，s2 变成云海 + 明月 + 远山。仙侠风格锁里早就剔了 `sea of clouds`（"不说"），但模型按题材先验自己补上了。新增 `_sky_guard(prompt, scene_text, int_ext)`：**废墟/荒野/山道/村镇**这类近地外景补 `no sea of clouds, no floating peaks in the distance, no misty mountain ridges`，把天空压回夜色。
+
+  **验证**：25 镜提示词重组装后，s2 = `close-up on two hands, one gripping the other's wrist ... 双手只占四分之一 + 两前臂对向入画`，`only two people`/`at left`/`at right` 全部消失；服务重启后批次 task 2387 从 s1 起重跑（新代码 + 新提示词）。
+
 - **#359 冒烟第 23 轮（玄幻仙侠）：从"能出图"往"能看"修 15 类缺陷**（2026-12-23）：新开「冒烟P23-玄幻仙侠」写 1037 字 9 场 25 镜 91 s，跑到首帧逐张看片，把每一处"看着不对"都追到代码里的判定/组装点。共 12 类已修并复验、3 类挂账（见 `docs/p23_issue_list.md`）。
 
   **① 剧本太短，拆解丢叙事**：`script_service` 的格式约束加字数硬下限（650/600 字、场景 ≥5、必须有对白），首调用后 <560 字自动再要一版取更长者（实测 529 → 1037 字）。`shot_pipeline` 上两道闸——`covers` 账（动作行全局编号〔n〕、`_cover_gaps()` 找无人认领行、`_sort_by_cover()` 插回叙事位置）+ 内容对账（`_beat_tokens()` 2 字词元比对，虚报 covers 即判"事实未拍"，`_fallback_shots()` 零 LLM 造镜）。漏拍账落 `prop_notes.uncovered_beats`。
