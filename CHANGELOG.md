@@ -1,5 +1,19 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#354 复刻导演台 ①：自建 r2v 多参考 + H3 区间重拍（2026-12-22）**：用户决策"复刻导演台能力；先做 ① 只接 r2v + Retake"，明确**不装**第三方 `ComfyUI_MiniMaxH3_Director`，用本机已有的官方节点自建等价链路。
+
+  **① r2v（参考素材生视频）**：新增 `backend/workflows/video_h3_r2v.json`（官方 `MiniMaxH3ReferenceToVideo`，UNET/CLIP/双 VAE 与 i2v 同源，`SamplerCustomAdvanced` + `res_multistep` + `simple/25`）。工作流里**不预置 LoadImage**——占位文件名过不了 COMBO 校验，改成运行时按需注入 `ref_image_N`（实测 autogrow 的 API 键是**扁平** `ref_image_0..8`，不是 `ref_images.ref_image_0`；先用"摘掉 SaveVideo 只做图校验"的探针确认，`Prompt has no outputs` = 键被接受，零 GPU 代价）。
+
+  **② 谁来准备参考图**：新增 `backend/app/services/video_refs.py`。顺序即 `<Picture N>` 编号：**本镜首帧 → 出场角色三视图（无则脸锁图）→ 场景主图**，封顶 8 张。首帧排第一是因为 r2v 没有 first_frame 输入，只能拿第一张图当构图锚；角色图锁脸/发/服色，场景图锁货架柜台光源位置。提示词前缀用 `<Picture i> ...` 逐张说明，与 H3 要求的同名标签对齐。
+
+  **③ Retake（区间重拍）**：新增 `backend/workflows/video_h3_retake.json` 与 `video_h3_retake_turbo.json`（后者多一个 `LoraLoaderModelOnly`，#116 串在 model 链上）：`LoadVideo → GetVideoComponents → H3Retake → CreateVideo → SaveVideo`，**输出是整条片原位回写**，窗口外逐帧原样接回，不需要自己拼。服务 `backend/app/services/video_retake.py` + `POST /api/shots/{id}/retake`（`start/end/mode/prompt/seed/steps/sampler`，任务类型 `shot_retake`）。三种 mode 原样透传 H3 的枚举：`video + audio (redo the moment)` / `video only (keep the performance)` / `audio only (keep the picture)`。
+
+  **④ 配方 sidecar（关键坑）**：H3Retake 的 sampler/sigmas 必须和出原片时一致，否则窗口内外质感会跳。`generate_shot_video` 出片成功后把 `{model_key, steps, sampler, scheduler, lora, seed, length, fps}` 写到片旁同名 `.json`；重拍时读它决定**用哪个模板 + 几步**（带 LoRA 的片走 turbo 模板，否则底模 4 步出糊片）。失败不换片：`shot.video_path` 不动，原片先备份成 `*_pre_retake01.mp4`。
+
+  **⑤ 实测边界**：`start/end` 会被 H3 latent 网格吸附（17k+5 帧、约 0.14s/槽），别指望逐帧精确；源片按 /32 对齐会一次重采样；12 秒内的窗口最稳（官方训练区间 124–362 帧）。三张模板图均通过 ComfyUI 图校验（base r2v / retake / retake_turbo），`_t354_unit.py` **39 条全绿**；后端已带新代码重启，`/api/health` 正常，`/retake` 区间非法返回 400。
+
+  **⑥ 还没做的**：前端按钮（当前只能走 API/我代跑）、r2v 的真实出片 A/B（要 15–40 分钟/条）、多镜合并 ② 未启动。
+
 - **#353 赤脚进负向 + 手部取景守卫按景别收口（2026-12-22）**：#352 收尾时留的"赤脚"口子，用户点名"接着做这条"。
 
   **① 赤脚为什么只能靠负向**：正向 `_footwear_fix` 早写了 `the feet are covered by shoes that match the outfit, no bare feet`，但 `00009`/`00017`/`00018` 连着三版光脚——脚在整幅里只占极小面积，正向句的注意力权重压不过底模先验。新增 `shot_service._barefoot_neg(shot)`：**全景/远景 + 有角色 + 剧情文字没写赤脚/光脚/赤足/裸足/袜** 三条同时成立时，往首帧负向追加 `barefoot, bare feet, bare foot, naked feet, bare toes, toes without shoes, missing shoes`。剧情本来要光脚（踩泥水）时不注入。负向注入点在 `_gen_frame` 的 `neg = _shot_neg("shot_first_frame", ...)` 之后（#353 起）。

@@ -8897,6 +8897,35 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             except Exception as e:
                 logger.warning("[#310] 镜 %s 深度控制片不可用，退回纯 i2v：%s", shot.id, e)
                 wf = comfy.load_template(wf_name)
+        # 【#354】r2v（复刻导演台 ①）：i2v 只有一个首帧，"另外两个角色长什么样、这个场景
+        # 什么货架"全靠文字猜。这里把首帧 + 出场角色三视图 + 场景主图当 <Picture N> 参考
+        # 一起喂进官方 MiniMaxH3ReferenceToVideo，让身份/场景/构图在三处同时被钉住。
+        # 只在本镜被显式要求（params.video_refs / r2v）时启用：参考图越多越慢，
+        # 不该无差别套到 24 镜上；装配失败一律退回纯 i2v，不让整条视频挂掉。
+        if bool(params.get("video_refs") or params.get("r2v")):
+            try:
+                from . import video_refs as _vrefs
+                refs = await asyncio.to_thread(_vrefs.collect, db, shot)
+                if refs:
+                    ups = [await comfy.upload_image(r["path"]) for r in refs]
+                    wf = comfy.load_template("video_h3_r2v.json")
+                    overrides = {
+                        "MiniMaxH3ReferenceToVideo.prompt": _vrefs.prompt_prefix(refs) + prompt,
+                        "MiniMaxH3ReferenceToVideo.width": w,
+                        "MiniMaxH3ReferenceToVideo.height": h,
+                        "MiniMaxH3ReferenceToVideo.length": length,
+                        "RandomNoise.noise_seed": seed,
+                        "CreateVideo.fps": fps,
+                    }
+                    wf = _vrefs.attach(wf, refs, ups)
+                    logger.info("[#354] 镜 %s r2v 参考 %d 张：%s", shot.idx, len(refs),
+                                "、".join(f"{i + 1}:{r['role']}/{r['label']}"
+                                          for i, r in enumerate(refs)))
+                else:
+                    logger.info("[#354] 镜 %s 没有可用参考图，保持纯 i2v", shot.idx)
+            except Exception as e:
+                logger.warning("[#354] 镜 %s r2v 装配失败，退回纯 i2v：%s", shot.id, e)
+                wf = comfy.load_template(wf_name)
         wf = comfy.apply_overrides(wf, overrides)
     else:
         neg = dialect_negative(family, _shot_neg("shot_video", preset, extra=_struct_neg, genre=genre))
@@ -8979,6 +9008,26 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         raise ComfyUIError("视频生成没有返回文件，检查 SaveVideo 节点")
 
     shot.video_path = str(out[0])
+
+    # 【#354】把这条片的采样配方记在片旁边（步数/采样器/调度器/是否带 turbo LoRA）。
+    # 区间重拍必须和出原片走同一条 sigma 链，否则窗口内外光影、颗粒会跳；配方落 sidecar，
+    # 重拍时直接读，不靠猜"这镜当时是几档出的"。
+    try:
+        _bs = next((n for n in wf.values() if n.get("class_type") == "BasicScheduler"), {})
+        _ks = next((n for n in wf.values() if n.get("class_type") == "KSamplerSelect"), {})
+        _lo = next((n for n in wf.values() if n.get("class_type") == "LoraLoaderModelOnly"), None)
+        _recipe = {
+            "model_key": model_key,
+            "steps": int((_bs.get("inputs") or {}).get("steps", 25)),
+            "scheduler": (_bs.get("inputs") or {}).get("scheduler", "simple"),
+            "sampler": (_ks.get("inputs") or {}).get("sampler_name", "res_multistep"),
+            "lora": ((_lo or {}).get("inputs") or {}).get("lora_name"),
+            "seed": seed, "length": length, "fps": fps,
+        }
+        Path(shot.video_path).with_suffix(".json").write_text(
+            json.dumps(_recipe, ensure_ascii=False, indent=1), "utf-8")
+    except Exception as e:
+        logger.warning("[#354] 视频配方 sidecar 落盘失败（不影响出片）：%s", e)
 
     # ── 程序化元素特效（fx_engine）──────────────────────────────────
     # 为什么不在提示词里"让模型画雨"：Wan/Qwen 画的雨丝每帧形状都在变，

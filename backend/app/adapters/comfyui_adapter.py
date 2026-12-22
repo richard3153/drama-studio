@@ -784,6 +784,18 @@ class ComfyUIAdapter:
             sub = data.get("subfolder") or ""
             return f"{sub}/{name}" if sub else name
 
+    async def upload_file(self, path: str | Path, subfolder: str = "drama_studio_in") -> str:
+        """把任意文件拷进 ComfyUI input 目录，返回 LoadVideo/LoadAudio 的 COMBO 可用相对名。
+        【#354】LoadVideo 的 file 是 video_upload 的 COMBO，只认 input 目录里的相对路径，
+        走 /upload/image 会被扩展名拦下，所以这里直接落盘。"""
+        import shutil
+        from ..config import COMFYUI_INPUT_DIR
+        p = Path(path)
+        dest = Path(COMFYUI_INPUT_DIR) / subfolder
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, dest / p.name)
+        return f"{subfolder}/{p.name}"
+
     async def upload_audio(self, path: str | Path, subfolder: str = "drama_studio_in") -> str:
         """上传本地音频到 ComfyUI input 目录，返回 LoadAudio 可用的文件名。
         新版 ComfyUI 有 /upload/audio；老版本 405/404 时退回直写 input 目录。"""

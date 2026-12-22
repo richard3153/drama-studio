@@ -560,6 +560,18 @@ s14 第 5 版头顶仍高过身后海报与整排货架顶边。这轮病根更�
 新增 `_part_guard_size_ok()` 把守卫限制在**特写/近景**。修完重投得 `00026`：
 **occ 41.7% / pass 94 / 黑鞋**，s14 换帧；赤脚命中 4/5 版（负向比正向稳，但仍会被种子吃掉）。
 
+**第九轮（#354）——复刻导演台 ①：自建 r2v 多参考 + H3 区间重拍。**
+不装第三方 Director 节点，用本机官方节点自建两条链路：
+**r2v**（`video_h3_r2v.json` + `video_refs.py`）把「首帧 → 角色三视图 → 场景主图」按
+`<Picture N>` 顺序喂进 `MiniMaxH3ReferenceToVideo`，编号顺序就是锚定优先级（r2v 没有
+first_frame 输入，第一张图必须当构图锚）；**Retake**（`video_h3_retake(.turbo).json` +
+`video_retake.py` + `POST /api/shots/{id}/retake`）用 `LoadVideo → GetVideoComponents →
+H3Retake` 只重做 start..end 那几秒，输出仍是整条片、原位回写，原片自动备份成
+`*_pre_retake01.mp4`。出片时把采样配方写进片旁 `.json` sidecar，重拍读它选模板与步数
+（带 turbo LoRA 的片必须走 turbo 模板），否则窗口内外质感会跳。三张模板图均通过
+ComfyUI 图校验，`_t354_unit.py` 39 条全绿；坑：autogrow 的 API 键是扁平 `ref_image_N`，
+`start/end` 会吸附到约 0.14 s 的 latent 网格。
+
 ---
 
 按研究雷达的口径把两个点名项目过了一遍——**可行性 / 适配度 / 许可证**三档分开判，而不是"能跑就接"。

@@ -23,7 +23,7 @@ from .scheduler.vram import comfy_free_vram_gb, registry
 from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service, cutout_cpu, asr_service, face_restore_service
-from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx
+from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx, video_retake
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
                             assemble_character_prompt,
@@ -921,6 +921,7 @@ async def _run_task(task_id: int):
             "character_blender_mesh": lambda: shot_service.generate_character_blender_mesh(db, t, params),
             "character_mpfb_body": lambda: shot_service.generate_character_mpfb_body(db, t, params),
             "shot_video": lambda: shot_service.generate_shot_video(db, t, params),
+            "shot_retake": lambda: video_retake.run_retake(db, t, params),
             "shot_talk": lambda: shot_service.generate_shot_talk(db, t, params),
             "shot_chain": lambda: shot_service.chain_shot_frame(db, t, params),
             "shot_extend": lambda: shot_service.extend_shot_video(db, t, params),
@@ -3561,6 +3562,8 @@ class ShotGenBody(BaseModel):
     # 全景镜"场景资产图 init"（2026-12-08）：以场景设计图当 img2img 底图，
     # 环境/灯光与资产图 1:1 一致；denoise 决定"人物能进来多少"。
     scene_init: bool | None = None       # False = 关掉，退回纯文生图
+    # 【#354】r2v 参考素材：首帧 + 角色三视图 + 场景主图当 <Picture N> 喂进视频
+    video_refs: bool | None = None       # True = 本镜改用 r2v（否则仍走 i2v）
     scene_denoise: float | None = None   # 默认 0.62；人物进不来可提到 0.8 以上
     # 物件镜"道具资产图 init"（2026-12-09）：纸类/物件特写（本镜无人物）以道具
     # 资产主图当 img2img 底图，纸的占比与朝向固定；纸面文字由模型按道具描述直出
@@ -4361,6 +4364,7 @@ async def gen_shot_video_api(sid: int, body: ShotGenBody | None = None):
                        params_json=json.dumps({"shot_id": sid, "prefer_tier": b.prefer_tier,
                                                "duration": b.duration,
                                                "model_key": b.model_key,
+                                               "video_refs": bool(b.video_refs),
                                                "seed": b.seed}, ensure_ascii=False))
         db.add(t)
         db.commit()
@@ -4368,6 +4372,42 @@ async def gen_shot_video_api(sid: int, body: ShotGenBody | None = None):
         tid = t.id
     task_queue.spawn_bg(_run_bg(tid))
     return {"task_id": tid, "task_type": "shot_video"}
+
+
+class ShotRetakeBody(BaseModel):
+    """#354 区间重拍：只重做 start..end 这几秒，整条片原位回写。"""
+    start: float = 0.0
+    end: float = 0.0
+    mode: str = "video + audio (redo the moment)"
+    prompt: str | None = None      # 不给就用本镜 video_prompt
+    seed: int | None = None
+    steps: int | None = None       # 默认 25，必须与出原片时一致
+    sampler: str | None = None     # 默认 res_multistep
+
+
+@router.post("/shots/{sid}/retake")
+async def retake_shot_video_api(sid: int, body: ShotRetakeBody):
+    """复刻导演台 Retake：改一处缺陷不再整镜重出 20 分钟。"""
+    if body.end <= body.start:
+        raise HTTPException(400, "区间不合法：end 必须大于 start")
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        if not (s.video_path or ""):
+            raise HTTPException(400, "本镜还没有视频，先出整镜")
+        t = TaskRecord(type="shot_retake", status="pending",
+                       params_json=json.dumps({
+                           "shot_id": sid, "start": body.start, "end": body.end,
+                           "mode": body.mode, "prompt": body.prompt,
+                           "seed": body.seed or 0, "steps": body.steps,
+                           "sampler": body.sampler}, ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "shot_retake"}
 
 
 @router.post("/shots/{sid}/talk")

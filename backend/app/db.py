@@ -508,6 +508,8 @@ def task_desc(type_: str, params: dict) -> str:
         "character_blender_mesh": lambda: "角色 Blender 后处理 + 绑骨",
         "character_mpfb_body": lambda: "MPFB 参数化人体 + 标准骨架",
         "shot_video": lambda: f"{shot_lbl} i2v 视频",
+        "shot_retake": lambda: (f"{shot_lbl} 区间重拍 "
+                                f"{p.get('start', 0)}s–{p.get('end', 0)}s"),
         "shot_talk": lambda: f"{shot_lbl} 口型说话（InfiniteTalk，耗时较长）",
         "shot_chain": lambda: "末帧接力首帧（承上一镜）",
         "shot_extend": lambda: f"镜头 #{p.get('shot_id', '?')} 镜内延长",
