@@ -30,6 +30,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -894,7 +895,8 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
           expect_look: dict | None = None, free_comfy: bool = True,
           expect_prop_ratio: float = 0.0, q7: dict | None = None,
           expect_style: str = "", panels: dict | None = None,
-          hands: dict | None = None, expect_cast: list | None = None) -> dict:
+          hands: dict | None = None, expect_cast: list | None = None,
+          body: dict | None = None) -> dict:
     """把三次取证拼成判定。规则全在这里，改判据只改这个函数。"""
     items: list[dict] = []
     issues: list[str] = []
@@ -1059,6 +1061,44 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             items.append({"k": "size", "ok": ok, "why": why})
         if not ok:
             issues.append(f"景别偏了：要 {shot_size}，画面接近 {seen_size}")
+
+    # ②b 【#352】人体占画幅**量测**判据（像素级，不依赖 VL）
+    # 为什么单列一条：`size` 只能拿 q7（VL 目测）仲裁占高，而 q7 在 P21 上长期返回 -1，
+    # 于是"人比收银台还高""人占画高 60%"这类缺陷永远记 unknown、永远拦不住。
+    # 这里用 COCO 姿态模型量真实像素占比。**只对接地（坐/躺/靠）的全景/远景设硬门槛**：
+    #   - 站着的人在全景里本来就可能占 60%（双人对峙、近距对话），套门槛会大面积误伤；
+    #   - 坐/躺的人视觉上必须明显矮于身边柜台台面，超过 42% 就是 #349~#351 连着四轮的
+    #     同一个病（P21 s14：50% / 44% / 39% 三版实测，只有 39% 那版看起来对）。
+    _body = body if isinstance(body, dict) else {}
+    _occ = float(_body.get("occ") or -1.0)
+    # 总开关：$env:SIZE_OCC_GATE="0" 一行关掉这条判据（不用回退代码就能停用）
+    if (os.environ.get("SIZE_OCC_GATE") or "").strip().lower() in ("0", "off", "false", "no"):
+        _occ = -1.0
+    if (_occ > 0 and expect_people > 0 and shot_size in ("远景", "全景")):
+        _act_blob = " ".join(str(getattr(shot, k, "") or "") for k in
+                            ("subject_action", "blocking", "state"))
+        if re.search(r"坐|瘫|蜷|弓着|靠墙|倚|跪|蹲|趴|伏地|躺|卧", _act_blob):
+            # 阈值可用环境变量临时压紧/放宽（做"重投闭环"的压测时不必改代码）：
+            #   $env:SIZE_OCC_MAX_GATE="0.30" → 故意把门槛压到 30%，看它会不会自动换种子重掷
+            try:
+                _lim = float(os.environ.get("SIZE_OCC_MAX_GATE") or 0.42)
+            except Exception:
+                _lim = 0.42
+            if _occ > _lim:
+                items.append({"k": "size_occ", "ok": False,
+                              "why": f"坐/躺的全景里人占画高 {_occ:.0%}，超过量测上限 "
+                                     f"{_lim:.0%}——人和柜台/货架的比例会失真"})
+                issues.append(f"人与环境比例失真：人占画高 {_occ:.0%}（坐/躺的全景应低于 "
+                              f"{_lim:.0%}）")
+            else:
+                items.append({"k": "size_occ", "ok": True,
+                              "why": f"人占画高 {_occ:.0%}，低于坐/躺全景的上限 {_lim:.0%}"})
+        else:
+            items.append({"k": "size_occ", "ok": True, "st": "unknown",
+                          "why": f"站姿全景不设占高门槛（量测占高 {_occ:.0%}，仅记录）"})
+    elif _occ > 0 and shot_size not in ("远景", "全景"):
+        items.append({"k": "size_occ", "ok": True, "st": "unknown",
+                      "why": f"{shot_size}不做占高判据（量测占高 {_occ:.0%}，仅记录）"})
 
     # ③ 道具
     seen_props = _norm_props((q2 or {}).get("seen") or (q2 or {}).get("props"))
@@ -1728,7 +1768,10 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             "panel": "reseed",
             # 【#315】手部畸形：多出/长出一节手指基本是这一个种子的偶发，换种子最省；
             # 巨手那种（手占满画面）还得同时改构图句，所以跟 anatomy 一样带上 framing_boost。
-            "hands": "reseed"}
+            "hands": "reseed",
+            # 【#352】占高量测超限：提示词那条杠杆已经饱和（36% 见底），换种子重掷
+            # 才是唯一还能动的一档——同一套提示词实测 36%~50% 都掷得出来。
+            "size_occ": "reseed"}
     repair = []
     for it in fails:
         act = _ACT.get(it["k"])
@@ -1838,6 +1881,22 @@ async def _hand_check(image_path: str) -> dict | None:
     except Exception as e:      # 判据出问题不能把整条质检带崩
         return {"ok": True, "hands": 0, "per_hand": [],
                 "why": f"手部判据不可用（{type(e).__name__}）", "skip": True}
+
+
+def _measure_body(image_path: str) -> dict:
+    """【#352】像素级"人占画高"量测（COCO 姿态 ONNX，CPU，单帧约 40~120 ms）。
+
+    缺权重 / 缺依赖 / 图读不到时返回 `{"ok": False, ...}`，判据侧只当"没取证"，
+    **不判死**——装不上模型不该让画面全废。
+    """
+    try:
+        from . import body_qc
+        _ok, _why = body_qc.available()
+        if not _ok:
+            return {"ok": False, "occ": -1.0, "reason": _why}
+        return body_qc.measure(image_path)
+    except Exception as e:      # 判据出问题不能把整条质检带崩
+        return {"ok": False, "occ": -1.0, "reason": f"量测不可用（{type(e).__name__}）"}
 
 
 async def qc_frame(db, shot, image_path: str, *, model: str = "",
@@ -1987,7 +2046,10 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
                 expect_prop_ratio=_prop_ratio, q7=q7, expect_style=_style_fam,
                 panels=detect_panels(image_path), hands=_hands,
                 # 【#326】角色年龄表：内容判据区分"拍错事"与"取证模型把年龄读错"
-                expect_cast=_cast_age)
+                expect_cast=_cast_age,
+                # 【#352】像素级占高量测（COCO 姿态），不依赖 VL；缺权重时 ok=False，
+                # 判据自动退回"仅记录"，不会因为装不上模型把画面判死。
+                body=_measure_body(image_path))
     if budget_hit:
         res["note"] = ((res.get("note") or "") +
                        f"（超 {int(QC_TOTAL_BUDGET)}s 预算，只取到 {answered}/6 项）").strip("；")
@@ -1997,7 +2059,9 @@ async def qc_frame(db, shot, image_path: str, *, model: str = "",
                 "people_expected": len(_char_names(shot)), "props_expected": _prop_names(shot)})
     res["evidence"].update({"raw_q1": q1, "raw_q2": q2, "raw_q3": q3, "raw_q4": q4,
                             "raw_q5": q5, "raw_q6": q6, "expect_look": _expect_look,
-                            "hands": _hands})
+                            "hands": _hands,
+                            # 【#352】占高量测原始数据（occ / 框 / 置信度 / 不可用原因）
+                            "body": _measure_body(image_path)})
     return res
 
 
