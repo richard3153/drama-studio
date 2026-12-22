@@ -47,6 +47,12 @@ KIND = {
              "melted structures, flat lighting",
     # 全景/远景
     "wide": "duplicate figures, clone crowd, warped horizon, tilted verticals",
+    # 【#356】单人镜：不许凭空多出第二个人/一条不相干的胳膊
+    # P22 现场：s7 特写（阿俊的肩膀 + 吉他背带）里冒出一只女性细手搭在肩上，
+    # s13 画面右下凭空多出一条陌生人的牛仔裤大腿 —— 都是"单人镜被塞进第三人"。
+    "solo": ("second person, another person, additional figure, unrelated person, "
+             "disembodied arm, somebody else's hand, hand from off-screen, "
+             "third leg, extra leg, extra torso at the frame edge, stranger in the shot"),
     # 夜戏：压"白天灰调"与"霓虹紫跑偏"（P14 s2 灰调、s7 整片霓虹紫）
     "night": ("daylight, bright sun, blue sky, overcast grey haze, neon purple glow, "
               "magenta neon light, pink neon haze, cyberpunk neon signage"),

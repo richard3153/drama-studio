@@ -27,6 +27,28 @@ import re
 # 英文描述会被拼进 props.base_prompt，所以写"形状/材质/颜色/磨损/相对尺寸"，
 # 不写用途与剧情（用途随镜头变，形状不能变）。
 PROP_LEXICON: dict[str, tuple[str, str]] = {
+    # —— 年代实物（#355 冒烟 P22 港风歌曲）：现代/年代戏的道具同样要"形状锁定" ——
+    # 现场：一台「双卡收录机」在 s3 是银白卧式机、s11 是绿黄机、s13 变成电子秤形状的
+    # 白色小盒。根因是道具描述只有"剧本关键道具（全片出现 5 次）"这句元数据、
+    # 没有任何外观词，每镜都靠模型重新发明。这里给稳定外观，跨镜取同一份。
+    "双卡收录机": ("a 1990s portable double-cassette boombox, rectangular body about the "
+                   "size of a shoebox, matte dark grey plastic shell with a thin silver trim "
+                   "line, two horizontally stacked cassette decks side by side under a smoked "
+                   "tinted window, row of rectangular piano keys in red and grey, two round "
+                   "speaker grilles at both ends, small chrome volume knob, telescopic antenna, "
+                   "visible scuffs on the corners", "prop"),
+    "卡带": ("a single compact audio cassette, clear frosted plastic shell showing the two "
+             "spools of dark brown magnetic tape, white paper label with narrow ruled lines on "
+             "the front, small screws at the four corners, palm-sized", "prop"),
+    "黑胶唱片": ("a 12-inch black vinyl record, fine concentric grooves catching a thin "
+                 "rainbow highlight, circular paper centre label in faded cream with a small "
+                 "printed logo, slight paper-sleeve wear on the edge", "prop"),
+    "吉他背带": ("a worn wide leather guitar strap, dark oxblood leather with cracked grain "
+                 "along the fold lines, stitched edges, one brass adjustment buckle and a "
+                 "rectangular embossed stamp near the end, about the length of an arm", "prop"),
+    "泛黄纸片": ("a single sheet of aged yellowed writing paper, soft creases along the folds, "
+                 "slightly frayed edges, faint foxing spots, hand-written ink lines on one "
+                 "side only, about the size of a postcard", "paper"),
     # —— 照明 ——
     "油灯": ("a small clay oil lamp with a chipped bowl lip, blackened wick, "
              "dry soot crust around the rim, warm amber flame about the size of a thumb, "
@@ -142,6 +164,13 @@ _SPLIT = re.compile(r"[\s，。；、,.;:!?！？：（）()【】\[\]\"'“”�
 # 动作里只写"拔刀/持刀"，不会写"短刀"这个全名。别名表把动作片段映射到词表名，
 # 否则"陈九斤拔刀质问"这一镜的道具永远进不了库（P18 s11 就是这样漏的）。
 _ALIASES: dict[str, str] = {
+    # 【#355】同一件东西在剧本里有多种写法，必须归一到词表主名：
+    # P22 s11 的 props_json 写的是「收录机」，库里的道具名是「双卡收录机」，
+    # 名字对不上 → 道具参考图取不到 → 这一镜的机器又换了个形状（画成绿黄机）。
+    "收录机": "双卡收录机", "录音机": "双卡收录机", "双卡录音机": "双卡收录机",
+    "磁带": "卡带", "录音带": "卡带", "盒式磁带": "卡带",
+    "唱片": "黑胶唱片", "黑胶": "黑胶唱片",
+    "便条": "泛黄纸片", "纸片": "泛黄纸片", "字条": "泛黄纸片",
     "拔刀": "短刀", "持刀": "短刀", "握刀": "短刀", "举刀": "短刀",
     "刀身": "短刀", "刀锋": "短刀", "刀柄": "短刀",
     "短匕": "匕首", "掏出匕首": "匕首",

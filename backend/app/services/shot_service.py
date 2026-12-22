@@ -3099,6 +3099,13 @@ def _neg_add_kind(neg: str, shot, prompt: str = "") -> str:
         elif any(k in sz for k in ("特写", "近景", "close", "detail")):
             kind = "face"
         add = KIND.get(kind, "")
+        # 【#356】单人镜再补一层"不许凭空多出人/胳膊/腿"。
+        # P22 现场：s7 肩部特写里出现一只陌生女性的手搭在肩上、s13 右下角多出一条
+        # 别人的牛仔裤大腿 —— 单人镜里的第三人，`solo` 这组词就是治它的。
+        if _n == 1 and kind != "object" and kind in ("hand", "face", "wide", ""):
+            _solo = KIND.get("solo", "")
+            if _solo:
+                add = (add + ", " + _solo) if add else _solo
         # 【#294b】夜戏统一压"白天灰调 / 霓虹紫"。P14 全片是夜雨站台，
         # 但 s2 出成灰白天光、s7 整片霓虹紫（空站台），两镜跟场景锚完全不是一个观感。
         if "night" in low:
@@ -4759,7 +4766,7 @@ def _prop_main_ref(db, shot: Shot, limit: int = 1) -> list[str]:
         by_name = {p.name: p for p in rows}
         out: list[str] = []
         for n in names:
-            obj = by_name.get(n)
+            obj = by_name.get(n) or _find_prop(rows, n)
             if obj is None:
                 continue
             cand = sorted(ads.glob(f"p{shot.project_id}_prop{obj.id}_main_*.png"))
@@ -4790,7 +4797,7 @@ def _prop_en_short(db, shot: Shot) -> list[tuple[str, str]]:
         for nm in names:
             rep = PROP_SHORT_EN.get(nm)
             if not rep:
-                obj = by_name.get(nm)
+                obj = by_name.get(nm) or _find_prop(rows, nm)
                 if obj is not None:
                     try:
                         pj = json.loads(obj.prompt_json or "{}")
@@ -4807,18 +4814,48 @@ def _prop_en_short(db, shot: Shot) -> list[tuple[str, str]]:
         return []
 
 
+def _find_prop(rows, name: str):
+    """按名字找道具，容忍同名异写（#356）。
+
+    P22 现场：库里的道具叫「双卡收录机」，s11 的 props_json 写的是「收录机」，
+    `by_name` 精确匹配直接落空 → 这一镜既拿不到道具参考图，也拿不到外观描述，
+    模型只好自己重新发明一台（画成绿黄机）；s13 更是画成电子秤状的白盒。
+    所以精确匹配失败时按「包含关系 + 别名表」再找一次，长名优先。
+    """
+    nm = str(name or "").strip().strip("「」【】 ")
+    if not nm:
+        return None
+    for p in rows:
+        if p.name == nm:
+            return p
+    alias = ""
+    try:
+        from . import prop_lexicon as _plx
+        alias = _plx._ALIASES.get(nm, "")
+    except Exception:
+        alias = ""
+    if alias:
+        for p in rows:
+            if p.name == alias:
+                return p
+    cands = [p for p in rows if nm in (p.name or "") or (p.name or "") in nm]
+    if cands:
+        return sorted(cands, key=lambda p: -len(p.name or ""))[0]
+    return None
+
+
 def _prop_subject(db, shot: Shot, name: str) -> str:
     """道具的英文主体描述（合成指令点名 + 尺寸句用）。"""
     try:
         from ..db import Prop
         rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
-        for p in rows:
-            if p.name == name:
-                try:
-                    pj = json.loads(p.prompt_json or "{}")
-                except Exception:
-                    pj = {}
-                return str((pj or {}).get("subject") or p.description or p.base_prompt or "")
+        p = _find_prop(rows, name)
+        if p is not None:
+            try:
+                pj = json.loads(p.prompt_json or "{}")
+            except Exception:
+                pj = {}
+            return str((pj or {}).get("subject") or p.description or p.base_prompt or "")
     except Exception:
         pass
     return ""

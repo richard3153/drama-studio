@@ -4801,16 +4801,35 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
         # 【#327】手持镜里被攥/举/托的道具，只出现一次也是叙事道具（断玉只被掏出来一次，
         # 按"出现≥2次"的旧口径会连人带玉一起丢掉，镜头里就剩空手做动作）。
         if cnt >= 2 or _is_text_paper_prop(name) or _held_in_action(all_shots, name):
-            if cnt >= 2:
-                desc = f"剧本关键道具（全片出现{cnt}次，自动晋升）"
+            # 【#355 冒烟实测（P22 港风歌曲）】原来 description 只有"全片出现 N 次"
+            # 这句元数据，**一个外观字都没有**。后果：同一台「双卡收录机」在 s3 是银白
+            # 卧式机、s11 变成绿黄机、s13 干脆画成电子秤形状的白盒；「卡带」「吉他背带」
+            # 同样每镜换一次形。资产图与每镜提示词都从 description 取外观，描述为空
+            # 等于把形状交给模型自由发明。所以晋升时必须把「长什么样」一起写进去：
+            # 词表里有稳定外观就取词表，没有就显式要求按本项目年代/风格定一次并锁死。
+            _ap = ""
+            _cat = "core"
+            try:
+                from . import prop_lexicon as _plx
+                _ap = _plx.appearance(name)
+                _cat = _plx.category(name) or "core"
+            except Exception:
+                pass
+            if _ap:
+                desc = (f"{name}：{_ap}。剧本关键道具（全片出现 {cnt} 次），"
+                        "形状/颜色/材质按此描述锁定，跨镜必须完全一致")
+            elif cnt >= 2:
+                desc = (f"{name}（剧本关键道具，全片出现 {cnt} 次）：外观按本项目年代与"
+                        "风格设定，形状/颜色/材质一经定稿即锁定，跨镜必须完全一致")
             elif _held_in_action(all_shots, name):
-                desc = (f"剧本关键道具（全片仅 {cnt} 次，但被人物手持/举起，"
-                        "按「手持即道具」规则晋升：尺寸按实物比例锚，必须能被一只手拿住）")
+                desc = (f"{name}（全片仅 {cnt} 次，但被人物手持/举起，按「手持即道具」晋升）："
+                        "外观按本项目年代与风格设定，尺寸按实物比例锚、必须能被一只手拿住，"
+                        "跨镜形状一致")
             else:
                 desc = ("纸质文本道具（全片出现 1 次，按「带字纸」规则直接晋升）："
                         "牌面必须有真实内容——按本集剧本里的姓名 / 站名 / 金额 / 时间写，"
                         "text_content 槽位给出 3-5 行可读文字，禁止画成空白纸")
-            new_props.append({"name": name, "description": desc, "category": "core"})
+            new_props.append({"name": name, "description": desc, "category": _cat})
             known.add(name)
             promoted.append(name)
     drop = {n for n in ref_counts if n not in known}
@@ -7786,6 +7805,46 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                       .order_by(Shot.idx)).all()
     if not rows:
         return 0
+    # 【#356】道具名归一：镜头卡里写「收录机」、道具库叫「双卡收录机」，名字对不上，
+    # 下游按名取参考图/外观全部落空 → 每镜重新发明一台机器。重算提示词时统一改名。
+    try:
+        _props = db.scalars(select(Prop).where(Prop.project_id == project_id)).all()
+        _pnames = [p.name for p in _props if p.name]
+        try:
+            from . import prop_lexicon as _plx
+            _alias = dict(_plx._ALIASES)
+        except Exception:
+            _alias = {}
+
+        def _canon(nm: str) -> str:
+            nm = str(nm or "").strip().strip("「」【】 ")
+            if not nm or nm in _pnames:
+                return nm
+            if _alias.get(nm) in _pnames:
+                return _alias[nm]
+            cands = [p for p in _pnames if nm in p or p in nm]
+            return sorted(cands, key=len, reverse=True)[0] if cands else nm
+
+        for sh in rows:
+            try:
+                _raw = json.loads(sh.props_json or "[]") if isinstance(sh.props_json, str) \
+                    else (sh.props_json or [])
+            except Exception:
+                continue
+            _new = []
+            for x in _raw:
+                _n = x.get("name") if isinstance(x, dict) else x
+                _c = _canon(_n)
+                if isinstance(x, dict):
+                    x = dict(x)
+                    x["name"] = _c
+                    _new.append(x)
+                else:
+                    _new.append(_c)
+            if _new != _raw:
+                sh.props_json = json.dumps(_new, ensure_ascii=False)
+    except Exception as _e:
+        print(f"[#356] 道具名归一失败（不影响重算）：{_e}", flush=True)
     # 【#342】本集是否"在雨里"（同拆解路径口径）
     _rainy_ep = False
     try:

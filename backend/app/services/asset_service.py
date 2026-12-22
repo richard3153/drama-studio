@@ -948,7 +948,8 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
     from ..scheduler.queue import update_progress
     import asyncio
 
-    slots = params.get("slots") or {}
+    # 【#355】服装槽位为空不许放羊：先补年代/年龄适配的日常装，青少年再挂上衣齿负向。
+    slots = _ensure_costume(params.get("slots") or {})
     preset = params.get("style_preset") or "anime_2d"
     lifelike = params.get("lifelike", True)
     full = params.get("lifelike_full", False)
@@ -1932,8 +1933,109 @@ COSTUME_NEG = (
 )
 
 
+_GARMENT_WORDS = (
+    "shirt", "blouse", "jacket", "coat", "suit", "uniform", "dress", "skirt",
+    "trousers", "pants", "jeans", "sweater", "hoodie", "robe", "gown", "tunic",
+    "apron", "overalls", "tee", "vest", "cardigan", "windbreaker", "anorak",
+)
+
+
+def _char_age(slots: dict) -> int | None:
+    """从槽位里抠年龄：先看 age 槽，再看 identity/description 里的数字。"""
+    import re as _re
+    raw = str(slots.get("age") or "")
+    m = _re.search(r"\d{1,2}", raw)
+    if not m:
+        blob = " ".join(str(slots.get(k) or "") for k in ("identity", "description", "face"))
+        m = _re.search(r"(?:^|[,\s，])(\d{1,2})\s*(?:岁|yo|y/o|years?)\b", blob) or \
+            _re.search(r"\b(1[0-9]|[2-5][0-9]|6[0-9])\b", blob)
+    try:
+        return int(m.group(1)) if m and m.lastindex else (int(m.group(0)) if m else None)
+    except Exception:
+        return None
+
+
+def _ensure_costume(slots: dict) -> dict:
+    """【#355 冒烟实测（P22 港风歌曲）】角色没有服装槽位时，绝不把衣服交给模型自由发挥。
+
+    现场：阿俊 `description` 只有 `male, 17, music student，168cm, slim frame…`，
+    **一个字都没写穿什么**，`clothing` 槽是空的 → 旧兜底 `_costume_text()` 退化成
+    "one traditionally styled outfit"，模型按 90 年代港片脑补成「灰西装 + 深领带 +
+    蓝西裤」，17 岁校服少年长成 27 岁中介；三视图一定稿，13 个镜头全跟着错。
+
+    口径：① 有 clothing / outfit 就直接用；② 否则从 description 里找服装词；
+    ③ 都找不到就按「年龄档 × 身份词」给一套该年代最不起眼的日常装，
+    并把「西装/领带/皮鞋」写进负向（青少年角色尤其要压死）。
+    返回同 dict（原地补 `clothing` 与 `_teen_guard` 标记）。
+    """
+    out = dict(slots or {})
+    has_cloth = str(out.get("clothing") or "").strip()
+    if not has_cloth:
+        for k in ("outfit", "wardrobe", "costume"):
+            v = str(out.get(k) or "").strip()
+            if v:
+                has_cloth = v
+                break
+    blob = " ".join(str(out.get(k) or "") for k in
+                    ("description", "identity", "appearance", "role")).lower()
+    if not has_cloth:
+        found = [w for w in _GARMENT_WORDS if w in blob]
+        if found:
+            has_cloth = blob  # 描述里写了衣服：原文交给取词，别自己编
+    age = _char_age(out)
+    teen = age is not None and age < 20
+    student = any(w in blob for w in ("student", "school", "学生", "校服", "uniform", "中学"))
+    if not str(out.get("clothing") or "").strip():
+        female = any(w in blob for w in ("female", "woman", "girl", "女"))
+        if student:
+            out["clothing"] = (
+                "school uniform: plain white short-sleeve shirt buttoned to the collar, "
+                "dark navy school blazer with a plain chest pocket, straight dark navy "
+                "school trousers, worn dark leather lace-up shoes, no necktie"
+                if not female else
+                "school uniform: plain white short-sleeve shirt with a sailor collar, "
+                "dark navy pleated knee-length school skirt, white ankle socks, "
+                "worn black leather loafers, no necktie")
+        elif teen:
+            out["clothing"] = (
+                "plain white cotton short-sleeve shirt, plain dark straight trousers, "
+                "canvas sneakers" if not female else
+                "plain light cotton blouse, plain dark mid-length skirt, canvas sneakers")
+        else:
+            out["clothing"] = (
+                "plain period shirt with rolled sleeves, plain dark trousers, plain shoes"
+                if not female else
+                "plain period blouse, plain dark mid-length skirt, plain flat shoes")
+    if teen:
+        # 【#356】拆解层常把"校服"译成 "grey school blazer, dark blue trousers"——
+        # 模型按商务西装理解，再加一条领带就成了 27 岁中介。校服必须把内搭与
+        # 禁领带写死；青少年还要给脸和身形的年龄锚。
+        cloth = str(out.get("clothing") or "")
+        low = cloth.lower()
+        if "blazer" in low or "uniform" in low or "school" in low:
+            if "shirt" not in low:
+                cloth = f"{cloth}, plain white shirt underneath"
+            if "tie" not in low:
+                cloth = f"{cloth}, no necktie"
+            out["clothing"] = cloth
+        ident = str(out.get("identity") or "")
+        anchor = "teenage build, youthful unlined face, no stubble, no wrinkles"
+        if "teenage" not in ident.lower():
+            out["identity"] = f"{ident}, {anchor}".strip(", ")
+        out["_teen_guard"] = "1"
+    return out
+
+
+def _teen_neg_extra(slots: dict) -> str:
+    """青少年角色的负向：西装/领带/油头/胡须/中年体态一律禁。"""
+    if not str(slots.get("_teen_guard") or ""):
+        return ""
+    return ("business suit, blazer, necktie, tie, formal menswear, waistcoat, "
+            "middle-aged face, stubble, beard, receding hairline, heavy jaw, "
+            "bulky middle-aged body")
+
+
 def _trim_tail(text: str, n: int) -> str:
-    """截前 n 个词并去掉尾部虚词（"… embroidery at the" 这种残句会带歪模型）。"""
     words = str(text or "").split()[:n]
     while words and words[-1].lower().strip(",.") in (
             "at", "the", "a", "an", "of", "and", "with", "in", "on", "to", "for",
@@ -2100,7 +2202,8 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     from ..scheduler.queue import update_progress
     from ..style_presets import ETHNICITY_PRESETS, get_style
 
-    slots = params.get("slots") or {}
+    # 【#355】服装槽位为空不许放羊：先补年代/年龄适配的日常装，青少年再挂上衣齿负向。
+    slots = _ensure_costume(params.get("slots") or {})
     preset = params.get("style_preset") or "anime_2d"
     lifelike = params.get("lifelike", True)
     full = params.get("lifelike_full", False)
@@ -2133,6 +2236,10 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     BASE_NEG = (f"{NEGATIVE}, {CHAR_VIEW_NEG}, two people, multiple figures, collage, "
                 f"panel grid, text, letters, chinese characters, watermark, headless body, "
                 f"disembodied eyes, floating facial features")
+    # 【#355】年龄 <20 的角色把「西装/领带/中年脸」压死（P22 阿俊就是这么变成 27 岁的）
+    _tn = _teen_neg_extra(slots)
+    if _tn:
+        BASE_NEG = f"{BASE_NEG}, {_tn}"
     if beauty:
         from ..beauty import neg_clean
         BASE_NEG = neg_clean(beauty, BASE_NEG)

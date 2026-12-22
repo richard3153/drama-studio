@@ -1,5 +1,21 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#356 冒烟第三轮：串项目的纸面文案 / 服装槽位放羊 / 道具异写不归一（2026-12-22 同日续）**：接着 #355-b 往下看片，这一轮抓到的都不是"某一镜画坏了"，而是**跨镜、跨项目复用的模板缝**，所以四条都从源头改。
+
+  **① 便条纸面在没文本时塞的是别的剧集的情节**（最严重）：`design_board._paper_content_spec_raw()` 的 `note` 分支，在拆解层没给 `text_content` 时写死了一组样例文案——「事由：三年前那趟车 / 日期：11 月 30 日 / 落款：别回头」，那是 P9 末班公交的故事。结果 P22 港风歌曲项目的「泛黄纸片」主图、甚至连「双卡收录机」「吉他背带」底下那张衬纸都印着这段字，s10 纸面特写里还出现了"断章的夏天"（把剧集名「雨夜与断章」串成了歌名）。口径改为：**没有拆解文本就留白**（`blank=True`、`rows=[]`），宁可是张干净纸，也不许编另一部戏的内容；名单/车票/报告三种纸型同样把写死的人名（陈默/林月/周启明/张宁）、线路（47 路）、日期全部换成占位，只保留表单骨架。P22 的纸片改由数据侧给真文本：`text_content = "迟来的夏天 / 1997 年 8 月 30 日 / — 阿俊"`，重算后 s5/s6/s8/s10 四镜的 `image_prompt` 都能看到「迟来的夏天」。
+
+  **② 角色没有服装槽位时=把衣服交给模型**：阿俊 `description` 只有 `male, 17, music student`，槽位 `clothing` 是 `grey school blazer, dark blue pleated trousers, sneakers`——"灰色西装外套 + 西裤"被底模按商务西装理解，再加一条深色领带，**17 岁校服少年长成 27 岁中介**；三视图一定稿，13 个镜头全跟着错。新增 `_ensure_costume()`：① 有 `clothing/outfit/wardrobe` 就用；② 否则从 description 找服装词；③ 都没有就按「年龄档 × 身份词」给一套克制的年代日常装（学生→校服、青少年→白衬衫+深色长裤+帆布鞋、成年→衬衫+裙/裤）；`age < 20` 再补 `teenage build / youthful unlined face / no stubble`，并新增 `_teen_neg_extra()` 把 `business suit, blazer, necktie, waistcoat, middle-aged face, stubble` 写进负向。校服类描述额外兜一层：出现 blazer/uniform 但没写内搭，就补 `plain white shirt underneath` + `no necktie`。P22 侧同步把阿俊槽位改成深蓝校服（白衬衫、无领带）+ 少年脸锚。
+
+  **③ 道具同名异写不归一 → 同一台机器跨镜三种形状**：库里的道具叫「双卡收录机」，s11 的 `props_json` 写的是「收录机」，`by_name` 精确匹配直接落空——这一镜既拿不到道具参考图、也拿不到外观描述，模型只能重新发明：s3 银白卧式机 / s11 绿黄机 / s13 电子秤状白盒。两处修：新增 `shot_service._find_prop()`（精确 → 别名表 → 包含关系，长名优先）替换 `by_name.get()` 的单点查询；`reassemble_episode_prompts()` 开头加**道具名归一扫描**，把镜头卡里的 props 一次性改写成库内主名（重算后 s5–s13 全部落到「双卡收录机」）。`prop_lexicon` 同时补了年代实物词条（双卡收录机/卡带/黑胶唱片/吉他背带/泛黄纸片）与别名（收录机、录音机→双卡收录机；磁带、录音带→卡带；唱片、黑胶→黑胶唱片；便条、字条、纸片→泛黄纸片），道具晋升时把外观一起写进 `description`（原来只有"全片出现 N 次"这句元数据）。
+
+  **④ 单人镜里凭空多出第三人**：s7（阿俊肩部特写）出现一只陌生女性的手搭在肩上，s13 右下角多出一条别人的牛仔裤大腿。`negative_lib.KIND` 新增 `"solo"`（`second person / another person / additional figure / unrelated person / disembodied arm / hand from off-screen / third leg / extra torso`），`_neg_add_kind()` 在"单人镜且非纯物件"时统一追加。
+
+  **⑤ 1997 香港的招牌写成了简体**：s6/s10 背景霓虹是"音像器材""综艺录像带"（简体）。`hk_retro` 的 `style_lock` 补一句 `any visible signage in traditional Chinese characters`——只锁文字体系，不锁内容。
+
+  **验证**：`_t356_unit.py` 39 条全绿（纸面留白/不串名人名/校服判定/青少年负向/别名归一/`_find_prop` 六种匹配）；#355 的 49 条、#354 的 41 条、#353 的 25 条、#352 的 22 条回归全绿。P22 s12/s13 两条视频在批处理里补齐（`batch_videos` 2309：成功 8 失败 0，全片 13/13 有片）。
+
+  **踩到的坑（本轮新增）**：重投资产时撞上"整栈被外部重启"——8766 与 8188 同时在 20:12:54 重启，服务启动会把 running 任务标成 `interrupted`，于是 2310–2313 四条资产任务全废、ComfyUI 还得重新加载模型（约 2 分钟才重新监听 8188）。经验：**批处理刚跑完不要立刻投新任务**，先确认 8188 在听、且队列里没有 `running`，再投；同目标重复投会被"已合并"（2319 → 2314）而不是报错。
+
 - **#355-b 首帧收口：局部特写模板 + QC 四处误杀 + 纸面文字漏注入（2026-12-22 同日续）**：接着 ⑦ 往下走，把 P22 13 镜首帧从"10 pass / 3 fail"推到 13 镜全 pass，顺手挖出 5 个真缺陷。
 
   **① 局部特写模板长期空转**：`_body_detail_vars()`（背带勒肩这类"物件贴身的部位特写"）与 `_part_shot_vars()` 都拿 `slots_en["shot_size"]`（英文 "close-up…"）去比中文 "特写"，永远不成立——s7 因此一路走通用模板，出成"阿俊伸手冲镜头、五指糊成一片"。两处组装点（拆解 ~L7290 / rebuild ~L8060）统一改传中文景别 `_sz_cn` / `r.shot_size`。

@@ -123,7 +123,10 @@ STYLE_PRESETS = {
     "hk_retro": {
         "category": "摄影写实", "label": "港风复古",
         "style_lock": ("1990s hong kong film style, retro film grain, faded warm tones, "
-                       "green-yellow shadows, saturated reds, neon signs, nostalgic glamour"),
+                       "green-yellow shadows, saturated reds, neon signs, nostalgic glamour, "
+                       # 【#356】P22 现场：深水埗的霓虹招牌写成了简体（"音像器材"），
+                       # 1997 年的香港街头必须是繁体。这条只锁文字体系，不锁内容。
+                       "any visible signage in traditional Chinese characters"),
         "motion_hint": "胶片质感慢摇镜头、霓虹闪烁、雨夜反光",
     },
     "film_noir": {
