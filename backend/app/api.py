@@ -2802,6 +2802,14 @@ async def regenerate(body: RegenerateIn):
         # 槽位存在时按当前风格锁+活人感重组装（保证每次渲染词块一致）
         slots = json.loads(getattr(entity, "prompt_json", "{}") or "{}")
         if body.entity_type == "prop" and slots:
+            # 【#357】载体类道具的历史脏字（旧代码把道具名写进 text_content / paper_spec）：
+            # 出图前先剔掉，否则卡带标签上会一直印着「卡带」。
+            from .text_prop import strip_carrier_text
+            _clean_slots = strip_carrier_text(getattr(entity, "name", "") or "", slots)
+            if _clean_slots != slots:
+                slots = _clean_slots
+                entity.prompt_json = json.dumps(slots, ensure_ascii=False)
+                db.commit()
             # 带文字道具：槽位里没有"牌面文字"时用道具名补上（名字通常就是要写的字：
             # 灵石兑换券 / 青云宗令牌 / 招魂幡）。落库而不是只塞本次 params，
             # 这样编辑器里看得见，组装提示词时也读得到同一份文字内容。

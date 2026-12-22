@@ -30,6 +30,8 @@ TEXT_PROP_WORDS = (
     # 现代都市题材的"带字纸"（#182）：短剧里最常见的叙事证据就是这类纸，
     # 漏了它们等于纸上什么都不写——名单画成白纸、车票画成白卡纸。
     "名单", "清单", "名册", "登记表", "签到表", "座位表", "排班表", "价目表",
+    # 【#356】"泛黄纸片"这类只有材质没有用途的纸，同样按带字纸处理（P22 的歌名就写在上面）
+    "纸片", "纸条", "字条", "便条", "纸页", "纸笺", "信纸",
     "表格", "申请单", "登记簿", "台账", "值班记录", "病历", "诊断书", "处方",
     "车票", "公交票", "门票", "机票", "船票", "火车票", "月票", "乘车证",
     "小票", "收据", "发票", "账单", "水单", "汇款单", "转账单",
@@ -42,7 +44,16 @@ TEXT_PROP_WORDS = (
 )
 # 反例：自带这些词但其实是普通物件（先剔除再判定）
 TEXT_PROP_EXCLUDE = ("字典", "书桌", "书架", "文具", "签字笔", "标签纸", "印泥盒", "印刷机",
-                     "表格软件", "票据夹", "名单夹")
+                     "表格软件", "票据夹", "名单夹",
+                     # 【#356】载体类实物不是"带字纸"：P22 的「卡带」因为 subject 里写着
+                     # "white paper label"，被 `_has_en_word` 的 "label" 判成文字道具，
+                     # 于是 text_content 被自动填成道具名，卡带标签上真的写出「卡带」两个大字；
+                     # 这张参考图进分镜后，s1 里阿珊手里多出一张印着「卡带」的纸牌。
+                     # 这些名字本身就是"东西"，牌面文字不该由名字顶替。
+                     "卡带", "磁带", "录音带", "录像带", "录像", "唱片", "黑胶", "光盘",
+                     "收录机", "录音机", "随身听", "耳机", "音箱", "相机", "胶卷",
+                     "吉他", "背带", "肩带", "腰带", "皮带", "手表", "怀表", "眼镜",
+                     "钥匙", "打火机", "香烟", "酒瓶", "玻璃瓶")
 # 描述型触发："details 里写着刻着…" —— 比单字精确
 TEXT_PROP_PATTERNS = ("刻着", "刻有", "写着", "写有", "印着", "印有", "题着", "题有",
                       "铭着", "铭刻", "镌刻", "上书", "字样", "带字", "刻满", "写满")
@@ -63,8 +74,39 @@ def _has_en_word(text: str) -> bool:
     return bool(words & set(TEXT_PROP_WORDS_EN))
 
 
+def strip_carrier_text(name: str, slots: dict) -> dict:
+    """载体类道具（卡带/收录机/背带…）身上**不该有牌面文字**：清掉历史遗留。
+
+    【#357 P22 现场】修好判定之前，旧代码已经把 `text_content="卡带"` 和一份
+    `paper_spec`（标题「卡带」、表格行「道具｜卡带」）写进了 prompt_json；
+    只改判定不会回滚这份脏数据——重出时 `surface_text` 取显式槽位，卡带标签上
+    照样印出「卡带」，参考图再把它带进分镜（s1 里阿珊手里多一张印「卡带」的纸牌）。
+    这里在出图入口做一次"载体类清字"，把等于道具名的 text_content / paper_spec 剔掉。
+    """
+    out = dict(slots or {})
+    if not looks_textual(name, {}):
+        _n = str(name or "").strip()
+        if str(out.get("text_content") or "").strip() == _n:
+            out.pop("text_content", None)
+            out.pop("text", None)
+        _ps = out.get("paper_spec")
+        if isinstance(_ps, dict) and str(_ps.get("title") or "").strip() == _n:
+            out.pop("paper_spec", None)
+        if isinstance(_ps, dict) and str(_ps.get("kind") or "") == "generic" \
+                and str(_ps.get("note") or "").find("未识别纸面类型") >= 0:
+            # 这条 paper_spec 是"名字被当纸面"时代的产物，没有任何真实文本，直接丢
+            out.pop("paper_spec", None)
+    return out
+
+
 def looks_textual(name: str = "", slots: dict | None = None) -> bool:
     """这个道具是不是"带文字"的（名字/用途/细节里出现牌榜契约类词，或英文词）。"""
+    # 【#356】名字本身就是实物（卡带/收录机/背带…）时直接判否：
+    # 描述里的 "paper label" 这类词不该把它变成"牌面"，否则卡带标签会被写上「卡带」。
+    _nm = str(name or "")
+    for _w in TEXT_PROP_EXCLUDE:
+        if _w in _nm and all(x not in _nm for x in ("纸", "单", "票", "簿", "册", "证")):
+            return False
     text = " ".join([str(name or "")] + [str(v or "") for v in (slots or {}).values()])
     if any(w in text for w in TEXT_PROP_EXCLUDE):
         for w in TEXT_PROP_EXCLUDE:

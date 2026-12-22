@@ -3941,6 +3941,19 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     if _nchar_all > 1:
         neg = (neg + ", three people, four people, extra person, background person, "
                       "crowd, bystander, group photo, crowd of people") if neg else neg
+    # 【#357】单人镜同样要压"背景多出来的人"：P22 s5（阿俊一人在店里）出图时
+    # 柜台后站着一个戴耳机的陌生男生，QC 的 people 项只能"数到 2 人，需人工确认"。
+    # 单人镜此前没有任何人数负向词，模型就把场景主图里的路人一起画进来。
+    elif _nchar_all == 1:
+        neg = (neg + ", second person, background person, passerby, stranger, "
+                      "silhouette of another person, shop assistant, duplicate figure, "
+                      "crowd, two people") if neg else neg
+    # 【#357】正向着装是深蓝、夜景里却被画成纯黑（P22 s6/s10：阿俊 17 岁深蓝校服，
+    # QC 判 identity「上衣要深蓝/白，画面是黑色外套」）。深蓝在钨丝灯下会被底模
+    # 一路压成黑西装，正向写十遍 "dark navy" 也不如负向把"黑西装"这条路径堵掉。
+    _p_low = str(getattr(shot, "image_prompt", "") or "").lower()
+    if "navy" in _p_low and ("blazer" in _p_low or "uniform" in _p_low or "suit" in _p_low):
+        neg = (neg + ", black suit, black blazer, charcoal suit, black jacket") if neg else neg
     # 【#279d】空镜（动作写"空镜/空无一人"且名单为空）里不许出现人。
     # P13 s1/s18 两镜都是"空镜"卡，出图却站了一个人（模型把场景主图里的路人一起画进来）。
     if _nchar_all == 0 and any(k in str(getattr(shot, "subject_action", "") or "")

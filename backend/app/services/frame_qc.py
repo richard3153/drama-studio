@@ -1462,7 +1462,11 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                         and (re.search(r"整个上身|全身", _cov_raw) or _r5 >= 0.8))
         # 特写里"东西占满画面"是常态（手部/眼部大特写本来就该占满），尺幅不判；
         # 但"这个东西不像实物"照判 —— 特写把畸形放大了，恰恰最该拦。
-        _bad_shape = bool(_prop5_real and not hand_ok and not _veh5 and size_is_closeup)
+        # 【#357 P22 s11 现场】空镜道具特写（画面里一个人都没有，只有收录机），
+        # VL 对"这台机器一只手拿得住吗"必然答 no（机器本来就不是拿在手上的），
+        # 于是 s11 连着两版都被判"外形畸形"。hand_ok 只在**画面里有人**时才有判别力。
+        _bad_shape = bool(_prop5_real and not hand_ok and not _veh5 and size_is_closeup
+                          and seen_people != 0)
         if _too_big and size_is_closeup:
             _too_big = False
         if _too_big:

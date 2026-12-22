@@ -820,7 +820,10 @@ def _head_shot_clothes(text: str) -> str:
     """
     if not text:
         return text
-    segs = [s.strip() for s in re.split(r"\s*-\s*|\s*,\s*", text) if s.strip()]
+    # 【#357】分隔符必须是"独立的 -"（前后有空格）或逗号。旧写法 `\s*-\s*` 会把
+    # 词内的连字符也当分隔符：`white button-down shirt` → `white button` + `down shirt`，
+    # s2/s3/s4 的提示词里因此出现 "white button, down shirt"（模型会读成两件衣服）。
+    segs = [s.strip() for s in re.split(r"\s+-\s+|\s*,\s*", text) if s.strip()]
     keep = [s for s in segs if not _LOWER_BODY_RE.search(s)]
     return ", ".join(keep)
 
@@ -892,6 +895,47 @@ def _with_beauty_light(light_text: str, level: str, human: bool) -> str:
     return ", ".join(x for x in (base, add) if x)
 
 
+def _costume_short(clothing: str, budget: int = 10) -> str:
+    """把长服装描述压成一句能塞进 12 词预算的形制句（不带逗号、不截半截词）。
+
+    【#357 P22 现场】阿俊的服装槽是
+    `dark navy school uniform: navy blazer over a plain white short-sleeve shirt
+    buttoned to the collar, straight navy school trousers, ...`，
+    直接被 `_clip_words` 按词硬裁，裁出 `plain white short, sleeve shirt` 这种
+    半截短语——逗号一插，底模会把它当成"白短裤 + 袖子衬衫"两件东西。
+    这里改成：① 只留第一个逗号段；② "X uniform: A over B" 拆成 `<颜色> school A`；
+    ③ 以词为界裁剪，不插逗号。
+    """
+    c = _clean(clothing)
+    if not c:
+        return ""
+    seg = c.split(",")[0].strip()
+    m = re.search(r"^(.*?)\buniform\s*:\s*(.+)$", seg, re.I)
+    if m:
+        head, tail = m.group(1), m.group(2)
+        color = " ".join(w for w in head.split()
+                         if w.lower() not in ("school", "uniform", "a", "the"))
+        gm = re.search(r"((?:[\w-]+\s+){0,3}?(?:blazer|jacket|sweater|coat|dress|shirt))",
+                       tail, re.I)
+        wear = gm.group(1).strip() if gm else tail
+        # 颜色词在 head 里已经给过（dark navy）→ tail 开头的同色词去掉，别出 "navy school navy"
+        _cw = {w.lower() for w in color.split()}
+        wear = " ".join(w for w in wear.split() if w.lower() not in _cw)
+        seg = f"{color} school {wear}".strip()
+    # 去掉修饰从句（buttoned to the collar / with ...）后按词裁，绝不插逗号
+    seg = re.split(r"\b(?:buttoned|with|and a|tucked)\b", seg)[0].strip(" ,")
+    words = seg.split()
+    out = []
+    for w in words:
+        if len(" ".join(out + [w]).split()) > max(4, budget):
+            break
+        # 压句时会出现 "dark navy school navy blazer" 这种颜色词重复，去重
+        if out and out[-1].lower() == w.lower():
+            continue
+        out.append(w)
+    return " ".join(out)
+
+
 def _char_short(slots: dict, budget: int = 22) -> str:
     """角色短外观（≤22 词）：性别年龄 + 发型 + 服装 + 关键道具体征。
     角色名（林越）底模不认，一律用外观短语指代；服装必须是带颜色/材质的形制描述，
@@ -931,7 +975,7 @@ def _char_short(slots: dict, budget: int = 22) -> str:
     if budget < 22:
         sex_age = [x for x in ident if _GENDER_RE.search(x)]
         head = _clip_words(sex_age[0] if sex_age else (ident[0] if ident else ""), 2)
-        clothing = _clip_words(_clean(slots.get("clothing")), max(3, min(6, budget - 8)))
+        clothing = _costume_short(slots.get("clothing"), max(4, min(8, budget - 6)))
         hair = _clip_words(_clean(slots.get("hair")).split(",")[0] if _clean(
             slots.get("hair")) else "", 2)
         # 多人同框预算只有 12 词，痣/疤/肤色用短形也要在场：
@@ -941,7 +985,12 @@ def _char_short(slots: dict, budget: int = 22) -> str:
             x2 = re.sub(r"^(small|a small|light)\s+", "", x, flags=re.I)
             x2 = re.sub(r" skin tone$", " skin", x2, flags=re.I)
             _mk_short.append(x2)
-        out = ", ".join(x for x in (head, hair, ", ".join(_mk_short), clothing) if x)
+        # 【#357 P22 现场】原来拼的是 head, hair, marks, clothing 再整体裁到 budget+6，
+        # 服装排在最后 → 多人镜（budget=12）里衣服**总被裁掉**：s8/s9/s12 三镜的
+        # 阿俊只剩 "male, messy black hair"，底模按先验给他套了灰西装+领带，
+        # 一个 17 岁校服学生在同一集里换了三套衣服。函数自己的 docstring 写的是
+        # "服装优先"，装配顺序却没照做——这里改成 head > clothing > marks > hair。
+        out = ", ".join(x for x in (head, clothing, ", ".join(_mk_short), hair) if x)
         return _clip_words(out, budget + 6)
     # 【#306 现场·写实玄幻 P14】旧版是「先拼再硬裁 24 词」，而 #302 把 marks 插在
     # 发型之后、服装之前 → 发型 + 五官 + 痣/疤/肤色 已经吃掉 24 词，**服装整段被裁掉**。
@@ -954,7 +1003,7 @@ def _char_short(slots: dict, budget: int = 22) -> str:
     head = _clip_words(sex_age[0] if sex_age else (ident[0] if ident else ""), 3)
     quota = [
         (head, 3),
-        (_clip_words(_clean(slots.get("clothing")), 10), 10),
+        (_costume_short(slots.get("clothing"), 10), 10),
         (marks, 6),
         (_clip_words(_clean(slots.get("hair")).split(",")[0], 3), 3),
         (_clip_words(_clean(slots.get("face_visual")), 5) if budget >= 22 else "", 5),
@@ -3689,6 +3738,12 @@ _PROP_HEAD_BREAK = (" with ", " encased ", " wrapped ", " covered ", " attached 
                     " resting ", " sitting ", " hanging ", " mounted ", " in ", " of ")
 
 
+# 【#357】道具指纹的一格近义互认（只对"同一件东西的两种叫法"生效，
+# 不扩大到泛词，否则又会回到"红灯把登记簿注进画面"那条老坑）。
+_PROP_EN_SYN = {"deck": ("recorder",), "recorder": ("deck",),
+                "strap": ("belt",), "paper": ("sheet",)}
+
+
 def _prop_head_nouns(subject: str) -> set[str]:
     """取道具本体短语的尾部名词作为指纹（「rectangular vintage photograph」→ photograph）。
 
@@ -3696,13 +3751,24 @@ def _prop_head_nouns(subject: str) -> set[str]:
     frame/strap/body 全是可复用词。
     """
     s = (subject or "").lower()
-    for br in _PROP_HEAD_BREAK:
-        if br in s:
-            s = s.split(br)[0]
-            break
+    # 【#357】括号里的补充说明不算本体：P22「卡带」的 subject 是
+    # "a single compact audio cassette (the common 1990s music cassette, not an
+    # 8mm video tape), …"，不去括号时本体被截到 "white paper label through the
+    # transparent window"，指纹变成 label/through/window —— 卡带自己反而匹配不上，
+    # 而 window/label 这类词几乎每件道具都有。
+    s = re.sub(r"\([^)]*\)", " ", s)
+    # 截断位置取**最早**出现的附加短语（原来按词表顺序取第一个命中的，
+    # " with " 排在 " of " 前面，于是卡带的本体被截到 "…white paper label"）。
+    _cut = min([s.find(br) for br in _PROP_HEAD_BREAK if s.find(br) >= 0] or [-1])
+    if _cut > 0:
+        s = s[:_cut]
     words = [w for w in re.findall(r"[a-z]{3,}", s)
              if w not in _PROP_STOPWORDS and w not in _PROP_CRAFT]
-    return set(words[-3:])
+    # 【#357】取**本体全部名词**而不是尾部 3 个：「卡带」的本体是
+    # "a single compact audio cassette, clear frosted plastic shell"，
+    # 只取尾部 3 个会得到 clear/frosted/shell，真正的名字 cassette 反而丢了。
+    # 跨道具共有的词由 _match_prop_names 的 df 过滤负责剔，不靠截短来防误命中。
+    return set(words)
 
 
 def _match_prop_names(texts: list[str], props_db: dict) -> list[str]:
@@ -3715,10 +3781,27 @@ def _match_prop_names(texts: list[str], props_db: dict) -> list[str]:
     blob = " ".join(t or "" for t in texts).lower()
     if not blob.strip():
         return []
+    # 【#357】跨道具共有的指纹词一律不算判别依据：P22 的「卡带」与「双卡收录机」
+    # 两件道具的 subject 都带 cassette（"a single compact audio cassette" /
+    # "dual-cassette recorder"），于是 s2（只是捏着卡带、画面里没有机器）也会
+    # 把收录机注进画面。收成并集后这个问题从"漏件"变成"多件"，必须在词级拦一次。
+    _df: dict[str, int] = {}
+    for _n, _row in props_db.items():
+        try:
+            _sl = json.loads(getattr(_row, "prompt_json", "{}") or "{}")
+        except Exception:
+            continue
+        for _k in _prop_head_nouns(_sl.get("subject") or ""):
+            _df[_k] = _df.get(_k, 0) + 1
     hits: list[str] = []
     for n, row in props_db.items():
         slots = json.loads(getattr(row, "prompt_json", "{}") or "{}")
-        kws = _prop_head_nouns(slots.get("subject") or "")
+        kws = {k for k in _prop_head_nouns(slots.get("subject") or "")
+               if _df.get(k, 0) <= 1}
+        # 【#357】同义互认：镜头卡写 "dual-cassette recorder slot"，道具槽位里叫
+        # "cassette deck"——一个词都不重合，收录机就永远补不进来（s3 出成 CRT 电视）。
+        # 只做一格近义扩展，别的词照样按原指纹严格匹配。
+        kws = kws | {v for k in kws for v in _PROP_EN_SYN.get(k, ())}
         _hits = [k for k in kws if re.search(rf"\b{re.escape(k)}\b", blob)]
         # 【#203b】只有弱词命中不算：道具描述里几乎每件纸都带 ink/seal/stamp/official，
         # 必须有一个具名强词，否则「红灯」就会把登记簿注进画面。
@@ -3726,6 +3809,29 @@ def _match_prop_names(texts: list[str], props_db: dict) -> list[str]:
             continue
         hits.append(n)
     return hits
+
+
+def _shot_props_for(declared, zh_action: str, en_action: str, en_blocking: str,
+                    props_db: dict) -> list:
+    """这一镜到底该带哪些道具：镜头卡声明 ∪ 动作原文强命中的，被点名者排前。
+
+    【#357 P22 s3 现场】s3 卡写「拇指食指捏卡带边缘，推进双卡收录机卡座」，
+    props_json 只声明了「卡带」——收录机没进参考图，模型就自由发挥把卡座画成
+    一台银灰 CRT 电视（画面里根本没收录机）。根因是原来只有 props_json **为空**
+    时才走 `_match_prop_names` 兜底，非空就完全信任镜头卡，拆解漏项永远发现不了。
+    现在改成并集，并用 `_props_named_first` 的语义排序（点名的排前），但不丢弃其余。
+    """
+    names = [n for n in (declared or []) if n]
+    matched = _match_prop_names([en_action or "", en_blocking or ""], props_db)
+    for n in matched:
+        if n and n not in names:
+            names.append(n)
+    if len(names) <= 1:
+        return names
+    za = zh_action or ""
+    ea = (en_action or "").lower()
+    hit = [n for n in names if (n in za) or (n.lower() and n.lower() in ea)]
+    return hit + [n for n in names if n not in hit]
 
 
 def _props_named_first(names: list, zh_action: str, en_action: str = "") -> list:
@@ -6959,6 +7065,35 @@ _RAIN_TOKEN_RE = re.compile(r"\b(rain|rainy|rainfall|downpour|drizzle|shower|rai
                             re.I)
 
 
+def _prop_scale_guard(prompt: str, framing: str, n_cast: int) -> str:
+    """【#357】"揭示镜"的道具语汇不能在中/全景里当主角用。
+
+    现场（P22 s5）：镜头卡是「阿俊冲进唱片行，柜台上的双卡收录机」，
+    走的是"揭示"镜任务，于是模板给了 `key object centered, sharp detail`；
+    与全景"人要占不到 1/3 画高、店面和货架主导画面"直接打架，
+    出图变成**一台占满半个画幅的巨型收录机 + 一个站在后面的人**
+    （QC：收录机占身高 100%，上限 16%，prop_scale fail）。
+    口径：只要画面里有人、且景别是中景或更松，就把"物件居中特写"换成
+    "按真实尺寸摆在画面里、和家具/人做尺度对照"。
+    """
+    p = str(prompt or "")
+    if not p or "key object centered" not in p:
+        return p
+    if n_cast <= 0:
+        return p
+    from . import director_pass as _dp
+    idx = _dp.size_idx(framing or "")
+    # 近景/特写（idx>=3）允许物件占画面；中景及更松一律按真实尺寸摆位
+    if idx >= 3:
+        return p
+    fixed = p.replace(
+        "key object centered, sharp detail",
+        "the key object sits in the scene at its true real-world size, scaled against "
+        "the counter, the shelves and the person beside it, never oversized, "
+        "never pushed into the foreground as a hero product shot")
+    return fixed
+
+
 def _weather_guard(prompt: str, int_ext: str, rainy: bool) -> str:
     """【#342】室外镜的降雨持续性守卫（只补词，不改别的）。
 
@@ -7135,11 +7270,12 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                                            beauty=_beauty),
                             model_tokens("sdxl", "image")]))
         _props = single_moment(_prop_tokens_for(
-            _props_named_first(shot.get("props") or _match_prop_names(
-                [_en_of(shot, "action", shot.get("action", "")),
-                 _en_of(shot, "blocking", shot.get("blocking", ""))], props_db),
-                (shot.get("action") or shot.get("subject_action") or ""),
-                _en_of(shot, "action", shot.get("action", ""))),
+            _shot_props_for(
+                shot.get("props"),
+                shot.get("action") or shot.get("subject_action") or "",
+                _en_of(shot, "action", shot.get("action", "")),
+                _en_of(shot, "blocking", shot.get("blocking", "")),
+                props_db),
             props_db))
         # 【#304】拆分出来的「人物镜」（contact_kind=prop_out）：道具在上一镜就掉地上了，
         # 这镜只拍人。`_match_prop_names` 会从动作文本里把"工牌"重新匹配回来，于是
@@ -7475,6 +7611,11 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             shot.get("image_prompt", ""),
             slots_en.get("framing_start") or shot.get("shot_size", ""),
             n_cast=len(shot.get("characters") or []))
+        # 【#357】揭示镜的道具语汇：中/全景里有人时不能把道具当主角（P22 s5 巨型收录机）
+        shot["image_prompt"] = _prop_scale_guard(
+            shot.get("image_prompt", ""),
+            slots_en.get("framing_start") or shot.get("shot_size", ""),
+            len(shot.get("characters") or []))
 
         # 【#342】天气持续性守卫：整集在暴雨里的戏，室外镜不许"雨停了"。
         # P21 ep9 现场：1-1/1-2 两场 12 个外景镜里 s1–s4、s9 提示词只有场景锚的
@@ -7999,12 +8140,19 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             _dedupe_tokens([quality_suffix(preset, human=_has_cast, compact=True,
                                            beauty=_beauty),
                             model_tokens("sdxl", "image")]))
-        _props = single_moment(_prop_tokens_for(
-            _props_named_first(d.get("props") or _match_prop_names(
-                [_en_of(d, "action", d.get("action", "")),
-                 _en_of(d, "blocking", d.get("blocking", ""))], props_db),
-                d.get("action") or "", _en_of(d, "action", d.get("action", ""))),
-            props_db))
+        _plist = _shot_props_for(
+            d.get("props"), d.get("action") or "",
+            _en_of(d, "action", d.get("action", "")),
+            _en_of(d, "blocking", d.get("blocking", "")), props_db)
+        if _plist != [n for n in (d.get("props") or [])]:
+            # 【#357】补进来的道具必须落库：shot_service 按 props_json 取参考图，
+            # 只写进提示词的话模型手里还是没有这台收录机的样子，照样画成电视。
+            d["props"] = _plist
+            try:
+                r.props_json = json.dumps(_plist, ensure_ascii=False)
+            except Exception:
+                pass
+        _props = single_moment(_prop_tokens_for(_plist, props_db))
         if str(d.get("contact_kind") or "") == "prop_out":   # 同上：拆分出的人物镜不写道具槽
             _props = ""
         _cs = [_char_short(chars.get(n, {}), _char_budget(len(d["characters"])))
@@ -8198,6 +8346,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         r.image_prompt = director_pass.fit_framing(
             r.image_prompt, r.framing_start or r.shot_size or "",
             n_cast=len(d.get("characters") or []))
+        # 【#357】重组装路径同样过道具尺度守卫（与拆解组装同一口径）
+        r.image_prompt = _prop_scale_guard(
+            r.image_prompt, r.framing_start or r.shot_size or "",
+            len(d.get("characters") or []))
         # 【#342】重组装路径同样要过天气持续性守卫（与拆解路径同一判据），
         # 否则「重组装提示词」点一次就把补上的降雨词弄丢。
         r.image_prompt = _weather_guard(
