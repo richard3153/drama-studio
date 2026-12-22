@@ -7415,8 +7415,10 @@ def backfill_char_looks(db, episode_id: int) -> int:
             cur = [str(x) for x in cur if str(x).strip()]
             # 【#248】不再"已满就跳过"：外观串里没有年龄锚（"50-year-old"）的一律重算。
             # 老数据是 #241 回填的，那时候还没有年龄层，直接跳过会让老陈继续年轻化。
-            _need_age = len(cur) < len(names) or any(
-                "year-old" not in x.lower() for x in cur)
+            # 【#359f】以前只在"缺人 / 缺年龄锚"时才重算，于是角色槽位**改版之后**（P23 墨瞳从
+            # 白衣魅魔改成鳞甲蛇妖、林尘换了袍子），库里那份拆解快照一直不刷新，
+            # 首帧照着旧外观出图——资产板是蛇妖、成片里站着白衣女人。
+            # 外观是纯本地拼串（零成本），直接每次都按当前资产重算再比对。
             size = str(getattr(s, "shot_size", "") or "") + \
                 str(getattr(s, "framing_start", "") or "")
             wide = any(k in size for k in ("全景", "远景", "wide", "establishing"))
@@ -7508,6 +7510,13 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
         raise RuntimeError("镜头不存在")
     project = db.get(Project, shot.project_id)
     frame_type = params.get("frame_type", "first")
+    # 【#359f】出图前先按当前资产库刷一遍外观锚：角色槽位改过版（P23 墨瞳从白衣魅魔
+    # 改成鳞甲蛇妖）时，库里那份拆解快照不会自己更新，首帧就会照着旧外观出图。
+    try:
+        if backfill_char_looks(db, shot.episode_id):
+            db.refresh(shot)
+    except Exception as e:
+        print(f"[#359f] 外观刷新跳过: {e}", flush=True)
     # 【#185】道具定格镜：首帧就是道具静态图（程序画的真中文），不过模型。
     _still = _still_prop_spec(shot) if frame_type == "first" else None
     if _still:

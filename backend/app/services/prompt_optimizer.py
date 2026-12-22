@@ -100,9 +100,16 @@ _TAIL_V3 = (_TAIL_V2 + ", the head also stays below the top of any counter or ch
 _TAIL_V4 = (_TAIL_V2 + ", the head also stays below the top of any counter or checkout desk "
             "beside it, and the whole figure fills less than one third of the frame height, "
             "so the store interior and the shelving dominate the frame")
-GROUNDED_BODY = GROUNDED_HEAD + _TAIL_V4
+# v5【#359e】把"店面/货架主导画面"换成中性环境句：v4 写死了 retail 语汇，
+# 于是每个接地镜（包含荒野废墟、军帐、山林）的提示词里都在召唤"店面与货架"。
+_TAIL_V5 = (_TAIL_V2 + ", the head also stays below the top of any counter, table or rock "
+            "beside it, and the whole figure fills less than one third of the frame height, "
+            "so the surrounding environment dominates the frame")
+GROUNDED_BODY_V4 = GROUNDED_HEAD + _TAIL_V4
+GROUNDED_BODY = GROUNDED_HEAD + _TAIL_V5
 # "人比家具还长"这句只在**坐/靠**镜有意义：躺泥水、撞墙前冲的镜里它只是噪声。
 GROUNDED_FURNITURE = ", the figure is not longer than the furniture it sits on or beside"
+GROUNDED_TAIL_V4 = GROUNDED_BODY_V4 + GROUNDED_FURNITURE
 GROUNDED_TAIL = GROUNDED_BODY + GROUNDED_FURNITURE
 # 历史版本串，只用于把已入库的提示词迁移到当前口径。
 GROUNDED_BODY_V1 = GROUNDED_HEAD
@@ -116,6 +123,7 @@ GROUNDED_TAIL_V3 = GROUNDED_BODY_V3 + GROUNDED_FURNITURE
 # 否则 `V1_BODY` 会把当前串的开头当成旧串替换，越替越长。
 _LEGACY_TAIL_RE = re.compile("|".join(re.escape(_x) for _x in (
     GROUNDED_TAIL, GROUNDED_BODY,
+    GROUNDED_TAIL_V4, GROUNDED_BODY_V4,
     GROUNDED_TAIL_V3, GROUNDED_BODY_V3,
     GROUNDED_TAIL_V2, GROUNDED_BODY_V2,
     GROUNDED_TAIL_V1, GROUNDED_BODY_V1)))

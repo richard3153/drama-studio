@@ -595,6 +595,28 @@ _BAREFOOT_RE = re.compile(r"赤脚|光脚|赤足|裸足|barefoot|bare feet|袜",
 _FEET_VISIBLE_SIZES = ("全景", "远景")
 
 
+def _slot_footwear_fix(clothing: str, period: bool = True, excerpt: str = "") -> str:
+    """角色卡 clothing 里"赤脚"的收口（#359 冒烟 P23 现场）。
+
+    林尘重铸后 clothing 写成 "tattered dark robes, loose pants, bare feet" ——
+    设定卡自己写了赤脚，后面 `_footwear_fix` 的"给鞋"兜底就不生效了（它见赤脚就放行），
+    于是三视图和所有全景镜里这个宗门弟子都光脚踩泥。用户明确不接受"没理由的赤脚"。
+    规则：剧本明写赤脚（光脚/赤足/受伤）才保留；否则把赤脚说法换成与年代配套的鞋。
+    """
+    c = (clothing or "").strip()
+    if not c:
+        return c
+    if _BAREFOOT_RE.search(excerpt or ""):
+        return c
+    bare = re.search(r"(,|;|\s)*(bare feet|barefoot|no shoes|赤脚|光脚|赤足)", c, re.I)
+    if not bare and _SHOE_WORDS_RE.search(c):
+        return c
+    c = re.sub(r"(,|;|\s)*(bare feet|barefoot|no shoes|赤脚|光脚|赤足)", "", c, flags=re.I)
+    c = c.strip(" ,;-")
+    shoe = "dark cloth boots" if period else "black leather shoes"
+    return f"{c}; {shoe}" if c else shoe
+
+
 def _footwear_fix(p: str, shot=None) -> str:
     """全景/远景里补一句"穿与服装配套的鞋"（幂等）。"""
     if not p or shot is None:
@@ -619,7 +641,24 @@ _SEAT_FURNITURE_RE = re.compile(r"坐|瘫|蜷|弓着|靠墙|倚")
 _ANCHOR_THIRD = "the figure is small and takes up less than one third of the frame height"
 # 接地镜的更狠版：四分之一 + 前景空地板（把机位往后推，人自然变小）
 _ANCHOR_QUARTER = ("the figure sits small and low in the frame, about a quarter of the frame "
-                   "height, empty shop floor stretching between the camera and the figure")
+                   "height, {floor} stretching between the camera and the figure")
+
+# 【#359e】"货架/店面"只属于零售场景：这两类句子写死成通用锚，P23 荒野废墟的首帧里
+# 就带着 "empty shop floor / the store interior and shelving dominate"，出来一片书架。
+_RETAIL_CTX_RE = re.compile(r"店|超市|便利店|货架|商品|柜台|收银|市集|市场|摊位|药铺|"
+                            r"shop|store|supermarket|shelf|shelves|counter|checkout|goods", re.I)
+
+
+def _frame_fill_clause(ctx: str = "") -> str:
+    """全景镜"什么在填充画面"：零售场景写货架，其余场景写环境本身。"""
+    if _RETAIL_CTX_RE.search(ctx or ""):
+        return "the store interior and shelving dominate the picture"
+    return ("the surrounding environment dominates the picture, no shop shelves, "
+            "no product displays, no store counter")
+
+
+def _floor_word(ctx: str = "") -> str:
+    return "empty shop floor" if _RETAIL_CTX_RE.search(ctx or "") else "empty bare ground"
 
 
 def _grounded_scale(p: str) -> str:
@@ -630,10 +669,11 @@ def _grounded_scale(p: str) -> str:
     当软建议，尤其画面里还有大货架时。坐在地上的人必须明显低于身边柜台台面，
     所以这一族直接降一档，并补"前景空地板"给它一个把人推远的理由。
     """
-    if not p or _ANCHOR_QUARTER in p:
+    if not p or "stretching between the camera and the figure" in p:
         return p
     if _ANCHOR_THIRD in p:
-        return p.replace(_ANCHOR_THIRD, _ANCHOR_QUARTER, 1)
+        return p.replace(_ANCHOR_THIRD,
+                         _ANCHOR_QUARTER.replace("{floor}", _floor_word(p)), 1)
     return p
 
 
@@ -681,6 +721,18 @@ def _grounded_anchor_fix(p: str, shot=None) -> str:
     # 所以接地镜把前段的占比句就换成"四分之一 + 前景空地板"，把机位往后退。
     if str(getattr(shot, "shot_size", "") or "") in _FEET_VISIBLE_SIZES:
         p = _grounded_scale(p)
+    # 【#359e 收口】旧提示词里已经躺着"店面/货架"字样的，按本镜场景就地改写，
+    # 否则重组装只是原样保留（P23 s1 重算后仍带 "empty shop floor"）。
+    try:
+        ctx = " ".join(str(getattr(shot, k, "") or "") for k in
+                       ("scene_name", "subject_action", "composition", "action"))
+        if not _RETAIL_CTX_RE.search(ctx):
+            p = re.sub(r"empty shop floor", "empty bare ground", p)
+            p = re.sub(r"the store interior and shelving dominate the picture",
+                       "the surrounding environment dominates the picture", p)
+            p = re.sub(r"store interior[^,]*,?\\s*", "", p)
+    except Exception:
+        pass
     tail = _GROUNDED_TAIL if _SEAT_FURNITURE_RE.search(blob) else _GROUNDED_BODY
     has_long = _GROUNDED_TAIL in p
     has_body = (not has_long) and (_GROUNDED_BODY in p)
@@ -2163,21 +2215,28 @@ _SIZE_ANCHOR = {
     # 【#351 第四轮】"about one third"写在句中还被当成软建议（第 12 版实测占 50%）。
     # 改法：把"人小"提到**句首、紧跟景别词**，并换成"less than one third"这种上界表述；
     # 同时把"远景机位"（seen from a distance）作为语境，模型才会把镜头往后拉。
+    # 【#359e】"the store interior and shelving dominate the picture" 原本是为 P21
+    # 便利店 sit-com 场景写的，写死在通用全景锚里 → 荒野废墟/军帐的首帧提示词里
+    # 全带着"店面与货架主导画面"，模型据此在废墟里画书架（P23 s1 实测）。
+    # 现在由 `_frame_fill_clause()` 按场景类型给：零售场景才提货架货柜。
     "全景": ("the figure is small and takes up less than one third of the frame height, the whole "
              "figure from head to feet entirely inside the frame with margin above the head and "
-             "below the feet, the store interior and shelving dominate the picture, natural "
+             "below the feet, {fill}, natural "
              "life-size body length in real proportion, never stretched or elongated to reach the "
              "frame edges"),
     "特写": "the subject fills the frame edge to edge, no empty room around it",
 }
 
 
-def _framing_short(size_raw: str) -> str:
+def _framing_short(size_raw: str, ctx: str = "") -> str:
     """景别短语（只留第一个形态词，如 "close-up"）。
     _en_size 会带解释从句（"close-up, face fills the frame, subtle micro-expression visible"），
-    短提示词里只要景别本身；远景/全景/特写再补一句画幅占比锚（#306）。"""
+    短提示词里只要景别本身；远景/全景/特写再补一句画幅占比锚（#306）。
+    ctx：本镜的场景/动作原文，用来判断"填充画面的是什么"（#359e）。"""
     head = _clip_words(_en_size(size_raw or "").split(",")[0], 4)
     anchor = _SIZE_ANCHOR.get((size_raw or "").strip())
+    if anchor:
+        anchor = anchor.replace("{fill}", _frame_fill_clause(ctx))
     return f"{head}, {anchor}" if head and anchor else head
 
 
@@ -2411,13 +2470,13 @@ def _apply_hand_safe(framing: str, hand_text: str, size_raw: str) -> str:
     return _hand_safe_framing(framing, bool(_HAND_RE.search(hand_text or "")))
 
 
-def _framing_angle_short(size_raw: str, angle_raw: str = "") -> str:
+def _framing_angle_short(size_raw: str, angle_raw: str = "", ctx: str = "") -> str:
     """景别 + 机位短语（导演台"机位"按钮的画面后果）。
 
     机位决定心理关系（仰拍=主角强势 / 俯拍=被观察 / 斜角=不安 / 过肩=站在身后），
     但平视是默认基准不写（省 token，也给 77 token 预算留位置）。
     """
-    size = _framing_short(size_raw)
+    size = _framing_short(size_raw, ctx)
     a = (angle_raw or "").strip()
     if not a or a == "平视":
         return size
@@ -2952,6 +3011,11 @@ SCRIPT_FORMAT_SYSTEM = (
     "（若本集按 60s 剪，把 pressure/turn 各压一镜、cliff 提前到 50s 即可，"
     "但 0-3s 钩子与集尾卡点都不可省。）\n"
     "2分钟竖屏短剧约 800-1200 字，2-4 个场景，结尾必须留强钩子。直接输出剧本文本。\n"
+    # 【#359】字数硬下限：P23 玄幻仙侠只写了 529 字（8 个动作行、一条对白都没有），
+    # 拆解出 8 镜、成片 29 秒 —— S 级精品短剧要求 60~180 秒，一集戏根本立不起来。
+    # 光写"约 800-1200 字"小模型会当成建议，所以要写成不许破的底线，并给出"怎么补"。
+    "**字数硬下限：正文不少于 650 字（≈90 秒成片），场景不少于 5 场，必须有对白**；"
+    "不足就补冲突的中间段（加人、加阻挠、加一次失败），禁止用形容词灌水、禁止复读同一动作。\n"
     # 【#332】导演思维：先定意图（核心信息/观众情绪/立场），再写可拍的动作与空间关系
     + director_thinking.SCRIPT_BLOCK
 )
@@ -2971,7 +3035,8 @@ SCRIPT_FORMAT_RESTRAINED = (
     "8. 台词总量每集 2–6 句：不得为 0（一句台词都没有的集，成片没有音轨、情绪也落不下来），"
     "也不超过 6 句，其余交给画面、环境音与那首歌；同一空间里反复出现的"
     "物件（磁带/唱片/收音机/风扇）每场都要露一次。\n"
-    "9. 2 分钟短剧约 600-900 字，2-3 个场景。直接输出剧本文本，不要解释。\n"
+    "9. 2 分钟短剧约 600-900 字，2-3 个场景；**正文字数硬下限 600 字**（≈90 秒成片），"
+    "不足就多给一个日常场景的细节，不许靠形容词灌水。直接输出剧本文本，不要解释。\n"
     + director_thinking.SCRIPT_BLOCK
 )
 
@@ -3110,6 +3175,23 @@ async def write_episode_script(db, task, params: dict) -> dict:
         raise RuntimeError(
             f"剧本生成失败：模型两次返回都短于 200 字（本次 {len((text or '').strip())} 字），"
             "多半是思考通道把输出预算吃光了，可重试或换 LLM 档")
+    # 【#359】字数地板：低于 560 字（≈80 秒）的剧本会被拆成 6~8 镜、成片不到 40 秒，
+    # 是"跑通了但没法看"的典型。这里再要一版更长的，谁长用谁——不覆盖已有结果，
+    # 所以最坏情况也只是白跑一次调用，不会把能用的剧本弄坏。
+    _short = len((text or "").strip())
+    if _short < 560:
+        update_progress(db, task, 0.4, f"剧本只有 {_short} 字，补写一版更完整的")
+        try:
+            longer = await OllamaAdapter().chat(
+                prompt + (f"\n\n【补写要求】上一版只有 {_short} 字，太少：本集必须写到 700 字以上，"
+                          "场景至少 5 场，必须有对白；补齐冲突的中间段（加阻挠、加一次失败、加一次反转），"
+                          "禁止复读上一版已有的动作与台词。"),
+                system=_sys, model=params.get("model") or effective_model(),
+                temperature=min(0.95, LLM_TEMP + 0.1), num_predict=2600)
+            if len((longer or "").strip()) > _short:
+                text = longer
+        except Exception as e:
+            print(f"[#359] 剧本补写失败，沿用短版：{type(e).__name__}: {e}", flush=True)
     text, degenerate_cut = _trim_degenerate_tail(text)
     text, age_fixed = _age_repair(text, _m.group(1) if _m else "")
     ep.script_text = text
@@ -6365,6 +6447,13 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                                           constitution=_constitution)
 
         data = await _run_scene()
+        # 【#359】漏拍账要留痕：补镜之后仍未成镜的动作行，在这里汇总进 prop_notes，
+        # 前端拆解面板能直接看到"哪几条剧本动作没被拍"（否则它只是日志里一行 print）。
+        if data.get("_uncovered") or data.get("_beat_gaps"):
+            prop_notes.setdefault("uncovered_beats", []).extend(
+                [f"{scene['name']}#b{x}" for x in (data.get("_uncovered") or [])])
+            prop_notes.setdefault("beat_gaps", []).extend(
+                [f"{scene['name']}#b{x}" for x in (data.get("_beat_gaps") or [])])
         _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
         problems = _validate_scene_result(data, assets)
         # 【#193】原来是"有任何 problem 就整场重跑一次"。分段拆镜后整场 = 8 次 LLM 调用，
@@ -7364,7 +7453,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 _two_shot_framing(
                     _framing_angle_short(
                         slots_en.get("framing_start") or slots_en.get("shot_size", ""),
-                        shot.get("camera_angle", "")),
+                        shot.get("camera_angle", ""),
+                        f"{scene_concept} {shot.get('action') or ''} {shot.get('subject_action') or ''}"),
                     len(shot.get("characters") or []), _props,
                     " ".join(str(x or "") for x in (
                         shot.get("composition"), shot.get("action"),
@@ -7374,7 +7464,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 shot.get("shot_size", "")),
             "framing_end_short": _framing_angle_short(
                 slots_en.get("framing_end", "") or slots_en.get("shot_size", ""),
-                shot.get("camera_angle", "")),
+                shot.get("camera_angle", ""),
+                f"{scene_concept} {shot.get('action') or ''}"),
             # 承接上一镜的结束状态（s1 坐着捧纸 → s2 不能突然站到过道摆姿态）
             "state_short": _state_short,
             "lifelike": _lf,
@@ -8217,7 +8308,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 【#202】同上：首帧景别取起幅 framing_start，理由见拆解组装处
             "framing_short": _apply_hand_safe(
                 _two_shot_framing(
-                    _framing_angle_short(r.framing_start or r.shot_size or "", r.camera_angle or ""),
+                    _framing_angle_short(r.framing_start or r.shot_size or "", r.camera_angle or "",
+                                        f"{scene_concept} {d.get('action') or ''} {r.subject_action or ''}"),
                     len(d.get("characters") or []), d.get("props") or [],
                     " ".join(str(x or "") for x in (r.composition, d.get("action"),
                                                     d.get("blocking"), r.subject_action))),
@@ -8225,7 +8317,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                                                 d.get("blocking"), r.subject_action)),
                 r.shot_size or ""),
             "framing_end_short": _framing_angle_short(
-                r.framing_end or r.shot_size or "", r.camera_angle or ""),
+                r.framing_end or r.shot_size or "", r.camera_angle or "",
+                f"{scene_concept} {d.get('action') or ''}"),
             "lifelike": _lf,
             # 风格词库+题材词库 + 拍点张力 token（hook/peak/cliffhanger 镜头获得
             # 更强的表演张力词，把留存波形落到提示词层面）
@@ -8246,7 +8339,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 同上：任务词的景别与 framing_short 撞车时让位（短版模板没有 composition 槽）
             "task": _strip_dup_size(
                 golden.task_tokens(d.get("task")),
-                _framing_angle_short(r.framing_start or r.shot_size or "", r.camera_angle or "")),
+                _framing_angle_short(r.framing_start or r.shot_size or "", r.camera_angle or "",
+                                     f"{scene_concept} {d.get('action') or ''}")),
             # 同上：重组装也喂 SDXL 方言（与拆解组装保持一致）+ 精简画质尾
             "quality": _q,
             # 承接上一镜的结束状态（模板插在景别之后、动作之前）
@@ -8828,6 +8922,167 @@ def _strip_unspecified(slots: dict) -> dict:
     return out
 
 
+_NONHUMAN_FORMS = (
+    # (剧本里的形态词, 给补全模型的形态判词) —— 按"先具体后泛化"排列
+    ("黑蛇", "非人：黑蛇妖本体（长条形蛇身、无四肢、缠着金线）"),
+    ("蛇妖", "非人：蛇形妖物本体（长条蛇身、无四肢）"),
+    # 只写"鳞片/毒牙/吐信"也足以判定不是人（P23 新剧本：墨瞳从虎妖腹中爬出、鳞片泛幽光）
+    ("鳞片", "非人：带鳞妖物（蛇/蛟一类长身躯体，无四肢，绝不是人形）"),
+    ("毒牙", "非人：妖兽本体（有獠牙/毒牙，按剧本物种设计，不是人形）"),
+    ("吐信", "非人：蛇形（吞吐蛇信，无四肢）"),
+    ("蛇身", "非人：蛇形躯体（无四肢）"),
+    ("蛟", "非人：蛟形妖物（长身、鳞甲、独角）"),
+    ("虎妖", "非人：虎形妖兽本体（四足兽形）"),
+    ("狼妖", "非人：狼形妖兽本体（四足兽形）"),
+    ("狐妖", "非人：狐形妖兽本体（或狐耳狐尾的人形半妖，剧本写明化人才可人形）"),
+    ("妖身", "非人：妖物本体（按剧本写明的物种设计，不是人类）"),
+    ("兽形", "非人：妖兽四足形态"),
+    ("灵体", "非人：半透灵体（无实体阴影、边缘虚化）"),
+    ("虚影", "非人：虚影/残像（半透、无实体）"),
+    ("残魂", "非人：残魂形态（半透、边缘消散）"),
+    ("鬼影", "非人：鬼影（半透、无脚）"),
+    ("骷髅", "非人：骷髅骨架"),
+    ("傀儡", "非人：傀儡/木偶（关节可见）"),
+    ("器灵", "非人：器灵（从器物里浮出的灵光人形，仍非肉身）"),
+)
+
+
+_NONHUMAN_EN = {
+    # 全部写**肯定式**：否定词（no limbs / not humanoid / no clothing）在正向提示词里
+    # 反而把 limbs、humanoid、clothing 这些 token 喂给模型（P23 s2/s4 实测被套上白袍）。
+    "黑蛇": "black serpent demon, long scaled body coiling on the ground, forked tongue",
+    "蛇妖": "serpent demon, long scaled body, scales from throat to tail tip",
+    "蛇身": "serpentine body, long scaled torso and tail",
+    "鳞片": "scaled serpent demon, iridescent black scales over the whole body, long tail",
+    "毒牙": "fanged serpent demon, scaled body with a long tail, clawed hands",
+    "吐信": "serpent demon, forked tongue flicking, long scaled body",
+    "蛟": "jiaolong water dragon, long scaled body, horns, clawed limbs",
+    "虎妖": "tiger demon, striped fur, four-legged beast body, heavy paws",
+    "狼妖": "wolf demon, grey fur, four-legged beast body",
+    "狐妖": "fox demon, fox ears, bushy tail, fine fur",
+    "妖身": "demon beast body, fur and scales, beast anatomy",
+    "兽形": "beast form, four-legged body, claws and fur",
+    "灵体": "translucent spirit entity, faint glow, soft edges",
+    "虚影": "ghostly afterimage, semi-transparent body",
+    "残魂": "residual soul wisp, semi-transparent drifting form",
+    "鬼影": "ghost shadow, semi-transparent, hovering above the ground",
+    "骷髅": "skeleton, bare bones, empty ribcage",
+    "傀儡": "puppet, wooden joints, painted face",
+    "器灵": "artifact spirit, luminous humanoid silhouette made of light",
+}
+_HUMAN_WORDS = ("succubus", "spirit", "female", "male", "human", "girl", "woman", "boy",
+                "man", "lady", "魅魔", "少女", "女性", "男性", "精怪", "cm")
+
+
+def _nonhuman_kw(name: str, excerpt: str) -> str:
+    """返回命中的非人形态词（判定口径见 `_nonhuman_form_hint`）。"""
+    seg = (excerpt or "").strip()
+    nm = (name or "").strip()
+    if not seg or not nm:
+        return ""
+    for line in seg.splitlines():
+        for clause in re.split(r"[，,、；;。！？!?]", line):
+            if nm not in clause:
+                continue
+            for kw, _verdict in _NONHUMAN_FORMS:
+                pos = clause.find(kw)
+                while pos >= 0:
+                    if clause[max(0, pos - 1):pos] in "从被向朝对给把将替和与于往":
+                        pos = clause.find(kw, pos + 1)
+                        continue
+                    return kw
+    return ""
+
+
+def _nonhuman_slots_fix(slots: dict, name: str, excerpt: str) -> dict:
+    """非人形态的确定性收口（本地 4B 怎么劝都不肯丢掉 "succubus spirit"）。
+
+    P23 实测：形态硬约束写进提示词、小句判定也正确，但模型 identity 仍回
+    "succubus spirit / scaled form" —— 拿着 succubus 这个词去出图，出来必然是魅魔女人。
+    既然剧本已经定性（蛇/兽/灵体），这里直接按判定把人类词从 identity/appearance/face
+    里剃掉，并把物种锚词放到最前面；pose 用人形站姿也换成该物种的姿态。
+    只有脚本明写非人才会走到这里，不会误伤人形角色。
+    """
+    kw = _nonhuman_kw(name, excerpt)
+    if not kw:
+        return slots
+    en = _NONHUMAN_EN.get(kw, "non-human creature, non-humanoid body")
+    out = dict(slots or {})
+    for k in ("identity", "appearance", "face", "hair"):
+        v = str(out.get(k) or "").strip()
+        if not v:
+            continue
+        parts = [p.strip() for p in re.split(r"[/,;]", v) if p.strip()]
+        kept = [p for p in parts
+                if not any(w.lower() in p.lower() for w in _HUMAN_WORDS)]
+        out[k] = ", ".join(kept)[:160]
+    out["identity"] = (en + ("; " + out["identity"] if out.get("identity") else ""))[:160]
+    pose = str(out.get("pose") or "")
+    if any(w in pose.lower() for w in ("standing straight", "arms relaxed", "站")):
+        out["pose"] = "coiled, body resting on the ground" if kw in (
+            "黑蛇", "蛇妖", "蛇身", "鳞片", "吐信", "蛟") else "standing on four legs"
+    cloth = str(out.get("clothing") or "")
+    if cloth and not any(w in cloth.lower() for w in ("scale", "chain", "金线", "鳞")):
+        out.pop("clothing", None)
+    # 【#359h】"no human clothing / no legs or footwear" 这类**否定句式**进正向提示词
+    # 等于把 clothing/footwear/robe 这些词亲手喂给模型：P23 s2/s4 的蛇妖被套上
+    # 白袍/蓝灰长裙，就是这两句的功劳。非人形态的衣着槽只允许**肯定式**描述。
+    _neg = re.compile(r"no (human )?(clothing|clothes|garment|footwear|legs|shoes?)"
+                      r"|nothing worn|bare(?! )", re.I)
+    cloth = str(out.get("clothing") or "")
+    if (not cloth) or _neg.search(cloth):
+        out["clothing"] = ("bare scaled body, iridescent dark scales covering chest, "
+                           "arms and tail")
+    return out
+
+
+def _nonhuman_form_hint(name: str, excerpt: str, others=()) -> str:
+    """剧本明写"非人形态"时给补全模型的硬约束（#359 冒烟 P23 现场）。
+
+    P23 里墨瞳在剧本是「盘踞在他肩头，黑蛇妖身缠金线，双眼泛着幽绿寒光」，
+    补全却把她写成 human/succubus spirit + translucent white silk robe + 高跟凉鞋——
+    一条盘在肩上的蛇被画成了站在地上的性感女人。剧本的动作（盘肩、毒牙咬虎妖）
+    在新形态下根本演不出来，角色卡再漂亮也是废的。
+    线索就在剧本原文里，不该指望小模型自己抓到，所以这里做零 LLM 的关键词判定。
+
+    【#359b】判定窗口必须是"名字所在的那一小句"，不能是整行：P23 第二版剧本里
+    「利爪抓向林尘，却被墨瞳毒牙瞬间封住」这一行同时出现林尘和墨瞳的蛇妖线索，
+    整行匹配把**林尘也判成了带鳞妖物**，于是 LLM 给的槽位整个人形字段全崩
+    （clothing 直接不填），鞋子兜底也被跳过。第一版改成"名字后 24 字窗口"仍然中招，
+    因为「墨瞳凑近林尘手腕，吐信轻咬」里的"吐信"就在林尘后面。
+    最终口径：按标点切成小句，只有**同一小句里同时出现名字和形态词**才算。
+    """
+    seg = (excerpt or "").strip()
+    nm = (name or "").strip()
+    if not seg or not nm:
+        return ""
+    for line in seg.splitlines():
+        for clause in re.split(r"[，,、；;。！？!?]", line):
+            if nm not in clause:
+                continue
+            for kw, verdict in _NONHUMAN_FORMS:
+                pos = clause.find(kw)
+                while pos >= 0:
+                    # 形态词在介词后面 = 它是"宾语/来源"，不是这个角色的本体：
+                    # 「墨瞳从虎妖腹中爬出」里的虎妖是宿主，不是墨瞳的形态。
+                    _prev = clause[max(0, pos - 1):pos]
+                    if _prev in "从被向朝对给把将替和与于往":
+                        pos = clause.find(kw, pos + 1)
+                        continue
+                    return (
+                        f"【形态硬约束】剧本原文写的是「{clause.strip()[:24]}」→ 这个角色是{verdict}。"
+                        f"identity 必须写清该形态与体型比例（如 species / body length / 是否有四肢），"
+                        "**identity 里不许出现人类设定词**（human / female / male / 女性 / 少女 / "
+                        "身高 xx cm / succubus / 魅魔 之类），也不许写 'spirit / 精怪' 这种退路词；"
+                        "clothing 只在它真的穿戴时才写（蛇身可写缠在身上的金线、鳞片纹样，"
+                        "**不许写人形衣物与鞋**），appearance 写该形态的真实质感；"
+                        "pose 写该形态自己的姿态（coiled / slithering / hovering），"
+                        "**禁止写 standing straight / arms relaxed at sides 这类人形站姿**"
+                        "（都写「无四肢」了还让它「双臂垂放」是最典型的自相矛盾）；"
+                        "**禁止改成人形美女/美男，也禁止给非人形态配人类服装和鞋子**。")
+    return ""
+
+
 def _entity_script_excerpt(db, project_id: int, name: str, max_lines: int = 30) -> str:
     """从项目已写剧本正文中抽取实体出场的动作行/对白行（槽位重铸的上下文兜底）。
 
@@ -8953,10 +9208,29 @@ async def rebuild_slots(db, task, params: dict):
                       f"输出 JSON：\n{{\n  \"slots\": {{\n{schema}\n  }}\n}}")
 
     update_progress(db, task, 0.1, "调用本地 LLM 反推槽位")
+    # 【#359】形态硬约束也必须进重铸通道：prefill 里加了、重铸里没加，
+    # 于是"墨瞳＝黑蛇妖"在确认时被纠正、一按重铸又变回 succubus 人形美女。
+    if etype == "character":
+        _others = [str(r.name or "") for r in db.query(Character)
+                   .filter(Character.project_id == row.project_id).all()]
+        _hint = _nonhuman_form_hint(params["name"],
+                                    _entity_script_excerpt(db, row.project_id, params["name"]),
+                                    others=_others)
+        if _hint:
+            prompt += f"\n{_hint}\n"
     data = await _chat_json(prompt, system)
     slots = data.get("slots") or {}
     slots = {k: _clean(v) for k, v in slots.items() if k in fields and v}
     slots = _strip_unspecified(slots)
+    if etype == "character" and slots.get("clothing"):
+        # 赤脚收口（见 _slot_footwear_fix）：非人形态不进这里（蛇身没有鞋）
+        if not _hint:
+            slots["clothing"] = _slot_footwear_fix(
+                slots["clothing"], period=_era_family(_genre_key) != "modern",
+                excerpt=_entity_script_excerpt(db, row.project_id, params["name"]))
+    if etype == "character":
+        slots = _nonhuman_slots_fix(slots, params["name"],
+                                    _entity_script_excerpt(db, row.project_id, params["name"]))
 
     row.prompt_json = json.dumps(slots, ensure_ascii=False)
     lifelike = bool(project.lifelike) if project else True
@@ -9027,6 +9301,11 @@ _PREFILL_RULES = {
                   "**身份要按剧本里的行为定**：例如「黑衣人 A」在剧本里是拿黑色文件夹上门逼债/送法院传票的人 → "
                   "identity 写 process server / debt enforcer（冷酷上门催收的打手），"
                   "clothing 写全身黑衣（黑西装或黑夹克+黑衬衫），不得写成斯文体面的律师、也不得凭空加公文包。"
+                  "**身份词不许升级成更帅的职业**（#359）：宗门的杂役弟子 ≠ assassin/杀手，"
+                  "山门童子 ≠ 少年侠客；剧本给的职业/门派身份是唯一依据。"
+                  "**非人存在不走人形模板**：妖/兽/灵体/残魂/傀儡这类角色按剧本写的本体设计"
+                  "（蛇妖=蛇身、妖兽=四足兽形、灵体=半透无脚），不要顺手给它配人形身体、"
+                  "人类服装和高跟鞋；只有剧本明确写「化人/人形/少女形态」才做成人。"
                   "**最关键：这是「角色设计图」的静态设定，不是某一镜的剧情截图**——"
                   "expression 只能写**中性常态**（calm neutral expression / faint smug smile / cold steady gaze），"
                   "禁止写 terrified/shocked/screaming/crying/angry 这类情绪峰值；"
@@ -9237,6 +9516,7 @@ async def prefill_candidates_batch(db, project_id: int, items: list[dict],
 
     blocks: list[str] = []
     keys: list[tuple[str, str]] = []
+    _all_names = [(it.get("name") or "").strip() for it in items]
     for it in items[:max_items]:
         etype = it.get("entity_type") or ""
         name = (it.get("name") or "").strip()
@@ -9244,13 +9524,17 @@ async def prefill_candidates_batch(db, project_id: int, items: list[dict],
             continue
         fields = SLOT_FIELDS[etype]
         excerpt = _entity_script_excerpt(db, project_id, name, max_lines=max_lines)
-        schema = "".join(f'      "{f}": "",\n' for f in fields)
+        field_list = fields
+        hint = (_nonhuman_form_hint(name, excerpt, others=_all_names)
+                if etype == "character" else "")
+        schema = "".join(f'      "{f}": "",\n' for f in field_list)
         blocks.append(
             f"实体 {len(blocks) + 1}：\n"
             f"  type: {etype}\n  name: {name}\n"
             f"  现有描述：{(it.get('description') or '（无）')[:120]}\n"
             f"  剧本片段：\n{excerpt or '（剧本中没有更具体的描写）'}\n"
-            f"  该类型填写规则：{SLOT_GUIDE[etype]}\n"
+            + (f"  {hint}\n" if hint else "")
+            + f"  该类型填写规则：{SLOT_GUIDE[etype]}\n"
             f"  额外要求：{_PREFILL_RULES[etype]}\n"
             f"  输出该实体的 slots 结构（英文短语；确实无信息的字段填空串）：\n  {{\n{schema}  }}")
         keys.append((etype, name))
@@ -9341,6 +9625,18 @@ async def prefill_candidates_batch(db, project_id: int, items: list[dict],
             desc = next((it.get("description") or "" for it in items
                          if (it.get("name") or "").strip() == name), "")
             out[(etype, name)] = await _fill_prop_visual(db, project_id, name, cur, desc)
+    # 【#359】赤脚收口：非人形态不进（蛇身没有鞋），剧本明写赤脚不进
+    _period = _era_family(genre) != "modern"
+    for (etype, name), slots in list(out.items()):
+        if etype != "character":
+            continue
+        _ex = _entity_script_excerpt(db, project_id, name, 8)
+        if _nonhuman_form_hint(name, _ex, others=_all_names):
+            # 非人形态：不做穿鞋收口（蛇身没有鞋），只做形态确定性收口
+            out[(etype, name)] = _nonhuman_slots_fix(slots, name, _ex)
+            continue
+        if slots.get("clothing"):
+            slots["clothing"] = _slot_footwear_fix(slots["clothing"], period=_period, excerpt=_ex)
     return out
 
 

@@ -370,6 +370,25 @@ def _period_anchor(preset: str, era: str) -> str:
             "no asphalt road, no road markings, no traffic signs")
 
 
+# ---------- 室内/室外判定（2026-12-23 P23 事故） ----------
+# 场景主图里那句 "unoccupied interior space, empty set" 是写死的：荒野废墟的场景板
+# 因此长出了**实木书架、满架书籍、圈椅、条案** —— 户外废墟被当成室内房间布置。
+# 判据同时看正反两类词：出现"内室/帐/洞/殿"算室内，但只要同串里还有"荒野/废墟/露天"
+# 就按室外处理（"帐外的荒野"这类描述很常见）。
+_INTERIOR_RE = re.compile(
+    r"室内|内室|帐内|帐中|殿内|洞内|屋内|室内|营帐|大帐|帷幔|帐幕|"
+    r"interior|indoor|inside|tent|hall|room|chamber|cave|throne|palace|shrine", re.I)
+_EXTERIOR_RE = re.compile(
+    r"荒野|废墟|野外|室外|露天|郊野|空地|街|广场|庭院|山口|林间|山巅|"
+    r"outdoor|open[- ]air|wasteland|ruin|wilderness|street|square|courtyard|"
+    r"field|forest|mountainside", re.I)
+
+
+def _is_interior(text: str) -> bool:
+    s = str(text or "")
+    return bool(_INTERIOR_RE.search(s)) and not _EXTERIOR_RE.search(s)
+
+
 def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True) -> str:
     """场景板单格提示词。"""
     from ..style_presets import (_scene_vocab, lifelike_tokens, quality_suffix,
@@ -381,17 +400,42 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
     mood = _clip(slots, "mood", 8)
     lock = style_lock_for("scene", preset)
     era_anchor = era or _period_anchor(preset, era)
+    # 【#359c】室内/室外必须分开写：写死 "unoccupied interior space" 的那版，荒野废墟
+    # 场景板长出了实木书架 + 满架书 + 圈椅 + 条案（P23 场景 17）；反过来，帐内/殿内
+    # 又不能留着"云海远山"这类露天词，否则大帐四面通透、看得见山水（P23 场景 18）。
+    _interior = _is_interior(f"{space} {slots.get('space') or ''} {elems}")
+    if _interior:
+        lock = re.sub(r"[^,]*sea of clouds[^,]*,\s*", "", lock).strip(", ")
+        _space_kind = ("unoccupied interior space, empty set, fully enclosed by walls and "
+                       "a roof, the sky is not visible, no view out to distant mountains "
+                       "or clouds")
+    else:
+        _space_kind = ("unoccupied open-air location, empty set, open to the sky above, "
+                       "outdoors only, no indoor furniture, no bookshelves, no armchairs, "
+                       "no indoor walls")
+    try:
+        from ..style_presets import env_scrub as _env_scrub
+        lock = _env_scrub(lock, _interior)
+    except Exception:
+        pass
     tail = ", ".join(x for x in (
         lifelike_tokens(preset, human=False) if lifelike else "",
         _scene_vocab(preset),
         quality_suffix(preset, human=False),
     ) if x)
+    # 【#359c】画风词库里同样带着"云海远山 / 仙袍宽袖"：内景剔天空、全场景剔服装
+    try:
+        from ..style_presets import env_scrub as _env_scrub
+        tail = _env_scrub(tail, _is_interior(f"{space} {slots.get('space') or ''} {elems}"))
+    except Exception:
+        pass
     # 【#318】场景实物比例：门高 2.1m / 层高 2.8~3.3m / 桌 0.75m 这类硬参照。
     # 没有它，模型画"仓库"会给一个 1.2m 的门、或者把货架画成两层楼高；
     # 首帧里人和门一站，比例立刻穿帮。
     try:
         from .real_scale import scene_clause as _scene_clause
-        _scale = _scene_clause(f"{space} {slots.get('space') or ''} {elems}")
+        _scale = _scene_clause(f"{space} {slots.get('space') or ''} {elems}",
+                               interior=_is_interior(f"{space} {slots.get('space') or ''} {elems}"))
     except Exception:
         _scale = ""
 
@@ -399,8 +443,24 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
         # 【#342】招牌/价签上的文字必须锁死成"不可读"：P21 场景 12 主图上
         # SDXL 在霓虹招牌里画满伪汉字（"录怡公堂"），一眼假。
         # 场景板的招牌文字没有任何叙事功能，能读反而是 bug。
-        _no_text = ("signage and shelf labels shown as soft abstract shapes, "
-                    "no legible characters, no readable lettering")
+        # 【#359d】这两句原本无条件出现，等于在提示词里**引入了"货架 + 包装 + 招牌"**
+        # 这个概念：P23 荒野废墟/军帐两张场景板都长出了塞满彩色商品的实木货架。
+        # 现在只有场景本身是店/市/货架时才会写这几句，其余场景用中性"无字"句。
+        _retail = bool(re.search(r"店|超市|便利店|货架|商品|市集|市场|摊位|药铺|铺面|柜台|"
+                                r"shop|store|shelf|shelves|goods|market|stall|pharmacy|counter",
+                                f"{space} {elems}", re.I))
+        if _retail:
+            _no_text = ("signage and shelf labels shown as soft abstract shapes, "
+                        "no legible characters, no readable lettering")
+            _flat = ("painted background surfaces with visible brush strokes, flat color "
+                     "blocks for shelves and packaging, no photographic shelf goods, "
+                     "no lens bokeh, no photorealistic tile reflections")
+        else:
+            _no_text = ("no shop signage, no product packaging, no store shelves, "
+                        "no legible characters, no readable lettering")
+            _flat = ("painted background surfaces with visible brush strokes, "
+                     "flat color blocking, no photographic detail, no lens bokeh, "
+                     "no photorealistic reflections")
         # 建立镜头：全空间的"定妆照"，后面所有格都以它为视觉基准
         # 【#280c】风格锁必须放**句首**：P13 这个位置在句中（第 8 位以后），实测
         # anime_2d 项目的场景主图出成了 UE5 写实渲染——空镜首帧以它为底图，
@@ -418,16 +478,18 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
             "eye-level camera at the far end looking along the main axis",
             "clear foreground midground and background layers",
             era_anchor, elems, _scale, light, (f"mood: {mood}" if mood else ""),
-            "unoccupied interior space, empty set",
+            _space_kind,
             "no people, no human figure, no silhouette, no standing person, no crowd",
             _no_text,
             # 【#347 三轮】场景板是首帧的底图，它的画风会顺着 init（denoise 0.85）
             # 一路传染到成片。P21 场景 14 就是在这里出成了写实便利店（货架包装、
             # 地砖反光都是照片级），导致 s14/s17 两镜被判"画风跑偏"。
             # 所以反写实句必须在主图上写死，而不是等 QC 去抓。
-            "painted background surfaces with visible brush strokes, flat color blocks "
-            "for shelves and packaging, no photographic shelf goods, no lens bokeh, "
-            "no photorealistic tile reflections",
+            # 【#347 三轮】场景板是首帧的底图，它的画风会顺着 init（denoise 0.85）
+            # 一路传染到成片。P21 场景 14 就是在这里出成了写实便利店（货架包装、
+            # 地砖反光都是照片级），导致 s14/s17 两镜被判"画风跑偏"。
+            # 所以反写实句必须在主图上写死，而不是等 QC 去抓。
+            _flat,
             tail) if x)
 
     if part == "angle2":

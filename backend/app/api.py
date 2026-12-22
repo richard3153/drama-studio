@@ -1486,7 +1486,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
     跨集脸不变原则：同名同类型资产已存在时跳过（角色脸部锁定，服饰变化走角色板变体）。"""
     created: dict = {"character_ids": [], "scene_ids": [], "prop_ids": [],
                      "task_ids": [], "skipped_dup": [], "filled_slots": [],
-                     "skipped_empty": []}
+                     "skipped_empty": [], "aliases": []}
     with SessionLocal() as db:
         project = db.get(Project, pid)
         if not project:
@@ -1654,7 +1654,47 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             if parts:
                 row.description = "，".join(parts)[:90]
 
+        # ---------- 别名归并：同一个人不许建两张脸 ----------
+        # 【#359】P23 现场：人物表写「镇魔司少将」，剧本对白头写「少将:(傲慢)」，
+        # 拆解把两条都当候选报上来 → 资产库出现"镇魔司少将"和"少将"两个角色、
+        # 两套服装（一银甲一灰袍），分镜里同一个人换了两次皮。
+        # 名字是简称/全称关系时按已有资产归并，并把分镜里的旧名改成正式名。
+        def _alias_map(table, names: list[str]) -> dict:
+            exist = db.scalars(select(table).where(table.project_id == pid)).all()
+            amap: dict = {}
+            for nm in names:
+                nm = (nm or "").strip()
+                if len(nm) < 2 or any(r.name == nm for r in exist):
+                    continue
+                for r in exist:
+                    rn = (r.name or "").strip()
+                    if len(rn) >= 2 and (nm in rn or rn in nm):
+                        amap[nm] = r
+                        break
+            return amap
+
+        char_alias = _alias_map(Character, [c.name for c in body.characters])
+        if char_alias:
+            rev = {k: v.name for k, v in char_alias.items()}
+            for sh in db.scalars(select(Shot).where(Shot.project_id == pid)).all():
+                raw = (sh.characters_json or "").strip()
+                if not raw or not any(k in raw for k in rev):
+                    continue
+                try:
+                    arr = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(arr, list):
+                    continue
+                out2 = [rev.get(x, x) if isinstance(x, str) else x for x in arr]
+                if out2 != arr:
+                    sh.characters_json = json.dumps(out2, ensure_ascii=False)
+            db.commit()
+
         for c in body.characters:
+            if c.name in char_alias:
+                created["aliases"].append(f"{c.name}→{char_alias[c.name].name}")
+                continue
             slots = _slots_for("character", c)
             row = _dup_row(Character, c.name)
             if row is not None:
@@ -1678,6 +1718,20 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                     db.commit()
                     created["filled_slots"].append(f"character:{c.name}(回填)")
                 elif (row.base_prompt or "").strip():
+                    # 【#359】形态冲突上报：剧本明写非人（蛇妖/兽形/灵体），已有角色卡
+                    # 却是人形美女（P23 墨瞳 = succubus + 白纱裙 + 高跟凉鞋）时，
+                    # 这张卡的动作根本演不出来（盘肩/毒牙咬妖）。不在确认环节擅自重铸
+                    # （脸不变原则），但必须报出来，让调用方用 rebuild-slots 定点重做。
+                    _hint = script_service._nonhuman_form_hint(
+                        c.name, script_service._entity_script_excerpt(db, pid, c.name, 12),
+                        others=[r.name for r in db.scalars(
+                            select(Character).where(Character.project_id == pid)).all()])
+                    _cur = json.dumps(json.loads(row.prompt_json or "{}"), ensure_ascii=False)
+                    if _hint and not any(w in _cur for w in (
+                            "snake", "serpent", "scaled", "demon", "beast", "spirit",
+                            "ghost", "skeleton", "puppet", "monster", "non-human",
+                            "妖", "蛇", "兽", "鳞", "灵体", "魂", "骷髅")):
+                        created.setdefault("form_conflict", []).append(f"character:{c.name}")
                     created["skipped_dup"].append(f"角色:{c.name}")
                     continue
             else:

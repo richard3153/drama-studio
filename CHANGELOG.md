@@ -1,5 +1,23 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#359 冒烟第 23 轮（玄幻仙侠）：从"能出图"往"能看"修 15 类缺陷**（2026-12-23）：新开「冒烟P23-玄幻仙侠」写 1037 字 9 场 25 镜 91 s，跑到首帧逐张看片，把每一处"看着不对"都追到代码里的判定/组装点。共 12 类已修并复验、3 类挂账（见 `docs/p23_issue_list.md`）。
+
+  **① 剧本太短，拆解丢叙事**：`script_service` 的格式约束加字数硬下限（650/600 字、场景 ≥5、必须有对白），首调用后 <560 字自动再要一版取更长者（实测 529 → 1037 字）。`shot_pipeline` 上两道闸——`covers` 账（动作行全局编号〔n〕、`_cover_gaps()` 找无人认领行、`_sort_by_cover()` 插回叙事位置）+ 内容对账（`_beat_tokens()` 2 字词元比对，虚报 covers 即判"事实未拍"，`_fallback_shots()` 零 LLM 造镜）。漏拍账落 `prop_notes.uncovered_beats`。
+
+  **② 非人角色被"人形化"，且被否定式描述喂出衣服**：`_NONHUMAN_FORMS` 判定改为按标点切小句、形态词紧跟介词（从/被/向/朝/对…）时跳过；新增确定性收口 `_nonhuman_slots_fix()`（本地 4B 怎么劝都不肯丢 `succubus`）——按判定把人称词从 identity/appearance/face 剃掉、物种锚词置前、人形站姿换掉、人形衣物删除。`_NONHUMAN_EN` 整表改写为**纯肯定式**：原来写 `no limbs` / `not humanoid` / `no clothing`，等于把 limbs/humanoid/clothing 三个概念直接喂给模型，于是"鳞尾蛇妖"反复穿白衣。实测墨瞳 → 带鳞、长尾、毒牙、无衣的爬行类妖物。
+
+  **③ 角色卡赤脚 / 同一角色两张脸 / 外观冻住**：`_slot_footwear_fix()`（剧本明写赤脚才保留，否则补 `dark cloth boots`）；`api.confirm_candidates` 加 `_alias_map()` 别名归并并改写全项目 `Shot.characters_json`（「少将」与「镇魔司少将」不再各建一行）；`shot_service.backfill_char_looks()` 去掉"缺人才重算"的门槛，改为每次按当前资产重算，并在 `generate_shot_frame` 出图前调用 —— 否则资产改了，首帧照旧外观出。
+
+  **④ 场景：户外长家具、军帐没有墙**：`design_board._is_interior()` 判内/外景；外景改写 `unoccupied open-air location ... no indoor furniture, no bookshelves, no armchairs`；零售专用两句（`signage and shelf labels` / `flat color blocks for shelves`）改为仅当场景是店/市/货架时注入。`style_presets.env_scrub(text, interior)` 剔服装词与"云海"，内景再剔远山/仙宫词并追加 `fully enclosed by walls and a roof, the sky is not visible`。`real_scale.scene_clause(..., interior=False)` 给露天参照（石块 0.4–0.6 m / 断墙 2–3 m / 成人 1.7 m）。实测场景 17 从"废墟里长书架圈椅"变干净夜色废墟，场景 18 从"四面通透见云海"变封闭穹庐。
+
+  **⑤ 接地比例句把店面写死进所有镜**：`prompt_optimizer` 新增 `_TAIL_V5`（`the head stays below the top of any counter, table or rock ... the surrounding environment dominates the frame`），`GROUNDED_TAIL_V4/GROUNDED_BODY_V4` 保留进迁移表（旧串能整体认领、升级而不是叠字），`GROUNDED_BODY = GROUNDED_HEAD + _TAIL_V5`；`_SIZE_ANCHOR["全景"]` 改 `{fill}` 占位 + `_frame_fill_clause(ctx)` / `_floor_word(ctx)` 按场景给词，`_framing_angle_short(size, angle, ctx)` 全链路补 `ctx`。用户对"人 vs 家具/建筑比例"的敏感（"人比收银台还长""坐地上比收银台高"）从此是构图关系而不是一个可四舍五入的数：**不到三分之一 + 环境主导画面**。
+
+  **⑥ 画风跑偏日式二次元**：`SHOT_STYLE_SHORT["xianxia"]` 补 `thick painterly brushwork, semi-realistic proportions, painted shadows, not anime cel shading, not flat colors`（首帧原来出成赛璐璐平涂，与厚涂资产板断裂）。
+
+  **踩坑**：常量定义顺序——`GROUNDED_TAIL_V4 = GROUNDED_BODY_V4 + GROUNDED_FURNITURE` 被写在 `GROUNDED_FURNITURE` 之前，`py_compile` 单文件通过、一 import 就 `NameError`，整个后端起不来。教训：**单文件 py_compile 绿 ≠ import 链绿**，改完必须 `python -c "from app.services import script_service"` 实测。
+
+  **验证**：25 镜提示词重组装后 `store` 只剩 `no store counter` 一类否定残句；服务重启正常；首帧 task 2387 按终版提示词全量重出。
+
 - **#358 漫剧专家团队（14 角色 / 7 段门禁 / 合规口径落成代码）**（2026-12-23 凌晨）：用户要求"按 S 级头部标准加一支专家团队"，点名 11 个角色并授权补足。落法沿用 `director_skills.py` 的老范式——**方法论数据块 + 纯函数 + 不碰数据库**，避免又造一堆只写在文档里的头衔。
 
   **① 名册：11 个点名角色 + 补 3 个**：`backend/app/services/manhua_team.py` 里每个角色写 `mission / owns（交付物）/ rules（硬约束）/ checklist（验收）/ kpi / reports`。补的三个都有明确缺口理由：`合规审校官`（广电把"总编辑内容负责制"压给播出侧，制作侧必须有对位的人）、`成片质检员`（比例/手部/人数这类缺陷目前散在 frame_qc 里，没有"谁签字"）、`角色资产管家`（跨镜一致性是本程序最大返工源）。

@@ -504,13 +504,20 @@ def object_clause(text: str, name: str = "") -> str:
             "it must not be scaled up to a poster or a door panel")
 
 
-def scene_clause(text: str, with_person: bool = True) -> str:
+def scene_clause(text: str, with_person: bool = True, interior: bool | None = None) -> str:
     """场景尺度句：给门/顶/家具一个真实参照，防止"门只有半人高"。
 
     【#325 P18】with_person=False（空镜/无人镜）时**不许出现"a standing adult"**：
     S5（墓道全景、characters=[]）实测就是被这句 1.7m 成人锚勾出一个穿军绿衬衫
     + 蓝牛仔裤的现代人站在汉代墓道里——空镜里一旦写了人，模型必然画人。
+
+    【#359c】interior=False（外景）时必须换成露天参照：P23 场景 17「荒野废墟」的
+    提示词里塞着 "interior ceiling about 2.8-3.0 m / chair seat 0.45 m / table top
+    0.75 m"，模型据此把废墟布置成了带书架、圈椅、条案的室内房间。
     """
+    if interior is False:
+        return ("real-world scale: stone blocks about 0.4-0.6 m across, broken wall "
+                "stumps about 2-3 m tall, a standing adult is 1.7 m")
     a = lookup(text, kind="scene")
     if a is None:
         if not with_person:

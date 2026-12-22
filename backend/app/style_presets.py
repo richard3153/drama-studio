@@ -1208,8 +1208,38 @@ _CARRIER_TAIL = {
 def _env_lock(lock_text: str) -> str:
     """逐词块剔除人像词（眼睛/皮肤/发丝/服饰/人物），保留画风与光效词块。"""
     keep = [c.strip() for c in lock_text.split(",")
-            if c.strip() and not _CHAR_WORD_RE.search(c)]
+            if c.strip() and not _CHAR_WORD_RE.search(c)
+            and not _ROBE_RE.search(c) and not _SKY_ALWAYS_RE.search(c)]
     return ", ".join(keep)
+
+
+# 【#359c】场景/道具被"角色用语"与"天空用语"污染：
+#  - `flowing immortal robes`（仙侠锁里的服装词）落进荒野废墟，只会把画面拽向人形；
+#  - `sea of clouds and celestial mountains` 落进帐内/殿内，模型就把墙拆了、露出云海远山
+#    （P23 场景 18 大帐四面通透、能看见山）。
+# 这两类词块单列出来，场景侧按内/外景各自剔除。
+_ROBE_RE = re.compile(r"robes?|sleeves?|hanfu|costumes?|outfits?|clothing", re.I)
+# "sea of clouds" 是无条件剔除的仙侠陈词：它压过场景自己的 light 槽（P23 荒野夜戏
+# 被它照成蓝天白云的白天）。"celestial mountains / immortal realm / pavilion glow"
+# 这类远山与仙宫词只在内景剔除——内景里出现它们就等于把墙拆了。
+_SKY_ALWAYS_RE = re.compile(r"sea of clouds", re.I)
+_SKY_INTERIOR_RE = re.compile(r"celestial mountains|immortal realm|pavilion glow|"
+                              r"misty peaks|open sky|endless horizon", re.I)
+
+
+def env_scrub(text: str, interior: bool) -> str:
+    """场景/道具侧的风格词块清理：服装词与"云海"一律剔除，内景再剔远山与仙宫词。"""
+    if not text:
+        return text
+    out = []
+    for c in str(text).split(","):
+        c = c.strip()
+        if not c or _ROBE_RE.search(c) or _SKY_ALWAYS_RE.search(c):
+            continue
+        if interior and _SKY_INTERIOR_RE.search(c):
+            continue
+        out.append(c)
+    return ", ".join(out)
 
 
 # ---------- 分镜短锁（2026-11-27）：SDXL 单块只有 77 token，分镜提示词必须压进一块 ----------
@@ -1230,7 +1260,11 @@ SHOT_STYLE_SHORT = {
     "ghibli": "hand-drawn anime",
     "korean_webtoon": "korean webtoon art",
     "guofeng_ink": "chinese ink painting",
-    "xianxia": "chinese fantasy illustration",
+    # 【#359g】只写 "chinese fantasy illustration" 时，Qwen 落到二次元赛璐璐：
+    # P23 s1 首帧出成日式动画（平涂、黑描边），与写实半厚涂的角色板/场景板断裂。
+    # 补上媒材词（厚涂笔触 + 非动画）把镜头拉回资产板那一套。
+    "xianxia": ("chinese fantasy illustration, thick painterly brushwork, semi-realistic "
+                "proportions, painted shadows, not anime cel shading, not flat colors"),
     # 风格库扩充（2026-11-28）：分镜只留一个定调锚，防止 77-token 块被画风词挤爆
     "anime_thick": "japanese 2.5D thick-paint anime",
     "guoman": "chinese donghua animation",

@@ -59,6 +59,9 @@ PLAN_SCHEMA = {
         "state": "本镜结束时的持久状态（流血/湿透/攥着某物；无则空串）",
         "transition_in": "hard_cut|match_cut|whip_pan|object_pass|light_flash|dissolve",
         "brief": "这一镜拍什么（中文 ≤25 字：画面主体 + 动作，不写氛围不写形容词）",
+        # 【#359】覆盖账：剧本每个动作行前都带〔n〕编号，本镜必须老实报出它拍的是哪几条。
+        # 程序拿这份账做"零漏拍"校验（漏了就自动补镜），所以不许为了好看把编号凑满。
+        "covers": [2],
         # 【#332】导演思维：切这一刀的理由。与 camera_motivation（镜头为什么动）分开：
         # 这条回答"为什么从上一个信息切到这一个信息"，写不出就说明这刀只是好看。
         "why": "切这一刀的理由（中文 ≤12 字：揭示信息/情绪转折/空间关系/节奏打断/"
@@ -188,6 +191,10 @@ def _plan_system(project_name: str, constitution: str = "") -> str:
         "输出 JSON，结构严格遵守：\n" + schema + "\n"
         "铁律：\n"
         "- 每镜 3~6 秒；镜数不限，戏多就多拆，**不许把两件事压进一镜**，也不许为凑数注水\n"
+        # 【#359】why 全空的现场：P23 25 镜 no_why=[1..25]，导演思维审计等于废掉。
+        # 小模型会把 why 当"可选备注"整列省掉，所以这里写成无效判据。
+        "- **why 是必填项**：每镜都要写「为什么从上一镜切到这一镜」（≤12 字），"
+        "整列留空 = 这条镜头表不合格，会被程序打回\n"
         "- brief 只写「画面主体 + 动作」，≤25 汉字；氛围/光影/修辞留给后面的环节\n"
         "- characters / props 只能引用资产清单里的名字；清单里没有的人或物写进台词或 brief 也算，"
         "但**不要自己起新名字**——新实体由后续环节统一登记\n"
@@ -224,12 +231,178 @@ def _detail_system() -> str:
     )
 
 
+def _numbered_blocks_text(scene: dict, blocks: list[dict], bindex: dict) -> str:
+    """动作行带全局编号的剧本正文（`〔3〕△...`），供层 2 报 covers 用。
+
+    【#359 冒烟 P23 现场】玄幻仙侠场 9 条动作行，模型只用 8 镜就把"墨瞳咬虎妖头颅"
+    和"剑刺虎妖心脏、尸体化金光"两条整段丢了，换成"林尘蹬腿站起/瞳孔收缩"这类
+    自己编的动作 —— 断剑刺妖是这集的核心转折，丢了整段戏就没了因果。
+    根因不是提示词不严，而是模型压缩时**没有任何账可对**：漏了也没人知道。
+    编号 + covers 让"哪条没拍"变成可计算的事实，再由 `_cover_gaps` 补镜。
+    """
+    out = [f"{scene.get('no')}-{scene.get('name')}[{scene.get('int_ext')}][{scene.get('tod')}]"]
+    for b in blocks:
+        tag = f"〔{bindex.get(id(b), 0)}〕"
+        if b.get("type") == "dialogue":
+            emo = f"({b['emotion']})" if b.get("emotion") else ""
+            out.append(f"{tag}{b['speaker']}{emo}:{b['text']}")
+        elif b.get("type") == "sfx":
+            out.append(f"{tag}【音效】{b['text']}")
+        elif b.get("type") == "subtitle":
+            out.append(f"{tag}【字幕】{b['text']}")
+        else:
+            out.append(f"{tag}△{b['text']}")
+    return "\n".join(out)
+
+
+def _covers_of(sh: dict) -> list[int]:
+    """读镜头表里的 covers → 去重升序的整数列表（脏值一律丢）。"""
+    raw = sh.get("covers")
+    vals = raw if isinstance(raw, list) else []
+    nums = []
+    for v in vals:
+        try:
+            n = int(str(v).strip().strip("〔〕[]"))
+        except Exception:
+            continue
+        if n > 0:
+            nums.append(n)
+    return sorted(set(nums))
+
+
+def _cover_gaps(blocks: list[dict], bindex: dict, plan_shots: list[dict]) -> list[int]:
+    """哪些动作行一条镜头都没认领（只算 △ 动作行；音效/字幕行不需要镜头）。"""
+    covered: set[int] = set()
+    for sh in plan_shots:
+        covered.update(_covers_of(sh))
+    gaps = []
+    for b in blocks:
+        if (b.get("type") or "") != "action":
+            continue
+        n = bindex.get(id(b), 0)
+        if n and n not in covered:
+            gaps.append(n)
+    return gaps
+
+
+def _sort_by_cover(plan_shots: list[dict]) -> list[dict]:
+    """按 covers 最小号排序，让补出来的镜头落回它该在的叙事位置。"""
+    def key(sh):
+        c = _covers_of(sh)
+        return c[0] if c else 10 ** 6
+    return sorted(plan_shots, key=key)
+
+
+# 【#359 二道闸】`covers` 是模型自己报的账，实测会"虚报"：P23 第二轮它把
+# 「墨瞳嘶吼咬住虎妖头颅」「剑光直刺心脏」都填进了 covers，画面却只有
+# 「墨瞳尖牙微张」「断剑推离掌心三寸」—— 编号对上了，戏还是没拍。
+# 所以再加一道**内容对账**：把动作行切成 2 字词元，去掉人名/道具名（那些是
+# 谁在演，不是演了什么）后，要求镜头文本里至少命中一个**特有词元**。
+# 零命中 = 这条动作行事实上没被拍 → 由代码直接补镜，不再问模型愿不愿意。
+_BEAT_STOP = set("""一声 一只 一个 一柄 一道 一片 一阵 一头 一具 一丝 一点 一双 一股
+自己 身体 手中 手里 身上 身后 面前 眼前 之上 之下 中间 然后 随即 猛然 缓缓 突然 瞬间
+的时 时候 已经 正在 开始 继续 一样 这样 那样 因为 所以 但是 而且 没有 不是 就是 只能
+左右 上下 前后 内外 远近 高低 一切 所有 整个 满身 各自 彼此 无声 用力 轻轻 重重""".split())
+
+
+def _beat_tokens(text: str) -> set[str]:
+    """动作行 → 特有 2 字词元集合（粗粒度即可，目标是"抓不到特征就报警"）。"""
+    s = re.sub(r"[\s，。、,；;：:！!？?“”\"'…—·（）()\[\]【】△]", "", text or "")
+    if len(s) < 2:
+        return set()
+    toks = {s[i:i + 2] for i in range(len(s) - 1)}
+    return {t for t in toks if t not in _BEAT_STOP}
+
+
+# 血腥词：平台合规不允许正面呈现，也正好是模型"拒写"的触发点。
+# 处理方式不是删整条动作，而是把这一小句换成等价的无血表达 —— 戏保住、合规也过。
+_GORE_SWAP = (
+    ("鲜血喷溅", "劲风卷起洞壁石屑"), ("鲜血四溅", "劲风卷起洞壁石屑"),
+    ("鲜血淋漓", "暗色气浪翻涌"), ("鲜血", "暗色气浪"),
+    ("头颅", "兽首"), ("咬住", "咬向"), ("撕咬", "扑咬"),
+    ("尸体崩解", "妖躯崩解"), ("尸体", "妖躯"),
+    ("刺穿", "贯穿"), ("刺入", "贯入"),
+)
+
+
+def _beat_sanitize(text: str) -> str:
+    out = text or ""
+    for a, b in _GORE_SWAP:
+        out = out.replace(a, b)
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def _beat_gap_detail(blocks: list[dict], bindex: dict, plan_shots: list[dict],
+                     names: set[str]) -> list[dict]:
+    """内容对账：返回真正没被拍到的动作行 [{"n","text"}]。
+
+    判定只看"演了什么"：命中任意非人名/非道具名的特有词元即算拍到。
+    """
+    shot_texts = []
+    for sh in plan_shots:
+        own = [str(sh.get(k) or "") for k in ("brief", "subject_action")]
+        shot_texts.append("".join(own))
+    pool = set()
+    for t in shot_texts:
+        pool |= _beat_tokens(t)
+    gaps = []
+    for b in blocks:
+        if (b.get("type") or "") != "action":
+            continue
+        n = bindex.get(id(b), 0)
+        bt = _beat_tokens(str(b.get("text") or ""))
+        bt = {t for t in bt if t not in names and not any(t in nm or nm in t for nm in names if len(nm) >= 2)}
+        if not bt:
+            continue
+        if not (bt & pool):
+            gaps.append({"n": n, "text": str(b.get("text") or "")})
+    return gaps
+
+
+def _fallback_shots(gaps: list[dict], sizes: list[str]) -> list[dict]:
+    """模型不肯补的漏拍动作，直接由代码出镜头表（层 3 仍会把它写成画面）。"""
+    out = []
+    order = ["中景", "近景", "全景", "特写"]
+    for i, g in enumerate(gaps[:4]):
+        txt = _beat_sanitize(g["text"])
+        brief = txt[:24]
+        out.append({
+            "no": 0,
+            "duration": 3,
+            "shot_size": order[i % len(order)],
+            "camera_move": "固定",
+            "camera_speed": "normal",
+            "camera_angle": "平视",
+            "framing_end": "",
+            "beat": "escalation",
+            "task": "action",
+            "characters": [],
+            "props": [],
+            "dialogue": "",
+            "state": "",
+            "transition_in": "hard_cut",
+            "brief": brief or "复现剧本动作",
+            # 关键：covers 直接写死这条动作行，后续对账不会再判它漏
+            "covers": [g["n"]],
+            "why": "剧本明确要求的动作",
+            "scene_intent": "",
+            "posture": {},
+            "axis_left": "", "axis_right": "", "light_baseline": "",
+            "visible_evidence": brief[:20],
+            "size_limit": "", "depends_on": [],
+            "_forced": 1,
+        })
+    return out
+
+
 async def _plan_chunk(scene: dict, assets: dict, project_name: str, model: str,
                       blocks: list[dict], head: str, num_predict: int,
-                      constitution: str = "") -> dict:
+                      constitution: str = "", bindex: dict | None = None) -> dict:
     from . import script_service as S
-    text = S._blocks_text(scene, blocks)
-    prompt = (f"剧本场景：\n{text}\n\n{_assets_text(assets)}\n\n{head}请输出本段镜头表 JSON。")
+    text = (_numbered_blocks_text(scene, blocks, bindex) if bindex
+            else S._blocks_text(scene, blocks))
+    prompt = (f"剧本场景（每行前的〔n〕是动作行编号）：\n{text}\n\n{_assets_text(assets)}\n\n"
+              f"{head}请输出本段镜头表 JSON。")
     return await S._chat_json(prompt, _plan_system(project_name, constitution), model=model,
                               num_ctx=_PLAN_CTX, num_predict=num_predict, retries=1,
                               cache_tag=f"plan:{scene.get('name')}:{head[:40]}",
@@ -377,6 +550,8 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
     s_model = shot_model() if not model else model
     blocks = scene.get("blocks") or []
     chunks = S._scene_chunks(blocks, per=_PLAN_CHUNK_BLOCKS)
+    # 【#359】动作行全局编号：`covers` 报的就是这份号，跨段不重号（每段 4 行、编号连续）
+    bindex = {id(b): i + 1 for i, b in enumerate(blocks)}
 
     plan_shots: list[dict] = []
     prev_tail = ""
@@ -394,7 +569,8 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
             if used_sizes:
                 head += f"【已用景别】{'/'.join(used_sizes[-4:])}（本段开头别再用同一级）\n"
         data = await _plan_chunk(scene, assets, project_name, p_model, chunk, head,
-                                num_predict=_PLAN_PREDICT, constitution=constitution)
+                                num_predict=_PLAN_PREDICT, constitution=constitution,
+                                bindex=bindex)
         shots = data.get("shots")
         if not isinstance(shots, list):
             continue
@@ -411,6 +587,48 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
 
     if not plan_shots:
         raise RuntimeError(f"层2 镜头表为空：{scene.get('name')}")
+
+    # ---------- 【#359】零漏拍：对账 → 缺的单独补镜 ----------
+    # 冒烟 P23 现场就是这么丢掉两段核心戏的：9 条动作行只出 8 镜，模型把
+    # 「墨瞳咬住虎妖头颅」「剑光直刺虎妖心脏、尸体化金光」直接抹掉，换成自己编的
+    # 「林尘蹬腿站起/瞳孔收缩」。断剑刺妖是本集唯一转折点，丢了观众看到的只是
+    # 一个人站起来瞪眼——**不是画质问题，是叙事缺失**，比画崩更致命。
+    # 现在：covers 对账 → 没被认领的动作行打包再问一次「只拍这几条」→ 按号插回原位。
+    gaps = _cover_gaps(blocks, bindex, plan_shots)
+    if gaps:
+        gap_blocks = [b for b in blocks if bindex.get(id(b)) in gaps]
+        head = ("【漏拍补镜】上一版镜头表**漏掉了下面这几条动作行**，它们必须独立成镜，"
+                "一条都不许再省。只拆这几条，输出 1~%d 镜，covers 填对应编号。\n" % len(gap_blocks))
+        try:
+            got = await _plan_chunk(scene, assets, project_name, p_model, gap_blocks, head,
+                                    num_predict=_PLAN_PREDICT, constitution=constitution,
+                                    bindex=bindex)
+            add = [sh for sh in (got.get("shots") or []) if isinstance(sh, dict)]
+            # 只收真正认领了缺口的镜头，别的算跑题
+            add = [sh for sh in add if set(_covers_of(sh)) & set(gaps)]
+            if add:
+                plan_shots.extend(add)
+                plan_shots = _sort_by_cover(plan_shots)
+                print(f"[#359] 漏拍补镜 {len(add)} 镜（缺口 {gaps}）", flush=True)
+        except Exception as e:
+            print(f"[#359] 漏拍补镜失败：{type(e).__name__}: {e}", flush=True)
+        gaps = _cover_gaps(blocks, bindex, plan_shots)
+        if gaps:
+            print(f"[#359] 仍有动作行未成镜：{gaps}（{scene.get('name')}）", flush=True)
+
+    # ---------- 【#359】二道闸：内容对账（防 covers 虚报）+ 代码硬补镜 ----------
+    _names = {str(c.get("name") or "") for c in assets.get("characters") or []}
+    _names |= {str(p.get("name") or "") for p in assets.get("props") or []}
+    for _sh in plan_shots:
+        _names |= set(_as_list(_sh.get("characters"))) | set(_as_list(_sh.get("props")))
+    _names = {n for n in _names if n}
+    bgaps = _beat_gap_detail(blocks, bindex, plan_shots, _names)
+    if bgaps:
+        forced = _fallback_shots(bgaps, [str(s.get("shot_size") or "") for s in plan_shots])
+        plan_shots.extend(forced)
+        plan_shots = _sort_by_cover(plan_shots)
+        print(f"[#359] 内容对账补镜 {len(forced)} 镜（"
+              f"{'；'.join(g['text'][:16] for g in bgaps[:4])}）", flush=True)
 
     # 新实体：镜头表里出现、资产库没有的 → 一次调用补成完整槽位
     known_c = {c["name"] for c in assets.get("characters") or []}
@@ -485,6 +703,13 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
             detail = {}
         act = _clean_action(_as_text(detail.get("subject_action"), 120), brief)
         if not act:
+            act = brief
+        # 【#359】层 3 偶尔把"构图"当"动作"交上来：P23 s14 的 subject_action 是
+        # 「镇魔司少将上半身占据画面右侧三分之二」——一个姿势都没有，视频只能定格。
+        # 只写位置/占比、没有任何身体动作的，退回镜头表的 brief（它至少写清了谁在做什么）。
+        if act and re.search(r"(占据画面|位于画面|约占|处于画面|画幅)", act) and not re.search(
+                r"(握|推|挥|转|按|抓|松|咬|刺|抬|落|站|跪|走|看|盯|睁|闭|低|举|撞|拍|捏|扣|"
+                r"伸|收|拉|扯|撕|扔|抛|踏|踢|冲|退|扑|爬|坐|躺|撑|扶|摸|擦|点|摇头|点头)", act):
             act = brief
         _angle = _as_text(plan.get("camera_angle"))
         comp = _as_text(detail.get("composition"), 60)
@@ -569,4 +794,8 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
         "new_scenes": [],
         "new_props": cand.get("new_props") or [],
         "_detail_failed": failed,
+        # 【#359】漏拍账：补镜后仍未成镜的动作行编号（空 = 全覆盖）
+        "_uncovered": _cover_gaps(blocks, bindex, plan_shots),
+        # 内容对账后仍未落到画面的动作行（理论上为空，非空说明强制补镜也没写进动作）
+        "_beat_gaps": [g["n"] for g in _beat_gap_detail(blocks, bindex, plan_shots, _names)],
     }
