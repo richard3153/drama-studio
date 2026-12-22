@@ -643,7 +643,9 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
                     _set(db, t, status="running", started_at=now())
                     update_progress(db, t, t.progress or 0.0, "开始执行（CPU 通道）")
                 result = await fn()
-        _set(db, t, status="done", progress=1.0,
+        # 【#360】成功收尾要清掉 error：任务失败/中断后点「继续」重跑成功时，
+        # 旧错误串会一直挂在记录上（列表显示「已完成」+ 一段报错），误导排查。
+        _set(db, t, status="done", progress=1.0, error="",
              result_json=json.dumps(result, ensure_ascii=False),
              finished_at=now())
         await publish("task_update", {"task": task_to_dict(t)})

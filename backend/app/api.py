@@ -1210,6 +1210,12 @@ def cancel_task(tid: int):
             t.status = "cancelled"
             t.error = "手动取消"
             db.commit()
+            # 【#360】pending 有两种：真在排队（没有任何协程，改状态即可）和
+            # 「已派发、在等 GPU 锁」（run_task 里状态也是 pending）。后一种光改 DB
+            # 状态没用——协程拿到锁就照跑，跑完把 status 覆盖成 done，而 error 里
+            # 还留着「手动取消」，列表上出现「已完成 + 手动取消」这种自相矛盾的记录
+            # （实测 task 2390）。所以这里顺手把执行协程也撤掉。
+            task_queue.cancel_running(tid)
             return {"task_id": tid, "status": "cancelled"}
         # running：取消协程，run_task 的 CancelledError 分支负责收尾标 cancelled
         if not task_queue.cancel_running(tid):

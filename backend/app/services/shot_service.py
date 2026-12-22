@@ -68,6 +68,12 @@ VIDEO_WF_BY_MODEL = {
     # 用来压换脸/偏色这类"收敛不够"的问题。漏登记会回落到 VIDEO_WF（Wan2.1），
     # 加载后直接报"模板中不存在节点 class_type=MiniMaxH3ImageToVideo"。
     "vid_h3_turbo8": "video_h3_turbo8.json",
+    # 【#360】pi-H3 1.5（2/4 步蒸馏 + DWD 免 VAE 解码）：与 turbo 同一份底模，
+    # 换成 LakonLab pi-Flow 适配器 + pi-Flow Scheduler + DWD Decode 解码。
+    # 模板里没有 LoraLoaderModelOnly（适配器走 "Load LakonLab Adapter"），
+    # 配方 sidecar 的 lora 字段会空着，改由 adapter 字段记（见下方 _recipe）。
+    "vid_h3_pi2": "video_h3_pi2.json",
+    "vid_h3_pi4": "video_h3_pi4.json",
     # 【#204】LTX-2.3 22B distilled（本地权重）单阶段 i2v：25fps、原生音频 latent，
     # 模板由 ComfyUI blueprint `image_to_video_ltx_2_3` 简化而来（去掉了需要
     # ltx-2.3-spatial-upscaler 的二阶段上采样，本机没有那份权重）。
@@ -9084,14 +9090,20 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     # 重拍时直接读，不靠猜"这镜当时是几档出的"。
     try:
         _bs = next((n for n in wf.values() if n.get("class_type") == "BasicScheduler"), {})
+        _ps = next((n for n in wf.values() if n.get("class_type") == "pi-Flow Scheduler"), {})
         _ks = next((n for n in wf.values() if n.get("class_type") == "KSamplerSelect"), {})
         _lo = next((n for n in wf.values() if n.get("class_type") == "LoraLoaderModelOnly"), None)
+        _ad = next((n for n in wf.values() if n.get("class_type") == "Load LakonLab Adapter"), None)
         _recipe = {
             "model_key": model_key,
-            "steps": int((_bs.get("inputs") or {}).get("steps", 25)),
-            "scheduler": (_bs.get("inputs") or {}).get("scheduler", "simple"),
+            # 【#360】pi-H3 档没有 BasicScheduler（走 pi-Flow Scheduler 的少步 sigma 链），
+            # 步数必须从 pi 节点读，否则 sidecar 会写死 25 步，后续重拍/复现全错。
+            "steps": int((_bs or _ps).get("inputs", {}).get("steps", 25)),
+            "scheduler": (_bs.get("inputs") or {}).get("scheduler") or (
+                "pi-flow" if _ps else "simple"),
             "sampler": (_ks.get("inputs") or {}).get("sampler_name", "res_multistep"),
             "lora": ((_lo or {}).get("inputs") or {}).get("lora_name"),
+            "adapter": ((_ad or {}).get("inputs") or {}).get("adapter_name"),
             "seed": seed, "length": length, "fps": fps,
         }
         Path(shot.video_path).with_suffix(".json").write_text(
