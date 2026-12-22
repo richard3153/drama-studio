@@ -1,5 +1,17 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#353 赤脚进负向 + 手部取景守卫按景别收口（2026-12-22）**：#352 收尾时留的"赤脚"口子，用户点名"接着做这条"。
+
+  **① 赤脚为什么只能靠负向**：正向 `_footwear_fix` 早写了 `the feet are covered by shoes that match the outfit, no bare feet`，但 `00009`/`00017`/`00018` 连着三版光脚——脚在整幅里只占极小面积，正向句的注意力权重压不过底模先验。新增 `shot_service._barefoot_neg(shot)`：**全景/远景 + 有角色 + 剧情文字没写赤脚/光脚/赤足/裸足/袜** 三条同时成立时，往首帧负向追加 `barefoot, bare feet, bare foot, naked feet, bare toes, toes without shoes, missing shoes`。剧情本来要光脚（踩泥水）时不注入。负向注入点在 `_gen_frame` 的 `neg = _shot_neg("shot_first_frame", ...)` 之后（#353 起）。
+
+  **② 真因：手部取景守卫把"手占满画面"塞进了全景**。`#291` 为 P14 s32 加的手部特写守卫，只要动作里有"手/指/掌"且无脸词就追加 `extreme close-up on the hand only, the hand and fingers fill most of the frame, face out of frame, cropped at the wrist`，还把 `symmetric shoulders` 等人体锚点删掉。s14 动作是"**双手**死死抓住大腿两侧"→ 一个全景镜头里同时存在"全景、人占四分之一"和"手占满画面、脸出画"，模型各听一半，出成中景、人占 46%~53%（`00021`/`00022` 实测）。新增 `_part_guard_size_ok(shot)`：守卫**只在特写/近景生效**，全景/远景里"手在干什么"交给动作句与景别锚。
+
+  **③ 实测**：修完 `00024` 提示词里已无手部从句；再投一轮得 `00026`：**occ 41.7%（<42% 门槛）、QC pass 94、黑鞋、靠柜台坐地、货架压住他**。赤脚命中 4/5 版（`00022`/`00023`/`00024`/`00026` 有鞋，`00021` 仍光脚）——负向比正向稳，但不是 100%，同一条负向也会被种子吃掉。
+
+  **④ 单测** `_t353_unit.py` 25 条全绿（全景挡赤脚 / 远景挡 / 剧情赤脚不挡 / 光脚·赤足·裸足·袜同族不挡 / 中近特写不挡 / 空镜不挡 / blocking·task 里的赤脚也认 / None 安全 / 守卫景别开关 6 条 / 两处调用点接线自证）。回归 `_t347_prompt_unit.py` 34 条仍全绿。
+
+  **⑤ 收尾**：s14 `first_frame_path` 回写 `00026`、`qc_status="pass"`，`00021`~`00025` 已删，`00015` 留作回退。
+
 - **#352 量测 + 重投闭环：把"人占画高"从提示词祈祷改成像素级判据（2026-12-22）**：#351 四轮都卡在"提示词在 36% 见底、同一套词能掷出 36%~50%"。这轮补上**量测**，让它可判死、可自动重掷。
 
   **① 新增 `backend/app/services/body_qc.py`**：COCO 人体姿态 ONNX（`yolov8n-pose.onnx`，13.5 MB，取自镜像 `hf-mirror.com/Xenova/yolov8n-pose`，符合"模型只走 hf-mirror"约束），纯 onnxruntime + numpy + cv2 手写解码（letterbox / 置信度 / NMS / 反变换），**不 import ultralytics、不 import torch**、不占显存、单帧 40~120 ms。权重放 `D:\WFMJ\tools\body_pose\`，与 `hand_yolo11n_pose.onnx` 同一策略（AGPL 导出权重不入 git）。

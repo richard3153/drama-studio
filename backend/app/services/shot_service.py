@@ -211,6 +211,49 @@ NEGATIVE = ("nsfw, lowres, bad anatomy, bad hands, text, watermark, "
             + NO_PANEL_NEG + ", " + ANTI_OVER_RENDER_NEG)
 
 
+# 【#353】赤脚负向：正向写"穿鞋"挡不住（P21 s14 三版实测），负向才管用。
+_FEET_SIZES = ("全景", "远景")
+_SHOE_WORD_RE = re.compile(
+    r"赤脚|光脚|赤足|裸足|袜|barefoot|bare feet|bare foot|naked feet|shoes?|boots?|"
+    r"sneakers?|sandals?|slippers?|footwear", re.I)
+
+
+def _part_guard_size_ok(shot) -> bool:
+    """【#353b】"手部特写取景守卫"（#291）只该在特写/近景里生效。
+
+    全景/远景里动作提到"双手抓住大腿"是常态，把它判成"手部特写"就会往正向里塞
+    "手占满画面、脸出画"，与景别锚直接对撞（P21 s14 实测：出成中景、人占 53%）。
+    """
+    _sz = str(getattr(shot, "shot_size", "") or "")
+    return any(k in _sz for k in ("特写", "近景", "close"))
+
+
+def _barefoot_neg(shot) -> str:
+    """全景/远景里挡"光脚"。返回空串表示不需要（剧情就是赤脚、或景别看不到脚）。
+
+    P21 s14（林默靠墙滑坐在地）：`_footwear_fix` 已把"the feet are covered by shoes"
+    写进正向提示词，模型仍然连着三版画成光脚——正向提醒对脚这一小块区域的权重太低。
+    负向词（barefoot / bare feet）是这类"缺件"缺陷唯一稳定的旋钮。
+    """
+    if shot is None:
+        return ""
+    try:
+        size = str(getattr(shot, "shot_size", "") or "")
+        if size not in _FEET_SIZES:
+            return ""
+        chars = str(getattr(shot, "characters_json", "") or "").strip("[] ")
+        if not chars or chars in ("{}", "null"):
+            return ""
+        blob = " ".join(str(getattr(shot, k, "") or "") for k in
+                        ("subject_action", "blocking", "state", "composition", "task"))
+        if re.search(r"赤脚|光脚|赤足|裸足|袜|barefoot|bare feet", blob, re.I):
+            return ""      # 剧情本来就要光脚（踩泥水、拖鞋掉了），不能挡
+        return (", barefoot, bare feet, bare foot, naked feet, bare toes, "
+                "toes without shoes, missing shoes")
+    except Exception:
+        return ""
+
+
 # 【#194 真根因】全局负向里有一串"禁止写字"的词：text / gibberish letters /
 # printed words / typography / logo / badge text / signage / signature。
 # 模型被明令"不许出现文字"，可道具上又必须读出内容，它就只能"假装写字"——
@@ -6331,6 +6374,13 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     neg = _shot_neg("shot_first_frame", preset,
                     negative_for(preset, no_hands=_no_hands, beauty=_beauty_of(project)),
                     genre=genre)
+    # 【#353】赤脚只能靠负向压：正向 `_footwear_fix` 写的 "the feet are covered by shoes
+    # that match the outfit, no bare feet" 实测被模型当软建议——P21 s14 的 9/17/18 三版
+    # 全是光脚（同一句正向提示词在，图里还是赤脚）。Qwen/SDXL 对负向词的服从度高得多，
+    # 所以这里补一条结构化负向：全景/远景 + 有角色 + 剧情没写赤脚 → 挡 barefoot。
+    _bare_neg = _barefoot_neg(shot)
+    if _bare_neg:
+        neg = (neg + _bare_neg) if neg else _bare_neg.lstrip(", ")
     if _ext_neg and not _no_hands:
         neg = (neg + ", " + ", ".join(_ext_neg)) if neg else ", ".join(_ext_neg)
     aneg = _action_tokens(shot, "negative")
@@ -6416,7 +6466,15 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     try:
         _pb = _action_blob(shot)
         _face_strong = bool(re.search(_FACE_ZH_RE.pattern, _pb or ""))
-        if _pb and _PORTRAIT_PART_RE.search(_pb) and not _face_strong \
+        # 【#353b】这条守卫只管"局部特写"镜，必须按景别收口：P21 s14 是全景
+        # （人靠墙滑坐在地、双手抓住大腿），动作里有"双手"→ 命中 _PORTRAIT_PART_RE、
+        # 又没有脸词 → 守卫把 "extreme close-up on the hand only, ... face out of frame,
+        # cropped at the wrist" 塞进一个全景镜头，还顺手把 "symmetric shoulders" 这类
+        # 人体锚点删了。00021/00022 两版的"中景构图 + 人占 53%"就是这条从句拱出来的：
+        # 正向里同时存在"全景、人只占四分之一"和"手占满画面、脸出画"，模型各听一半。
+        # 全景/远景里"手在做什么"交给动作句和景别锚，不需要手部取景守卫。
+        _part_size_ok = _part_guard_size_ok(shot)
+        if _part_size_ok and _pb and _PORTRAIT_PART_RE.search(_pb) and not _face_strong \
                 and not _FACE_CUE_RE.search(_pb):
             _clause = ("extreme close-up on the hand only, the hand and fingers fill most of "
                        "the frame in the foreground, palm and knuckles clearly visible, "
