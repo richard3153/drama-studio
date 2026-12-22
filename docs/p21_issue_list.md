@@ -339,8 +339,11 @@ i2v 每镜只吃一张首帧，其余人物/场景信息全靠文字。P21 s17 �
 编号即 `<Picture N>`（首帧排第一，因为 r2v 没有 first_frame 输入，第一张图就是构图锚）。
 封顶 8 张：8G 卡 VAE 逐张编码，超过 4–5 张边际收益趋零。
 
-踩坑：autogrow 的 API 键是**扁平** `ref_image_0..8`（不是 `ref_images.ref_image_0`）。
-验证方式不烧 GPU——把 SaveVideo 摘掉再提交，返回 `Prompt has no outputs` 就说明键被接受。
+踩坑（实跑才抓到）：autogrow 参考图在 API 里必须是**嵌套 dict**
+`{"ref_images": {"ref_image_0": [节点, 0]}}`。写成扁平 `"ref_image_0": [...]` **能过图校验**
+（返回 `Prompt has no outputs` 就以为通了），执行时才报
+`execute() got an unexpected keyword argument 'ref_image_0'`。教训：**"图校验通过"不等于"能执行"**，
+autogrow 这类动态输入必须真跑一条才算验证。顺带发现 s15 是定格镜（不走 H3），拿它测 r2v 测不到。
 
 ### 27. 改一帧缺陷要重出整镜 20 分钟
 

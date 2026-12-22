@@ -568,9 +568,10 @@ first_frame 输入，第一张图必须当构图锚）；**Retake**（`video_h3_
 `video_retake.py` + `POST /api/shots/{id}/retake`）用 `LoadVideo → GetVideoComponents →
 H3Retake` 只重做 start..end 那几秒，输出仍是整条片、原位回写，原片自动备份成
 `*_pre_retake01.mp4`。出片时把采样配方写进片旁 `.json` sidecar，重拍读它选模板与步数
-（带 turbo LoRA 的片必须走 turbo 模板），否则窗口内外质感会跳。三张模板图均通过
-ComfyUI 图校验，`_t354_unit.py` 39 条全绿；坑：autogrow 的 API 键是扁平 `ref_image_N`，
-`start/end` 会吸附到约 0.14 s 的 latent 网格。
+（带 turbo LoRA 的片必须走 turbo 模板），否则窗口内外质感会跳。
+两个只靠实测才抓得到的坑：autogrow 参考图在 API 里必须是**嵌套** `{"ref_images":{"ref_image_0":…}}`
+（扁平写法能过图校验、跑起来才报 `unexpected keyword argument`）；`start/end` 会吸附到约 0.14 s
+的 latent 网格。`_t354_unit.py` 41 条全绿，s17 已用 r2v 真跑进采样。
 
 ---
 

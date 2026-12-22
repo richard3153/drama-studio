@@ -112,9 +112,17 @@ def attach(wf: dict, refs: list[dict], uploaded: list[str]) -> dict:
     """把参考图节点注入 r2v 工作流：wf 里不预置 LoadImage，避免占位文件名校验失败。
 
     uploaded 与 refs 一一对应（已是 ComfyUI input 目录下的相对文件名）。
+
+    【#354 现场】autogrow 输入在 API 里必须是**嵌套 dict**：`ref_images: {ref_image_0: [节点,0]}`。
+    写成扁平 `ref_image_0: [节点,0]` 也能过图校验（动态路径认），但真正执行时会变成
+    `execute() got an unexpected keyword argument 'ref_image_0'` —— 校验过了、跑起来才炸。
     """
+    if not refs:
+        return wf
+    box: dict = {}
     for i, (ref, name) in enumerate(zip(refs, uploaded)):
         nid = str(200 + i)
         wf[nid] = {"class_type": "LoadImage", "inputs": {"image": name}}
-        wf["104"].setdefault("inputs", {})[f"ref_image_{i}"] = [nid, 0]
+        box[f"ref_image_{i}"] = [nid, 0]
+    wf["104"].setdefault("inputs", {})["ref_images"] = box
     return wf
