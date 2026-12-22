@@ -194,6 +194,29 @@
   `no sea of clouds, no floating peaks in the distance, no misty mountain ridges`。
 - 复验：s2 提示词尾部已带该否定，待本批出图确认画面。
 
+### 19. 内景反过来漏天（军帐后墙敞开、看见雪山云海）
+
+- 证据：s8 / s10 都是「镇魔司大帐 [内][夜]」，背景敞开着一大片雪山云海。
+- 根因：`fully enclosed by walls and a roof` 这句只写在**场景板模板**（`design_board`）里，
+  分镜提示词从来没带过；模型按仙侠先验把后墙去掉了。
+- 修法：`_sky_guard` 增内景分支——补 `the space is fully enclosed by walls and a roof,
+  the sky is not visible, only one narrow doorway closed by a felt curtain,
+  no landscape inside the room`。
+
+### 20. 内景被压成黑底剪影（s7 / s9 只有两个人浮在黑场里）
+
+- 证据：s7、s9 帐内两两对峙，背景纯黑，穹顶帷幔地毡全没了。
+- 根因：两镜 light 槽是「冷蓝主光 + 高反差 + 剑光强补」，夜景内景只有冷蓝侧光时，
+  环境细节全掉进黑里；再叠一句"人只占画面三分之一"，模型索性只画人。
+- 修法：同一处内景句补"the interior is lit and readable, warm bronze oil lamps,
+  carved beams and draped fabric clearly visible"。
+
+### 21. 手部畸形（s4 伸手镜五指粘连、s5 手与剑融合）
+
+- 现状：负向词与正向解剖锚都在，但"伸手/握剑"这类镜仍出粘连。
+- 判断：当前底模的手部上限，靠提示词到顶了。下一轮应走**局部重出（inpaint）+ hand_qc 拦截**，
+  而不是继续加形容词。
+
 
 ---
 

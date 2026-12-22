@@ -7248,24 +7248,42 @@ _UMBRELLA_OPEN_CN = ("撑开雨伞", "撑伞", "撑开伞", "打开伞", "举伞
 # 所以对这类近地外景补一句否定，把天空压回"阴沉/夜色"。
 _CLOUD_NEG = (", overcast night sky with heavy low cloud, the sky dark and storm-lit, "
               "no sea of clouds, no floating peaks in the distance, no moon")
+# 【#359k P23 s8/s10 现场】内景（军帐）反过来漏天：帐后敞开着一大片雪山云海。
+# 场景概念里没有"封闭"这句（那句话只写在场景板模板里），分镜提示词就只剩"帐内+夜"，
+# 模型按仙侠先验把后墙去掉。内景必须写死"有墙有顶、天空不可见、只一个门帘"，
+# 并补一句"内景是亮的、能看清结构"——s7/s9 两镜因为只有冷蓝主光，整个帐内被压成纯黑。
+_INTERIOR_CLOSE = (", the space is fully enclosed by walls and a roof, the sky is not visible, "
+                   "only one narrow doorway closed by a felt curtain, no landscape inside the "
+                   "room, the interior is lit and readable, warm bronze oil lamps, carved "
+                   "beams and draped fabric clearly visible")
 _LOW_GROUND_RE = re.compile(r"废|荒|野|战场|山道|林间|村|镇|墓|洞|谷底")
 
 
 def _sky_guard(prompt: str, scene_text: str, int_ext: str) -> str:
-    """近地外景把天空写死成"低压阴云夜色"，不给仙侠陈词留口子。
+    """天空/空间守卫：近地外景压云海仙山，内景写死"封闭 + 有光"。
 
-    【#359i 第二版现场】只写否定（no sea of clouds）没用：s2 第二版照样是云海 + 明月 +
-    悬浮山峰。底模对否定的响应远弱于题材先验，所以这里改成**正向描述**（heavy low cloud /
-    dark storm light）再带两句否定，让它画的是一个具体的天，而不是"不要画什么"。
+    【#359i 第二版现场】外景只写否定（no sea of clouds）没用：s2 照样是云海 + 明月 +
+    悬浮山峰。底模对否定的响应远弱于题材先验，所以改成**正向描述**（heavy low cloud /
+    dark storm light）再带两句否定，让它画一个具体的天。
+
+    【#359k】内景走反向的同一原理：不写"墙"，模型就自己开窗。内景补"四面有墙体有顶、
+    天空不可见、只一道门帘"，并补"内景是亮的"，否则夜景内景会被压成黑底剪影。
     """
     p = str(prompt or "")
-    if str(int_ext or "").strip() != "外" or not p:
+    _ie = str(int_ext or "").strip()
+    if not p:
         return p
-    if "heavy low cloud" in p.lower():
-        return p
-    if not _LOW_GROUND_RE.search(str(scene_text or "")):
-        return p
-    return p + _CLOUD_NEG
+    if _ie == "外":
+        if "heavy low cloud" in p.lower():
+            return p
+        if not _LOW_GROUND_RE.search(str(scene_text or "")):
+            return p
+        return p + _CLOUD_NEG
+    if _ie == "内":
+        if "fully enclosed by walls" in p:
+            return p
+        return p + _INTERIOR_CLOSE
+    return p
 
 
 def _umbrella_guard(prompt: str, cn_text: str) -> str:
