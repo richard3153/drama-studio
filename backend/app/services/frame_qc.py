@@ -492,8 +492,30 @@ def _norm_props(items) -> list[str]:
     return out
 
 
+# 【#355】道具名中英别名：VL 报的是英文（"brown leather strap"），期望名是中文。
+# 汉字重合为 0 时靠这张表兜一层，只收"一眼确定是同一件东西"的词。
+_PROP_EN_WORDS = (
+    (("背带", "挎带", "肩带"), ("strap", "sling")),
+    (("收录机", "录音机"), ("cassette player", "boombox", "radio", "recorder")),
+    (("卡带", "磁带", "录音带"), ("cassette", "tape")),
+    (("纸片", "纸条", "纸"), ("paper", "note", "slip", "sheet")),
+    (("车票", "票"), ("ticket",)),
+    (("名单", "名册"), ("list", "roster", "register")),
+    (("登记簿", "簿", "册"), ("ledger", "booklet", "register", "book")),
+    (("工牌", "胸牌", "证件"), ("badge", "id card", "lanyard")),
+    (("吉他",), ("guitar",)),
+    (("手表", "腕表"), ("watch",)),
+    (("雨伞", "伞"), ("umbrella",)),
+    (("瓶子", "瓶"), ("bottle",)),
+    (("刀具", "刀"), ("knife", "blade")),
+    (("手机",), ("phone",)),
+    (("眼镜",), ("glasses",)),
+    (("钥匙",), ("key",)),
+    (("信封", "信"), ("envelope", "letter")),
+)
+
+
 def _prop_hit(expected: str, seen: list[str]) -> bool:
-    """道具是否入画：期望名或被看见的物件名，任一方含对方的关键片段即算命中。"""
     e = expected.strip()
     if not e:
         return True
@@ -505,6 +527,18 @@ def _prop_hit(expected: str, seen: list[str]) -> bool:
         # 至少 2 个连续汉字重合（"乘客名单" vs "名单"、"公交票" vs "车票"）
         for i in range(len(e) - 1):
             if e[i:i + 2] in s:
+                return True
+    # 【#355 P22 s7 现场】VL 用英文报道具（"brown leather strap"），
+    # 期望名是中文"吉他背带" → 汉字重合为 0，判"道具没入画"，
+    # 而那条背带明明压在肩上。中英别名兜一层。
+    _el = e.lower()
+    _seen_l = [str(x).lower() for x in seen if x]
+    for zh, ens in _PROP_EN_WORDS:
+        if any(z in _el for z in zh):
+            # 中文同义：期望"吉他背带"、VL 答"肩带" —— 两个汉字不重合，仍算同一件
+            if any(any(z in s for z in zh) for s in _seen_l):
+                return True
+            if any(w in s for s in _seen_l for w in ens):
                 return True
     # 纸类宽容：期望是"名单/票/信/文件"，模型只要认出"纸/纸张/文件"就算它在画面里
     # （2b 级模型读不出纸上的具体名目，硬要求它会一律判缺件——实测"乘客名单"被
@@ -1106,6 +1140,14 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # 或在特写里被手挡住（P9 s11 实测：名单就在画面正中，Q2 仍返回空数组，判 fail）。
     # 但 Q3 会稳定报出载体，所以纸类道具在"有字 + 载体是纸/单据/表格"时视为已入画。
     if expect_props and not any(_prop_hit(p, seen_props) for p in expect_props):
+        # 【#355 P22 s7】Q2（道具列表）会整题空答（raw_q4=null → seen=[]），
+        # 而 Q5 明确报出 item="肩带"。列表取不到时用 Q5 的 item 兜底，
+        # 否则一张"背带压在肩上"完全正确的图被判"道具没入画"（连续两版复现）。
+        _q5i = str((q5 or {}).get("item") or "").strip() if isinstance(q5, dict) else ""
+        if not seen_props and _q5i and _q5i.lower() not in (
+                "无", "none", "没有", "无道具", "null", "-", "n/a"):
+            seen_props = [_q5i]
+    if expect_props and not any(_prop_hit(p, seen_props) for p in expect_props):
         _q3 = q3 or {}
         _car = str(_q3.get("carrier") or "")
         if _q3.get("has_text") and re.search(r"纸张|单据|纸|表格|文档|文件|单页", _car) \
@@ -1351,6 +1393,18 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         if _veh:
             _limit = max(_limit, 1.30)
             covered = False
+        # 【#355 P22 s7】穿戴类（back带/腰带/围巾/绳…）不走"一只手拿得住"：
+        # 它本来就不是拿在手里的东西，VL 必然答 hand_ok=no。
+        # 斜挎时也会横跨躯干，"遮住一半/多半"同样不该算错——只认"整个上身/全身"。
+        _wear = False
+        try:
+            from .character_bible import is_wearable as _is_wearable
+            _wear = _is_wearable(_prop5 or (_tmp_props[0] if _tmp_props else ""))
+        except Exception:
+            _wear = False
+        if _wear:
+            _limit = max(_limit, 0.95)
+            covered = bool(re.search(r"整个上身|全身", covers))
         # 容差：特写镜里道具本来就占画面大（镜头怼着票面拍），不能按全景的比例尺判。
         # 所以取 max(1.5×上限, 0.45) 当阈值——0.45 以下一律不判错，避免误杀真实特写。
         # 【#247】特写/近景一律不算"占身高"：画面里没有完整人体，VL 只能拿局部估比例，
@@ -1361,9 +1415,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             items.append({"k": "prop_scale", "ok": True, "st": "unknown",
                           "why": "比例未取证（VL 没答），跳过"})
             _unverified.append("prop_scale")
-        elif (not hand_ok and not _veh) or covered or over_size:
+        # 【#355 P22 s1 现场】全景里 VL 会把"插在货架上的卡带"报成 hand_ok=false，
+        # 而量化占高只有 5%（远在上限内）。占高已经证明它拿得住，hand_ok 就不该单独定死。
+        _ratio_ok = bool(_limit and 0 < _ratio <= _limit)
+        if ((not hand_ok and not _veh and not _wear and not _ratio_ok)
+                or covered or over_size):
             _bits = []
-            if not hand_ok and not _veh:
+            if not hand_ok and not _veh and not _wear and not _ratio_ok:
                 _bits.append("一只手拿不住")
             if covered:
                 _bits.append(f"遮住{covers}")

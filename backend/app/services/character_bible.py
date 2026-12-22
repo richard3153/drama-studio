@@ -250,6 +250,18 @@ _VEHICLE_WORDS = ("electric bicycle", "electric scooter", "e-bike", "ebike", "mo
                   "踏板车", "自行车", "三轮车")
 _PANEL_WORDS = ("poster", "海报", "banner", "横幅", "board", "告示", "billboard",
                 "map", "地图", "flag", "旗")
+# 【#355 P22 s7 现场】穿戴类道具（背带/腰带/绳/围巾/领带…）天生"不是一只手拿的"，
+# 且斜挎时会横跨半个躯干。QC 原来拿 hand_ok=no + covers 判"道具比例失真"，
+# 一张完全正确的"背带压肩特写"被判 58 分死掉（连续两版复现）。
+_WEARABLE_WORDS = ("strap", "belt", "sash", "scarf", "tie", "necklace", "pendant",
+                   "bracelet", "watch band", "glove", "apron", "garter", "harness",
+                   "背带", "腰带", "皮带", "挎带", "肩带", "绳", "索", "围巾", "领带",
+                   "项链", "吊坠", "手链", "手镯", "手套", "围裙", "袖标", "臂章")
+
+
+def is_wearable(text: str) -> bool:
+    t = str(text or "").lower()
+    return bool(t) and any(w in t for w in _WEARABLE_WORDS)
 _SHEET_WORDS = ("report", "通报", "document", "文件", "letter", "信", "photo", "照片",
                 "book", "册", "menu", "单页", "form", "声明", "notice")
 _CATEGORY_HINT = (

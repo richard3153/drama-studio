@@ -647,6 +647,40 @@ def is_costume_prop(name: str = "", subject: str = "", details: str = "") -> boo
     return any(w in blob for w in COSTUME_PROP_WORDS)
 
 
+def _cjk_paper_name(name: str):
+    """中文名本身是否有"纸面"语义 → True / False / None（名字里没有汉字时返回 None）。
+
+    【#355 P22 现场】英文槽位判纸会误伤：
+      · 双卡收录机 subject 里写了 "a crumpled paper sleeve partially protruding"
+        → 命中 `paper`，收录机被判成纸 → 生成 paper_spec + text_content="双卡收录机"，
+        出图有往机身上写道具名的风险；
+      · 吉他背带 subject 里的 "label / patch" 同理，最后连 text_content="吉他背带"
+        都被当成纸面要写的字，s10 的纸片文字里就混进了"吉他背带"四个字。
+    中文道具名是**人写的、语义最准的一槽**，所以：名字有汉字时以名字为准，
+    英文 subject/details 只在没有中文名（或中文名判不出）时兜底。
+    """
+    n = (name or "").strip()
+    if not n or not any("\u4e00" <= c <= "\u9fa5" for c in n):
+        return None
+    if any(t in n for t in PAPER_NAME_ZH):
+        return True
+    if n.endswith("卡"):
+        return True
+    return False
+
+
+# 纸面类中文名token（判"这个名字是不是纸/卡/册/票据"）
+PAPER_NAME_ZH = (
+    "纸", "信封", "信纸", "信件", "条子", "字条", "纸条", "名单", "清单", "单子", "单据",
+    "车票", "门票", "发票", "票据", "票", "证件", "执照", "证", "册", "簿", "本子", "日记",
+    "笔记", "账本", "账页", "书页", "页", "报纸", "海报", "告示", "公告", "招贴", "传单",
+    "启事", "通知", "地图", "图纸", "图样", "照片", "相片", "牌", "匾", "签名", "帖", "符",
+    "状纸", "稿纸", "手稿", "协议", "契约", "合同", "函", "卷宗", "卷", "笔录", "菜单",
+    "乐谱", "曲谱", "字据", "借条", "收据", "回执", "便签", "便条", "贴纸", "标签",
+    "说明书", "手册", "竹简", "帛书", "绢帛", "婚书", "证书", "书信", "手书", "遗书", "血书",
+)
+
+
 def is_flat_prop(subject: str = "", details: str = "", name: str = "") -> bool:
     """道具是不是"扁平纸面类"（纸/卡/票/照/书页/地图）。
 
@@ -657,6 +691,10 @@ def is_flat_prop(subject: str = "", details: str = "", name: str = "") -> bool:
     blob = " ".join(str(x or "") for x in (subject, details, name)).lower()
     if not blob.strip():
         return False
+    # 【#355】中文名有汉字时以名字为准（见 _cjk_paper_name 的现场说明）
+    _by_name = _cjk_paper_name(name)
+    if _by_name is not None:
+        return _by_name
     import re as _re
     # 【2026-12-09 坑】反例原来是 `w in blob` 子串匹配，"standard A5 paper" 里的
     # "standard" 命中 "stand"，把一张标准纸判成非扁平 → 正反面样张不出、又退回

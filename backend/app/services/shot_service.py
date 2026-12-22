@@ -6386,6 +6386,17 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     aneg = _action_tokens(shot, "negative")
     if aneg:
         neg += f", {aneg}"
+    # 【#355 P22 s7 现场】特写镜（人+道具占满画面）时，背景只剩边缘一条，
+    # 模型会把"夜 + 霓虹"当成"港式夜市街"，室内唱片行被画成旺角马路
+    # （货架变路边摊、窗外变街景）。场景名是硬事实，室内镜补一条负向把街景挡住。
+    if _indoor_shot(shot) is True:
+        _scene_txt = " ".join(str(x or "") for x in
+                              (prompt, getattr(shot, "scene_name", ""),
+                               getattr(shot, "int_ext", ""))).lower()
+        if not any(k in _scene_txt for k in ("街", "street", "马路", "巷", "alley", "市集", "market")):
+            neg += (", outdoor street, roadside market stalls, night market, traffic, "
+                    "passing cars, pedestrians on the pavement, shopfronts across the road, "
+                    "open sky")
     # 【#325 P18 实测】前现代场景（墓道/古代/汉）里模型会自己装现代照明：
     # S5 空墓道首帧画出一排**带电线的小射灯**，S9 的青铜灯被画成现代提灯。
     # 提示词里没有任何现代词，这是底模的"黑暗场景默认用灯"先验，只能靠负面压。

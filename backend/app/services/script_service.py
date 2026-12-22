@@ -1594,6 +1594,14 @@ _PART_ANATOMY_ZH = re.compile(r"指节|指尖|手指|掌心|手掌|手腕|拳头
 _PART_FACE_ZH = re.compile(r"脸|面部|眼|目光|眼神|表情|嘴|嘴角|眉|五官|泪|脸颊|下巴|头发")
 # 物件/别处为主的近景：喉结、手机屏、屏幕这些虽然带"手"字，画面主体不是手
 _PART_OFF_ZH = re.compile(r"喉|脖|颈|手机|屏幕|键盘")
+# 【#355 P22 s7 现场】「吉他背带勒进瘦削的肩膀、指腹在皮革上磨出红痕」——动作里
+# **一个角色名都没有**，却是拍人的局部，`_prop_closeup_vars` 只看"有没有点名角色"
+# 就判成纯物件特写，追加 `object only, no person in frame`，出图是一条背带平铺在
+# 纸面上（还带印刷字）。所以"物件特写"的判据必须再加一条：动作里出现身体部位，
+# 就说明人得在画内（只是局部构图），不能按空镜处理。
+_BODY_CONTACT_ZH = re.compile(r"肩|后背|背|手臂|胳膊|小臂|前臂|臂|肘|腕|手背|手掌|掌心|"
+                              r"指腹|指节|指尖|手指|指甲|胸口|胸|腰|腹|颈|脖|腿|膝|脚|踝|"
+                              r"皮肤|发梢|鬓|耳根|虎口")
 # 动作里点名的道具：这类"手+物"特写要把物件留在画内，不能拍成空拳
 _PART_PROP_ZH = re.compile(r"工牌|文件|芯片|手机|信封|钥匙|书|册|票|卡|药|刀|绳|"
                            r"灯|灯笼|纱灯|兔子灯|剪纸|红纸|纸|鼓|伞|扇|簪|符|镜|碗|盏|杯|卷轴")
@@ -1725,6 +1733,87 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
     }
 
 
+# 物件"贴身"的部位（#355 P22 s7）：动作拍的是"身体某处 + 压在它上面的东西"，
+# 既不是整张脸的特写，也不是只有物件的空镜。
+_BODY_ANCHOR_ZH = ("肩膀", "肩头", "肩", "后背", "背部", "胸口", "胸膛", "腰", "腰侧",
+                   "膝盖", "手腕", "脖颈", "脖子", "手臂", "小臂", "手背", "掌心", "指腹")
+_BODY_ANCHOR_EN = {
+    "肩膀": "shoulder", "肩头": "shoulder", "肩": "shoulder",
+    "后背": "upper back", "背部": "back", "胸口": "chest", "胸膛": "chest",
+    "腰": "waist", "腰侧": "side of the waist", "膝盖": "knee", "手腕": "wrist",
+    "脖颈": "back of the neck", "脖子": "neck", "手臂": "upper arm",
+    "小臂": "forearm", "手背": "back of the hand", "掌心": "palm", "指腹": "fingertip pad",
+}
+
+
+def _outfit_of(looks: str) -> str:
+    """从角色外观串里抽出服装片段（只留衣物词所在的逗号分段）。
+
+    【#355 第三版现场】局部特写把 char_short 清空后，服装只剩"参考图"这一条线索，
+    写实底模把灰西装画成蓝色衬衫（QC 判 identity fail）。服装必须写进文字。
+    """
+    _CLOTH = ("blazer", "jacket", "shirt", "t-shirt", "tee", "coat", "trench",
+              "sweater", "hoodie", "vest", "uniform", "dress", "skirt", "trousers",
+              "pants", "jeans", "shorts", "sneakers", "shoes", "boots", "loafers",
+              "scarf", "apron", "西装", "衬衫", "外套", "大衣", "毛衣", "校服",
+              "长裤", "牛仔裤", "裙", "鞋")
+    out = []
+    for seg in str(looks or "").split(","):
+        s = seg.strip()
+        if s and any(w in s.lower() for w in _CLOTH):
+            out.append(s)
+    return ", ".join(out)
+
+
+def _body_detail_vars(zh_action: str, shot_size: str, props, char_names,
+                      looks: str = "") -> dict | None:
+    """物件贴在身上的**局部特写**（背带勒肩、纸片贴胸口、绳子缠手腕）。
+
+    【#355 P22 s7 现场】镜头卡是「吉他背带勒进瘦削的肩膀，指腹在皮革上磨出红痕」，
+    但没有任何现成模板管这一类：`_part_shot_vars` 只管手/脚，落不进来；
+    `_prop_closeup_vars` 只管"没有人的纯物件"，也落不进来。两条都不接，
+    于是退回通用 `close-up, the subject fills the frame edge to edge, POV shot`——
+    Qwen 把"subject"理解成整个人，出成"阿俊伸手冲着镜头"，五指还糊在一起。
+
+    这类镜的正解是**把脸挤出画外、只留那一个部位与压在它上面的物件**：
+    既保住"人在场"（不是空镜），又不会把整张脸放大成肖像。
+    """
+    z = (zh_action or "").strip()
+    if not z or "特写" not in (shot_size or ""):
+        return None
+    if not props or not [c for c in (char_names or []) if str(c).strip()]:
+        return None
+    part = ""
+    for w in _BODY_ANCHOR_ZH:
+        if w in z:
+            part = w
+            break
+    if not part:
+        return None
+    en = _BODY_ANCHOR_EN.get(part) or "shoulder"
+    # 【#355】服装写死：只靠参考图会被换成别的颜色/款式（灰西装→蓝衬衫）。
+    _fit = _outfit_of(looks) or "the same outfit as the character reference sheet"
+    return {
+        "char_short": "",
+        "framing_short": f"close-up on the {en} only",
+        "prefix": (f"close-up detail shot of the {en} only, the prop pressed against the {en}, "
+                   f"the material of the prop and the skin meet in sharp focus, "
+                   # 【#355 第一版现场】写"部位占满画面"会把衣服一起脱掉（灰西装变裸肩），
+                   # 改成"紧但留住领口与衣边"，服装锚不能丢。
+                   f"the frame is tight on the {en} while the collar and the garment edge stay visible, "
+                   f"the body part is attached to a torso that leaves the frame, "
+                   f"a single hand rests on the prop, only the palm and the fingertips in frame, "
+                   f"the person wears exactly the garment of the character reference sheet, "
+                   f"wardrobe: {_fit}, "
+                   f"the prop keeps its real size against the body, no wider than two fingers, "
+                   f"it never covers the torso"),
+        "suffix": (f"the face and the head stay out of frame, cropped above the collarbone, "
+                   f"only that one hand is visible, no other hands, no disembodied limb, "
+                   f"the prop keeps its real width against the body, "
+                   f"the outfit is unchanged from the character sheet"),
+    }
+
+
 def _prop_closeup_vars(zh_action: str, shot_size: str, props, char_names) -> dict | None:
     """物件特写：动作句里根本没提人，但拆解仍挂着角色 → 画面里就不该有人。
 
@@ -1738,7 +1827,7 @@ def _prop_closeup_vars(zh_action: str, shot_size: str, props, char_names) -> dic
         return None
     if any(n and n in z for n in (char_names or [])):
         return None
-    if _PART_FACE_ZH.search(z) or _PART_ANATOMY_ZH.search(z):
+    if _PART_FACE_ZH.search(z) or _PART_ANATOMY_ZH.search(z) or _BODY_CONTACT_ZH.search(z):
         return None
     return {"char_short": "",
             "suffix": "object only, no person in frame, macro product shot"}
@@ -2522,6 +2611,23 @@ async def _chat_json(prompt: str, system: str, *, model: str = "",
 
 # ---------- 1. 大纲（第三章：高概念 + 强钩子） ----------
 
+# 【#355】哪些题材不该吃「耳光 + 血人抬头笑」那套钩子规则。
+# 判据：1) 命中怀旧/文艺模板；2) 题材键属于年代/悬疑情感向；3) 创意文本明显是散文/歌曲/告别向。
+_RESTRAINED_GENRES = ("niandai",)
+_RESTRAINED_IDEA_KW = ("歌", "磁带", "卡带", "唱片", "旧物", "告别", "回忆", "怀旧",
+                       "老照片", "毕业", "祖父", "母亲", "父亲", "信")
+
+
+def _restrained_genre(genre, idea: str, tpl: str = "") -> bool:
+    """→ True 表示用「克制式钩子」规则，不套爽剧结构。"""
+    g = str(genre or "").strip()
+    if g in _RESTRAINED_GENRES or "怀旧" in str(tpl or ""):
+        return True
+    text = str(idea or "")
+    # 至少两个怀旧/情感关键词才算（单个「歌」字太容易误判爽剧里的一句台词）
+    return sum(1 for k in _RESTRAINED_IDEA_KW if k in text) >= 2
+
+
 async def generate_outline(db, task, params: dict) -> dict:
     """一句话/大纲 → 高概念 + 人物小传 + 分集大纲。params: {project_id, idea, num_episodes, genre?}
 
@@ -2541,20 +2647,47 @@ async def generate_outline(db, task, params: dict) -> dict:
         idea = (getattr(p, "description", "") or "").strip()
     if not idea:
         raise RuntimeError("缺少创意输入：请在大纲输入框填写一句话描述或大纲")
+    _tpl = golden.match_template(str(params.get("genre") or ""), idea)
+    _label = ""
+    try:
+        from ..style_vocab import GENRE_LABELS
+        _label = GENRE_LABELS.get(str(params.get("genre") or ""), "")
+    except Exception:
+        _label = ""
+    _genre_txt = (f"{_label}（{params.get('genre')}）" if _label
+                  else (params.get("genre") or "不限"))
     system = (
         "你是资深短剧策划。第一步用高概念公式提炼卖点：熟悉设定 + 颠覆性反差 = 高概念。"
         "第二步按三幕剧逻辑拆分集：每集解决一个具体矛盾（小反转），结尾设强钩子。\n"
-        + golden.outline_rules() + "\n"
+        + golden.outline_rules(restrained=_restrained_genre(params.get("genre"), idea, _tpl)) + "\n"
         '输出 JSON：{"high_concept":"一句话卖点","characters":[{"name":"","brief":"身份+性格反差+欲望"}],'
         '"episodes":[{"idx":1,"title":"","summary":"150-300字梗概","hook":"本集结尾钩子一句话"}]}'
-        "episodes 数组必须恰好包含要求的集数，一集都不能少。"
+        "episodes 数组必须恰好包含要求的集数，一集都不能少。\n"
+        # 【#355】设定守恒：P22 冒烟时用户给的 1997 唱片行 / 阿珊 / 阿俊 / 一盘磁带，
+        # 大纲直接换成了「林晚 + 阿哲 + 旧木箱日记本」的悬疑怪谈——模型把 idea 当灵感而不是设定。
+        # 这类改写下游全链都会跟着错（角色资产、场景、道具、提示词都要按人名检索）。
+        "设定守恒（最高优先级，违反即废稿）：\n"
+        "· 创意里出现的**每一个人名、年龄、物件名、年代、地点**都必须逐字沿用，不得改名、不得换成同类物件"
+        "（写成「磁带」就不能改成「木箱/日记本」，写成「唱片行」就不能改成「旧货铺」）；\n"
+        "· 创意里已经指定的人物就是全剧全部主要人物，不得新增未提及的男主/反派/亲属；\n"
+        "· 创意里已经写好的结局方向与情绪基调（如克制、告别、不煽情）不得篡改；\n"
+        "· 你只负责补足「怎么分集、每集推进什么」，不负责重新设计人物与道具。"
     )
     _tpl = golden.match_template(str(params.get("genre") or ""), idea)
+    _label = ""
+    try:
+        from ..style_vocab import GENRE_LABELS
+        _label = GENRE_LABELS.get(str(params.get("genre") or ""), "")
+    except Exception:
+        _label = ""
+    _genre_txt = (f"{_label}（{params.get('genre')}）" if _label
+                  else (params.get("genre") or "不限"))
     prompt = (
-        f"题材/风格：{params.get('genre') or '不限'}\n"
+        f"创意/大纲（设定基线，逐字遵守，不得改写人名与道具）：\n{idea}\n\n"
+        f"题材/风格：{_genre_txt}\n"
         f"全剧共 {n} 集，每集 1-2 分钟竖屏短剧。\n"
         f"{golden.template_block(_tpl)}\n"
-        f"创意/大纲：{idea}\n请输出 JSON。"
+        "请按上面的创意拆集，输出 JSON。"
     )
 
     # 首批：高概念 + 人物小传 + 第一批分集
@@ -2613,11 +2746,22 @@ async def generate_outline(db, task, params: dict) -> dict:
         db.delete(e)
     db.commit()
     created = []
+    # 【#355】人物表必须跟着大纲一起落库。
+    # 以前 characters_brief 只回给前端、不落库，写剧本时模型看不到年龄与外貌，
+    # P22 实测把「38 岁老板娘」写成「50 岁佝偻老妇」，角色资产与年龄 QC 全部跟着漂。
+    cast_txt = ""
+    try:
+        rows = [c for c in (chars_brief or []) if isinstance(c, dict) and c.get("name")]
+        if rows:
+            cast_txt = "\n【人物表】" + " / ".join(
+                f"{c['name']}（{str(c.get('brief') or '').strip()}）" for c in rows)
+    except Exception:
+        cast_txt = ""
     for i, e in enumerate(all_eps[:n]):
         summary, hook = e["summary"], e["hook"]
         ep = Episode(project_id=params["project_id"], idx=i + 1,
                      title=e["title"][:300],
-                     outline=(summary + (f"\n【钩子】{hook}" if hook else "")),
+                     outline=(summary + (f"\n【钩子】{hook}" if hook else "") + cast_txt),
                      status="outline")
         db.add(ep)
         db.commit()
@@ -2736,10 +2880,11 @@ async def continue_outline(db, task, params: dict) -> dict:
 
 # ---------- 2. 剧本（第一章：影视标准格式） ----------
 
-SCRIPT_FORMAT_SYSTEM = (
+_SCRIPT_RULES = (
     "你是拥有20年经验的短剧编剧。根据分集大纲写完整剧本，严格遵循以下影视标准格式，"
     "不要输出任何解释或 JSON：\n"
-    "1. 场景题头行：场号-场景名[内/外][日/夜]，如：1-1 废弃仓库[内][夜]；"
+    "1. 场景题头行：场号-场景名[内/外][日/夜]，如：1-1 废弃仓库[内][夜]（不要写「场号」「场景」这些字，"
+    "题头行里只有编号和场景名）；"
     "场号 = 本集第几场戏，同一地点同一时间段的连续内容只写一个题头，"
     "仅在场景切换（地点变化或时间跳跃）时新增题头，一集 2-4 个场景，严禁每个节拍都开新场。\n"
     "2. 动作行以△开头：只写可视化动作/表情/环境，严禁心理描写（如“他心里想”），"
@@ -2747,6 +2892,11 @@ SCRIPT_FORMAT_SYSTEM = (
     "3. 对白紧凑格式：角色名:(情绪/动作)台词内容。\n"
     "4. 重要音效用【音效】标注，屏幕文字用【字幕】标注。\n"
     "5. 画外音标(O.S.)，内心独白标(V.O.)。\n"
+)
+
+SCRIPT_FORMAT_SYSTEM = (
+    _SCRIPT_RULES
+    +
     "6. 单集结构必须按秒卡点排布（爆款短剧反向解析的留存波形），"
     "开场 3 秒即冲突、结尾停在未解释的一帧，禁止用背景铺垫或人物独白开场：\n"
     + golden.episode_beat_plan(90) + "\n"
@@ -2756,6 +2906,58 @@ SCRIPT_FORMAT_SYSTEM = (
     # 【#332】导演思维：先定意图（核心信息/观众情绪/立场），再写可拍的动作与空间关系
     + director_thinking.SCRIPT_BLOCK
 )
+
+# 【#355】年代怀旧/文艺/歌曲向的剧本约束。
+# 实测（P22）：套用爽剧那套「开场 3 秒即冲突 + 爆款留存波形」，模型会把
+# 「38 岁老板娘 + 17 岁少年 + 一盘磁带」写成「50 岁佝偻老妇、呼吸急促、眼神死死盯着」的
+# 剧场腔悬疑——年龄被改、表演过载，下游角色资产与 QC 年龄判据全部跟着错。
+SCRIPT_FORMAT_RESTRAINED = (
+    _SCRIPT_RULES
+    +
+    "6. 结构按情绪累积排布，不套爽剧卡点：开场就是日常（环境音 + 一个重复的动作），"
+    "本集只让这段关系往前走一小步；结尾停在一个没做完的动作上（手悬在播放键上方 / "
+    "门口风铃响了人没进来 / 歌到一半断了），不要耳光、不要吼、不要追车。\n"
+    "7. 表演一律克制：禁止嚎哭、甩头、仰天大喊、跪地、呼吸急促、眼神死死盯着；"
+    "情绪只能通过「停顿、放下手、把东西放回去、看向别处」这类小动作表达。\n"
+    "8. 台词总量每集不超过 6 句，其余交给画面、环境音与那首歌；同一空间里反复出现的"
+    "物件（磁带/唱片/收音机/风扇）每场都要露一次。\n"
+    "9. 2 分钟短剧约 600-900 字，2-3 个场景。直接输出剧本文本，不要解释。\n"
+    + director_thinking.SCRIPT_BLOCK
+)
+
+
+def _cast_ages(cast_line: str) -> dict[str, int]:
+    """从【人物表】行里抽 {名字: 年龄}。格式：阿珊（38 岁，短发…） / 阿俊（17 岁，…）"""
+    out: dict[str, int] = {}
+    for m in re.finditer(r"([\u4e00-\u9fa5A-Za-z]{1,6})\s*[（(]\s*(\d{1,3})\s*岁", cast_line or ""):
+        name, age = m.group(1), int(m.group(2))
+        if 1 <= age <= 120:
+            out[name] = age
+    return out
+
+
+def _age_repair(text: str, cast_line: str) -> tuple[str, int]:
+    """【#355】剧本里的「名字（N 岁）」与人物表对不上就改回人物表的年龄。
+
+    实测（P22）：人物表写 38 岁，模型在剧本里写成「阿珊（50 岁）佝偻着背」——
+    这一处会被下游角色资产（年龄→皮肤/皱纹）、frame_qc 的 cast_age 判据一路继承，
+    一个数字错，整条链的图和质检都跟着错。年龄是硬设定，不允许模型自由发挥。
+    """
+    ages = _cast_ages(cast_line)
+    if not ages or not text:
+        return text, 0
+    fixed = 0
+    for name, age in ages.items():
+        pat = re.compile(rf"({re.escape(name)}\s*[（(]\s*)(\d{{1,3}})(\s*岁)")
+
+        def _rep(m):
+            nonlocal fixed
+            if int(m.group(2)) != age:
+                fixed += 1
+                return f"{m.group(1)}{age}{m.group(3)}"
+            return m.group(0)
+        text = pat.sub(_rep, text)
+    return text, fixed
 
 
 def _trim_degenerate_tail(text: str) -> tuple[str, int]:
@@ -2825,20 +3027,29 @@ async def write_episode_script(db, task, params: dict) -> dict:
 
     ep = db.get(Episode, params["episode_id"])
     update_progress(db, task, 0.2, "按影视标准格式写剧本")
-    prompt = f"本集标题：{ep.title}\n本集大纲：\n{ep.outline}\n\n请写本集完整剧本。"
+    # 【#355】人物表从大纲里捞出来前置，年龄/身份/服装以它为准（不再让模型自己编岁数）
+    from ..db import Project
+    proj = db.get(Project, ep.project_id) if ep else None
+    _cast = ""
+    _m = re.search(r"【人物表】(.+)", ep.outline or "") if ep else None
+    if _m:
+        _cast = f"人物表（年龄/身份/服装以这里为准，严禁改岁数、严禁改称谓）：\n{_m.group(1).strip()}\n\n"
+    prompt = (f"{_cast}本集标题：{ep.title}\n本集大纲：\n{ep.outline}\n\n请写本集完整剧本。")
+    _restrained = _restrained_genre(getattr(proj, "genre", ""), ep.outline or "")
+    _sys = (SCRIPT_FORMAT_RESTRAINED if _restrained else SCRIPT_FORMAT_SYSTEM) + " /no_think"
     # 【#306】两条硬约束（实测得来）：
     # 1) 必须给 num_predict。不给时 Ollama 一直写到上下文塞满，800-1200 字的剧本
     #    会在中途被切断或整段卡在思考通道里（实测 600s 零 token，任务只报"超时"）。
     # 2) system 末尾挂 /no_think：qwen3.5 的 think:false 只改输出字段，
     #    思考照样吃预算；/no_think 才是真正让首 token 立刻出来的软开关。
-    text = await OllamaAdapter().chat(prompt, system=SCRIPT_FORMAT_SYSTEM + " /no_think",
+    text = await OllamaAdapter().chat(prompt, system=_sys,
                                       model=params.get("model") or effective_model(),
                                       temperature=LLM_TEMP, num_predict=1800)
     if len((text or "").strip()) < 200:
         # 空/半截剧本以前会被当成功写进库，后面拆解拿到空剧本直接 0 镜。
         update_progress(db, task, 0.5, "剧本过短，换档重试")
         text = await OllamaAdapter().chat(
-            prompt, system=SCRIPT_FORMAT_SYSTEM + " /no_think",
+            prompt, system=_sys,
             model=params.get("model") or effective_model(),
             temperature=min(0.9, LLM_TEMP + 0.15), num_predict=2200)
     if len((text or "").strip()) < 200:
@@ -2846,11 +3057,13 @@ async def write_episode_script(db, task, params: dict) -> dict:
             f"剧本生成失败：模型两次返回都短于 200 字（本次 {len((text or '').strip())} 字），"
             "多半是思考通道把输出预算吃光了，可重试或换 LLM 档")
     text, degenerate_cut = _trim_degenerate_tail(text)
+    text, age_fixed = _age_repair(text, _m.group(1) if _m else "")
     ep.script_text = text
     ep.status = "script"
     db.commit()
     return {"episode_id": ep.id, "script_length": len(text),
             "degenerate_cut_lines": degenerate_cut,
+            "age_fixed": age_fixed,
             "scenes_found": len(parse_script(text))}
 
 
@@ -2926,12 +3139,14 @@ def _scene_concept_for(scene_name: str, scenes_rows: dict) -> str:
 # ---------- 3. 规则解析剧本（零 LLM，第一章格式） ----------
 
 _SCENE_RE = re.compile(
-    r"^\s*(\d+\s*[-－]\s*\d+|[一二三四五六七八九十]+)\s*[、.．]?\s*"
+    r"^\s*(?:场号|场次|场景|第)?\s*(\d+\s*[-－]\s*\d+|[一二三四五六七八九十]+)\s*[、.．]?\s*"
     r"(.+?)\s*[\[【［]\s*(内|外)\s*[\]】］]\s*[\[【［]\s*(日|夜|晨|黄昏|傍晚|凌晨)\s*[\]】］]\s*$")
 # 【#339】宽松题头：小模型爱写 `3-7 剑冢禁地·内·夜`（缺方括号）。
 # P20 首跑就是这种形态，标准正则全放过 → parse_script 返回 0 场，拆解无从下手。
+# 【#355】再放宽一层：模型会写 `场号 1-1 永声唱片行 [内][夜]`——多两个字，
+# P22 实测 scenes_found=0，拆解直接拿不到场（下游 0 镜、0 资产）。
 _SCENE_RE_LOOSE = re.compile(
-    r"^\s*(\d+\s*[-－]\s*\d+|[一二三四五六七八九十]+)\s*[、.．]?\s*"
+    r"^\s*(?:场号|场次|场景|第)?\s*(\d+\s*[-－]\s*\d+|[一二三四五六七八九十]+)\s*[、.．]?\s*"
     r"(.+?)\s*[·\-—/｜|]?\s*(内|外)\s*[·\-—/｜|]\s*(日|夜|晨|黄昏|傍晚|凌晨)\s*$")
 # 场次题头行（只认"场号 空格"，用于剧本退化检测切块）
 _SCENE_HDR_RE = re.compile(r"^\s*\d+\s*[-－]\s*\d+[\s、.．]")
@@ -3529,6 +3744,44 @@ def _props_named_first(names: list, zh_action: str, en_action: str = "") -> list
     return hit or names
 
 
+def _paper_text_seg(prop_names, props_db) -> str:
+    """纸类道具上到底该写什么字 —— 从道具槽位的 text_content / paper_spec.title 取。
+
+    【#355 P22 s6 现场】s6 是"阿俊举着一张泛黄纸片"的近景，提示词里只有
+    "a single sheet of aged yellowed paper"，一个字都没指定，模型自由发挥出
+    "陈默：磁带已备好，地址在…"（片内根本没这个人）。s10 之所以对，是因为它走了
+    "纯物件纸类特写"分支，那条分支才带 paper_spec。凡有人的镜一律漏。
+    """
+    if not prop_names or not props_db:
+        return ""
+    texts = []
+    for n in prop_names:
+        row = props_db.get(n)
+        if row is None:
+            for name, r in props_db.items():
+                if name and (name in n or n in name):
+                    row = r
+                    break
+        if row is None:
+            continue
+        try:
+            slots = json.loads(getattr(row, "prompt_json", "{}") or "{}")
+        except Exception:
+            continue
+        if not isinstance(slots.get("paper_spec"), dict) and not slots.get("text_content"):
+            continue
+        t = _clean(slots.get("text_content") or "")
+        if not t:
+            sp = slots.get("paper_spec")
+            t = _clean(sp.get("title") or "") if isinstance(sp, dict) else ""
+        if t:
+            texts.append(t)
+    if not texts:
+        return ""
+    return ('the paper reads "' + " / ".join(texts) + '" written in neat handwriting, '
+            'only these words, no other writing anywhere on it')
+
+
 def _prop_tokens_for(prop_names: list[str] | None, props_rows: dict) -> str:
     """镜头引用道具 → 英文 token + 角色-道具互动整合词。
 
@@ -3584,6 +3837,26 @@ def _prop_tokens_for(prop_names: list[str] | None, props_rows: dict) -> str:
         out += (", the sheet is gripped in the character's hand with fingers curled "
                 "over its edge, paper touching the palm, not floating, not suspended "
                 "in the air, not lying on a surface")
+        # 【#355 P22 s6 现场】纸面文字只挂在"纯物件纸类特写"那条分支上，
+        # 凡是有人的近景/中景出现纸类道具，提示词里只有 "a single sheet of aged
+        # yellowed paper"，一个字都没指定 → 模型自由发挥，出成
+        # "陈默：磁带已备好，地址在…"（"陈默"这个人剧本里根本没有）。
+        _texts = []
+        for n in _flat:
+            try:
+                _s = json.loads(getattr(props_rows.get(n), "prompt_json", "{}") or "{}")
+            except Exception:
+                continue
+            _t = _clean(_s.get("text_content") or "")
+            if not _t:
+                _spec = _s.get("paper_spec")
+                _t = _clean(_spec.get("title") or "") if isinstance(_spec, dict) else ""
+            if _t:
+                _texts.append(_t)
+        if _texts:
+            out += (', the paper reads "' + " / ".join(_texts) +
+                    '" written in neat handwriting, only these words, '
+                    'no other writing anywhere on it')
     return out
 
 
@@ -4996,6 +5269,70 @@ def _clamp_durations(all_shots: list[dict], prop_notes: dict) -> None:
             f's{ x["idx"]}: {x["from"]}s→{x["to"]}s' for x in fixed)
 
 
+def _nonhuman_name(name: str) -> bool:
+    """【#355】名字本身就是器物 → 绝不当角色。
+
+    剧本里「△……收录机发出咔哒声」这种写法，拆解会把「收录机」抽进 characters，
+    而道具候选里写的是「双卡收录机」——名字对不上，旧的"在道具候选里"判据就漏过去，
+    结果候选角色表里多一台家电：按人物设计图渲染出一台机器、白占一个配音音色，
+    首帧还会给它做脸锁。这里用器物词尾兜底（人不会被叫「机/柜/簿/伞」）。
+    """
+    nm = str(name or "").strip()
+    if len(nm) < 2:
+        return False
+    return nm.endswith(_NONHUMAN_TAILS)
+
+
+# 器物/载体词尾。宁可漏判也不要误杀真人名（真人名极少以这些字收尾）。
+_NONHUMAN_TAILS = (
+    "机", "器", "柜", "桌", "椅", "凳", "门", "窗", "灯", "车", "伞", "箱", "盒",
+    "簿", "册", "本", "纸", "照片", "相片", "票", "钟", "表", "镜", "刀", "枪",
+    "绳", "带", "袋", "瓶", "杯", "碟", "盘", "带子", "磁带", "卡带", "耳机", "唱片",
+)
+
+
+def _sync_cast_from_action(all_shots: list[dict], assets: dict) -> list[str]:
+    """动作里点名、`characters` 却漏登的**片内角色**，补回本镜演员表。
+
+    【#355 P22 s9 现场】剧本 3-1 场「阿珊终于抬起头…她看着阿俊，嘴唇微张又闭上」，
+    拆解只把阿珊登记进 `characters`，动作句里却写着"看着阿俊"。单人构图画不出
+    "看着另一个人"——出图是一帧阿珊对着空气张嘴，QC 判内容不符，
+    视频层也会把这一镜演成独角戏。
+
+    判据只认**片内已登记的角色名**（不会凭空造人），每镜补到 2 人为止：
+    三人以上同框在 i2v 里必然糊成"并排站着不动"，那不是这一层要解决的事。
+    纯空镜（characters 本来就空）不动——那是道具特写，补人反而把纸片拍成人像。
+    """
+    cast: list[str] = []
+    for c in (assets.get("characters") or []):
+        n = (c.get("name") if isinstance(c, dict) else getattr(c, "name", "")) or ""
+        n = str(n).strip()
+        if n and not _nonhuman_name(n):
+            cast.append(n)
+    if len(cast) < 2:
+        return []
+    out: list[str] = []
+    for sh in all_shots:
+        chars = [str(c).strip() for c in (sh.get("characters") or []) if str(c).strip()]
+        if not chars or len(chars) >= 2:
+            continue
+        blob = " ".join(str(sh.get(k) or "") for k in
+                        ("action", "blocking", "trigger", "end_action", "subject_action"))
+        if not blob.strip():
+            continue
+        missing = [n for n in cast if n not in chars
+                   and (n in blob or n.replace("阿", "A ") in blob)]
+        if not missing:
+            continue
+        for n in missing:
+            if len(chars) >= 2:
+                break
+            chars.append(n)
+            out.append(f"s{sh.get('idx')}·{n}")
+        sh["characters"] = chars
+    return out
+
+
 def _demote_props_from_cast(all_shots: list[dict], assets: dict,
                             new_chars: list[dict], new_props: list[dict],
                             prop_notes: dict) -> list[str]:
@@ -5030,7 +5367,10 @@ def _demote_props_from_cast(all_shots: list[dict], assets: dict,
         keep, add = [], []
         for c in chars:
             nm = str(c).strip()
-            if nm in prop_names:
+            if nm in prop_names or _nonhuman_name(nm):
+                # 名字对不上资产库道具时（剧本「收录机」 vs 道具候选「双卡收录机」），
+                # 用器物词尾兜底判非人：P22 实测「收录机」被列成角色，
+                # 会按人物设计图渲染出一台"穿衣服的收录机"，还白占一个配音音色。
                 add.append(nm)
             else:
                 keep.append(c)
@@ -6047,6 +6387,14 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     for _i, _n in _sc["offcast_warn"]:
         print(f"[#327] s{_i} {_n}", flush=True)
 
+    # 【#355】动作里点名、characters 漏登的片内角色补回去——必须在轴线/光影/导演执法
+    # 之前，否则双人镜会按单人构图攒完提示词，补人也补不回构图。
+    _cast_add = _sync_cast_from_action(all_shots, assets)
+    if _cast_add:
+        update_progress(db, task, 0.936,
+                        f"演员表补登：{len(_cast_add)} 处动作点名但未登记的角色已补"
+                        f"（{_cast_add[0]}…）")
+
     # #174 180 度轴线执法：全片跑完再统一按场取基线。放在这里是因为要跨场次看，
     # 且必须在提示词组装（_translate_shot_slots / _assemble_shot_prompts）之前，
     # 否则翻译过的是"每镜自己写的左右"，翻译完再改就白翻了。
@@ -6294,7 +6642,85 @@ def _zh2en_cache_save(cache: dict) -> None:
 
 
 def _zh2en_key(text: str) -> str:
-    return hashlib.sha1(text.strip().encode("utf-8")).hexdigest()[:16]
+    # 【#355】加版本盐：翻译规则变了（人名走占位符）就整体失效一次旧缓存，
+    # 否则 `阿俊` 被译成 `A Xian` 的旧译文会一直命中缓存，改代码也修不动画面。
+    return hashlib.sha1(("n1|" + text.strip()).encode("utf-8")).hexdigest()[:16]
+
+
+_NAME_PH_RE = re.compile(r"[@＠]+\s*N\s*(\d+)\s*[@＠]+", re.I)
+# 模型可能把占位符写坏（`@@N0@@` → `@N0@` / `@@ N 0 @@`），一律宽容还原；
+# 实在认不出就退化成"这半句没有人名"，也不要把别人的名字塞进来。
+
+
+def _mask_names(text: str, names: list) -> tuple:
+    """把中文人名换成 `@@N0@@` 占位符，返回 (脱敏文本, {序号: 人名})。
+
+    【#355 P22 s9 现场】动作「阿珊…目光从双卡收录机移到阿俊脸上」被译成
+    `woman named A Xian's eyes … gaze shifts from dual-cassette recorder to
+    man named A Xian` —— 两个人名都以 A 开头，翻译模型把**阿俊**写成了 **A Xian**，
+    于是这一镜"看的是自己"，QC 判内容不符，视频层也会把两个人的身份搅在一起。
+    根因：以前让人名直接进翻译器（期望它"按拼音"，但它每次都可能给不同拼法、
+    还可能张冠李戴）。现在人名先换成不可译的占位符，译完再按**固定名表**还原，
+    翻译器就没有机会改名字了。
+    """
+    if not text or not names:
+        return text, {}
+    mp, out = {}, text
+    # 长名先换，避免「阿珊」吃掉「阿珊姐」的前缀
+    for i, n in enumerate(sorted([x for x in names if x], key=len, reverse=True)):
+        if n and n in out:
+            mp[i] = n
+            out = out.replace(n, f"@@N{i}@@")
+    return out, mp
+
+
+def _unmask_names(text: str, idx2name: dict, name_en: dict) -> str:
+    if not text:
+        return text
+    def _rep(m):
+        n = idx2name.get(int(m.group(1)))
+        return (name_en.get(n) or n or m.group(0)) if n else m.group(0)
+    return _NAME_PH_RE.sub(_rep, text)
+
+
+async def _en_name_map(shots: list, cache: dict, model: str = "") -> dict:
+    """片内人名 → 英文名，一次译完并缓存（不同的人必须不同拼法）。"""
+    names: list = []
+    for sh in shots:
+        for n in (sh.get("characters") or []):
+            n = str(n).strip()
+            if n and _has_cn(n) and n not in names:
+                names.append(n)
+    if not names:
+        return {}
+    out, miss = {}, []
+    for n in names:
+        v = cache.get("name::" + n)
+        if isinstance(v, str) and v.strip() and not _has_cn(v):
+            out[n] = v.strip()
+        else:
+            miss.append(n)
+    if not miss:
+        return out
+    payload = {f"n{i}": n for i, n in enumerate(miss)}
+    sys_p = ("把每个中文人名转成英文拼音名：姓在前、名在后，首字母大写，用空格分开，"
+             "不加引号、不加句号、不加任何说明。**不同的人必须给出不同的拼法**。"
+             "只输出一个 JSON 对象，键与输入完全一致。")
+    try:
+        data = await _chat_json(json.dumps(payload, ensure_ascii=False), sys_p,
+                                model=model, num_ctx=2048, num_predict=512)
+    except Exception:
+        data = {}
+    if isinstance(data, dict):
+        for i, n in enumerate(miss):
+            v = data.get(f"n{i}")
+            if isinstance(v, str) and v.strip() and not _has_cn(v):
+                v = v.strip().strip(".").strip()
+                # 两个人拿到同一个拼法等于没修，直接弃用
+                if v and v not in out.values():
+                    out[n] = v
+                    cache["name::" + n] = v
+    return out
 
 
 def _gender_of(chars: dict, name: str) -> str:
@@ -6334,7 +6760,11 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
     译文按「中文原文 hash」落盘缓存：rebuild-prompts 反复重组装时不再调 LLM。
     """
     cache = _zh2en_cache_load()
+    # 【#355】先把片内人名译成固定英文名，再拿它当「还原表」
+    name_en = await _en_name_map(shots, cache, model=model)
     items: dict[str, str] = {}
+    masked: dict[str, dict] = {}
+    orig: dict[str, str] = {}
     for i, sh in enumerate(shots):
         slots = sh.get("image_slots") or {}
         for f in _EN_SLOT_FIELDS:
@@ -6350,14 +6780,25 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
             if not _has_cn(v):
                 sh.setdefault("_en", {})[f] = v      # 本来就是英文，直接用
                 continue
+            mv, idx2name = _mask_names(v, list(name_en))
+            # 整格就是一个人名（轴线左右位）时不必问翻译器，直接用固定名
+            _only = _NAME_PH_RE.fullmatch(mv.strip())
+            if _only:
+                _nm = idx2name.get(int(_only.group(1)))
+                if _nm and name_en.get(_nm):
+                    sh.setdefault("_en", {})[f] = name_en[_nm]
+                    continue
             k = _zh2en_key(v)
             if cache.get(k):
                 sh.setdefault("_en", {})[f] = cache[k]
             else:
-                items[f"{i}|{f}"] = v
+                items[f"{i}|{f}"] = mv
+                masked[f"{i}|{f}"] = idx2name
+                orig[f"{i}|{f}"] = v
     for sh in shots:
         sh.setdefault("_en", {})
     if not items:
+        _zh2en_cache_save(cache)
         return
     sys_p = ("你是影视分镜的中文→英文译者。把中文镜头描述译成简洁、具体、可视觉化的英文短语："
              "保留人名/地名并用拼音，动词具体，不加评论、不加引号、不加句号。"
@@ -6379,6 +6820,9 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
              "deep crushed shadows），不要写成 lighting: 前缀、不要写成调色预设名。"
              "译文里**绝对不能出现汉字**：道具名拿不准就用英文通用名"
              "（牛皮纸信封 → kraft paper envelope，工牌 → ID badge），人名用拼音。"
+             # 【#355】人名已换成占位符，翻译器不许再自己起名（见 _mask_names）
+             "文本里形如 `@@N0@@` 的占位符是**人名**，必须**原样保留**，"
+             "位置不变、不译、不改写、不省略。"
              "只输出一个 JSON 对象，键与输入完全一致，值为英文字符串。")
     prompt = json.dumps(items, ensure_ascii=False)
     # 【#303】批量翻译会漏项：P14 s14 的动作「周城松开被攥住的手腕，目光死死盯着裂开的
@@ -6394,6 +6838,7 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
     sys_p_short = ("你是影视分镜的中文→英文译者。把输入 JSON 里每个值译成简洁、具体、"
                    "可视觉化的英文短语（人名用拼音，动词具体，不加引号句号）。"
                    "译文里绝对不能出现汉字。"
+                   "形如 `@@N0@@` 的占位符是人名，必须原样保留，不译不改不省略。"
                    "**输出的键必须与输入完全一致，不要增删键、不要换键名**。"
                    "只输出一个 JSON 对象。")
     for _round in range(3):
@@ -6421,9 +6866,11 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
                 if _has_cn(v2):
                     # 译文里夹了汉字就摘掉再收，别整句扔掉（见 _strip_cn_glue）
                     v2 = _strip_cn_glue(v2)
+                # 【#355】占位符还原成固定英文名（见 _mask_names）
+                v2 = _unmask_names(v2, masked.get(k) or {}, name_en)
                 if v2 and not _has_cn(v2) and len(v2.split()) >= 2:
                     shots[int(i_s)].setdefault("_en", {})[f] = v2
-                    cache[_zh2en_key(zh)] = v2
+                    cache[_zh2en_key(orig.get(k) or zh)] = v2
                     continue
             still[k] = zh
         items = still
@@ -6881,10 +7328,26 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             vars_ff["action"] = ", ".join(x for x in (
                 vars_ff.get("action") or "",
                 "framed from the waist up, the whole upper body and face stay inside the frame") if x)
-        # 【#292】部位特写改口径：外观锚词让位给"只手"，动作句前补画面主语。
-        _pv = _part_shot_vars(
+        # 【#355】物件贴身的局部特写（背带勒肩 / 纸片贴胸口）先接管：这类镜要的是
+        # "只留一个部位 + 压在上面的东西"，交给下面两档都会被判成别的类型。
+        # 【#355】两档特写模板都吃**中文景别**：`slots_en["shot_size"]` 已是英文
+        # （"close-up…"），拿它比 "特写" 永远不成立，这两档等于长期空转。
+        _bv = _body_detail_vars(
             str(shot.get("action") or shot.get("subject_action") or ""),
-            slots_en.get("shot_size", ""))
+            _sz_cn, shot.get("props") or [], shot.get("characters") or [],
+            " ".join(str(x) for x in (shot.get("char_looks") or shot.get("looks") or [])
+                     if x) if isinstance(shot.get("char_looks") or shot.get("looks"), list)
+            else str(shot.get("char_looks") or shot.get("looks") or ""))
+        if _bv:
+            vars_ff["char_short"] = _bv["char_short"]
+            vars_ff["framing_short"] = _bv["framing_short"]
+            vars_ff["task"] = ""
+            vars_ff["action"] = ", ".join(x for x in (
+                _bv["prefix"], vars_ff.get("action") or "", _bv["suffix"]) if x)
+        # 【#292】部位特写改口径：外观锚词让位给"只手"，动作句前补画面主语。
+        _pv = None if _bv else _part_shot_vars(
+            str(shot.get("action") or shot.get("subject_action") or ""),
+            _sz_cn)
         if _pv:
             vars_ff["char_short"] = _pv["char_short"]
             vars_ff["framing_short"] = _pv["framing_short"]
@@ -6905,9 +7368,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             except Exception as _e:
                 print(f"[#295] 部位特写道具收窄失败: {_e}", flush=True)
         else:
-            _ov = _prop_closeup_vars(str(shot.get("action") or shot.get("subject_action") or ""),
-                                     slots_en.get("shot_size", ""),
-                                     shot.get("props") or [], shot.get("characters") or [])
+            _ov = None if _bv else _prop_closeup_vars(
+                str(shot.get("action") or shot.get("subject_action") or ""),
+                slots_en.get("shot_size", ""),
+                shot.get("props") or [], shot.get("characters") or [])
             if _ov:
                 vars_ff["char_short"] = _ov["char_short"]
                 vars_ff["action"] = ", ".join(x for x in (
@@ -6920,6 +7384,10 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             preset, scene_concept, char_looks, lifelike, lifelike_full)
         shot["image_prompt"] = _empty_prompt_clean(shot["image_prompt"],
                                                    len(shot.get("characters") or []))
+        # 【#355】纸面文字：有人的镜也要把"该写什么字"写死
+        _pt = _paper_text_seg(shot.get("props") or [], props_db)
+        if _pt and "the paper reads" not in shot["image_prompt"]:
+            shot["image_prompt"] = f"{shot['image_prompt']}, {_pt}"
         # 每人一版"单人首帧提示词"（供多人镜"先出单人再合成"）。
         # 【为什么在组装层做】运行时从拼好的整句里回剥另一人的外观并不可靠：
         # `_look_tokens` 会在 `_gen_frame` 里把**所有**登场角色的外观再插一遍，
@@ -7623,8 +8091,19 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             v["action"] = ", ".join(x for x in (
                 v.get("action") or "",
                 "framed from the waist up, the whole upper body and face stay inside the frame") if x)
+        # 【#355】与拆解组装同一处口径：物件贴身的局部特写优先接管（脸出画，只留部位）
+        _bv2 = _body_detail_vars(str(d.get("action") or ""), r.shot_size or "",
+                                 d.get("props") or [], d.get("characters") or [],
+                                 " ".join(str(x) for x in (json.loads(r.char_looks_json or "[]") or [])
+                                          if x))
+        if _bv2:
+            v["char_short"] = _bv2["char_short"]
+            v["framing_short"] = _bv2["framing_short"]
+            v["task"] = ""
+            v["action"] = ", ".join(x for x in (
+                _bv2["prefix"], v.get("action") or "", _bv2["suffix"]) if x)
         # 【#292】与拆解组装同一处口径：部位特写不写外观锚词，只写"一只手"。
-        _pv2 = _part_shot_vars(str(d.get("action") or ""), r.shot_size or "")
+        _pv2 = None if _bv2 else _part_shot_vars(str(d.get("action") or ""), r.shot_size or "")
         if _pv2:
             v["char_short"] = _pv2["char_short"]
             v["framing_short"] = _pv2["framing_short"]
@@ -7632,8 +8111,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             v["action"] = ", ".join(x for x in (
                 _pv2["prefix"], v.get("action") or "", _pv2["suffix"]) if x)
         else:
-            _ov2 = _prop_closeup_vars(str(d.get("action") or ""), r.shot_size or "",
-                                      d.get("props") or [], d.get("characters") or [])
+            _ov2 = None if _bv2 else _prop_closeup_vars(str(d.get("action") or ""), r.shot_size or "",
+                                                        d.get("props") or [], d.get("characters") or [])
             if _ov2:
                 v["char_short"] = _ov2["char_short"]
                 v["action"] = ", ".join(x for x in (
@@ -7641,6 +8120,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 d["_obj_only"] = True   # 【#294】纯物件特写：不写轴线站位
         r.image_prompt = render(tpl_ff_shot, v)
         r.image_prompt = _empty_prompt_clean(r.image_prompt, len(d.get("characters") or []))
+        # 【#355】与拆解组装同一处口径：纸面文字必须写死
+        _pt2 = _paper_text_seg(d.get("props") or [], props_db)
+        if _pt2 and "the paper reads" not in r.image_prompt:
+            r.image_prompt = f"{r.image_prompt}, {_pt2}"
         # 180 度轴线（#174）：与拆解组装同一处追加，保证「重组装」也能把站位打进去
         _stg_r = _staging_seg(d, _en_of)
         if _stg_r:

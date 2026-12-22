@@ -1,5 +1,41 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#355-b 首帧收口：局部特写模板 + QC 四处误杀 + 纸面文字漏注入（2026-12-22 同日续）**：接着 ⑦ 往下走，把 P22 13 镜首帧从"10 pass / 3 fail"推到 13 镜全 pass，顺手挖出 5 个真缺陷。
+
+  **① 局部特写模板长期空转**：`_body_detail_vars()`（背带勒肩这类"物件贴身的部位特写"）与 `_part_shot_vars()` 都拿 `slots_en["shot_size"]`（英文 "close-up…"）去比中文 "特写"，永远不成立——s7 因此一路走通用模板，出成"阿俊伸手冲镜头、五指糊成一片"。两处组装点（拆解 ~L7290 / rebuild ~L8060）统一改传中文景别 `_sz_cn` / `r.shot_size`。
+
+  **② "部位占满画面"会把衣服一起脱掉**：模板原句 `the {part} occupies the greater part of the frame` 让模型把肩拍成裸肩（灰校服西装 → 黑背心 → 裸肩，连改两版）。改成 `the frame is tight on the {part} while the collar and the garment edge stay visible`，并新增 `_outfit_of(looks)`——从 `char_looks` 里只抽衣物分段（blazer/trousers/sneakers…）写进 prompt（`wardrobe: grey school blazer, dark blue pleated trousers, sneakers`）。只靠参考图锁服装不够：第三版被画成蓝衬衫，QC 判 identity fail。
+
+  **③ 允许"一只手压在道具上"**：s7 的动作是"背带勒肩 + 指腹磨出红痕"，两个部位。原 suffix 写死 `no extra hands`，模型干脆不画手；改成"明确只允许那一只手（掌+指尖），其余手不许出现"。
+
+  **④ QC 四处误杀（都是判据侧的真 bug）**：
+  - `prop_scale` 对**穿戴类**误判：背带/腰带/围巾本来就不是"一只手拿得住"的东西，斜挎还天然横跨半个躯干。`character_bible` 新增 `_WEARABLE_WORDS` + `is_wearable()`；命中时 `hand_ok` 不参与、`covered` 只认"整个上身/全身"，上限放到 0.95。一张完全正确的"背带压肩特写"曾因此被判 58 分死掉（连两版复现）。
+  - `hand_ok` 单独不足以定死：s1 是全景，卡带占身高 5%（远在上限内），VL 仍答 `hand_ok=false`（它看到的是货架上排着的卡带）。新增 `_ratio_ok`——量化占高已经证明拿得住时，`hand_ok` 不再单独判 fail。修前 s1 被判 64 fail。
+  - `_prop_hit` 中英不通：VL 报 `brown leather strap`，期望名是中文"吉他背带"，汉字重合为 0 → 判"道具没入画"。新增 `_PROP_EN_WORDS`（17 组中英别名）+ 中文同义组（"吉他背带" ≈ "肩带"）。
+  - `q5.item` 兜底：Q2（道具列表）会整题空答（`raw_q4=null`），而 Q5 明确报出 `item="肩带"`。列表取不到时用 Q5 的 item 补一条，否则正确的图被反复判缺件。
+
+  **⑤ 纸面文字只挂在"纯物件纸类特写"分支**：s6（阿俊举着泛黄纸片，近景）的提示词里只有 `a single sheet of aged yellowed paper`，一个字都没指定，模型自由发挥成 **"陈默：磁带已备好，地址在…"**——"陈默"这个人在 P22 剧本里根本不存在，而 QC 只校验"有字/字像中文"，一路 82 分 pass。真因：`paper_spec`/`text_content` 只在纯物件特写那条路用，凡有人的镜全漏。新增 `_paper_text_seg(prop_names, props_db)`，在拆解组装与 rebuild 两条路径的 `image_prompt` 落定后统一追加 `the paper reads "断章的夏天" written in neat handwriting, only these words, no other writing anywhere on it`。重出后纸面即正确。
+
+  **实测数据**：s7 第 6 版 `p22_s7_first_00014_.png` → **pass 82**（灰西装 + 深蓝长裤 + 背带压肩 + 肩上红痕 + 一只手扶在背上 + 脸出画 + 背景唱片行）；整集 13 镜重判：s1 82 / s2 94 / s3 94 / s4 94 / s5 82 / s6 待重出 / s7 82 / s8 94 / s9 94 / s10 94 / s11 100 / s12 82 / s13 94。`_t355_unit.py` 49 条仍全绿。
+
+  **已知未解**：s6 第二版纸面字对了，但人物头出画（镜头卡要"举纸给对面看"，画面只到胸口），QC 判 content fail；s12 阿俊手里那把吉他的琴体被手挡掉一半，看着像断琴——两处记进 issue_list，不阻塞出片。
+
+- **#355 歌曲题材冒烟（P22）：把「用户给的设定」当设定，而不是当灵感（2026-12-22）**：用户要求"新跑冒烟测试，以歌曲为题材"。新建 P22《最后一盘磁带》（1997 深水埗·永声唱片行·一盘没送出去的磁带，hk_retro / niandai / 16:9），跑一遍全链路，四类缺陷当场修掉。
+
+  **① 大纲把设定全换了（最严重）**：创意里写的是「1997 唱片行 / 老板娘阿珊 38 岁 / 少年阿俊 17 岁 / 一盘磁带 / 双卡收录机」，大纲产出却是「林晚 + 阿哲 + 旧木箱 + 日记本」的悬疑怪谈——人名、核心道具、年代、情绪基调全被改写。真因两条：`golden.match_template` 只认 5 套爽剧关键词（年代/音乐一个都不命中 → 回落成"按题材择优"的爽剧菜单），而 `outline_rules()` 是全局硬约束（"耳光/血人抬头笑/DNA 报告"），年代文艺向必然被拉成爽剧。修法：`golden_structure.GENRE_TEMPLATES` 增补第 6 套「年代·怀旧（物件与时间式）」（核心=等与认出，钩子=手悬在播放键上，drift=时代器物/色温/克制表演），`match_template` 加年代/唱片/磁带/老歌/结业/1990 等关键词；`outline_rules(restrained=True)` 给一版「克制式钩子」约束（停在一个没做完的动作上，禁止耳光/血人/绝症/黑帮）；`generate_outline` 的 system 加「设定守恒（最高优先级，违反即废稿）」——人名/年龄/物件名/年代/地点逐字沿用、不得新增主要人物、不得篡改结局与基调；同时把创意原文提到 prompt 最前面并标注「设定基线」。修完重跑，人名道具年代全保住，钩子变成"手指悬在播放键上方"。
+
+  **② 题材键直接进了中文提示词**：「题材/风格：niandai」——模型读不懂。改成 `GENRE_LABELS` 映射的「年代逆袭（niandai）」。
+
+  **③ 人物小传不落库 → 年龄漂移**：`characters_brief` 以前只回给前端，写剧本时模型看不到年龄，实测把「38 岁老板娘」写成「阿珊（50 岁）佝偻着背、呼吸急促、眼神死死盯着」，下游角色资产（年龄→皮肤皱纹）与 `frame_qc` 的 cast_age 会一路继承这个错。修法三件：大纲落库时把人物表写进 `Episode.outline` 末尾（`【人物表】阿珊（38 岁…） / 阿俊（17 岁…）`）；`write_episode_script` 把人物表前置成"年龄/身份/服装以这里为准"；新增 `_cast_ages()` / `_age_repair()` 做**确定性纠偏**——剧本里「名字（N 岁）」与人物表对不上直接改回，返回 `age_fixed` 计数。
+
+  **④ 剧本写成了「场号 1-1 …」→ 拆解 0 场**：`_SCRIPT_RULES` 要求 `1-1 场景名[内][夜]`，模型多写「场号」两个字，`_SCENE_RE` / `_SCENE_RE_LOOSE` 双双重放，`scenes_found=0`，拆解拿不到场就等于整集 0 镜。修法：两个正则都容忍 `场号|场次|场景|第` 前缀（不参与分组），提示词补一句"不要写「场号」「场景」这些字"。实测 `场号 1-1 永声唱片行 [内][夜]` 能正常解析。
+
+  **⑤ 「收录机」被当成一个角色**：候选角色里出现「收录机（剧本新角色）」，而道具候选里写的是「双卡收录机」——`_demote_props_from_cast` 只按"名字精确命中道具候选"判定，名字对不上就漏过去。后果：按人物设计图渲染出一台机器、白占一个配音音色、首帧还给它做脸锁。修法：新增 `_nonhuman_name()`（器物/载体词尾表：机/器/柜/桌/椅/门/窗/灯/车/伞/箱/盒/簿/册/纸/照片/票/钟/表/镜/刀/枪/绳/带/袋/瓶/杯/碟/盘/磁带/卡带/唱片…），名字本身是器物就直接降级成道具；实测 收录机/双卡收录机/死亡登记簿 = True，阿珊/灰人 = False（不误杀真人名）。重跑拆解后 `prop_notes.cast_prop_demoted = ["s11·收录机"]`，角色表干净只剩阿珊/阿俊。
+
+  **⑥ 顺带发现的队列坑（未修，已记录）**：一个在 ComfyUI 侧挂死的 prompt（#354 那次扁平 ref_images 的图，过了校验、执行时炸）会一直留在 `queue_running`，把 `_heavy_lock` 占住，后面所有任务（包括纯文本大纲）都在"排队中：前面还有 1 条在等 GPU"。本次是用 `POST /tasks/2274/cancel` + ComfyUI `/interrupt` 人工清掉的。stall 阈值默认 45 分钟（`video_stall_minutes`），意味着一条坏图最长能堵 45 分钟——后面要加"零进度超时"分级。
+
+  **⑦ 已验证跑通的部分**：P22 出到 13 镜 / 1 场 / 2 角色 / 4 道具（双卡收录机、卡带、吉他背带、泛黄纸片），资产 7 张全出（角色 21:9 三视图 + 场景板 + 道具板），场景主图（雨窗霓虹 + 老货架 + 黑胶）年代感对得上。r2v 真跑也在此轮收尾：任务 2275（P21 s17，带 `video_refs:true`）**done，124 帧**，`p21_s17_video_00002__lc.mp4` 落盘——说明嵌套 `ref_images` 的写法在生产路径上可用。
+
 - **#354 复刻导演台 ①：自建 r2v 多参考 + H3 区间重拍（2026-12-22）**：用户决策"复刻导演台能力；先做 ① 只接 r2v + Retake"，明确**不装**第三方 `ComfyUI_MiniMaxH3_Director`，用本机已有的官方节点自建等价链路。
 
   **① r2v（参考素材生视频）**：新增 `backend/workflows/video_h3_r2v.json`（官方 `MiniMaxH3ReferenceToVideo`，UNET/CLIP/双 VAE 与 i2v 同源，`SamplerCustomAdvanced` + `res_multistep` + `simple/25`）。工作流里**不预置 LoadImage**——占位文件名过不了 COMBO 校验，改成运行时按需注入。
