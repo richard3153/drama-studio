@@ -6118,10 +6118,13 @@ def list_director_skills():
     """
     from .services import director_skills as ds
     from .services import capability_catalog as cc
+    from .services import manhua_team as mt
     return {
         "count": len(ds.SKILLS),
         # #298 全程序能力总览：按生产链路分组的 46 项已落地技能（人工口径 + 文件校验）
         "catalog": cc.catalog(),
+        # #358 漫剧专家团队：14 个角色的职责/门禁/验收 + 合规口径（纯数据，前端直读）
+        "team": mt.overview(),
         "skills": [{"id": k, "name": v} for k, v in ds.SKILLS.items()],
         # 限额是**分档**的：普通镜 2 条/28 词，打斗镜 3 条/38 词（短表情 + 受力链 + 场景交互）。
         # 早期这里只回普通档，看起来像全局限额，容易让人误判打斗镜的预算。
@@ -6137,6 +6140,47 @@ def list_director_skills():
         "impact_fx_whitelist": list(ds.IMPACT_FX_WHITELIST),
         "mcsla": ds.mcsla_order_note(),
     }
+
+
+# ── 漫剧专家团队（#358）────────────────────────────────────────────────────
+@router.get("/team")
+def manhua_team_overview():
+    """漫剧专家团队：角色名册、阶段主责与门禁、交接协议、S 级指标、合规口径。
+
+    只读纯数据；前端「技能总览 → 漫剧专家团队」分区直接渲染。合规条款按
+    16 号令条号标注，改口径请同时改 `services/manhua_team.py` 的注释。
+    """
+    from .services import manhua_team as mt
+    return mt.overview()
+
+
+@router.get("/team/role/{rid}")
+def manhua_team_role(rid: str):
+    from .services import manhua_team as mt
+    r = mt.role(rid)
+    if not r:
+        raise HTTPException(404, "无此角色：%s" % rid)
+    return r
+
+
+@router.post("/team/classify")
+async def manhua_team_classify(body: dict):
+    """分类定级：预算（万元）/ 是否特殊题材 / 是否首页首屏主推 → 一类/二类/三类 + 许可与标注要求。"""
+    from .services import manhua_team as mt
+    return mt.classify(
+        budget_wan=body.get("budget_wan") or 0,
+        special=bool(body.get("special")),
+        special_topics=body.get("special_topics") or [],
+        homepage_push=bool(body.get("homepage_push")),
+    )
+
+
+@router.post("/team/check-text")
+async def manhua_team_check_text(body: dict):
+    """台词/字幕文本门禁：命中红线词给定位与改法，超 15 字的句子单列。不阻断写入。"""
+    from .services import manhua_team as mt
+    return mt.check_text(str(body.get("text") or ""),
+                         line_chars=int(body.get("line_chars") or 15))
 
 
 # ── 实物比例锚库（#318）──────────────────────────────────────────────────

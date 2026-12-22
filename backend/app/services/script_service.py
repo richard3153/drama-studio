@@ -3086,7 +3086,11 @@ async def write_episode_script(db, task, params: dict) -> dict:
         _cast = f"人物表（年龄/身份/服装以这里为准，严禁改岁数、严禁改称谓）：\n{_m.group(1).strip()}\n\n"
     prompt = (f"{_cast}本集标题：{ep.title}\n本集大纲：\n{ep.outline}\n\n请写本集完整剧本。")
     _restrained = _restrained_genre(getattr(proj, "genre", ""), ep.outline or "")
-    _sys = (SCRIPT_FORMAT_RESTRAINED if _restrained else SCRIPT_FORMAT_SYSTEM) + " /no_think"
+    # 【#358】合规底线随 system 走：16 号令第 25/26 条 + 台词句长的最小可执行集。
+    # 只加「不许写什么」，不加题材偏好，避免把创作风格带偏。
+    from . import manhua_team as _mt
+    _sys = (SCRIPT_FORMAT_RESTRAINED if _restrained else SCRIPT_FORMAT_SYSTEM) + \
+        "\n\n" + _mt.compliance_block() + " /no_think"
     # 【#306】两条硬约束（实测得来）：
     # 1) 必须给 num_predict。不给时 Ollama 一直写到上下文塞满，800-1200 字的剧本
     #    会在中途被切断或整段卡在思考通道里（实测 600s 零 token，任务只报"超时"）。

@@ -433,6 +433,223 @@ function StoryboardPage({ project, setStage, wizardStage = 'storyboard' }) {
 /* #199 导演/表演能力库：十套 Skill 的说明面板（只读）。
    数据全部来自 GET /api/skills，后端 `director_skills.py` 是唯一事实源——
    这里不硬编码任何口径，改词库不需要动前端。 */
+// #358 漫剧专家团队：14 个角色 / 7 段门禁 / 合规口径 / S 级指标。
+// 数据全部来自 GET /team（只读），这里只管排版与交互，不存业务规则。
+function ManhuaTeam({ team }) {
+  const [openRole, setOpenRole] = useState('')
+  const [openClause, setOpenClause] = useState('')
+  const [gateText, setGateText] = useState('')
+  const [gateRes, setGateRes] = useState(null)
+  const [gateBusy, setGateBusy] = useState(false)
+  if (!team || !team.roles) return null
+
+  const box = {
+    background: 'var(--panel, #17181c)', border: '1px solid var(--line, #2a2c33)',
+    borderRadius: 10, padding: '14px 16px',
+  }
+  const grid = { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(280px,1fr))', gap: 12 }
+  const secTitle = { fontSize: 13.5, fontWeight: 600, margin: '20px 0 10px' }
+  const li = { fontSize: 12.3, opacity: .78, lineHeight: 1.65, padding: '2px 0' }
+  const chip = {
+    display: 'inline-block', padding: '1px 7px', borderRadius: 999, fontSize: 11,
+    background: 'rgba(120,160,255,.12)', color: '#9db8ff', marginRight: 5, marginBottom: 4,
+  }
+  const lv = {
+    block: { bg: 'rgba(255,120,120,.16)', fg: '#ff9d9d', t: '红线' },
+    warn: { bg: 'rgba(255,196,90,.16)', fg: '#ffd08a', t: '整改' },
+    info: { bg: 'rgba(120,160,255,.14)', fg: '#9db8ff', t: '提醒' },
+  }
+  const tag = l => lv[l] || lv.info
+  const roleName = id => (team.roles.find(r => r.id === id) || {}).name || id
+
+  const runGate = async () => {
+    if (!gateText.trim()) return
+    setGateBusy(true)
+    try { setGateRes(await post('/team/check-text', { text: gateText })) }
+    catch (e) { setGateRes({ error: e.message || '检查失败' }) }
+    finally { setGateBusy(false) }
+  }
+
+  return (
+    <>
+      <div className="page-title" style={{ margin: '26px 0 4px', fontSize: 16 }}>
+        漫剧专家团队（{team.count} 人 · {team.standard}）
+      </div>
+      <div className="page-sub" style={{ marginBottom: 12 }}>
+        按「谁负责 / 交什么 / 不许犯什么 / 怎么验收」写死，不是一个头衔清单。
+        7 段门禁里任何一段不过，不许进下一段——把「先审后播」前移到每一环。
+      </div>
+
+      <div style={secTitle}>生产门禁（7 段）</div>
+      <div style={{ ...box, padding: '10px 14px' }}>
+        {(team.stages || []).map((s, i) => (
+          <div key={s.id} style={{
+            display: 'flex', gap: 12, alignItems: 'flex-start', padding: '8px 0',
+            borderTop: i ? '1px solid rgba(255,255,255,.06)' : 'none',
+          }}>
+            <div style={{ width: 112, flexShrink: 0, fontSize: 12.5 }}>
+              <b>{s.ico} {s.name}</b>
+              <div style={{ opacity: .45, fontSize: 11, marginTop: 2 }}>主责</div>
+              <div style={{ fontSize: 11.3, color: '#9db8ff', marginTop: 1 }}>{roleName(s.owner)}</div>
+            </div>
+            <div style={{ flex: 1 }}>
+              <div style={{ marginBottom: 2 }}>
+                {(s.gate || []).map(g => <span key={g} style={chip}>{g}</span>)}
+              </div>
+              <div style={{ fontSize: 11.6, opacity: .5, lineHeight: 1.6 }}>
+                出：{s.out} · 失败代价：{s.fail_cost}
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div style={secTitle}>角色名册（点开看交付物 / 硬约束 / 验收 / KPI）</div>
+      <div style={grid}>
+        {(team.roles || []).map(r => {
+          const on = openRole === r.id
+          return (
+            <div key={r.id} style={{ ...box, cursor: 'pointer', padding: '12px 14px' }}
+              onClick={() => setOpenRole(on ? '' : r.id)}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
+                <b style={{ fontSize: 13, flex: 1, lineHeight: 1.4 }}>{r.name}</b>
+                <span style={{ fontSize: 10.5, opacity: .35 }}>{r.en}</span>
+              </div>
+              <div style={{ marginTop: 5 }}>
+                {(r.stage || []).map(s => <span key={s} style={chip}>{s}</span>)}
+              </div>
+              <div style={{ fontSize: 12.2, opacity: .72, marginTop: 4, lineHeight: 1.6 }}>{r.mission}</div>
+              {on && (
+                <div style={{ marginTop: 9, borderTop: '1px solid rgba(255,255,255,.07)', paddingTop: 8 }}>
+                  <div style={{ fontSize: 11.5, opacity: .5, marginBottom: 2 }}>交付物</div>
+                  {(r.owns || []).map(x => <div key={x} style={li}>· {x}</div>)}
+                  <div style={{ fontSize: 11.5, opacity: .5, margin: '7px 0 2px', color: '#ff9d9d' }}>硬约束</div>
+                  {(r.rules || []).map(x => <div key={x} style={li}>· {x}</div>)}
+                  <div style={{ fontSize: 11.5, opacity: .5, margin: '7px 0 2px' }}>验收</div>
+                  {(r.checklist || []).map(x => <div key={x} style={li}>☐ {x}</div>)}
+                  <div style={{ fontSize: 11.5, opacity: .5, margin: '7px 0 2px' }}>S 级 KPI</div>
+                  {(r.kpi || []).map(x => <div key={x} style={li}>◆ {x}</div>)}
+                  <div style={{ fontSize: 11, opacity: .38, marginTop: 6 }}>汇报：{r.reports}</div>
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      <div style={secTitle}>合规口径（广电 16 号令 / 2025 通知 / T-CEAP 1—2025）</div>
+      <div style={grid}>
+        {Object.entries(team.classify_rules || {}).filter(([k]) => k.startsWith('一') || k.startsWith('二') || k.startsWith('三'))
+          .map(([k, v]) => (
+            <div key={k} style={box}>
+              <b style={{ fontSize: 13 }}>{k}微短剧</b>
+              <div style={{ fontSize: 12, opacity: .75, marginTop: 6, lineHeight: 1.6 }}>
+                <div>许可：{v.license}</div>
+                <div style={{ marginTop: 4 }}>前置：{v.pre}</div>
+                <div style={{ marginTop: 4 }}>片头标注：{v.label}</div>
+                <div style={{ marginTop: 4, opacity: .7 }}>审核：{v.review}</div>
+              </div>
+            </div>
+          ))}
+      </div>
+      <div style={{ ...box, marginTop: 10, fontSize: 12, opacity: .7 }}>
+        特殊题材（须协审）：{(team.classify_rules || {}).special_topics?.join(' / ')}
+      </div>
+
+      <div style={{ ...box, marginTop: 10 }}>
+        {(team.compliance || []).map(c => {
+          const on = openClause === c.id
+          const tg = tag(c.level)
+          return (
+            <div key={c.id} style={{ padding: '7px 0', borderTop: c.id === team.compliance[0].id ? 'none' : '1px solid rgba(255,255,255,.06)' }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', cursor: 'pointer' }}
+                onClick={() => setOpenClause(on ? '' : c.id)}>
+                <span style={{ fontSize: 10.5, padding: '1px 6px', borderRadius: 4, background: tg.bg, color: tg.fg, flexShrink: 0 }}>{tg.t}</span>
+                <span style={{ fontSize: 12.2, flex: 1, lineHeight: 1.55 }}>{c.check}</span>
+                <span style={{ fontSize: 10.5, opacity: .4, flexShrink: 0 }}>{c.src}</span>
+              </div>
+              {on && (
+                <div style={{ fontSize: 12, opacity: .72, lineHeight: 1.7, marginTop: 6, paddingLeft: 2 }}>
+                  {c.text}
+                  <div style={{ fontSize: 11, opacity: .5, marginTop: 4 }}>环节：{c.stage}</div>
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      <div style={{ ...box, marginTop: 10 }}>
+        <div style={{ fontSize: 12.5, marginBottom: 6 }}><b>台词 / 字幕文本门禁</b>　<span style={{ opacity: .5 }}>命中红线词给定位与改法，超 15 字的句子单列；不阻断写入</span></div>
+        <textarea value={gateText} onChange={e => setGateText(e.target.value)}
+          placeholder="把一集台词贴进来…"
+          style={{ width: '100%', minHeight: 88, background: 'rgba(0,0,0,.22)', color: 'inherit',
+            border: '1px solid var(--line, #2a2c33)', borderRadius: 8, padding: 8, fontSize: 12.5, resize: 'vertical' }} />
+        <div style={{ marginTop: 8, display: 'flex', gap: 10, alignItems: 'center' }}>
+          <button className="skill-chip" disabled={gateBusy} onClick={runGate}>{gateBusy ? '检查中…' : '开始检查'}</button>
+          {gateRes && !gateRes.error && (
+            <span style={{ fontSize: 12, opacity: .7 }}>
+              结论 <b style={{ color: gateRes.level === 'block' ? '#ff9d9d' : gateRes.level === 'warn' ? '#ffd08a' : '#7fe0b0' }}>
+                {gateRes.level === 'block' ? '需改后才可上线' : gateRes.level === 'warn' ? '建议整改' : '通过'}
+              </b>
+              　红线 {gateRes.counts?.block || 0} · 整改 {gateRes.counts?.warn || 0} · 长句 {gateRes.long_line_total || 0}
+            </span>
+          )}
+          {gateRes?.error && <span style={{ fontSize: 12, color: '#ff9d9d' }}>{gateRes.error}</span>}
+        </div>
+        {gateRes && !gateRes.error && (gateRes.hits || []).length > 0 && (
+          <div style={{ marginTop: 8 }}>
+            {gateRes.hits.map((h, i) => (
+              <div key={i} style={{ fontSize: 12, padding: '4px 0', lineHeight: 1.6 }}>
+                <span style={{ color: tag(h.level).fg }}>[{h.category}]</span> 「{h.term}」 第 {h.line} 行
+                <span style={{ opacity: .55 }}> — {h.advice}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        {gateRes && !gateRes.error && (gateRes.long_lines || []).length > 0 && (
+          <div style={{ marginTop: 8, fontSize: 12, opacity: .75 }}>
+            <b>超长句</b>（限 {gateRes.line_chars} 字）：
+            {gateRes.long_lines.map((l, i) => (
+              <div key={i} style={{ padding: '2px 0' }}>· 第 {l.line} 行 {l.chars} 字：{l.text}…</div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div style={secTitle}>S 级硬指标</div>
+      <div style={{ ...box, fontSize: 12.3, opacity: .82, lineHeight: 1.8 }}>
+        {(() => {
+          const t = team.s_grade || {}
+          return (
+            <>
+              <div>单集 <b>{t.episode_seconds?.[0]}–{t.episode_seconds?.[1]} s</b>　前 <b>{t.hook_seconds} s</b> 出钩　单镜 <b>{t.shot_seconds?.[0]}–{t.shot_seconds?.[1]} s</b>（打斗 {t.fight_shot_seconds?.[0]}–{t.fight_shot_seconds?.[1]} s）</div>
+              <div>单句台词 ≤<b>{t.line_chars}</b> 字　单集场景 ≤<b>{t.scenes_per_episode}</b> 个　字幕单行 ≤<b>{t.subtitle_chars_per_line}</b> 字 / ≤<b>{t.subtitle_lines}</b> 行</div>
+              <div>画幅 <b>{t.aspect}</b>　{t.resolution}（不低于 {t.min_resolution}）　码率 ≥{t.bitrate_kbps} kbps　帧率 &gt;{t.fps_min} fps</div>
+              <div>正片 ≤<b>{t.body_minutes_max} min</b>　片头 ≤<b>{t.intro_seconds_max} s</b>（许可证展示 ≥{t.license_visible_seconds_min} s）　响度 {t.lufs?.[0]} ~ {t.lufs?.[1]} LUFS</div>
+              <div style={{ opacity: .55, marginTop: 4 }}>{t.episodes_ratio_note}</div>
+            </>
+          )
+        })()}
+      </div>
+
+      <div style={secTitle}>交接协议（交什么、对方凭什么收）</div>
+      <div style={{ ...box, fontSize: 12.2, opacity: .8 }}>
+        {(team.handoff || []).map((h, i) => (
+          <div key={i} style={{ padding: '5px 0', borderTop: i ? '1px solid rgba(255,255,255,.06)' : 'none', lineHeight: 1.65 }}>
+            <span style={{ color: '#9db8ff' }}>{roleName(h.from)}</span> → <span style={{ color: '#7fe0b0' }}>{roleName(h.to)}</span>
+            ：{h.deliver}　<span style={{ opacity: .55 }}>验收门槛：{h.accept}</span>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ fontSize: 11.5, opacity: .4, marginTop: 10, lineHeight: 1.7 }}>
+        依据：{(team.sources || []).join('；')}。角色与判据在 <code>backend/app/services/manhua_team.py</code>，改口径不用动前端。
+      </div>
+    </>
+  )
+}
+
 function SkillsPage() {
   const [data, setData] = useState(null)
   const [err, setErr] = useState('')
@@ -546,6 +763,8 @@ function SkillsPage() {
         <div>· <span style={{ color: '#9db8ff' }}>需依赖</span>：要装 Blender / 本地权重 / ComfyUI / 本地 TTS。</div>
         <div>· <span style={{ color: '#b9b9c6' }}>默认关</span>：成本高或会改既有语义，要人点头（例：成片超分 2.7s/帧）。</div>
       </div>
+
+      <ManhuaTeam team={data.team} />
 
       <div className="page-title" style={{ margin: '26px 0 4px', fontSize: 16 }}>导演 / 表演能力库（十套细则）</div>
       <div className="page-sub" style={{ marginBottom: 12 }}>
