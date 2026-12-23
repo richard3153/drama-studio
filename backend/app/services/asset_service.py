@@ -2967,6 +2967,96 @@ async def generate_scene_board(db, task, params: dict) -> dict:
     return {"assets": saved, "model_key": model_key, "compose": "board"}
 
 
+async def generate_scene_angles(db, task, params: dict) -> dict:
+    """【锁空间 ①】场景三空景定标：正面 / 左前 45° / 右反打，全部**无人**。
+
+    为什么单独一批而不是塞进设计板：设计板是给美术看的四格（主视/二角度/平面/材质），
+    拼版之后没法直接当"机位参考图"喂给分镜（带框线、标签、色卡，模型会照着画版面）。
+    这里出的是三张**干净空景**，`assets/p{pid}_scene{eid}_angles.json` 记角度→文件，
+    分镜按镜头卡的 `camera_angle` 取对应那张当环境参考（见 `craft_rules.pick_scene_angle`）。
+    """
+    from ..scheduler.queue import update_progress
+    from .design_board import scene_part_prompt
+    from . import craft_rules as craft
+
+    pid = int(params["project_id"])
+    eid = int(params.get("scene_id") or params.get("entity_id") or 0)
+    if not eid:
+        raise RuntimeError("缺少 scene_id")
+    sc = db.get(Scene, eid)
+    if sc is None:
+        raise RuntimeError(f"场景 #{eid} 不存在")
+    project = db.get(Project, pid)
+    preset = (getattr(project, "style_preset", "") or "anime_2d") if project else "anime_2d"
+    lifelike = params.get("lifelike", True)
+    redo = bool(params.get("redo", False))
+    want = [a for a in (params.get("angles") or list(craft.ANGLES)) if a in craft.ANGLES]
+    if not want:
+        want = list(craft.ANGLES)
+
+    idx = craft.load_angles(pid, eid)
+    todo = []
+    for a in want:
+        p = str((idx.get(a) or {}).get("path") or "")
+        if redo or not p or not Path(p).is_file():
+            todo.append(a)
+    if not todo:
+        update_progress(db, task, 1.0, "三空景已齐（正面 / 左前45° / 右反打）")
+        return {"scene_id": eid, "angles": idx, "skipped": want}
+
+    try:
+        slots = json.loads(sc.prompt_json or "{}")
+    except Exception:
+        slots = {}
+    group = _scene_group(db, pid, eid)
+    seed = int(group["seed"]) if group else random.randint(0, 2 ** 31 - 1)
+    canon = (group or {}).get("canon") or ""
+    base = scene_part_prompt(slots, preset, "main", lifelike)
+    if canon:
+        base = f"{base}, {canon}"
+    # 同一组场景共用同一个 seed，三张空景之间才不会各画一套家具
+    from ..style_presets import scene_negative_extra as _sne
+    neg = _board_part_negative("scene", preset, _sne(slots), "main")
+    asp = _project_aspect(db, pid)
+    w, h = asset_dims(asp)
+
+    model_key, model = await pick_model("scene", params.get("prefer_tier"),
+                                        params.get("model_key"),
+                                        style_family=style_family(preset),
+                                        allowed_families=_supported_families("scene"))
+    task.model_key = model_key
+    task.vram_gb = model["vram_gb"]
+    family = model.get("family", "sdxl")
+    template_name = FAMILY_TEMPLATE.get(family, {}).get("scene")
+    if not template_name:
+        raise RuntimeError(f"family={family} role=scene 尚无模板")
+
+    jobs = [(a, craft.empty_plate_prompt(base, a), w, h, neg) for a in todo]
+    comfy = ComfyUIAdapter()
+    got = await _run_board_parts(comfy, model, family, template_name, jobs,
+                                 craft.assets_dir(pid), pid, seed, db, task,
+                                 "场景空景定标", fname_tag=f"scene{eid}_angle")
+    await comfy.free_memory()
+
+    saved = []
+    for a, path in got.items():
+        meta = {"scene_angle": a, "plain_view": True, "from_angles": True,
+                "seed": seed, "model_key": model_key, "entity_type": "scene",
+                "entity_id": eid, "aspect": asp,
+                "set_key": (group or {}).get("key", "")}
+        img = AssetImage(project_id=pid, kind="scene", file_path=str(path),
+                         prompt=params.get("base_prompt") or "",
+                         meta_json=json.dumps(meta, ensure_ascii=False))
+        db.add(img)
+        db.commit()
+        db.refresh(img)
+        idx[a] = {"path": str(path), "asset_id": img.id, "seed": seed}
+        saved.append({"angle": a, "path": str(path), "asset_id": img.id})
+    craft.save_angles(pid, eid, idx)
+    update_progress(db, task, 0.98, f"三空景落库 {len(saved)} 张（{craft.ANGLE_ZH.get(todo[0], '')}…）")
+    return {"scene_id": eid, "angles": idx, "saved": saved, "missing": [a for a in want if a not in idx]}
+
+
 async def generate_prop_board(db, task, params: dict) -> dict:
     """道具设计板：3 格单主题出图 → 程序拼版。
 

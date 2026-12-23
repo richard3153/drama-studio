@@ -4883,6 +4883,16 @@ def _scene_ref(db, shot: Shot) -> str:
         nm = str(getattr(shot, "scene_name", "") or "").strip()
         if not nm:
             return ""
+        # 【#364 锁空间】先拿"三空景定标"里与本镜机位对应的那一张（正面/左前45°/右反打）。
+        # 只拿一张主视角喂全片时，反打镜只能靠文字猜门在哪面墙 —— 同一个房间每换机位
+        # 就换一次建筑。空景是按机位定过标的，直接对上就不会串。
+        try:
+            from . import craft_rules as _craft
+            _ang = _craft.pick_scene_angle(db, shot)
+            if _ang and Path(_ang).is_file():
+                return _ang
+        except Exception:
+            pass
         rows = db.scalars(select(Scene).where(Scene.project_id == shot.project_id)).all()
         hit = None
         for sc in rows:
@@ -7712,6 +7722,22 @@ def _plate_prompt(db, shot: Shot, project: Project | None) -> tuple[str, list[st
             print(f"[#363] s{shot.idx} 合成图补年龄锚：{_ages}", flush=True)
     except Exception as _e:
         print(f"[#363] s{shot.idx} 年龄锚注入失败：{_e}", flush=True)
+    # 【#364 声画合一 ⑤】固定锚点词库：整集用同一套措辞描述风格/空间/人物/道具，
+    # 不让每个镜头各自改写（改写就会漂：同一间画室一会儿"工作室"一会儿"画室"，
+    # 模型两次理解的空间不是同一个）。词库见 craft_rules.anchor_lexicon。
+    try:
+        from . import craft_rules as _craft
+        _anc = _craft.anchor_clause(db, shot, kind="plate")
+        if _anc:
+            _txt = _anc.lower()
+            _miss = [p.strip() for p in _anc.split(",")
+                     if p.strip() and p.strip().lower()[:24] not in base.lower()]
+            if _miss:
+                _parts = [x.strip() for x in base.split(",") if x.strip()]
+                base = ", ".join(_parts[:3] + [", ".join(_miss)] + _parts[3:])
+                print(f"[#364] s{shot.idx} 注入固定锚点 {len(_miss)} 条", flush=True)
+    except Exception as _e:
+        print(f"[#364] s{shot.idx} 锚点注入失败：{_e}", flush=True)
     return base.rstrip(" ,.") + ", " + _PLATE_CLAUSE, extra_neg
 
 
@@ -9494,7 +9520,27 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     update_progress(db, task, 0.1, f"上传首帧/尾帧（{model_key}，{duration}s / {length} 帧）")
     comfy = ComfyUIAdapter()
     wf = comfy.load_template(wf_name)
-    start_name = await comfy.upload_image(shot.first_frame_path)
+    # 【#364 零色偏 ③ / 一镜到底 ②】续写起点：同场同人同景别的相邻镜，直接用上一镜
+    # 末尾"最清晰的 3~5 张帧"里最后一张开拍，而不是拿本镜首帧重新起画。
+    # 为什么：i2v 每镜都从一张静态图重新起画，段与段的色温/曝光一定跳（同一场戏
+    # 一会儿偏青一会儿偏黄）；从上一镜的真实末帧续写，颜色和光位天然连续。
+    # 只在 `take_groups` 允许（同场/同人/景别相邻/非低位姿态）时才接，其余照旧硬切——
+    # 切本来就是剪辑语言，"能一镜到底就不硬切"不等于"所有镜都硬接"。
+    _relay_path, _relay_meta = ("", {})
+    if params.get("relay", True) and not params.get("no_relay"):
+        try:
+            from . import craft_rules as _craft
+            _relay_path, _relay_meta = _craft.relay_start_frame(db, shot)
+        except Exception as _e:
+            logger.warning("[#364] 续写起点判定失败 s%s: %s", shot.idx, _e)
+            _relay_path, _relay_meta = ("", {})
+    if _relay_path and Path(_relay_path).is_file():
+        start_src = _relay_path
+        logger.info("[#364] s%s 续写自 s%s 末帧（%s）", shot.idx, _relay_meta.get("from"),
+                    Path(_relay_path).name)
+    else:
+        start_src = shot.first_frame_path
+    start_name = await comfy.upload_image(start_src)
 
     seed = random.randint(0, 2**31 - 1)
     # 【#310】params 里给了 seed 就用它：验深度控制开关的 A/B 实测必须同一噪声起点，

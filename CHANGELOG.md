@@ -1,5 +1,43 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#364 五条制作硬规矩落地：锁空间 / 稳走位 / 零色偏 / 省成本 / 声画合一**（2026-12-23，用户口径「锁空间：场景增加多角度三空景定标(正面+左45°+右反打)；稳走位：能一镜到底，绝对不硬切；零色偏：尾段续拍接力(续写或倒数3-5清晰帧)；省成本：局部编辑精修（只改5%瑕疵）；声画合一：固定锚点词库+5秒原声母带」）
+
+  新增 `services/craft_rules.py` 承载全部五条，接进资产/分镜/视频/剪辑四处；文档 `docs/craft_five_rules.md`。
+
+  **① 锁空间**：`asset_service.generate_scene_angles` 每个场景出三张**干净空景**（正面 / 左前 45° / 右反打），
+  共用 group seed，索引落 `assets/p<pid>_scene<eid>_angles.json`；`shot_service._scene_ref` 改为**优先按镜头卡
+  `camera_angle` 取对应角度**（反打/过肩→reverse、侧/45°→left45、其余→front），取不到才回落主锚图。
+  API：`POST /scenes/{sid}/angles`、`GET /scenes/{sid}/angles`、`POST /episodes/{eid}/scene-angles`（整集补齐、已齐跳过）；
+  队列类型 `scene_angles`（进 `_GPU_TYPES`）。
+
+  **② 稳走位**：`craft_rules.take_groups(shots, max_take_sec=12)`——同场 + 人物集合完全相同 + 景别带差 ≤1 +
+  累计 ≤12s + 非低位姿态（躺/蹲/跪/坐地起身最容易崩）才并组。P24 ep12 实测 25 镜归成 **18 组**
+  （`[1,2,3]`/`[6,7]`/`[9,10]`/`[12,13]` 等可折叠）。并组只用于给"续写"发许可，跨场/换人照旧硬切。
+
+  **③ 零色偏**：两条独立通道。生成侧 `relay_start_frame`：同组镜的起点图不用本镜首帧，改用**上一镜末尾抽出的
+  3 张最清晰帧里的最后一张**（`tail_frames`：`-sseof -0.45` 取尾帧、拉普拉斯方差筛清晰度、踢掉近全黑/全白、
+  取最高分 70% 以上里最靠后的几张）；`generate_shot_video` 已接入，参数 `no_relay: true` 可关。成片侧
+  `edit_render` 逐段 conform 前，同场相邻段用 `color_lut_for_clips` 按上一段末帧算逐通道 `lutrgb`
+  （均值/方差对齐线性近似，强度 0.7，增益 0.85~1.18、偏置 ±26），**挂在调色档位之前**（先校素材偏色再上风格色）。
+
+  **④ 省成本**：`craft_rules.retouch` + `POST /shots/{sid}/retouch`（队列 `shot_retouch`）——框按归一化给
+  （默认画面中下 5% 面积），裁框留 35% 上下文边距、缩到 16 倍数且长边 ≤1024，Qwen `char_qwen_img2img`
+  denoise 0.32（夹在 0.15~0.45），贴回时**只在框内用羽化遮罩**，框外像素一个不动；产物
+  `p<pid>_s<idx>_<frame|comp>_rt_NN_.png` 版本自增，`apply=true` 写回 `first_frame_path`/`composite_path`，旧图保留可回退。
+
+  **⑤ 声画合一**：`anchor_lexicon` 整集固定措辞（风格锁 + 每空间固定陈设 + 每角色外观 + 每道具外观），
+  落 `data/projects/<pid>/anchor_lexicon.json`；`_plate_prompt` 按本镜的场/人/道具取对应条目注入前三段
+  （同一间画室不再一会儿 `studio` 一会儿 `画室`）。P24 实建：1 风格 + 6 空间 + 4 角色 + 8 道具。
+  API `GET/POST /projects/{pid}/anchor-lexicon`。音频侧 `_conform_audio` 在 loudnorm 后挂
+  `native_master_af()` 包络：每镜**前 5 秒原生音轨 0dB（母带）**，5 秒后降到 -5dB 让位 BGM/配音/音效。
+
+  **实测到位的部分**：模块编译 + 导入；`angle_of` 中英写法都认；锚点词库实建；`tail_frames` 从
+  `p23_s1_video_00001__lc.mp4` 末尾抽到 3 张清晰帧；`color_lut` 产出的 `lutrgb` 式子 ffmpeg 实跑通过；
+  5 秒包络 + loudnorm 组合在 6 秒音轨上实跑通过；`take_groups` 在 P24 ep12 上归成 18 组。
+  **没跑成**：三空景与局部精修的 GPU 实跑——ComfyUI 每次提交 Qwen 就整体重启
+  （`Initial CUDA memory: 2.54GB free / 8.00GB total`，空载已被占 5~7G），22:2x 整机进程还重启过一次，
+  连带把 P24 整集首帧批次（task 2456）打断。补跑命令：`python p24_craft_verify.py retouch 175` / `angles 21`。
+
 - **#363 P24 冒烟（都市悬疑 / 电影写实）：拆解层 5 个 P0/P1 + 资产层 3 类串味**（2026-12-23，用户原话「新跑冒烟测试，查找问题和BUG并修复」）
 
   **拆解层（已复测生效）**：① `_merge_same_place` 原把所有同名地点一律并入首次出现那场，P24 剧本「画室门口 → 中央 → 角落 → 地面 → 画室门口」被压成 6 场、7-1 的台词跑进第 6 镜；改为**只合并相邻同名场**，非相邻保留独立场次并打 `_same_place_as`（场景资产仍按名复用），实测 9 场全序正确。② 新增 `shot_consistency.dedupe_dialogue`：台词归一化（剥「（…）」+ 去标点）后同场同句，同景别+同 props 且动作相似 ≥0.35 整镜删，否则清空后一镜台词，实测 26→25 镜、TTS 不再念两遍。③ 新增 `fix_cast_mentions`：动作里点名的全片卡司补进 cast（`画外音/身后传来` 除外）、说话人补进 cast、cast≥3 人时剔掉既没被提到也不是说话人的挂名成员——修掉「说话人不在 cast」「被推/被抵住的人不在画内」两类串场。④ 职业化角色名走新增的 `_ROLE_EN`（30+ 词，`警察 A`→`police officer A`、`特警队`→`SWAT team`），`_en_name_map` 先查角色表再查缓存；`_zh2en_key` 盐 `n1|`→`n2|`（旧拼音烘在**整句译文**缓存里，光改人名表不生效）。⑤ `_BODY_ANCHOR_ZH` 改远端小部位优先并补 手掌/手指/拳头/掌心，`_BODY_ANCHOR_EN` 补 palm/fingers/fist——idx23「手掌包裹红笔、指节扣死笔杆」从 `upper arm only` 变 `close-up on the palm only`。⑥ `_body_detail_vars`：锚点前紧贴「X的」且 X 不在本镜 cast → 退回普通构图（陈野持刀抵住**林默**肩膀时不再拍凶手的肩）。⑦ `_PART_ANATOMY_ZH`/`_BODY_CONTACT_ZH` 补 食指/拇指/中指/无名指/小指/手背/虎口，手部动作镜不再被判成纯物件空镜。⑧ `_onpipe` 进度分段（镜头表 0→25%、新实体 25%、单镜画面 25%→95%），修掉 29%→23% 的回退。

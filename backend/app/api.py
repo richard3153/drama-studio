@@ -24,6 +24,7 @@ from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service, cutout_cpu, asr_service, face_restore_service
 from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx, video_retake
+from .services import craft_rules
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
                             assemble_character_prompt,
@@ -917,6 +918,8 @@ async def _run_task(task_id: int):
             "shot_qc": lambda: shot_service.generate_shot_qc(db, t, params),
             "shot_plate": lambda: shot_service.generate_shot_plate(db, t, params),
             "batch_plates": lambda: shot_service.batch_shot_plates(db, t, params),
+            "scene_angles": lambda: asset_service.generate_scene_angles(db, t, params),
+            "shot_retouch": lambda: craft_rules.retouch(db, t, params),
             "episode_qc": lambda: shot_service.qc_episode_frames(db, t, params),
             "previz3d": lambda: shot_service.generate_previz3d(db, t, params),
             "camera_rig": lambda: shot_service.generate_camera_rig(db, t, params),
@@ -3928,6 +3931,137 @@ async def episode_batch_plates(eid: int, body: BatchPlateBody | None = None):
         tid = t.id
     task_queue.spawn_bg(_run_bg(tid))
     return {"task_id": tid, "task_type": "batch_plates"}
+
+
+class SceneAnglesBody(BaseModel):
+    """三空景定标参数（#364 锁空间）。"""
+    angles: list[str] | None = None       # 省略 = 正面 + 左前45° + 右反打
+    redo: bool = False
+
+
+@router.post("/scenes/{sid}/angles")
+async def scene_angles(sid: int, body: SceneAnglesBody | None = None):
+    """出这一场景的三张**空景定标**（正面 / 左前 45° / 右反打）。
+
+    分镜端按镜头卡的 `camera_angle` 自动取对应角度当环境参考（见 craft_rules.pick_scene_angle）。
+    """
+    b = body or SceneAnglesBody()
+    with SessionLocal() as db:
+        sc = db.get(Scene, sid)
+        if not sc:
+            raise HTTPException(404, "场景不存在")
+        pid = int(sc.project_id)
+        t = task_queue.create_task(db, "scene_angles",
+                                   {"project_id": pid, "scene_id": sid,
+                                    "angles": b.angles, "redo": bool(b.redo)})
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "scene_angles", "scene_id": sid}
+
+
+@router.get("/scenes/{sid}/angles")
+async def scene_angles_get(sid: int):
+    """看这一场景已经定标了哪几个角度（含文件是否存在）。"""
+    from .services import craft_rules as craft
+    with SessionLocal() as db:
+        sc = db.get(Scene, sid)
+        if not sc:
+            raise HTTPException(404, "场景不存在")
+        idx = craft.load_angles(int(sc.project_id), sid)
+        out = {}
+        for a in craft.ANGLES:
+            row = idx.get(a) or {}
+            p = str(row.get("path") or "")
+            out[a] = {"angle_zh": craft.ANGLE_ZH[a], "path": p,
+                      "ok": bool(p and Path(p).is_file())}
+        return {"scene_id": sid, "angles": out,
+                "missing": [a for a, v in out.items() if not v["ok"]]}
+
+
+@router.post("/episodes/{eid}/scene-angles")
+async def episode_scene_angles(eid: int, body: SceneAnglesBody | None = None):
+    """整集三空景定标：给本集用到的每个场景各派一条任务（已齐的跳过）。"""
+    from .services import craft_rules as craft
+    b = body or SceneAnglesBody()
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "集不存在")
+        pid = int(ep.project_id)
+        names = {str(getattr(s, "scene_name", "") or "").strip()
+                 for s in db.scalars(select(Shot).where(Shot.episode_id == eid)).all()}
+        names.discard("")
+        scenes = [s for s in db.scalars(select(Scene).where(Scene.project_id == pid)).all()
+                  if any(str(s.name or "").strip() and (str(s.name).strip() in n or n in str(s.name).strip())
+                         for n in names)]
+        todo, ready = [], []
+        for sc in scenes:
+            idx = craft.load_angles(pid, sc.id)
+            have = {a for a in craft.ANGLES
+                    if (idx.get(a) or {}).get("path") and Path(str(idx[a]["path"])).is_file()}
+            (ready if (have >= set(craft.ANGLES) and not b.redo) else todo).append(sc)
+        tids = []
+        for sc in todo:
+            t = task_queue.create_task(db, "scene_angles",
+                                       {"project_id": pid, "scene_id": sc.id,
+                                        "angles": b.angles, "redo": bool(b.redo)})
+            tids.append(t.id)
+    for tid in tids:
+        task_queue.spawn_bg(_run_bg(tid))
+    return {"task_ids": tids, "dispatched": len(tids),
+            "ready": [{"scene_id": s.id, "name": s.name} for s in ready]}
+
+
+class RetouchBody(BaseModel):
+    """局部精修参数（#364 省成本）：只改框内那一小块。"""
+    target: str = "frame"                 # frame | plate
+    box: list[float] | None = None        # 归一化 [x0,y0,x1,y1]；省略=画面中下 5% 面积
+    prompt: str = ""
+    negative: str = ""
+    denoise: float = 0.32
+    apply: bool = True                    # False = 只出图不写回镜头
+
+
+@router.post("/shots/{sid}/retouch")
+async def shot_retouch(sid: int, body: RetouchBody | None = None):
+    """局部精修：裁出瑕疵区做 Qwen img2img，羽化贴回，其余 95% 像素原样保留。"""
+    b = body or RetouchBody()
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        t = task_queue.create_task(db, "shot_retouch", {
+            "shot_id": sid, "target": b.target, "box": b.box, "prompt": b.prompt,
+            "negative": b.negative, "denoise": b.denoise, "apply": bool(b.apply)})
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "shot_retouch", "shot_id": sid}
+
+
+@router.get("/projects/{pid}/anchor-lexicon")
+async def anchor_lexicon_get(pid: int):
+    """看当前整集固定锚点词库（风格锁 / 每个空间的固定陈设 / 人物外观 / 道具外观）。"""
+    from .services import craft_rules as craft
+    with SessionLocal() as db:
+        pj = db.get(Project, pid)
+        if not pj:
+            raise HTTPException(404, "项目不存在")
+        lx = craft.anchor_lexicon(db, pj)
+        return {"project_id": pid, "file": str(craft.anchor_path(pid)), "lexicon": lx}
+
+
+@router.post("/projects/{pid}/anchor-lexicon")
+async def anchor_lexicon_build(pid: int):
+    """按当前资产库重建锚点词库（改了角色/场景/道具的固定描述之后要重建一次）。"""
+    from .services import craft_rules as craft
+    with SessionLocal() as db:
+        pj = db.get(Project, pid)
+        if not pj:
+            raise HTTPException(404, "项目不存在")
+        lx = craft.build_anchor_lexicon(db, pj)
+        return {"project_id": pid, "file": str(craft.anchor_path(pid)),
+                "counts": {k: len(v) if isinstance(v, dict) else 1 for k, v in lx.items()
+                           if k in ("space", "characters", "props")}}
 
 
 class QcBody(BaseModel):

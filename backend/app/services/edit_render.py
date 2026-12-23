@@ -111,6 +111,14 @@ def _segment_filters(w: int, h: int, fps: float, speed: float, key: str,
 
     cur = f"[{key}_b]"
     stage = 0
+    # 【#364 零色偏 ③】段间接力 LUT：按上一段末帧算出的逐通道增益/偏置。
+    # 放在调色档位**之前**——它修的是"这段素材本身偏色"，先校素材再上风格色，
+    # 顺序反过来会把风格色的偏置也一起当素材偏差抹掉。
+    _cl = str(cfg.get("color_lut") or "")
+    if _cl:
+        parts.append(f"{cur}{_cl},format=yuv420p[{key}_cm]")
+        cur = f"[{key}_cm]"
+        stage += 1
     if bool(lut.get("on")) and float(lut.get("strength") or 0) > 0.01:
         s = float(lut["strength"])
         parts.append(f"{cur}format=gbrp,split=2[{key}_l0][{key}_l1]")
@@ -213,6 +221,14 @@ def _conform_audio(clip: dict, out: Path) -> Path | None:
         if abs(speed - 1.0) > 0.01:
             af.append(f"atempo={speed:.4f}")
         af.append("loudnorm=I=-21:LRA=11:TP=-2")
+        # 【#364 声画合一 ⑤】5 秒原声母带：每镜前 5 秒的原生音轨按母带电平保留（环境声、
+        # 脚步、衣料、呼吸都在这一段里），之后才降到 -5dB 让位给 BGM/配音/音效。
+        # 不做这条时，混音阶段整条 env 轨与 BGM 拉平，动作声全被音乐盖掉，"声画两张皮"。
+        try:
+            from . import craft_rules as _craft
+            af.append(_craft.native_master_af())
+        except Exception:
+            pass
         args += ["-af", ",".join(af)]
         args += ["-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", str(out)]
         try:
@@ -758,7 +774,19 @@ def render(db, t: TaskRecord, params: dict) -> dict:
         if (cfg.get("transition") or {}).get("on") and not float(c.get("xfade") or 0):
             enter = edit_fx.enter_clause(style, float((cfg.get("transition") or {}).get("flash") or 0.12),
                                          float((cfg.get("transition") or {}).get("blackout") or 0.22))
-        _conform_video(c, w, h, fps, seg, cfg=cfg, look=look, enter=enter)
+        _cfg_seg = cfg
+        # 【#364 零色偏 ③】同场相邻段：拿上一段末帧当参考算 LUT，段与段之间不再跳色
+        if prev and c.get("kind") == "video" and prev.get("kind") == "video" \
+                and str(prev.get("scene") or "") == str(c.get("scene") or ""):
+            try:
+                from . import craft_rules as _craft
+                _lut = _craft.color_lut_for_clips(prev, c, work)
+                if _lut:
+                    _cfg_seg = dict(cfg)
+                    _cfg_seg["color_lut"] = _lut
+            except Exception as _e:
+                print(f"[#364] 段间色差校正失败 s{c.get('shot_idx')}：{_e}", flush=True)
+        _conform_video(c, w, h, fps, seg, cfg=_cfg_seg, look=look, enter=enter)
         segs.append(seg)
         if _conform_audio(c, aud):
             auds.append(aud)
