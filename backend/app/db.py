@@ -246,6 +246,10 @@ class Shot(Base):
     camera_rig_json: Mapped[str] = mapped_column(Text, default="{}")
     camera_rig_video: Mapped[str] = mapped_column(Text, default="")   # 预览片路径（最近一次）
     first_frame_path: Mapped[str] = mapped_column(Text, default="")
+    # 【#361】合成图（composition plate）：资产层产出的"基准图"——把该镜的
+    # 角色/场景/道具资产按分镜需求先合成成一张，作为首帧 img2img 的底图。
+    # 空 = 该镜还没跑合成图，首帧仍按老路子纯文生图（向后兼容）。
+    composite_path: Mapped[str] = mapped_column(Text, default="")
     end_frame_path: Mapped[str] = mapped_column(Text, default="")
     video_path: Mapped[str] = mapped_column(Text, default="")
     # —— 首帧视觉质检（qwen3-vl:8b 看图对照镜头卡）——
@@ -456,6 +460,8 @@ def _migrate():
         ("fx_off", "TEXT DEFAULT ''"),
         ("camera_rig_json", "TEXT DEFAULT '{}'"),
         ("camera_rig_video", "TEXT DEFAULT ''"),
+        # 【#361】合成图（资产→图生图→首帧→视频 里的第二步产物）
+        ("composite_path", "TEXT DEFAULT ''"),
         ],
     }
     with engine.connect() as conn:

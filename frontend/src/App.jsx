@@ -349,6 +349,8 @@ function BatchBar({ episodeId, onDone }) {
         <span className="batch-div" />
         <span className="batch-label">批量补缺</span>
         <button className="small ghost" disabled={!!busy} title="为所有缺首帧的镜头批量生成首帧" onClick={() => go('batch-frames', '批量首帧')}>🖼 补首帧</button>
+        {/* 【#361】合成图：把角色+场景+道具先合成一张基准图，首帧再以它为底图精修 */}
+        <button className="small ghost" disabled={!!busy} title="合成图前置：为还没合成图的镜头出一张「角色站在本镜场景里、拿着本镜道具」的基准图（Qwen 图生图，约 40s/镜），首帧会自动以它为底图精修" onClick={() => go('batch-plates', '批量合成图')}>🧩 补合成图</button>
         <button className="small ghost" disabled={!!busy} title="为所有已出首帧、缺视频的镜头批量生成视频" onClick={() => go('batch-videos', '批量视频')}>🎥 补视频</button>
         <button className="small ghost" disabled={!!busy} title="为所有还没有 previz 的镜头批量跑 Blender 3D previz（真机位体块，顺带导出场景 GLB 供 3D 视口环绕；不覆盖原首帧）"
           onClick={() => go('previz-all', '批量 Previz')}>🧱 补 Previz</button>
@@ -1678,6 +1680,34 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
       setBusy(b => { const n = { ...b }; delete n[s.id]; return n })
     }
   }
+  // 【#361】合成图：把角色资产 + 场景资产 + 道具资产"按本镜需求"先合成一张基准图。
+  // 出了它之后，本镜首帧会自动以它为 init 做 img2img（denoise 0.32），构图/站位/
+  // 道具位置被锁住，不再每次从头想象；不满意可以直接重出这一张（成本 ~40s，
+  // 比整镜重掷首帧便宜得多），也可以关掉精修走回纯文生图。
+  const genPlate = async (s) => {
+    setBusy(b => ({ ...b, [s.id]: 'plate' }))
+    setGenMsg(`第 ${s.idx} 镜合成图生成中：角色+场景+道具 → 一张基准图（约 40 秒）`)
+    try {
+      const r = await post(`/shots/${s.id}/plate`, {})
+      for (let i = 0; i < 90; i++) {
+        await new Promise(res => setTimeout(res, 2000))
+        let t
+        try { t = await getTask(r.task_id) } catch (e) { continue }
+        if (t.status === 'done') {
+          load()
+          setGenMsg(`第 ${s.idx} 镜合成图已生成：再点「🖼 首帧」时它会作为底图精修（denoise 0.32）`)
+          return
+        }
+        if (TASK_FINAL.includes(t.status)) { setGenMsg(`合成图失败：${t.error || t.status}`); return }
+        if (t.stage) setGenMsg(`第 ${s.idx} 镜合成图：${t.stage}`)
+      }
+      setGenMsg('合成图等待超时：任务可能仍在跑，稍后点「🧩 合成图」再看')
+    } catch (e) {
+      setGenMsg('合成图提交失败：' + e.message)
+    } finally {
+      setBusy(b => { const n = { ...b }; delete n[s.id]; return n })
+    }
+  }
   const genTalk = async (id, idx) => {
     if (!confirm(`🗣 第 ${idx} 镜说话镜头：用台词配音驱动口型/表情重新生成本镜视频（InfiniteTalk，口型跟音频，比普通 i2v 慢得多，约 10-20 分钟）。现有视频会被覆盖。确定？`)) return
     try {
@@ -2031,6 +2061,11 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     <option value={0.55}>0.55</option><option value={0.70}>0.70</option><option value={0.85}>0.85</option>
                   </select>
                 </span>
+                <button className="small ghost" disabled={!!busy[s.id]}
+                  title={s.composite_path ? `合成图已有：${String(s.composite_path).split(/[\\/]/).pop()}（点「🖼 首帧」时它会作为底图精修）` : '合成图：把本镜的角色/场景/道具资产先合成一张基准图（约 40s），之后出首帧会以它为底图精修，构图站位被锁住'}
+                  onClick={() => genPlate(s)}>
+                  {busy[s.id] === 'plate' ? '合成中…' : (s.composite_path ? '🧩 合成图 ✓' : '🧩 合成图')}
+                </button>
                 <button className="small" disabled={!!busy[s.id]}
                   onClick={() => gen(s.id, 'frame', { frame_type: 'first' })}>
                   {busy[s.id] === 'frame' ? '提交中…' : '🖼 首帧'}

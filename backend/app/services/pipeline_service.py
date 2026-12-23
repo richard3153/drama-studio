@@ -411,13 +411,27 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
     # 那条视频只占 1/14 ≈ 7% 的进度条（跑 7 分钟几乎不动），补完又跳。
     # 现在按"缺首帧 + 缺视频 + 转场 + TTS + 合成"计，视频段能吃掉它该有的那一大块。
     no_video_est = [s for s in shots if not _ok(s.video_path, s.project_id)]
-    # 步数：缺首帧 + 缺视频 + 转场 + 配音 + 剪辑 + 成片（#331 剪辑独立占一步）
-    steps_total = (len(no_first) + len(no_video_est)
+    # 【#361】合成图：缺首帧的镜先补一张"角色+场景+道具"的基准图，首帧再以它为底图
+    # img2img。只对缺首帧的镜做——已有首帧的镜重跑合成图没有意义（还白烧 40s/镜）。
+    no_plate = [s for s in no_first
+                if not _ok(s.composite_path, s.project_id)
+                and len(shot_service._plate_names(s)) <= 1]
+    # 步数：缺合成图 + 缺首帧 + 缺视频 + 转场 + 配音 + 剪辑 + 成片（#331 剪辑独立占一步）
+    steps_total = (len(no_plate) + len(no_first) + len(no_video_est)
                    + (1 if want_bridge else 0) + 3)
     step = 0
 
     summary = {}
     prev_by_idx = {s.idx: s for s in shots}
+    # ① 合成图（资产 → 图生图）：先出基准图，首帧才有稳定的构图与站位
+    for sh in no_plate:
+        err_p = await _run_step(db, t, f"[全流程] 合成图 s{sh.idx}", step, steps_total,
+                                shot_service.generate_shot_plate(db, t, {"shot_id": sh.id}))
+        step += 1
+        if err_p:
+            # 合成图失败不阻塞首帧：首帧会自动退回纯文生图（`_gen_frame` 的兜底）
+            summary.setdefault("failed", []).append(
+                {"shot_idx": sh.idx, "stage": "plate", "error": err_p})
     for sh in no_first:
         prev = prev_by_idx.get(sh.idx - 1)
         if (prev is not None and _has_chainable_src(prev) and _same_scene(prev, sh)):
@@ -443,7 +457,7 @@ async def full_pipeline(db, t: TaskRecord, params: dict) -> dict:
                 if _ok(s.first_frame_path, s.project_id) and not _ok(s.video_path, s.project_id)]
     if len(no_video) != len(no_video_est):
         # 首帧失败的镜会被排出视频队列，分母跟着实际待办收（只会变小，进度不会倒退）
-        steps_total = (len(no_first) + len(no_video)
+        steps_total = (len(no_plate) + len(no_first) + len(no_video)
                        + (1 if want_bridge else 0) + 3)
     if no_video:
         update_progress(db, t, step / max(steps_total, 1),

@@ -1,5 +1,17 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#361 新增「合成图」阶段：资产 → 合成图 → 首帧 → 视频**（2026-12-23，用户口径「资产后、分镜生视频前，增加一步图生图，将角色资产、场景资产、道具资产，根据分镜需求先结合生图」）
+
+  **定位**：原首帧是"一轮 Qwen 文生图 + 三类资产当参考图"，参考图只是条件，构图/站位/道具全靠提示词一次到位；错了没有中间态可审，只能整张重掷，且每版站位都不一样。现在拆两级：① **合成图**（`shots.composite_path`）把角色脸锁/立绘 + 场景锚图 + 道具主图一起喂，先出"这个人站在这个场景里、手里拿着这个道具"的基准图，落库可看可重跑；② **首帧**以合成图为 init 做 img2img（denoise 0.32），只补细节/修手/统一画风，构图被锁住。
+
+  **落地**：`db.Shot.composite_path` + `_migrate()`；`shot_service` 新增 `_PLATE_CLAUSE/_PLATE_NEG/_plate_names/_plate_refs/_plate_prompt/_qwen_plate_refine/compose_shot_plate/generate_shot_plate/batch_shot_plates`，`_gen_frame` 末尾插精修钩子（`frame_type=="first"` + 有合成图 + 文件在 + `params.plate_refine` 未关 + 角色数 ≤1）；`api` 新增 `POST /shots/{sid}/plate`、`POST /episodes/{eid}/batch-plates` 与派发表两条；`queue._GPU_TYPES` 与 `_EXCLUSIVE_TASK_TYPES` 补 `shot_plate`/`batch_plates`；`full_pipeline` 在首帧前插合成图步（只对缺首帧且 ≤1 角色的镜，失败不阻塞、首帧自动退回纯文生图）；前端分镜页加「🧩 合成图」单镜按钮与「🧩 补合成图」批量按钮。参考图顺序固定 **角色 → 场景 → 道具**（`_look_tokens` 写死 "the same … as image_1 and image_2"），上限 4 张。双人镜不进精修（继续走 `_qwen_multi_compose`），批量也跳过，免得白烧 40s/镜。
+
+  **踩坑（大）**：第一版合成图在荒野废墟两侧长出**整套货架 + 柜台 + 成排商品**。不是参考图串味，是镜头卡提示词自带的补丁句 `no shop shelves, no product displays, no store counter` —— Qwen 只认名词不认否定，`no shop shelves` 进去、`shop shelves` 出来（同一镜旧首帧 `p23_s3_first_00006` 的桌椅门楼是同一个病）。新增 `_strip_negations()`：在合成图与合成图精修两条路上，先把正向文本里 `no/not/never/without/avoid/excluding` 开头的逗号从句整段删掉，否定交给 neg 文本（`_PLATE_NEG` 补 `shop shelves / store shelves / product display / shop counter / market stall / furniture in the foreground`）；`_PLATE_CLAUSE` 改纯正向描述，不再写 `no collage, no text`。
+
+  **实测（P23 ep11 s3 / shot 144 / 单角色全景）**：合成图 40s（Qwen img_qwen_image，1344 档），首帧精修后与合成图构图完全一致，剑在手里、废墟干净、火盆与手部细节由精修补上；批量任务 2398 可入队可取消；`composite_path` 为空的镜仍走原纯文生图（向后兼容）。**已知限制**：景别靠提示词，合成图给"人偏大"的构图会原样被精修继承，要改景别得先改合成图；P23 项目风格锁（2D 动画）与镜头卡自带的 semi-realistic 打架，QC 判 `style` 不一致，属项目级冲突另案处理。
+
+  **文档**：`docs/shot_plate_stage.md`。
+
 - **#359f–#359i 部位特写/性别漂移/云海三处（同轮续修，2026-12-23）**：首帧第 7 批逐张看片后发现三类"提示词自己打架"的缺陷。
 
   **f 部位特写把两个人一起塞进"只有手"的画面**：s2 的卡是「墨瞳的利爪扣住林尘的手腕」（特写），组装时先按 `_grip` 走了"一只攥紧的拳头"，还把 `only two people in frame, male 20s at left, fanged serpent at right, clear gaps between them` 与轴线句一起注进去——两句互相抵消，出图是**画面正中一只占 45% 的巨拳 + 两个被裁掉半身的人**。三处同修：①`_wrist_grab` 动词表补 `扣/钳/箍/锁/擒/扼/拽`（剧本写"扣住"，旧表只有攥/抓/握/掐，于是掉进了单拳分支）；②手腕档的构图从 "the two hands fill the frame" 改成"抓着的那只占约四分之一、两条前臂与袖口从画缘对向入画"；③部位特写判定 `_part_shot_vars` 的每个分支都带 `part_only`，`characters`/`layout` 两个槽在**组装前**（不是组装后）就判出来并置空——旧的写法是 `_pv` 算完才塞 flag，那时槽已经拼好了，实测 s2 仍带着 `only two people ... at right`。

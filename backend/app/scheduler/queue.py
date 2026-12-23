@@ -123,6 +123,8 @@ _GPU_TYPES = frozenset({
     "rebuild_slots", "scene_anchor",
     # 首帧 / 质检 / 3D 预演
     "shot_frame", "shot_qc", "episode_qc", "previz3d", "camera_rig",
+    # 【#361】合成图（角色+场景+道具 → 一张基准图，首帧的 img2img 底图）
+    "shot_plate", "batch_plates",
     "character_white_mesh", "character_layered_mesh", "character_blender_mesh",
     "character_mpfb_body",
     # 视频 / 配音

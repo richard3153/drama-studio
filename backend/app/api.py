@@ -37,7 +37,8 @@ router = APIRouter(prefix="/api")
 # 发起接口各有自己的去重，这里再给「继续/重试」补一道——旧任务被中断晾几天后点「继续」，
 # 会把正在跑的新链冲掉。
 _EXCLUSIVE_TASK_TYPES = ("rechain_from", "batch_frames", "batch_videos",
-                         "batch_transitions", "full_pipeline", "edit_upscale_film")
+                         "batch_transitions", "full_pipeline", "edit_upscale_film",
+                         "batch_plates")
 
 
 # ---------- 系统状态 ----------
@@ -913,6 +914,8 @@ async def _run_task(task_id: int):
             "refine": lambda: script_service.refine_text(db, t, params),
             "shot_frame": lambda: shot_service.generate_shot_frame(db, t, params),
             "shot_qc": lambda: shot_service.generate_shot_qc(db, t, params),
+            "shot_plate": lambda: shot_service.generate_shot_plate(db, t, params),
+            "batch_plates": lambda: shot_service.batch_shot_plates(db, t, params),
             "episode_qc": lambda: shot_service.qc_episode_frames(db, t, params),
             "previz3d": lambda: shot_service.generate_previz3d(db, t, params),
             "camera_rig": lambda: shot_service.generate_camera_rig(db, t, params),
@@ -3730,6 +3733,52 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
         tid = t.id
     task_queue.spawn_bg(_run_bg(tid))
     return {"task_id": tid, "task_type": "shot_frame"}
+
+
+class ShotPlateBody(BaseModel):
+    """合成图参数（#361）。seed 省略则随机，便于同镜多版挑选。"""
+    seed: int | None = None
+
+
+@router.post("/shots/{sid}/plate")
+async def gen_shot_plate(sid: int, body: ShotPlateBody | None = None):
+    """出一张本镜的合成图：角色 + 场景 + 道具资产先合成成一张基准图。
+
+    产物落 `shots.composite_path`，首帧会自动以它为 init 做 img2img（denoise 0.32）。
+    """
+    b = body or ShotPlateBody()
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        t = TaskRecord(type="shot_plate", status="pending",
+                       params_json=json.dumps({"shot_id": sid, "seed": b.seed},
+                                              ensure_ascii=False))
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "shot_plate"}
+
+
+class BatchPlateBody(BaseModel):
+    redo: bool = False
+
+
+@router.post("/episodes/{eid}/batch-plates")
+async def episode_batch_plates(eid: int, body: BatchPlateBody | None = None):
+    """整集批量合成图：默认只补还没合成图的镜头（redo=true 全部重跑）。"""
+    b = body or BatchPlateBody()
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "集不存在")
+        t = task_queue.create_task(db, "batch_plates",
+                                   {"episode_id": eid, "redo": bool(b.redo)})
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "batch_plates"}
 
 
 class QcBody(BaseModel):

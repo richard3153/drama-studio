@@ -6573,6 +6573,22 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         # 谁在请求 sdxl 通道，事后只在 _server.out.log 里查得到。
         print(f"[frame] s{shot.idx} 请求 frame_engine=sdxl → 已停用，降级 Qwen-Image",
               flush=True)
+    # 【#361】首帧第二级：本镜已有合成图 → 以它为 init 做 img2img，构图/站位/道具
+    # 位置被 denoise 0.32 锁住，模型只负责补细节、修手、统一画风。
+    # 只对 ≤1 个角色的镜头启用：双人镜继续走 `_qwen_multi_compose`（先出单人再合成），
+    # 那条路在多人镜上实测更稳，不能被一张合成图顶掉。
+    _plate = (getattr(shot, "composite_path", "") or "").strip()
+    if (frame_type == "first" and _plate and Path(_plate).is_file()
+            and params.get("plate_refine", True) and len(_plate_names(shot)) <= 1):
+        try:
+            update_progress(db, task, 0.2,
+                            f"首帧：以合成图为底图精修（{Path(_plate).name}）")
+            return await _qwen_plate_refine(db, task, shot, project, prompt=prompt, neg=neg,
+                                            save_root=save_root, prefix=prefix, w=w, h=h,
+                                            seed=seed, comfy=comfy, plate=_plate)
+        except Exception as _e:
+            # 合成图精修失败不能拖垮整镜：退回纯文生图并留日志（合成图仍留在库里可重跑）
+            print(f"[#361] s{shot.idx} 合成图精修失败，回退纯文生图：{_e}", flush=True)
     return await _qwen_frame(db, task, shot, project, prompt=prompt, neg=neg,
                              frame_type=frame_type, save_root=save_root,
                              prefix=prefix, w=w, h=h, seed=seed, comfy=comfy,
@@ -7241,6 +7257,248 @@ def _record_frame(db, shot: Shot, frame_type: str, path: Path) -> None:
                       prompt=_prompt,
                       meta_json=json.dumps(_meta, ensure_ascii=False)))
     db.commit()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 【#361】合成图（composition plate）：资产 → 合成图 → 首帧 → 视频
+#
+# 用户口径（2026-12-23）：「资产后、分镜生视频前，增加一步图生图，把角色资产、
+# 场景资产、道具资产，根据分镜需求先结合生图。」
+#
+# 【和既有链路的关系】首帧原来是"一轮 Qwen 文生图 + 三类资产当参考图"
+# （`_qwen_frame`）。问题在于：参考图只是**条件**，构图/站位/道具摆放全靠提示词
+# 一次到位，出错了也没有中间态可审——只能整张重掷（一镜 40s 起，多人合成 5min）。
+# 现在拆成两级：
+#   ① 合成图（本段）：把该镜的角色脸锁/立绘 + 场景锚图 + 道具主图一起喂进去，
+#      先出一张"人站在这个场景里、手里拿着这个道具"的基准图，落库、可看、可重跑；
+#   ② 首帧：以合成图为 init 做 img2img（denoise 0.32），只补细节/修手/贴风格，
+#      构图与站位被 0.32 锁住，不再从头想象。
+# 合成图不存在的镜头，首帧仍走原来的纯文生图（完全向后兼容）。
+# 多人口播级双人镜不走这条（`_qwen_multi_compose` 的"先出单人再合成"更稳），
+# 所以 `_gen_frame` 里只在 ≤1 个角色时启用合成图底图。
+# ═══════════════════════════════════════════════════════════════════════════
+
+_PLATE_CLAUSE = (
+    "one single composed frame, one single image filling the whole canvas, "
+    "the referenced character stands inside the referenced location, "
+    "the referenced prop is in frame, clearly visible and correctly scaled to the hand holding it, "
+    "one consistent light direction and one consistent rendering style across the whole frame, "
+    "the person is small relative to the set, correct human-to-environment scale, "
+    "the whole canvas is one continuous scene seen through one single lens")
+
+_PLATE_NEG = (
+    "collage, split screen, multiple panels, two panels, character sheet, three views, "
+    "turnaround sheet, reference sheet, concept sheet, inset image, picture in picture, "
+    "text, letters, watermark, signature, deformed limbs, extra fingers, extra person, "
+    "giant person, oversized figure, tiny set, miniature room, floating props, "
+    "shop shelves, store shelves, product display, shop counter, market stall, "
+    "furniture in the foreground")
+
+
+def _strip_negations(text: str) -> str:
+    """把提示词里的 "no .../never .../without ..." 从句删掉（#361）。
+
+    【为什么非删不可】镜头卡提示词是给**正向条件**写的老手，里面塞了大量
+    "no shop shelves, no product displays, no store counter" 这类补丁句。这些句子
+    放在正向文本里，Qwen 只认名词不认否定——实测 P23 s3（荒野废墟）合成图与首帧
+    都在画面左右两边长出了**货架 + 柜台 + 成排商品**，正是这三句里的名词。
+    否定的活本来就该由 neg 文本干（`_PLATE_NEG` 已含同类词），正向里只留肯定描述。
+    """
+    if not text:
+        return text
+    parts = [p.strip() for p in text.split(",")]
+    keep = [p for p in parts
+            if p and not re.match(r"^(no|not|never|without|avoid|excluding)\b", p, re.I)]
+    return ", ".join(keep)
+
+
+def _plate_names(shot: Shot) -> list[str]:
+    """本镜真正在场的角色名（≤2），拆解把全片主角都塞进 characters_json 时按站位过滤。"""
+    try:
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")
+                 if str(x).strip()]
+    except Exception:
+        names = []
+    if len(names) > 2:
+        _bk = f"{getattr(shot, 'blocking', '') or ''} {getattr(shot, 'subject_action', '') or ''}"
+        _hit = [n for n in names if n and n in _bk]
+        if len(_hit) >= 2:
+            names = _hit
+    return names[:2]
+
+
+def _plate_refs(db, shot: Shot) -> tuple[list[str], dict]:
+    """合成图的输入：角色 → 场景 → 道具，最多 4 张（模型侧 image_1..4）。
+
+    顺序不能乱：`_look_tokens` 里写死了"the same … as image_1 and image_2"，
+    角色参考必须排在最前，否则人物会去对场景图的风格。
+    """
+    used: dict = {"characters": [], "scene": "", "props": []}
+    refs: list[str] = []
+    for nm in _plate_names(shot):
+        for p in _refs_for_name(db, shot, nm)[:2]:
+            if p and p not in refs:
+                refs.append(p)
+                used["characters"].append({"name": nm, "path": p})
+    try:
+        sc = _scene_ref(db, shot)
+    except Exception:
+        sc = ""
+    if sc and sc not in refs:
+        refs.append(sc)
+        used["scene"] = sc
+    for p in _prop_main_ref(db, shot, limit=2):
+        if p and p not in refs:
+            refs.append(p)
+            used["props"].append(p)
+    return refs[:4], used
+
+
+def _plate_prompt(db, shot: Shot, project: Project | None) -> str:
+    """合成图提示词：本镜的镜头卡提示词 + 一句"把这三类参考合成一张"的硬约束。
+
+    这里是**构图层**，不是细节层：景别/站位/动作/道具都来自镜头卡，画风锁照旧
+    钉在最前面（`_force_style_head`），末尾再压一遍"不要拼贴/不要三视图"——
+    因为角色参考图是三视图、场景参考图是四格设计板，不压就一定会出拼版。
+    """
+    base = (getattr(shot, "image_prompt", "") or "").strip() \
+        or (getattr(shot, "key_frame_prompt", "") or "").strip()
+    if not base:
+        raise RuntimeError(f"镜头 #{shot.idx} 的提示词为空，先点「重组装提示词」再出合成图")
+    # 【#361】先把正向文本里的 "no …" 补丁句清掉：它们会被 Qwen 当名词画进画面
+    base = _strip_negations(base)
+    preset = (getattr(project, "style_preset", "") or "anime_2d") if project else "anime_2d"
+    _lk = _style_lock_text(preset)
+    if _lk:
+        base = _force_style_head(base, _lk)
+    # 场景英文环境词缺失时补一次（与 `_qwen_frame` 的兜底同源：空间词断了，
+    # 合成图会把人物放进纯色背景，后面的首帧就一路错下去）
+    try:
+        etok = _scene_env_tokens(db, shot)
+        if etok and etok[:16].lower() not in base.lower():
+            _parts = [x.strip() for x in base.split(",") if x.strip()]
+            base = ", ".join(_parts[:2] + [etok] + _parts[2:])
+    except Exception:
+        pass
+    return base.rstrip(" ,.") + ", " + _PLATE_CLAUSE
+
+
+async def _qwen_plate_refine(db, task, shot: Shot, project: Project, *, prompt: str, neg: str,
+                             save_root: Path, prefix: str, w: int, h: int, seed: int,
+                             comfy, plate: str) -> Path:
+    """首帧第二级：以合成图为 init 的 img2img（denoise 0.32）。
+
+    denoise 取 0.32 的依据：0.55 是模板默认（会重画构图，等于白做合成图）；
+    0.25 以下只做降噪、手部与边缘修不动（实测 `char_qwen_img2img` 老用法 0.42
+    用于尾帧推进）。0.32 只让模型在"已定的构图"里补细节、修结构、统一画风。
+    """
+    _model_key, _model = await pick_model("scene", "high", model_key="img_qwen_image",
+                                          allowed_families=frozenset(("qwen_image",)))
+    # 与合成图同一套清洗：正向文本里的 "no …" 会被当成名词画进去（#361）
+    prompt = _strip_negations(prompt) + ", " + _PLATE_CLAUSE
+    qw, qh = _qwen_hires(w, h)
+    wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
+        "positive_text": prompt, "negative_text": neg,
+        "ImageScale.width": qw, "ImageScale.height": qh,
+        "KSampler.seed": int(seed), "KSampler.denoise": 0.32,
+        "UNETLoader.unet_name": _model["weight"],
+    })
+    try:
+        up = await comfy.upload_image(plate)
+        wf["9"]["inputs"]["image"] = up
+    except Exception as e:
+        raise ComfyUIError(f"合成图上传失败：{e}")
+    # 身份参考（脸锁/立绘）仍挂上：init 锁构图，参考图锁脸。
+    refs: list[str] = []
+    for nm in _plate_names(shot):
+        for p in _refs_for_name(db, shot, nm)[:1]:
+            if p and p not in refs:
+                refs.append(p)
+    if refs:
+        await _inject_ref_nodes(wf, comfy, refs)
+    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
+    if not out:
+        raise ComfyUIError(f"合成图精修没有返回文件（{prefix}）")
+    print(f"[#361] s{shot.idx} 首帧以合成图为底图精修（denoise 0.32）", flush=True)
+    return out[0]
+
+
+async def compose_shot_plate(db, task, shot: Shot, project: Project, params: dict | None = None
+                             ) -> Path:
+    """出一张本镜的合成图并落库（`shots.composite_path`）。"""
+    params = params or {}
+    refs, used = _plate_refs(db, shot)
+    if not refs:
+        raise RuntimeError(f"镜头 #{shot.idx} 没有任何可用资产参考图（角色/场景/道具）")
+    prompt = _plate_prompt(db, shot, project)
+    preset = (getattr(project, "style_preset", "") or "anime_2d") if project else "anime_2d"
+    genre = (getattr(project, "genre", "") or "") if project else ""
+    neg = negative_for(preset, genre) + ", " + _PLATE_NEG
+    w, h = _frame_res(project)
+    try:
+        seed = int(params.get("seed") or (int(datetime.now().timestamp()) % 1_000_000_000))
+    except Exception:
+        seed = int(datetime.now().timestamp()) % 1_000_000_000
+    model_key, model = await pick_model("scene", "high", model_key="img_qwen_image",
+                                        allowed_families=frozenset(("qwen_image",)))
+    task.model_key = model_key
+    task.vram_gb = model["vram_gb"]
+    comfy = ComfyUIAdapter()
+    save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
+    prefix = f"p{shot.project_id}_s{shot.idx}_comp"
+    qw, qh = _qwen_hires(w, h)
+    update_progress(db, task, 0.2,
+                    f"合成图：{len(used['characters'])} 角色 + 场景 + {len(used['props'])} 道具 → 一张基准图")
+    print(f"[#361] s{shot.idx} 合成图参考 {len(refs)} 张：{used}", flush=True)
+    path = await _qwen_t2i(comfy, model, prompt, neg, refs, qw, qh, seed, save_root, prefix)
+    shot.composite_path = str(path)
+    _meta = {"shot_id": shot.id, "episode_id": shot.episode_id, "shot_idx": shot.idx,
+             "kind": "shot_composite", "prompt": prompt, "refs": used, "seed": seed,
+             "model_key": model_key,
+             "stage": "plate（资产合成基准图；首帧以它为 init 做 img2img）"}
+    _write_meta_sidecar(path, _meta)
+    db.add(AssetImage(project_id=shot.project_id, kind="shot_composite",
+                      file_path=str(path), prompt=prompt,
+                      meta_json=json.dumps(_meta, ensure_ascii=False)))
+    db.commit()
+    update_progress(db, task, 0.9, "合成图落库（可直接用于首帧底图）")
+    return path
+
+
+async def generate_shot_plate(db, task, params: dict) -> dict:
+    """任务入口：单镜合成图。params: shot_id, seed?（省略则随机）"""
+    shot = db.get(Shot, int(params["shot_id"]))
+    if not shot:
+        raise RuntimeError("镜头不存在")
+    project = db.get(Project, shot.project_id)
+    path = await compose_shot_plate(db, task, shot, project, params)
+    return {"shot_id": shot.id, "path": str(path), "kind": "shot_composite"}
+
+
+async def batch_shot_plates(db, task, params: dict) -> dict:
+    """任务入口：整集批量合成图。params: episode_id, redo（默认 False，只补缺的）"""
+    eid = int(params["episode_id"])
+    redo = bool(params.get("redo", False))
+    shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
+                       .order_by(Shot.idx)).all()
+    todo = [s for s in shots if redo or not (s.composite_path or "").strip()
+            or not Path(s.composite_path).is_file()]
+    # 【#361】双人镜跳过：它们在 `_gen_frame` 里走 `_qwen_multi_compose`（先出单人再合成），
+    # 合成图不会被拿去当 init，跑了也是白烧 40s/镜。要人工看双人镜的构图，单点那镜即可。
+    multi = [s.idx for s in todo if len(_plate_names(s)) > 1]
+    todo = [s for s in todo if len(_plate_names(s)) <= 1]
+    done, failed = [], []
+    for i, s in enumerate(todo):
+        update_progress(db, task, i / max(1, len(todo)),
+                        f"合成图 {i + 1}/{len(todo)}：第 {s.idx} 镜")
+        try:
+            p = await compose_shot_plate(db, task, s, db.get(Project, s.project_id), {})
+            done.append({"shot_id": s.id, "path": str(p)})
+        except Exception as e:
+            failed.append({"shot_id": s.id, "error": str(e)})
+            print(f"[#361] s{s.idx} 合成图失败：{e}", flush=True)
+    return {"episode_id": eid, "done": done, "failed": failed,
+            "skipped": len(shots) - len(todo), "skipped_multi": multi}
 
 
 async def generate_shot_qc(db, task, params: dict) -> dict:
