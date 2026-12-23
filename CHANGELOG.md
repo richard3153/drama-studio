@@ -1,5 +1,19 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#362 角色衣橱（8 套服装）+ 全景优先喂全身立绘**（2026-12-23，用户两条原话：「全景优先喂全身立绘而不是胸像特写（`_outfit_ref_for` 想按版本 hash 反查，但 P23 立绘命名 `p23_view_front_00001..4.png` 没 hash，反查不到）」「像场景设计图组合一样，在角色『三视图+特写』图这边再加一组关联角色人物的 8 个服装图，用于不同场景换装」）
+
+  **① 立绘反查**：`_outfit_ref_for` 三级重写——① 三视图生成时落 `_view_index.json`（eid→front/side/back/sheet/face，唯一精确关系，P21/P22/P23 回填 13 条）；② 旧同版 hash（兼容老项目）；③ mtime 兜底（同目录 `*view_front*.png` 取生成时间最接近且不晚于脸图的那张，20 分钟窗口）。关键判据修：`_is_single_standing` 原为 `w < 600`，而三视图单视角出图是 **640×960**，正好被自己排除——「全身立绘」这条支路在 640 档项目里从没生效过；新判据 `w <= 900 and h > w*1.1`。`_refs_for_name` 改成按景别排序（全景/远景 `[立绘, 脸]`，其余 `[脸, 立绘]`），优先吃本镜手动换装 `_outfit_choice`；`_prefer_outfit_first` 兜底换序并打日志 `[#362] 全景优先：立绘 X 提到 image_1`。
+
+  **实测**（P23 s3 / shot 144 / 全景单人，以合成图为底图精修）：人占画高 **47% → 45%**。**没到「≤1/3」**——纯文本 + 参考图换序对 Qwen 的景别控制 ~45% 到平台期，再往下得改合成图阶段或走 previz 深度控制，别指望换序单独解决。
+
+  **② 8 套服装（衣橱）**：不做平铺衣物图（分镜要的是「这个人穿着这套衣服」），每张是同一张脸、同一体型、同一画风、立姿正面全身、纯浅灰影棚底，可直接当首帧/合成图换装参考。`WARDROBE_ANCIENT` / `WARDROBE_MODERN` 两张 8 条词表，key 固定 `daily/battle/formal/night/sect/worn/cloak/inner`；`_era_of`（`prompt_optimizer._premodern` → 中英服装词 → `style_preset`）判时代，`_palette_of` 抽角色原设定颜色保证同色系。落 `AssetImage(kind="wardrobe")`，文件名 `p{pid}_wardrobe_{cid}_{slot:02d}`（slot 走固定 `_WARDROBE_SLOT`，**不能拿循环下标**——`keys=["night"]` 时曾把夜行衣写成 `_01` 撞名日常常服）。API `GET/POST /characters/{cid}/wardrobe`、`POST /shots/{sid}/outfit`（写本镜 `ref_overrides_json`，空串取消，复用既有手动参考通道）；`/shots/{sid}/refs` 每条角色新增 `outfits`；前端资产页角色卡「👗 服装」→ `WardrobeModal`（补齐/全部重出 + 轮询进度），分镜页参考溯源「👗 换装」缩略图行（点一套即生效，在用的一套描金边）。队列 `character_wardrobe`；端点是 `async def`（同步 `def` 里 `spawn_bg()` 抛 `no running event loop`，踩过两次）。
+
+  **生成通道踩了三轮**：v1 Edit-2511 FP8（staged 19.5GB）在 8G 卡 **18~30 s/it**、第二张起 RAM/VRAM 换页卡死 → v2 Qwen-Image 2.1 int8 + img2img（denoise 0.6，~75s/张）虽然快，但**把立绘底子里的仙山、云雾、背后长剑整片带了过来**、衣服基本没换 → v3（采用）`_qwen_t2i` 纯文生图 + 2 张参考图，背景/构图/服装全部由文字重建。参考图顺序 `[脸裁图, 立绘]`——脸放 image_1，Qwen 对第一张权重明显更重（反过来时夜行黑衣重出直接把脸换成另一个人）。
+
+  **负向词两条硬教训**：① **不要在负向里堆「脸」相关词**——`different face` + `face covered / veil over the face` 同时出现会让模型把脸画成**没有五官的白椭圆**（asset 3230）；现在负向只留「换人/多余人/画幅/排版」，服装问题靠正向词条解决。② **时代感必须靠负向硬压**：古代夜行衣词条写「胸前一对手工布带」，模型照样画成现代战术背带 + 钉扣皮带 + 军靴，`_era_neg("ancient")` 补 `modern tactical gear / nylon webbing / plastic buckles / combat boots / tactical vest`。另加「取消要真停」：任务置 `cancelled` 后旧协程曾继续把剩 7 套全排进 ComfyUI 队列，循环顶部加 `db.refresh(task)` 判状态即 return。
+
+  **实测产物**：林尘（cid=55）8 套齐，单张 75~115s，合计约 13 分钟；被替换掉的 4 张次品行与文件已清。文档 `docs/wardrobe_8outfits.md`。
+
 - **#361b 景别硬约束 + 否定从句搬移扩到首帧主通道**（2026-12-23，用户两条验收原话：「景别是合成图锁死的 ——补一张，原合成图放候选图里」「这个同款『no X 被当名词画』的病在普通首帧 T2I（`_qwen_frame`）里仍然存在，把清洗扩到主通道」）
 
   **① 景别**：新增 `_plate_size_clause(shot)`，按 `shot_size` 四档给正向句 + 附加 neg（全景写死 `extreme long shot / camera pulled far back / figure about one quarter of frame height / stands in lower third`，neg 压 `close-up / portrait / figure filling the frame / cropped legs / medium shot / upper body only`）；`_plate_prompt` 改成头尾双钉（第 3 段 + 尾部各钉一次）。**旧合成图不丢**：覆盖 `composite_path` 前把旧路径以 `kind:"plate"` 插进候选，`select-candidate` 命中 plate 时换的是底图不是首帧，且新旧互换。

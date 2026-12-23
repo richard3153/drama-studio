@@ -117,6 +117,7 @@ def gpu_busy_for(task_id: int | None) -> bool:
 _GPU_TYPES = frozenset({
     # 资产生图 / 修图 / 超分
     "portrait", "asset", "asset_compose", "asset_board", "ref_redraw",
+    "character_wardrobe",
     "upscale", "upscale_shot", "upscale_shots", "polish", "text_edit",
     # 剧本/拆解（Ollama 也在显卡上）
     "outline", "continue_outline", "script", "breakdown", "refine",

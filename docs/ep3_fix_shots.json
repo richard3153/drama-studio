@@ -1,0 +1,1641 @@
+{
+ "1": {
+  "id": 16,
+  "idx": 1,
+  "scene_no": "1-1",
+  "scene_name": "上元灯市长街",
+  "int_ext": "外",
+  "tod": "夜",
+  "duration": 4,
+  "shot_size": "全景",
+  "camera_move": "升降",
+  "camera_speed": "slow",
+  "camera_dir": "down",
+  "camera_motivation": "开场先交代空间，再从空间缓推进入人物",
+  "impact_at": 0.0,
+  "framing_start": "全景",
+  "framing_end": "",
+  "camera_angle": "平视",
+  "focal_length": "",
+  "focus_transition": "none",
+  "blocking": "",
+  "transition_in": "",
+  "beat": "hook",
+  "task": "establish",
+  "state": "",
+  "character_path": "",
+  "subject_action": "长街两侧挂满的走马灯与纱灯亮着，最高处的青铜灯漆黑不亮，人群提着兔子灯穿行，雪粒在灯光里落下，阿昭站在灯架下仰头看青铜灯，小满停在灯架前仰头看青铜灯",
+  "light": "暖黄侧光，明暗反差大",
+  "composition": "居中三分",
+  "characters": [
+   "阿昭",
+   "小满"
+  ],
+  "props": [
+   "青铜灯",
+   "纱灯"
+  ],
+  "motion": {},
+  "dialogue": "",
+  "sfx": "",
+  "image_prompt": "3D chinese animation, guofeng stylized characters, wide shot, full body from head to feet with headroom above, one standing, one walking, the paper lanterns, refined elegant form, luminous detail, clear highlights, male, warm skin, indigo cotton robe, female, two buns (double hair buns), warm skin, yellow short jacket, only two people in frame, no other characters, male 28 at left, female 16 at right, clear gaps between them, urban street with lanterns, festive night era, a glowing paper lantern with a delicate silk canopy, full spatial layout readable, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light, Xiao Man stays on frame left, Ah Zhao stays on frame right, camera holds one side of the 180-degree line",
+  "end_frame_prompt": "3D chinese animation, guofeng stylized characters, wide shot, full body from head to feet with headroom above, Ah Zhao stands under the lamp post looking up at the bronze lamp, refined elegant form, luminous detail, clear highlights, male, warm skin, indigo cotton robe, female, two buns (double hair buns), warm skin, yellow short jacket, only two people in frame, no other characters, male 28 at left, female 16 at right, clear gaps between them, urban street with lanterns, festive night era, a glowing paper lantern with a delicate silk canopy, full spatial layout readable, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light",
+  "video_prompt": "3D chinese animation style, oriental stylized characters, smooth stylized skin, flowing cloth simulation, glowing vfx, cinematic bloom, clearly a stylized 3D render, not a photograph, no real skin pores, Chinese fantasy 3D render, guofeng ornament detail, soft cel-leaning shading on 3D forms, immortal mountain vistas, flowing silk and cloud mist, body caught mid-motion, eyes locked on the trigger object, wide establishing view, spatial layout fully readable, urban street with lanterns, festive night era, foreground: lanterns; midground: street; background: cityscape, lantern light, night, warm tone, celebratory and atmospheric, action beats: [0s-0.6s] the paper lanterns; [0.6s-1.2s] silk lamps glow; [1.2s-1.7s] snowflakes fall; [1.7s-4s] Ah Zhao stands under the lamp post looking up at the bronze lamp, camera: crane up-down downward slow and steady, the move is triggered by as the camera pushes in from space toward Chen Mo, single continuous shot, smooth natural motion, camera motion serves the action, ambient sound matches the scene atmosphere, expressive facial performance, natural body movement, camera movement motivated by subject action, consistent character appearance and lighting throughout, diegetic ambient audio true to the location, room tone drawn from the space itself, clear depth: subject in foreground, environment recedes naturally, subtle air movement, cloth and hair secondary motion, feet planted on the ground, weight settled on both feet, the body stays on its mark and does not drift, only the upper body and head move, 4s single continuous take, one continuous take, no cut, no scene change, no fade to black, fully lit throughout, consistent character identity and costume, Xiao Man stays on frame left, Ah Zhao stays on frame right, camera holds one side of the 180-degree line, keep the exact lighting, exposure and color temperature of the first frame, no relight, no brightness flicker, shadows stay in the same direction",
+  "needs_end_frame": 1,
+  "first_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s1_first_merge_00002_.png",
+  "end_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s1_end_00001_.png",
+  "video_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s1_video_00001__lc.mp4",
+  "status": "video_ready",
+  "scene_anchor_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\assets\\p17_scene2_main_721073822.png",
+  "framing_start_key": "全景",
+  "action_beats": [
+   {
+    "text": "the paper lanterns",
+    "phase": "trigger"
+   },
+   {
+    "text": "silk lamps glow",
+    "phase": "peak"
+   },
+   {
+    "text": "snowflakes fall",
+    "phase": "peak"
+   },
+   {
+    "text": "Ah Zhao stands under the lamp post looking up at the bronze lamp",
+    "phase": "aftermath"
+   }
+  ],
+  "atmosphere": "",
+  "mood_tags": [],
+  "vfx_type": "none",
+  "vfx_note": "",
+  "key_frame_prompt": "3D chinese animation, guofeng stylized characters, wide shot, full body from head to feet with headroom above, silk lamps glow, refined elegant form, luminous detail, clear highlights, male, warm skin, indigo cotton robe, female, two buns (double hair buns), warm skin, yellow short jacket, only two people in frame, no other characters, male 28 at left, female 16 at right, clear gaps between them, urban street with lanterns, festive night era, a glowing paper lantern with a delicate silk canopy, full spatial layout readable, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light",
+  "prompt_template_id": 1,
+  "screen_direction": "",
+  "axis_left": "小满",
+  "axis_right": "阿昭",
+  "axis_cross": "",
+  "light_baseline": "暖黄侧光，明暗反差大",
+  "contact_kind": "",
+  "contact": "none",
+  "contact_at": 0.0,
+  "flare": "",
+  "fx_off": "",
+  "composition_anchor": "",
+  "prev_summary": "",
+  "next_goal": "sets up next shot: 阿昭的头部向上转动并凝视青铜灯",
+  "continuity_guidance": "",
+  "ref_overrides": {},
+  "qc_status": "fail",
+  "qc_note": "道具没入画：青铜灯、纱灯；画风与项目风格锁不一致（要3D 渲染，画面是写实），剪进成片会与其它镜头不是同一部片",
+  "qc": {
+   "verdict": "fail",
+   "items": [
+    {
+     "k": "people",
+     "ok": true,
+     "why": "人群镜：主角 2 人在画，背景群众 2 人不作硬判"
+    },
+    {
+     "k": "size",
+     "ok": true,
+     "why": "要 全景，画面是 中景（相差1档，容差内通过）"
+    },
+    {
+     "k": "props",
+     "ok": false,
+     "why": "缺 青铜灯、纱灯"
+    },
+    {
+     "k": "text",
+     "ok": true,
+     "why": "画面无明显带字物体"
+    },
+    {
+     "k": "extra",
+     "ok": true,
+     "why": "没有明显多余物"
+    },
+    {
+     "k": "action",
+     "ok": true,
+     "why": "画面：男子持酒杯抬头看，女子穿黄色外套抬头看"
+    },
+    {
+     "k": "prop_scale",
+     "ok": true,
+     "why": "道具未入画，比例不另判（缺道具已在③扣分）"
+    },
+    {
+     "k": "identity",
+     "ok": true,
+     "why": "未做同人比对（空镜/无角色参考图/取证未取到）"
+    },
+    {
+     "k": "anatomy",
+     "ok": true,
+     "why": "比例未取证（人物没占满画高，多半是半身/远景，头身比不判）"
+    },
+    {
+     "k": "style",
+     "ok": false,
+     "why": "画风跑偏：要 3D 渲染，画面读作写实"
+    },
+    {
+     "k": "pose",
+     "ok": true,
+     "why": "姿势与人体结构正常"
+    },
+    {
+     "k": "panel",
+     "ok": true,
+     "why": "单幅完整画面"
+    },
+    {
+     "k": "hands",
+     "ok": true,
+     "why": "未检出手，跳过"
+    }
+   ],
+   "issues": [
+    "道具没入画：青铜灯、纱灯",
+    "画风与项目风格锁不一致（要3D 渲染，画面是写实），剪进成片会与其它镜头不是同一部片"
+   ],
+   "score": 64,
+   "repair": [
+    "prop_boost",
+    "neg_boost"
+   ],
+   "fail_cats": [
+    "props",
+    "style"
+   ],
+   "note": "道具没入画：青铜灯、纱灯；画风与项目风格锁不一致（要3D 渲染，画面是写实），剪进成片会与其它镜头不是同一部片",
+   "evidence": {
+    "people": 2,
+    "size": "中景",
+    "props": [],
+    "has_text": false,
+    "text_ok": false,
+    "carrier": "无",
+    "action": "男子持酒杯抬头看，女子穿黄色外套抬头看",
+    "extra": [],
+    "prop_item": "",
+    "prop_hand_ok": null,
+    "prop_covers": "",
+    "head_ratio": null,
+    "raw_q5": null,
+    "raw_q7": null,
+    "raw_q1": {
+     "people": 2,
+     "size": "中景",
+     "style": "写实"
+    },
+    "raw_q2": {
+     "seen": []
+    },
+    "raw_q3": {
+     "has_text": false,
+     "carrier": "无",
+     "text_ok": false
+    },
+    "raw_q4": {
+     "action": "男子持酒杯抬头看，女子穿黄色外套抬头看",
+     "extra": [],
+     "pose_ok": true,
+     "pose_why": "正常填空"
+    },
+    "raw_q6": null,
+    "expect_look": {
+     "name": "阿昭",
+     "hair_color": [],
+     "top_color": [],
+     "bottom_color": [],
+     "shoe_color": [],
+     "garments": [],
+     "garment_cn": [],
+     "layers": {
+      "hair": "",
+      "top": "indigo cotton robe",
+      "bottom": "worn cuffs",
+      "shoe": "",
+      "accessory": "string of copper keys on waist",
+      "palette": "indigo, copper"
+     },
+     "chars": [
+      {
+       "name": "阿昭",
+       "hair_color": [],
+       "top_color": [],
+       "bottom_color": [],
+       "shoe_color": [],
+       "garments": [],
+       "garment_cn": [],
+       "layers": {
+        "hair": "",
+        "top": "indigo cotton robe",
+        "bottom": "worn cuffs",
+        "shoe": "",
+        "accessory": "string of copper keys on waist",
+        "palette": "indigo, copper"
+       }
+      },
+      {
+       "name": "小满",
+       "hair_color": [
+        "黄"
+       ],
+       "top_color": [
+        "黄"
+       ],
+       "bottom_color": [
+        "黄"
+       ],
+       "shoe_color": [],
+       "garments": [
+        "jacket"
+       ],
+       "garment_cn": [
+        "夹克",
+        "外套",
+        "外衣",
+        "皮衣",
+        "冲锋衣"
+       ],
+       "layers": {
+        "hair": "two buns (double hair buns), light yellow/golden",
+        "top": "yellow short jacket",
+        "bottom": "yellow short jacket",
+        "shoe": "",
+        "accessory": "paper rabbit lantern",
+        "palette": "yellow, warm white"
+       }
+      }
+     ]
+    },
+    "hands": {
+     "ok": true,
+     "hands": 0,
+     "per_hand": [],
+     "why": "未检出手掌",
+     "warn": [],
+     "ms": 220.7
+    }
+   },
+   "model": "qwen3-vl:2b",
+   "elapsed": 65.6,
+   "image": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s1_first_merge_00002_.png",
+   "people_expected": 2,
+   "props_expected": [
+    "青铜灯",
+    "纱灯"
+   ]
+  },
+  "camera_rig": {},
+  "camera_rig_video": ""
+ },
+ "3": {
+  "id": 18,
+  "idx": 3,
+  "scene_no": "1-1",
+  "scene_name": "上元灯市长街",
+  "int_ext": "外",
+  "tod": "夜",
+  "duration": 5,
+  "shot_size": "近景",
+  "camera_move": "固定",
+  "camera_speed": "normal",
+  "camera_dir": "",
+  "camera_motivation": "",
+  "impact_at": 0.0,
+  "framing_start": "近景",
+  "framing_end": "",
+  "camera_angle": "平视",
+  "focal_length": "",
+  "focus_transition": "none",
+  "blocking": "",
+  "transition_in": "hard_cut",
+  "beat": "pressure",
+  "task": "action",
+  "state": "",
+  "character_path": "",
+  "subject_action": "少女小满双手攥着兔子灯，从人群缝隙中向画面中心移动并抬头看青铜灯",
+  "light": "暖黄侧光，明暗反差大",
+  "composition": "前景人物居中/三分法",
+  "characters": [
+   "小满"
+  ],
+  "props": [
+   "青铜灯"
+  ],
+  "motion": {},
+  "dialogue": "",
+  "sfx": "",
+  "image_prompt": "3D chinese animation, guofeng stylized characters, medium close-up, Xiao Man grips the rabbit lantern, framed from the waist up, the whole upper body and face stay inside the frame, beautiful, delicate features, luminous skin, catchlight in eyes, female, yellow short jacket, light warm skin tone, two buns (double hair buns), large round eyes, brown irises, paper rabbit lantern, urban street with lanterns, festive night era, a bronze lantern with a hexagonal base, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light, Xiao Man on frame left, camera holds the 180-degree line",
+  "end_frame_prompt": "",
+  "video_prompt": "3D chinese animation style, oriental stylized characters, smooth stylized skin, flowing cloth simulation, glowing vfx, cinematic bloom, clearly a stylized 3D render, not a photograph, no real skin pores, Chinese fantasy 3D render, guofeng ornament detail, soft cel-leaning shading on 3D forms, immortal mountain vistas, flowing silk and cloud mist, mid-action body mechanics readable, follow-through visible, urban street with lanterns, festive night era, foreground: lanterns; midground: street; background: cityscape, lantern light, night, warm tone, celebratory and atmospheric, action beats: [0s-1.9s] Xiao Man grips the rabbit lantern; [1.9s-4.4s] moves from between the crowd toward the center; [4.4s-5s] looking up, single continuous shot, smooth natural motion, camera motion serves the action, ambient sound matches the scene atmosphere, expressive facial performance, natural body movement, camera movement motivated by subject action, consistent character appearance and lighting throughout, diegetic ambient audio true to the location, room tone drawn from the space itself, clear depth: subject in foreground, environment recedes naturally, subtle air movement, cloth and hair secondary motion, feet planted on the ground, weight settled on both feet, the body stays on its mark and does not drift, only the upper body and head move, same location, consistent environment, lighting and character appearance, continuity: same staging as the previous shot; Xiao Man stays on frame left, single-subject framing, camera stays on one side of the 180-degree line, 5s single continuous take, one continuous take, no cut, no scene change, no fade to black, fully lit throughout, consistent character identity and costume, Xiao Man on frame left, camera holds the 180-degree line, keep the exact lighting, exposure and color temperature of the first frame, no relight, no brightness flicker, shadows stay in the same direction, handedness: both hands on the prop, the backs of both hands toward the camera, the left hand on the left of frame and the right hand on the right, thumbs on the outer edges, both wrists at the same height",
+  "needs_end_frame": 0,
+  "first_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s3_first_00001_.png",
+  "end_frame_path": "",
+  "video_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s3_video_00001__lc.mp4",
+  "status": "video_ready",
+  "scene_anchor_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\assets\\p17_scene2_main_721073822.png",
+  "framing_start_key": "近景",
+  "action_beats": [
+   {
+    "text": "Xiao Man grips the rabbit lantern",
+    "phase": "trigger"
+   },
+   {
+    "text": "moves from between the crowd toward the center",
+    "phase": "peak"
+   },
+   {
+    "text": "looking up",
+    "phase": "aftermath"
+   }
+  ],
+  "atmosphere": "",
+  "mood_tags": [],
+  "vfx_type": "none",
+  "vfx_note": "",
+  "key_frame_prompt": "3D chinese animation, guofeng stylized characters, medium close-up, moves from between the crowd toward the center, beautiful, delicate features, luminous skin, catchlight in eyes, female, yellow short jacket, light warm skin tone, two buns (double hair buns), large round eyes, brown irises, paper rabbit lantern, urban street with lanterns, festive night era, a bronze lantern with a hexagonal base, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light",
+  "prompt_template_id": 1,
+  "screen_direction": "",
+  "axis_left": "小满",
+  "axis_right": "阿昭",
+  "axis_cross": "",
+  "light_baseline": "暖黄侧光，明暗反差大",
+  "contact_kind": "",
+  "contact": "none",
+  "contact_at": 0.0,
+  "flare": "",
+  "fx_off": "",
+  "composition_anchor": "",
+  "prev_summary": "continuous scene from the previous shot, same location, consistent environment, lighting and character appearance",
+  "next_goal": "sets up next shot: 少女小满头部向上转动，眼睛盯着青铜灯灯芯",
+  "continuity_guidance": "same staging as the previous shot; Xiao Man stays on frame left, single-subject framing, camera stays on one side of the 180-degree line",
+  "ref_overrides": {},
+  "qc_status": "fail",
+  "qc_note": "道具没入画：青铜灯",
+  "qc": {
+   "verdict": "fail",
+   "items": [
+    {
+     "k": "people",
+     "ok": true,
+     "why": "特写只拍局部，未识别人物可接受"
+    },
+    {
+     "k": "size",
+     "ok": true,
+     "why": "要 近景，画面是 近景"
+    },
+    {
+     "k": "props",
+     "ok": false,
+     "why": "缺 青铜灯"
+    },
+    {
+     "k": "text",
+     "ok": true,
+     "why": "有字：标牌"
+    },
+    {
+     "k": "extra",
+     "ok": true,
+     "why": "没有明显多余物"
+    },
+    {
+     "k": "action",
+     "ok": true,
+     "why": "画面：人托着灯笼向前（取证描述过于笼统，内容判据放行）"
+    },
+    {
+     "k": "prop_scale",
+     "ok": true,
+     "why": "道具未入画，比例不另判（缺道具已在③扣分）"
+    },
+    {
+     "k": "identity",
+     "ok": true,
+     "why": "本镜是近景局部构图，没露脸不判外形一致"
+    },
+    {
+     "k": "anatomy",
+     "ok": true,
+     "why": "近景构图会切掉身体，头身比不判"
+    },
+    {
+     "k": "style",
+     "ok": true,
+     "why": "画风与风格锁一致（3D）"
+    },
+    {
+     "k": "pose",
+     "ok": true,
+     "why": "姿势与人体结构正常"
+    },
+    {
+     "k": "panel",
+     "ok": true,
+     "why": "单幅完整画面"
+    },
+    {
+     "k": "hands",
+     "ok": true,
+     "why": "手型正常"
+    }
+   ],
+   "issues": [
+    "道具没入画：青铜灯"
+   ],
+   "score": 82,
+   "repair": [
+    "prop_boost"
+   ],
+   "fail_cats": [
+    "props"
+   ],
+   "note": "道具没入画：青铜灯",
+   "evidence": {
+    "people": 0,
+    "size": "近景",
+    "props": [],
+    "has_text": true,
+    "text_ok": true,
+    "carrier": "标牌",
+    "action": "人托着灯笼向前",
+    "extra": [],
+    "prop_item": "青铜灯",
+    "prop_hand_ok": true,
+    "prop_covers": "",
+    "head_ratio": null,
+    "raw_q5": {
+     "item": "青铜灯",
+     "hand_ok": true,
+     "covers": "半个上身",
+     "height_ratio": 0.5
+    },
+    "raw_q7": {
+     "head_h": -1,
+     "body_h": -1
+    },
+    "raw_q1": {
+     "people": 0,
+     "size": "近景",
+     "style": "3D"
+    },
+    "raw_q2": {
+     "seen": []
+    },
+    "raw_q3": {
+     "has_text": true,
+     "carrier": "标牌",
+     "text_ok": true
+    },
+    "raw_q4": {
+     "action": "人托着灯笼向前",
+     "extra": [],
+     "pose_ok": true,
+     "pose_why": ""
+    },
+    "raw_q6": {
+     "present": false,
+     "hair": "无",
+     "top": "无",
+     "bottom": "无"
+    },
+    "expect_look": {
+     "name": "小满",
+     "hair_color": [
+      "黄"
+     ],
+     "top_color": [
+      "黄"
+     ],
+     "bottom_color": [
+      "黄"
+     ],
+     "shoe_color": [],
+     "garments": [
+      "jacket"
+     ],
+     "garment_cn": [
+      "夹克",
+      "外套",
+      "外衣",
+      "皮衣",
+      "冲锋衣"
+     ],
+     "layers": {
+      "hair": "two buns (double hair buns), light yellow/golden",
+      "top": "yellow short jacket",
+      "bottom": "yellow short jacket",
+      "shoe": "",
+      "accessory": "paper rabbit lantern",
+      "palette": "yellow, warm white"
+     },
+     "chars": [
+      {
+       "name": "小满",
+       "hair_color": [
+        "黄"
+       ],
+       "top_color": [
+        "黄"
+       ],
+       "bottom_color": [
+        "黄"
+       ],
+       "shoe_color": [],
+       "garments": [
+        "jacket"
+       ],
+       "garment_cn": [
+        "夹克",
+        "外套",
+        "外衣",
+        "皮衣",
+        "冲锋衣"
+       ],
+       "layers": {
+        "hair": "two buns (double hair buns), light yellow/golden",
+        "top": "yellow short jacket",
+        "bottom": "yellow short jacket",
+        "shoe": "",
+        "accessory": "paper rabbit lantern",
+        "palette": "yellow, warm white"
+       }
+      }
+     ]
+    },
+    "hands": {
+     "ok": true,
+     "hands": 1,
+     "per_hand": [
+      {
+       "spans": {
+        "thumb": 1.037,
+        "index": 0.686,
+        "middle": 1.087,
+        "ring": 0.883,
+        "pinky": 0.751
+       },
+       "straight": {
+        "thumb": 0.133,
+        "index": 0.152,
+        "middle": 0.106,
+        "ring": 0.138,
+        "pinky": 0.155
+       },
+       "cross": 4,
+       "palm_ratio": 0.414,
+       "palm_2d": 87.8,
+       "score": 0.944,
+       "left_prob": 0.852,
+       "box": [
+        374.2,
+        335.2,
+        706.2,
+        549.4
+       ],
+       "w_frac": 0.247,
+       "issues": []
+      }
+     ],
+     "why": "手型正常",
+     "warn": [],
+     "ms": 324.2
+    }
+   },
+   "model": "qwen3-vl:2b",
+   "elapsed": 51.1,
+   "image": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s3_first_00001_.png",
+   "people_expected": 1,
+   "props_expected": [
+    "青铜灯"
+   ]
+  },
+  "camera_rig": {},
+  "camera_rig_video": ""
+ },
+ "6": {
+  "id": 21,
+  "idx": 6,
+  "scene_no": "2-1",
+  "scene_name": "灯架下·青铜灯旁",
+  "int_ext": "外",
+  "tod": "夜",
+  "duration": 4,
+  "shot_size": "特写",
+  "camera_move": "推",
+  "camera_speed": "slow",
+  "camera_dir": "",
+  "camera_motivation": "揭出关键信息的瞬间缓推，把注意力压到这处细节",
+  "impact_at": 0.0,
+  "framing_start": "特写",
+  "framing_end": "",
+  "camera_angle": "平视",
+  "focal_length": "",
+  "focus_transition": "none",
+  "blocking": "",
+  "transition_in": "hard_cut",
+  "beat": "hook",
+  "task": "reveal",
+  "state": "指尖发暖",
+  "character_path": "",
+  "subject_action": "小满双手握住纱灯，掌心朝向画面外",
+  "light": "暖黄侧光，明暗反差大",
+  "composition": "居中/特写",
+  "characters": [
+   "小满"
+  ],
+  "props": [
+   "纱灯"
+  ],
+  "motion": {},
+  "dialogue": "",
+  "sfx": "",
+  "image_prompt": "3D chinese animation, guofeng stylized characters, close-up on both hands holding the prop, close-up detail shot of both hands gripping the prop in front of the body, the backs of both hands turned toward the camera, exactly five fingers on each hand with normal proportions, the two hands mirror each other and stay attached at the same wrist line, the prop held level, Xiao Man grips the lantern with both palms facing outward, left hand on the left of frame with its thumb along the upper right edge, right hand on the right of frame with its thumb along the upper left edge, wrists aligned, faces and heads out of frame, cropped at both wrists, Lamp post base + Bronze lamp structure, a glowing paper lantern with a delicate silk canopy, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light, Xiao Man on frame left, camera holds the 180-degree line",
+  "end_frame_prompt": "3D chinese animation, guofeng stylized characters, close-up, the subject fills the frame edge to edge, no empty room around it, Xiao Man grips the lantern with both palms facing outward, beautiful, delicate features, luminous skin, catchlight in eyes, female, yellow short jacket, light warm skin tone, two buns (double hair buns), large round eyes, brown irises, paper rabbit lantern, Lamp post base + Bronze lamp structure, a glowing paper lantern with a delicate silk canopy, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light",
+  "video_prompt": "3D chinese animation style, oriental stylized characters, smooth stylized skin, flowing cloth simulation, glowing vfx, cinematic bloom, clearly a stylized 3D render, not a photograph, no real skin pores, Chinese fantasy 3D render, guofeng ornament detail, soft cel-leaning shading on 3D forms, immortal mountain vistas, flowing silk and cloud mist, body caught mid-motion, eyes locked on the trigger object, the key object centered and sharply resolved, shallow depth of field, Lamp post base + Bronze lamp structure, Ancient period + Traditional style, Foreground: Lamp post base; Midground: Bronze lamp body; Background: Open space under lamp, Night time + Ambient moonlight or lantern glow, Quiet, mysterious, solitary, action beats: [0s-4s] Xiao Man grips the lantern with both palms facing outward, single continuous shot, smooth natural motion, camera motion serves the action, ambient sound matches the scene atmosphere, expressive facial performance, natural body movement, camera movement motivated by subject action, consistent character appearance and lighting throughout, diegetic ambient audio true to the location, room tone drawn from the space itself, clear depth: subject in foreground, environment recedes naturally, subtle air movement, cloth and hair secondary motion, same location, consistent environment, lighting and character appearance, continuity: same staging as the previous shot; Xiao Man stays on frame left, single-subject framing, camera stays on one side of the 180-degree line, 4s single continuous take, one continuous take, no cut, no scene change, no fade to black, fully lit throughout, consistent character identity and costume, Xiao Man on frame left, camera holds the 180-degree line, keep the exact lighting, exposure and color temperature of the first frame, no relight, no brightness flicker, shadows stay in the same direction, handedness: both hands on the prop, the backs of both hands toward the camera, the left hand on the left of frame and the right hand on the right, thumbs on the outer edges, both wrists at the same height",
+  "needs_end_frame": 1,
+  "first_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s6_first_00002_.png",
+  "end_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s6_end_00001_.png",
+  "video_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s6_video_00001__lc.mp4",
+  "status": "video_ready",
+  "scene_anchor_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\assets\\p17_scene3_main_158347947.png",
+  "framing_start_key": "特写",
+  "action_beats": [
+   {
+    "text": "Xiao Man grips the lantern with both palms facing outward",
+    "phase": "trigger"
+   }
+  ],
+  "atmosphere": "",
+  "mood_tags": [],
+  "vfx_type": "none",
+  "vfx_note": "",
+  "key_frame_prompt": "3D chinese animation, guofeng stylized characters, close-up, the subject fills the frame edge to edge, no empty room around it, Xiao Man grips the lantern with both palms facing outward, beautiful, delicate features, luminous skin, catchlight in eyes, female, yellow short jacket, light warm skin tone, two buns (double hair buns), large round eyes, brown irises, paper rabbit lantern, Lamp post base + Bronze lamp structure, a glowing paper lantern with a delicate silk canopy, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light",
+  "prompt_template_id": 1,
+  "screen_direction": "",
+  "axis_left": "小满",
+  "axis_right": "阿昭",
+  "axis_cross": "",
+  "light_baseline": "暖黄侧光，明暗反差大",
+  "contact_kind": "",
+  "contact": "none",
+  "contact_at": 0.0,
+  "flare": "",
+  "fx_off": "",
+  "composition_anchor": "",
+  "prev_summary": "continuous scene from the previous shot, same location, consistent environment, lighting and character appearance",
+  "next_goal": "sets up next shot: 阿昭将纱灯递给小满",
+  "continuity_guidance": "same staging as the previous shot; Xiao Man stays on frame left, single-subject framing, camera stays on one side of the 180-degree line",
+  "ref_overrides": {},
+  "qc_status": "fail",
+  "qc_note": "道具没入画：纱灯；人物与角色资产不一致（上衣要黄，画面是白色长袍），这一帧会让观众认不出是同一个人",
+  "qc": {
+   "verdict": "fail",
+   "items": [
+    {
+     "k": "people",
+     "ok": true,
+     "why": "期望 1 人，实际 1 人"
+    },
+    {
+     "k": "size",
+     "ok": true,
+     "why": "要 特写，画面是 特写"
+    },
+    {
+     "k": "props",
+     "ok": false,
+     "why": "缺 纱灯"
+    },
+    {
+     "k": "text",
+     "ok": true,
+     "why": "画面无明显带字物体"
+    },
+    {
+     "k": "extra",
+     "ok": true,
+     "why": "没有明显多余物"
+    },
+    {
+     "k": "action",
+     "ok": true,
+     "why": "画面：人物握拳朝向镜头"
+    },
+    {
+     "k": "prop_scale",
+     "ok": true,
+     "why": "道具未入画，比例不另判（缺道具已在③扣分）"
+    },
+    {
+     "k": "identity",
+     "ok": false,
+     "why": "与资产不像：上衣要黄，画面是白色长袍"
+    },
+    {
+     "k": "anatomy",
+     "ok": true,
+     "why": "特写构图会切掉身体，头身比不判"
+    },
+    {
+     "k": "style",
+     "ok": true,
+     "why": "画风与风格锁一致（3D）"
+    },
+    {
+     "k": "pose",
+     "ok": true,
+     "why": "姿势与人体结构正常"
+    },
+    {
+     "k": "panel",
+     "ok": true,
+     "why": "单幅完整画面"
+    },
+    {
+     "k": "hands",
+     "ok": true,
+     "why": "手型正常"
+    }
+   ],
+   "issues": [
+    "道具没入画：纱灯",
+    "人物与角色资产不一致（上衣要黄，画面是白色长袍），这一帧会让观众认不出是同一个人"
+   ],
+   "score": 64,
+   "repair": [
+    "prop_boost",
+    "identity_boost"
+   ],
+   "fail_cats": [
+    "props",
+    "identity"
+   ],
+   "note": "道具没入画：纱灯；人物与角色资产不一致（上衣要黄，画面是白色长袍），这一帧会让观众认不出是同一个人",
+   "evidence": {
+    "people": 1,
+    "size": "特写",
+    "props": [],
+    "has_text": false,
+    "text_ok": false,
+    "carrier": "无",
+    "action": "人物握拳朝向镜头",
+    "extra": [],
+    "prop_item": "",
+    "prop_hand_ok": null,
+    "prop_covers": "",
+    "head_ratio": null,
+    "raw_q5": null,
+    "raw_q7": {
+     "head_h": 0.5,
+     "body_h": -1
+    },
+    "raw_q1": {
+     "people": 1,
+     "size": "特写",
+     "style": "3D"
+    },
+    "raw_q2": {
+     "seen": []
+    },
+    "raw_q3": {
+     "has_text": false,
+     "carrier": "无",
+     "text_ok": false
+    },
+    "raw_q4": {
+     "action": "人物握拳朝向镜头",
+     "extra": [],
+     "pose_ok": true,
+     "pose_why": ""
+    },
+    "raw_q6": {
+     "present": true,
+     "hair": "黑色长发",
+     "top": "白色长袍",
+     "bottom": "无"
+    },
+    "expect_look": {
+     "name": "小满",
+     "hair_color": [
+      "黄"
+     ],
+     "top_color": [
+      "黄"
+     ],
+     "bottom_color": [
+      "黄"
+     ],
+     "shoe_color": [],
+     "garments": [
+      "jacket"
+     ],
+     "garment_cn": [
+      "夹克",
+      "外套",
+      "外衣",
+      "皮衣",
+      "冲锋衣"
+     ],
+     "layers": {
+      "hair": "two buns (double hair buns), light yellow/golden",
+      "top": "yellow short jacket",
+      "bottom": "yellow short jacket",
+      "shoe": "",
+      "accessory": "paper rabbit lantern",
+      "palette": "yellow, warm white"
+     },
+     "chars": [
+      {
+       "name": "小满",
+       "hair_color": [
+        "黄"
+       ],
+       "top_color": [
+        "黄"
+       ],
+       "bottom_color": [
+        "黄"
+       ],
+       "shoe_color": [],
+       "garments": [
+        "jacket"
+       ],
+       "garment_cn": [
+        "夹克",
+        "外套",
+        "外衣",
+        "皮衣",
+        "冲锋衣"
+       ],
+       "layers": {
+        "hair": "two buns (double hair buns), light yellow/golden",
+        "top": "yellow short jacket",
+        "bottom": "yellow short jacket",
+        "shoe": "",
+        "accessory": "paper rabbit lantern",
+        "palette": "yellow, warm white"
+       }
+      }
+     ]
+    },
+    "hands": {
+     "ok": true,
+     "hands": 1,
+     "per_hand": [
+      {
+       "spans": {
+        "thumb": 0.952,
+        "index": 0.635,
+        "middle": 0.743,
+        "ring": 0.798,
+        "pinky": 0.608
+       },
+       "straight": {
+        "thumb": 0.277,
+        "index": 0.425,
+        "middle": 0.55,
+        "ring": 0.472,
+        "pinky": 0.288
+       },
+       "cross": 1,
+       "palm_ratio": 0.456,
+       "palm_2d": 73.3,
+       "score": 0.94,
+       "left_prob": 0.96,
+       "box": [
+        449.8,
+        259.9,
+        714.1,
+        518.8
+       ],
+       "w_frac": 0.197,
+       "issues": []
+      }
+     ],
+     "why": "手型正常",
+     "warn": [],
+     "ms": 114.1
+    }
+   },
+   "model": "qwen3-vl:2b",
+   "elapsed": 41.5,
+   "image": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s6_first_00002_.png",
+   "people_expected": 1,
+   "props_expected": [
+    "纱灯"
+   ]
+  },
+  "camera_rig": {},
+  "camera_rig_video": ""
+ },
+ "11": {
+  "id": 26,
+  "idx": 11,
+  "scene_no": "3-1",
+  "scene_name": "青铜灯·灯芯特写",
+  "int_ext": "外",
+  "tod": "夜",
+  "duration": 4,
+  "shot_size": "特写",
+  "camera_move": "推",
+  "camera_speed": "slow",
+  "camera_dir": "",
+  "camera_motivation": "揭出关键信息的瞬间缓推，把注意力压到这处细节",
+  "impact_at": 0.0,
+  "framing_start": "特写",
+  "framing_end": "",
+  "camera_angle": "仰拍",
+  "focal_length": "",
+  "focus_transition": "none",
+  "blocking": "",
+  "transition_in": "hard_cut",
+  "beat": "peak",
+  "task": "reveal",
+  "state": "灯芯燃起金火",
+  "character_path": "",
+  "subject_action": "灯芯由白转金",
+  "light": "暖黄侧光，明暗反差大",
+  "composition": "居中/特写",
+  "characters": [],
+  "props": [],
+  "motion": {},
+  "dialogue": "",
+  "sfx": "",
+  "image_prompt": "3D chinese animation, guofeng stylized characters, detail shot of the empty space, no people, the place itself is the subject, the wick transitions from white to gold, detail view of the bronze lantern body and its wick, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows",
+  "end_frame_prompt": "3D chinese animation, guofeng stylized characters, close-up, the subject fills the frame edge to edge, no empty room around it, low-angle shot, the wick transitions from white to gold, extreme close-up of the bronze lantern body and its wick, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows",
+  "video_prompt": "3D chinese animation style, smooth stylized skin, glowing vfx, cinematic bloom, clearly a stylized 3D render, not a photograph, stylized 3D animation render, toon-shaded 3D environment, clean stylized geometry, carved ornament detail, physically based materials, volumetric lighting, set dressing, Chinese fantasy 3D render, guofeng ornament detail, soft cel-leaning shading on 3D forms, immortal mountain vistas, flowing silk and cloud mist, the key object centered and sharply resolved, shallow depth of field, extreme close-up of the bronze lantern body and its wick, the lamp fills the frame, ancient Chinese bronze ritual vessel, traditional lost-wax casting craft, foreground: the burning wick and its small flame; midground: hexagonal bronze lamp body with cut-out lattice panels; background: none, the lamp occupies the whole frame, the wick flame is the only light source, warm amber, deep shadows in the lattice, still, sacred, mysterious, action beats: [0s-4s] the wick transitions from white to gold, single continuous shot, smooth natural motion, camera motion serves the action, ambient sound matches the scene atmosphere, consistent character appearance and lighting throughout, diegetic ambient audio true to the location, room tone drawn from the space itself, clear depth: subject in foreground, environment recedes naturally, subtle air movement, cloth and hair secondary motion, same location, consistent environment, lighting and character appearance, 4s single continuous take, one continuous take, no cut, no scene change, no fade to black, fully lit throughout, consistent character identity and costume, keep the exact lighting, exposure and color temperature of the first frame, no relight, no brightness flicker, shadows stay in the same direction",
+  "needs_end_frame": 1,
+  "first_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s11_first_00002_.png",
+  "end_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s11_end_00001_.png",
+  "video_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s11_video_00001__lc.mp4",
+  "status": "video_ready",
+  "scene_anchor_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\assets\\p17_scene4_main_1409536966.png",
+  "framing_start_key": "特写",
+  "action_beats": [
+   {
+    "text": "the wick transitions from white to gold",
+    "phase": "trigger"
+   }
+  ],
+  "atmosphere": "",
+  "mood_tags": [],
+  "vfx_type": "none",
+  "vfx_note": "",
+  "key_frame_prompt": "3D chinese animation, guofeng stylized characters, detail shot of the empty space, no people, the place itself is the subject, the wick transitions from white to gold, extreme close-up of the bronze lantern body and its wick, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows",
+  "prompt_template_id": 1,
+  "screen_direction": "",
+  "axis_left": "",
+  "axis_right": "",
+  "axis_cross": "",
+  "light_baseline": "暖黄侧光，明暗反差大",
+  "contact_kind": "",
+  "contact": "none",
+  "contact_at": 0.0,
+  "flare": "",
+  "fx_off": "",
+  "composition_anchor": "",
+  "prev_summary": "continuous scene from the previous shot, same location, consistent environment, lighting and character appearance",
+  "next_goal": "sets up next shot: 青石板上的长街灯影流动如水，青铜灯亮起金火",
+  "continuity_guidance": "",
+  "ref_overrides": {},
+  "qc_status": "fail",
+  "qc_note": "本镜是空镜，画面却有 1 人；景别偏了：要 特写，画面接近 全景；画面里多出镜头卡没写的东西：巨大手掌",
+  "qc": {
+   "verdict": "fail",
+   "items": [
+    {
+     "k": "people",
+     "ok": false,
+     "why": "空镜里出现了 1 人"
+    },
+    {
+     "k": "size",
+     "ok": false,
+     "why": "要 特写，画面是 全景"
+    },
+    {
+     "k": "props",
+     "ok": true,
+     "why": "本镜无指定道具"
+    },
+    {
+     "k": "text",
+     "ok": true,
+     "why": "画面无明显带字物体"
+    },
+    {
+     "k": "extra",
+     "ok": false,
+     "why": "多出：巨大手掌"
+    },
+    {
+     "k": "action",
+     "ok": true,
+     "why": "画面：远处一人站立，背对镜头（取证描述过于笼统，内容判据放行）"
+    },
+    {
+     "k": "prop_scale",
+     "ok": true,
+     "why": "本镜没有可判的「道具与人的比例」（空镜或无指定道具）"
+    },
+    {
+     "k": "identity",
+     "ok": true,
+     "why": "未做同人比对（空镜/无角色参考图/取证未取到）"
+    },
+    {
+     "k": "anatomy",
+     "ok": true,
+     "why": "特写构图会切掉身体，头身比不判"
+    },
+    {
+     "k": "style",
+     "ok": true,
+     "why": "画风与风格锁一致（3D）"
+    },
+    {
+     "k": "pose",
+     "ok": true,
+     "why": "姿势未取证（空镜或模型没答）"
+    },
+    {
+     "k": "panel",
+     "ok": true,
+     "why": "单幅完整画面"
+    },
+    {
+     "k": "hands",
+     "ok": true,
+     "why": "未检出手，跳过"
+    }
+   ],
+   "issues": [
+    "本镜是空镜，画面却有 1 人",
+    "景别偏了：要 特写，画面接近 全景",
+    "画面里多出镜头卡没写的东西：巨大手掌"
+   ],
+   "score": 54,
+   "repair": [
+    "people_boost",
+    "framing_boost",
+    "neg_boost"
+   ],
+   "fail_cats": [
+    "people",
+    "size",
+    "extra"
+   ],
+   "note": "本镜是空镜，画面却有 1 人；景别偏了：要 特写，画面接近 全景；画面里多出镜头卡没写的东西：巨大手掌",
+   "evidence": {
+    "people": 1,
+    "size": "全景",
+    "props": [],
+    "has_text": false,
+    "text_ok": false,
+    "carrier": "无",
+    "action": "远处一人站立，背对镜头",
+    "extra": [
+     "巨大手掌"
+    ],
+    "prop_item": "手掌",
+    "prop_hand_ok": false,
+    "prop_covers": "",
+    "head_ratio": 0.5,
+    "raw_q5": {
+     "item": "手掌",
+     "hand_ok": false,
+     "covers": "整个上身及以上",
+     "height_ratio": 1.0
+    },
+    "raw_q7": {
+     "head_h": 0.5,
+     "body_h": 0.5
+    },
+    "raw_q1": {
+     "people": 1,
+     "size": "全景",
+     "style": "3D"
+    },
+    "raw_q2": null,
+    "raw_q3": {
+     "has_text": false,
+     "carrier": "无",
+     "text_ok": false
+    },
+    "raw_q4": {
+     "action": "远处一人站立，背对镜头",
+     "extra": [
+      "巨大手掌"
+     ],
+     "pose_ok": true,
+     "pose_why": "正常"
+    },
+    "raw_q6": null,
+    "expect_look": {},
+    "hands": {
+     "ok": true,
+     "hands": 0,
+     "per_hand": [],
+     "why": "未检出手掌",
+     "warn": [],
+     "ms": 69.2
+    }
+   },
+   "model": "qwen3-vl:2b",
+   "elapsed": 37.8,
+   "image": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s11_first_00002_.png",
+   "people_expected": 0,
+   "props_expected": []
+  },
+  "camera_rig": {},
+  "camera_rig_video": ""
+ },
+ "13": {
+  "id": 28,
+  "idx": 13,
+  "scene_no": "4-1",
+  "scene_name": "长街尽头·城楼前",
+  "int_ext": "外",
+  "tod": "夜",
+  "duration": 4,
+  "shot_size": "特写",
+  "camera_move": "推",
+  "camera_speed": "slow",
+  "camera_dir": "",
+  "camera_motivation": "开场先交代空间，再从空间缓推进入人物",
+  "impact_at": 0.0,
+  "framing_start": "特写",
+  "framing_end": "",
+  "camera_angle": "平视",
+  "focal_length": "",
+  "focus_transition": "none",
+  "blocking": "",
+  "transition_in": "hard_cut",
+  "beat": "hook",
+  "task": "reveal",
+  "state": "灯亮着",
+  "character_path": "",
+  "subject_action": "阿昭的侧脸被照亮，灯光在眼中跳动",
+  "light": "暖黄侧光，明暗反差大",
+  "composition": "特写/居中",
+  "characters": [
+   "阿昭"
+  ],
+  "props": [],
+  "motion": {},
+  "dialogue": "",
+  "sfx": "",
+  "image_prompt": "3D chinese animation, guofeng stylized characters, close-up, the subject fills the frame edge to edge, no empty room around it, Ah Zhao's profile is lit, handsome, sharp refined features, luminous skin, catchlight in eyes, male, indigo cotton robe, worn cuffs, light warm skin tone, large round? wait eyes, string of copper keys on waist, Long street terminus + city tower facade, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light, Ah Zhao on frame left, camera holds the 180-degree line",
+  "end_frame_prompt": "3D chinese animation, guofeng stylized characters, close-up, the subject fills the frame edge to edge, no empty room around it, the light flickers in her eyes, handsome, sharp refined features, luminous skin, catchlight in eyes, male, indigo cotton robe, worn cuffs, light warm skin tone, large round? wait eyes, string of copper keys on waist, Long street terminus + city tower facade, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light",
+  "video_prompt": "3D chinese animation style, oriental stylized characters, smooth stylized skin, flowing cloth simulation, glowing vfx, cinematic bloom, clearly a stylized 3D render, not a photograph, no real skin pores, Chinese fantasy 3D render, guofeng ornament detail, soft cel-leaning shading on 3D forms, immortal mountain vistas, flowing silk and cloud mist, body caught mid-motion, eyes locked on the trigger object, the key object centered and sharply resolved, shallow depth of field, Long street terminus + city tower facade, Ancient Chinese period + traditional architecture style, Foreground: cobblestone path; Midground: stone steps and gate; Background: towering brick structure with eaves, Moonlight source, night time, cool blue-grey tone, Solitary, imposing, mysterious, action beats: [0s-1.7s] Ah Zhao's profile is lit; [1.7s-4s] the light flickers in her eyes, single continuous shot, smooth natural motion, camera motion serves the action, ambient sound matches the scene atmosphere, expressive facial performance, natural body movement, camera movement motivated by subject action, consistent character appearance and lighting throughout, diegetic ambient audio true to the location, room tone drawn from the space itself, clear depth: subject in foreground, environment recedes naturally, subtle air movement, cloth and hair secondary motion, 4s single continuous take, one continuous take, no cut, no scene change, no fade to black, fully lit throughout, consistent character identity and costume, Ah Zhao on frame left, camera holds the 180-degree line, keep the exact lighting, exposure and color temperature of the first frame, no relight, no brightness flicker, shadows stay in the same direction",
+  "needs_end_frame": 1,
+  "first_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s13_first_00002_.png",
+  "end_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s13_end_00001_.png",
+  "video_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s13_video_00001__lc.mp4",
+  "status": "video_ready",
+  "scene_anchor_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\assets\\p17_scene5_main_1318775137.png",
+  "framing_start_key": "特写",
+  "action_beats": [
+   {
+    "text": "Ah Zhao's profile is lit",
+    "phase": "trigger"
+   },
+   {
+    "text": "the light flickers in her eyes",
+    "phase": "peak"
+   }
+  ],
+  "atmosphere": "",
+  "mood_tags": [],
+  "vfx_type": "none",
+  "vfx_note": "",
+  "key_frame_prompt": "3D chinese animation, guofeng stylized characters, close-up, the subject fills the frame edge to edge, no empty room around it, the light flickers in her eyes, handsome, sharp refined features, luminous skin, catchlight in eyes, male, indigo cotton robe, worn cuffs, light warm skin tone, large round? wait eyes, string of copper keys on waist, Long street terminus + city tower facade, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows, soft bright key light, catchlight in eyes, hair rim light",
+  "prompt_template_id": 1,
+  "screen_direction": "",
+  "axis_left": "阿昭",
+  "axis_right": "小满",
+  "axis_cross": "",
+  "light_baseline": "暖黄侧光，明暗反差大",
+  "contact_kind": "",
+  "contact": "none",
+  "contact_at": 0.0,
+  "flare": "",
+  "fx_off": "",
+  "composition_anchor": "",
+  "prev_summary": "",
+  "next_goal": "sets up next shot: 小满提着青铜灯走在前，阿昭跟在身后",
+  "continuity_guidance": "",
+  "ref_overrides": {},
+  "qc_status": "fail",
+  "qc_note": "画面内容与动作不符：这一帧拍的不是镜头卡写的事（措辞差异除外）",
+  "qc": {
+   "verdict": "fail",
+   "items": [
+    {
+     "k": "people",
+     "ok": true,
+     "why": "期望 1 人，实际 1 人"
+    },
+    {
+     "k": "size",
+     "ok": true,
+     "why": "要 特写，画面是 特写"
+    },
+    {
+     "k": "props",
+     "ok": true,
+     "why": "本镜无指定道具"
+    },
+    {
+     "k": "text",
+     "ok": true,
+     "why": "画面无明显带字物体"
+    },
+    {
+     "k": "extra",
+     "ok": true,
+     "why": "没有明显多余物"
+    },
+    {
+     "k": "content",
+     "ok": false,
+     "why": "画面内容与镜头卡无关：卡写「阿昭的侧脸被照亮，灯光在眼中跳动」，画面是「人物静立，凝视远方，背景是古风街道」"
+    },
+    {
+     "k": "prop_scale",
+     "ok": true,
+     "why": "本镜没有可判的「道具与人的比例」（空镜或无指定道具）"
+    },
+    {
+     "k": "identity",
+     "ok": true,
+     "why": "未做同人比对（空镜/无角色参考图/取证未取到）"
+    },
+    {
+     "k": "anatomy",
+     "ok": true,
+     "why": "特写构图会切掉身体，头身比不判"
+    },
+    {
+     "k": "style",
+     "ok": true,
+     "why": "画风与风格锁一致（3D）"
+    },
+    {
+     "k": "pose",
+     "ok": true,
+     "why": "姿势与人体结构正常"
+    },
+    {
+     "k": "panel",
+     "ok": true,
+     "why": "单幅完整画面"
+    },
+    {
+     "k": "hands",
+     "ok": true,
+     "why": "未检出手，跳过"
+    }
+   ],
+   "issues": [
+    "画面内容与动作不符：这一帧拍的不是镜头卡写的事（措辞差异除外）"
+   ],
+   "score": 82,
+   "repair": [],
+   "fail_cats": [
+    "content"
+   ],
+   "note": "画面内容与动作不符：这一帧拍的不是镜头卡写的事（措辞差异除外）",
+   "evidence": {
+    "people": 1,
+    "size": "特写",
+    "props": [
+     "古建筑",
+     "街道",
+     "路灯",
+     "山峦",
+     "石墙",
+     "树木"
+    ],
+    "has_text": false,
+    "text_ok": false,
+    "carrier": "无",
+    "action": "人物静立，凝视远方，背景是古风街道",
+    "extra": [],
+    "prop_item": "无",
+    "prop_hand_ok": false,
+    "prop_covers": "",
+    "head_ratio": null,
+    "raw_q5": {
+     "item": "无",
+     "hand_ok": false,
+     "covers": "很少",
+     "height_ratio": -1
+    },
+    "raw_q7": {
+     "head_h": 0.5,
+     "body_h": -1
+    },
+    "raw_q1": {
+     "people": 1,
+     "size": "特写",
+     "style": "3D"
+    },
+    "raw_q2": {
+     "seen": [
+      "古建筑",
+      "街道",
+      "路灯",
+      "山峦",
+      "石墙",
+      "树木"
+     ]
+    },
+    "raw_q3": {
+     "has_text": false,
+     "carrier": "无",
+     "text_ok": false
+    },
+    "raw_q4": {
+     "action": "人物静立，凝视远方，背景是古风街道",
+     "extra": [],
+     "pose_ok": true,
+     "pose_why": ""
+    },
+    "raw_q6": null,
+    "expect_look": {
+     "name": "阿昭",
+     "hair_color": [],
+     "top_color": [],
+     "bottom_color": [],
+     "shoe_color": [],
+     "garments": [],
+     "garment_cn": [],
+     "layers": {
+      "hair": "",
+      "top": "indigo cotton robe",
+      "bottom": "worn cuffs",
+      "shoe": "",
+      "accessory": "string of copper keys on waist",
+      "palette": "indigo, copper"
+     },
+     "chars": [
+      {
+       "name": "阿昭",
+       "hair_color": [],
+       "top_color": [],
+       "bottom_color": [],
+       "shoe_color": [],
+       "garments": [],
+       "garment_cn": [],
+       "layers": {
+        "hair": "",
+        "top": "indigo cotton robe",
+        "bottom": "worn cuffs",
+        "shoe": "",
+        "accessory": "string of copper keys on waist",
+        "palette": "indigo, copper"
+       }
+      }
+     ]
+    },
+    "hands": {
+     "ok": true,
+     "hands": 0,
+     "per_hand": [],
+     "why": "未检出手掌",
+     "warn": [],
+     "ms": 158.1
+    }
+   },
+   "model": "qwen3-vl:2b",
+   "elapsed": 48.1,
+   "image": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s13_first_00002_.png",
+   "people_expected": 1,
+   "props_expected": []
+  },
+  "camera_rig": {},
+  "camera_rig_video": ""
+ },
+ "16": {
+  "id": 31,
+  "idx": 16,
+  "scene_no": "4-1",
+  "scene_name": "长街尽头·城楼前",
+  "int_ext": "外",
+  "tod": "夜",
+  "duration": 4,
+  "shot_size": "特写",
+  "camera_move": "推",
+  "camera_speed": "slow",
+  "camera_dir": "",
+  "camera_motivation": "揭出关键信息的瞬间缓推，把注意力压到这处细节",
+  "impact_at": 0.0,
+  "framing_start": "特写",
+  "framing_end": "",
+  "camera_angle": "平视",
+  "focal_length": "",
+  "focus_transition": "none",
+  "blocking": "",
+  "transition_in": "match_cut",
+  "beat": "hook",
+  "task": "reveal",
+  "state": "",
+  "character_path": "",
+  "subject_action": "特写城楼更鼓，三声闷响震碎夜色",
+  "light": "暖黄侧光，明暗反差大",
+  "composition": "平视特写，主体居中",
+  "characters": [],
+  "props": [],
+  "motion": {},
+  "dialogue": "",
+  "sfx": "",
+  "image_prompt": "3D chinese animation, guofeng stylized characters, detail shot of the empty space, no people, the place itself is the subject, a close up of the city bell delivers three dull thuds that shatter the night, Long street terminus + city tower facade, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows",
+  "end_frame_prompt": "3D chinese animation, guofeng stylized characters, close-up, the subject fills the frame edge to edge, no empty room around it, a close up of the city bell delivers three dull thuds that shatter the night, Long street terminus + city tower facade, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows",
+  "video_prompt": "3D chinese animation style, smooth stylized skin, glowing vfx, cinematic bloom, clearly a stylized 3D render, not a photograph, stylized 3D animation render, toon-shaded 3D environment, clean stylized geometry, carved ornament detail, physically based materials, volumetric lighting, set dressing, Chinese fantasy 3D render, guofeng ornament detail, soft cel-leaning shading on 3D forms, immortal mountain vistas, flowing silk and cloud mist, the key object centered and sharply resolved, shallow depth of field, glass shattering mid-air, sharp shards and glittering fragments suspended around the subject, Long street terminus + city tower facade, Ancient Chinese period + traditional architecture style, Foreground: cobblestone path; Midground: stone steps and gate; Background: towering brick structure with eaves, Moonlight source, night time, cool blue-grey tone, Solitary, imposing, mysterious, action beats: [0s-4s] a close up of the city bell delivers three dull thuds that shatter the night, single continuous shot, smooth natural motion, camera motion serves the action, ambient sound matches the scene atmosphere, consistent character appearance and lighting throughout, diegetic ambient audio true to the location, room tone drawn from the space itself, clear depth: subject in foreground, environment recedes naturally, subtle air movement, cloth and hair secondary motion, the surface shatters outward, shards glitter as they fly and rain down, dust puffs out from the impact point, same location, consistent environment, lighting and character appearance, continuity: same staging as the previous shot; single-subject framing, only one person in frame, camera stays on one side of the 180-degree line, 4s single continuous take, continuity preserved, one continuous take, no cut, no scene change, no fade to black, fully lit throughout, consistent character identity and costume, keep the exact lighting, exposure and color temperature of the first frame, no relight, no brightness flicker, shadows stay in the same direction",
+  "needs_end_frame": 1,
+  "first_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s16_first_00002_.png",
+  "end_frame_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s16_end_00001_.png",
+  "video_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s16_video_00001__lc.mp4",
+  "status": "video_ready",
+  "scene_anchor_path": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\assets\\p17_scene5_main_1318775137.png",
+  "framing_start_key": "特写",
+  "action_beats": [
+   {
+    "text": "a close up of the city bell delivers three dull thuds that shatter the night",
+    "phase": "trigger"
+   }
+  ],
+  "atmosphere": "",
+  "mood_tags": [],
+  "vfx_type": "none",
+  "vfx_note": "",
+  "key_frame_prompt": "3D chinese animation, guofeng stylized characters, detail shot of the empty space, no people, the place itself is the subject, a close up of the city bell delivers three dull thuds that shatter the night, Long street terminus + city tower facade, key object centered, sharp detail, night, warm yellow side key light with deep crushed shadows",
+  "prompt_template_id": 1,
+  "screen_direction": "",
+  "axis_left": "阿昭",
+  "axis_right": "小满",
+  "axis_cross": "",
+  "light_baseline": "暖黄侧光，明暗反差大",
+  "contact_kind": "",
+  "contact": "",
+  "contact_at": 0.0,
+  "flare": "",
+  "fx_off": "",
+  "composition_anchor": "",
+  "prev_summary": "continuous scene from the previous shot, same location, consistent environment, lighting and character appearance",
+  "next_goal": "sets up next shot: 快摇至长街，万千灯火如星河倾泻",
+  "continuity_guidance": "same staging as the previous shot; single-subject framing, only one person in frame, camera stays on one side of the 180-degree line",
+  "ref_overrides": {},
+  "qc_status": "fail",
+  "qc_note": "本镜是空镜，画面却有 1 人",
+  "qc": {
+   "verdict": "fail",
+   "items": [
+    {
+     "k": "people",
+     "ok": false,
+     "why": "空镜里出现了 1 人"
+    },
+    {
+     "k": "size",
+     "ok": true,
+     "why": "要 特写，画面是 近景（相差1档，容差内通过）"
+    },
+    {
+     "k": "props",
+     "ok": true,
+     "why": "本镜无指定道具"
+    },
+    {
+     "k": "text",
+     "ok": true,
+     "why": "画面无明显带字物体"
+    },
+    {
+     "k": "extra",
+     "ok": true,
+     "why": "没有明显多余物"
+    },
+    {
+     "k": "action",
+     "ok": true,
+     "why": "画面：人物站立，面向镜头，身着古装（取证描述过于笼统，内容判据放行）"
+    },
+    {
+     "k": "prop_scale",
+     "ok": true,
+     "why": "本镜没有可判的「道具与人的比例」（空镜或无指定道具）"
+    },
+    {
+     "k": "identity",
+     "ok": true,
+     "why": "未做同人比对（空镜/无角色参考图/取证未取到）"
+    },
+    {
+     "k": "anatomy",
+     "ok": true,
+     "why": "特写构图会切掉身体，头身比不判"
+    },
+    {
+     "k": "style",
+     "ok": true,
+     "why": "画风与风格锁一致（3D）"
+    },
+    {
+     "k": "pose",
+     "ok": true,
+     "why": "姿势未取证（空镜或模型没答）"
+    },
+    {
+     "k": "panel",
+     "ok": true,
+     "why": "单幅完整画面"
+    },
+    {
+     "k": "hands",
+     "ok": true,
+     "why": "未检出手，跳过"
+    }
+   ],
+   "issues": [
+    "本镜是空镜，画面却有 1 人"
+   ],
+   "score": 82,
+   "repair": [
+    "people_boost"
+   ],
+   "fail_cats": [
+    "people"
+   ],
+   "note": "本镜是空镜，画面却有 1 人",
+   "evidence": {
+    "people": 1,
+    "size": "近景",
+    "props": [],
+    "has_text": false,
+    "text_ok": false,
+    "carrier": "无",
+    "action": "人物站立，面向镜头，身着古装",
+    "extra": [],
+    "prop_item": "无",
+    "prop_hand_ok": false,
+    "prop_covers": "",
+    "head_ratio": null,
+    "raw_q5": {
+     "item": "无",
+     "hand_ok": false,
+     "covers": "无",
+     "height_ratio": -1
+    },
+    "raw_q7": {
+     "head_h": 0.5,
+     "body_h": -1
+    },
+    "raw_q1": {
+     "people": 1,
+     "size": "近景",
+     "style": "3D"
+    },
+    "raw_q2": null,
+    "raw_q3": {
+     "has_text": false,
+     "carrier": "无",
+     "text_ok": false
+    },
+    "raw_q4": {
+     "action": "人物站立，面向镜头，身着古装",
+     "extra": [],
+     "pose_ok": true,
+     "pose_why": ""
+    },
+    "raw_q6": null,
+    "expect_look": {},
+    "hands": {
+     "ok": true,
+     "hands": 0,
+     "per_hand": [],
+     "why": "未检出手掌",
+     "warn": [],
+     "ms": 61.5
+    }
+   },
+   "model": "qwen3-vl:2b",
+   "elapsed": 30.4,
+   "image": "D:\\WFMJ\\drama-studio\\backend\\data\\projects\\17\\shots\\p17_s16_first_00002_.png",
+   "people_expected": 0,
+   "props_expected": []
+  },
+  "camera_rig": {},
+  "camera_rig_video": ""
+ }
+}

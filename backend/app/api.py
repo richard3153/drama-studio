@@ -895,6 +895,7 @@ async def _run_task(task_id: int):
             "asset": lambda: generate_asset(db, t, params),
             "asset_compose": lambda: generate_portrait_composed(db, t, params),
             "asset_board": lambda: asset_service.generate_portrait_board(db, t, params),
+            "character_wardrobe": lambda: asset_service.generate_character_wardrobe(db, t, params),
             "rebuild_slots": lambda: script_service.rebuild_slots(db, t, params),
             "ref_redraw": lambda: asset_service.generate_from_reference(db, t, params),
             "upscale": lambda: asset_service.upscale_asset(db, t, params),
@@ -1035,6 +1036,97 @@ def set_face_lock(cid: int, body: FaceLockIn):
         ch.face_lock_path = p
         db.commit()
         return {"id": ch.id, "face_lock_path": ch.face_lock_path}
+
+
+class WardrobeIn(BaseModel):
+    redo: bool = False               # true=已存在的整套重出；false=只补缺的
+    keys: list[str] | None = None    # 只出某几套（daily/battle/formal/night/sect/worn/cloak/inner）
+
+
+@router.get("/characters/{cid}/wardrobe")
+def get_wardrobe(cid: int):
+    """角色衣橱：8 套换装图（每套同脸同体型，只换衣服）。"""
+    from .services import asset_service
+    with SessionLocal() as db:
+        ch = db.get(Character, cid)
+        if not ch:
+            raise HTTPException(404, "角色不存在")
+        return {"character_id": cid, "name": ch.name,
+                "outfits": asset_service.wardrobe_of(db, cid)}
+
+
+@router.post("/characters/{cid}/wardrobe")
+async def make_wardrobe(cid: int, body: WardrobeIn):
+    """给角色出 8 套服装定妆图（Qwen-Image-Edit 2511，同一张脸只换衣）。
+
+    参考图取「正面全身立绘 + 脸裁图」：立绘定体型/发型/画风，脸裁图定五官。
+    已存在且 `redo=false` 时只补缺的 keys，避免每点一次就重烧 8×40s。
+    """
+    from .services import asset_service
+    with SessionLocal() as db:
+        ch = db.get(Character, cid)
+        if not ch:
+            raise HTTPException(404, "角色不存在")
+        have = {x["key"] for x in asset_service.wardrobe_of(db, cid)}
+        keys = body.keys or None
+        if keys:
+            todo = [k for k in keys if body.redo or k not in have]
+        elif body.redo:
+            todo = None
+        else:
+            allk = [k for k, _, _ in asset_service.WARDROBE_ANCIENT]
+            todo = [k for k in allk if k not in have]
+            if not todo:
+                return {"task_id": None, "skipped": "8 套已齐（要重出请勾「重出」）"}
+        t = task_queue.create_task(db, "character_wardrobe",
+                                   {"project_id": ch.project_id, "character_id": cid,
+                                    "keys": todo or [], "redo": bool(body.redo)})
+        db.commit()
+        tid = t.id
+    # 锁外启动异步执行（与建角色/三视图同一条路：create_task 只落库，
+    # 不 spawn 就永远 pending——踩过一次）
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "character_wardrobe",
+            "keys": todo or [],
+            "todo": len(todo) if todo is not None else 8}
+
+
+@router.post("/shots/{sid}/outfit")
+def set_shot_outfit(sid: int, body: FaceLockIn):
+    """本镜换装：把某套服装图写成该角色的镜头级参考（`ref_overrides_json`）。
+
+    复用既有的手动参考通道，所以只对**本镜**生效，不动角色资产、不影响其他镜头
+    ——同一场戏里换装只要在那一镜点一张服装图，重新出图即生效。
+    """
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        p = (body.path or "").strip()
+        if p and not Path(p).exists():
+            raise HTTPException(400, f"服装图不存在：{p}")
+        try:
+            names = [str(x).strip() for x in json.loads(s.characters_json or "[]")
+                     if str(x).strip()]
+        except Exception:
+            names = []
+        if not names:
+            raise HTTPException(400, "本镜没有角色，无需换装")
+        name = names[0]
+        try:
+            cur = json.loads(s.ref_overrides_json or "{}")
+            if not isinstance(cur, dict):
+                cur = {}
+        except Exception:
+            cur = {}
+        if p:
+            cur[name] = p
+        else:
+            cur.pop(name, None)
+        s.ref_overrides_json = json.dumps(cur, ensure_ascii=False)
+        db.commit()
+        return {"shot_id": sid, "character": name, "outfit": p,
+                "ref_overrides": cur}
 
 
 # 资产图响应一律禁用浏览器缓存：asset_images.id 会因删项目被复用（旧项目 17 号 = 另一个项目的镜头图），
@@ -3284,9 +3376,16 @@ def shot_refs(sid: int):
                     used_path, used_kind, source = lock, "face_lock", "locked"
                 elif cands:
                     used_path, used_kind, source = cands[0]["path"], cands[0]["kind"], "auto"
+            outfits = []
+            if cid:
+                try:
+                    from .services import asset_service as _asv
+                    outfits = [x for x in _asv.wardrobe_of(db, cid) if Path(x["path"]).exists()]
+                except Exception:
+                    outfits = []
             chars_out.append({"name": n, "character_id": cid, "used_path": used_path,
                               "used_kind": used_kind, "source": source,
-                              "candidates": cands})
+                              "candidates": cands, "outfits": outfits})
         # 场景：与生成链路同源（_scene_anchor 三级回退）；source 区分手动/锚点/自动回退
         scene_used, scene_src = "", ""
         if ov.get("__scene__") and Path(ov["__scene__"]).exists():

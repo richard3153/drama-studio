@@ -2266,34 +2266,138 @@ def _closeup_no_face(shot: Shot, text: str) -> bool:
     return bool(close and (_obj or _props) and not any(k in low for k in _FACEFUL))
 
 
-def _outfit_ref_for(face_path: str) -> str | None:
-    """从脸锁图反查**同版本的正面全身立绘**（设计板里的三视图「正面」那一格）。
+VIEW_INDEX_NAME = "_view_index.json"
 
-    命名约定：`p7_portrait5_face_303791144.png` ↔ `p7_board_front_303791144.png`
-    —— 版本号是同一版设计板生成时打进去的 hash，所以按版本号反查一定同源同版。
-    只收竖版单人立绘（宽<600 且 高>600），整张设计板（1480 宽）与其它格一律排除：
-    整板喂进参考会让模型连版式、箭头、色卡一起学走。
-    """
-    p = Path(face_path)
-    m = re.search(r"_(\d{5,})(?=\.png$)", p.name, re.I)
-    if not m:
-        return None
-    ver = m.group(1)
+
+def _assets_dir_of(path_str: str) -> Path | None:
+    """从资产图路径反推项目的 assets 目录（`.../projects/<pid>/assets/xxx.png`）。"""
     try:
-        from PIL import Image
+        p = Path(path_str)
     except Exception:
         return None
-    for cand in sorted(p.parent.glob(f"*front*{ver}*.png")):
-        if cand == p:
+    return p.parent if p.parent.name == "assets" else None
+
+
+def _view_index_read(dir_: Path) -> dict:
+    """`_view_index.json`：{角色id: {front, side, back, sheet, face}}，值存文件名。
+
+    【为什么要有这个文件】立绘和三视图的原子出图（`p23_view_front_00001_.png`）文件名里
+    **没有版本 hash**——hash 只打进了拼版/特写（`p23_portrait55_face_1666678432.png`）。
+    原来 `_outfit_ref_for` 靠 hash 反查同版立绘，在 P23 这类项目上必然查不到，
+    于是"全身立绘进参考"的功能静默失效，服装置换全靠文字猜。生成时把"谁的正视图是
+    哪张"记下来，是唯一稳的关联方式。
+    """
+    fp = dir_ / VIEW_INDEX_NAME
+    try:
+        d = json.loads(fp.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _view_index_write(dir_: Path, eid, front: str, side: str, back: str,
+                      sheet: str, face: str) -> None:
+    if eid is None:
+        return
+    try:
+        d = _view_index_read(dir_)
+        d[str(int(eid))] = {"front": Path(front).name, "side": Path(side).name,
+                            "back": Path(back).name, "sheet": Path(sheet).name,
+                            "face": Path(face).name}
+        (dir_ / VIEW_INDEX_NAME).write_text(
+            json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:
+        print(f"[outfit] 写 {VIEW_INDEX_NAME} 失败（不阻断）：{e}", flush=True)
+
+
+def _is_single_standing(cand: Path) -> bool:
+    """竖版单人立绘判据：竖构图、宽度不超过 900（整张设计板 2520/1480 宽一律排除）。
+
+    原判据是 `w < 600`，而三视图的单视角出图是 **640×960** —— 正好被自己排除，
+    "全身立绘"这条支路在 640 档项目里从来没有生效过。
+    """
+    try:
+        from PIL import Image
+        with Image.open(cand) as im:
+            w, h = im.size
+    except Exception:
+        return False
+    return w <= 900 and h > w * 1.1
+
+
+def _outfit_ref_for(face_path: str) -> str | None:
+    """从脸锁图反查**同一个角色的正面全身立绘**（三视图的「正面」那一格）。
+
+    三级取法，越靠前越可信：
+    1. `_view_index.json`：生成三视图时记下的 eid → front 映射（唯一精确关系）；
+    2. 旧命名约定：`p7_portrait5_face_<ver>.png` ↔ `p7_board_front_<ver>.png`（同版 hash）；
+    3. mtime 兜底：同目录 `*view_front*.png` 里取"生成时间最接近、且不晚于脸图"的那张。
+       三视图是「正/侧/背 → 拼版+特写」按顺序出的，正面图总在这张脸图之前几分钟内，
+       而下一个角色的正面图在这张脸之后 —— 所以"最近的前一张"就是同一个人的。
+
+    只收竖版单人立绘（`_is_single_standing`）：整张设计板喂进参考会让模型连版式、
+    箭头、色卡一起学走。
+    """
+    p = Path(face_path)
+    d = _assets_dir_of(str(p)) or p.parent
+
+    # ① 索引
+    idx = _view_index_read(d)
+    for rec in idx.values():
+        if not isinstance(rec, dict) or rec.get("face") != p.name:
             continue
+        f = d / str(rec.get("front") or "")
+        if f.is_file() and _is_single_standing(f):
+            return str(f)
+
+    # ② 同版 hash
+    m = re.search(r"_(\d{5,})(?=\.png$)", p.name, re.I)
+    if m:
+        for cand in sorted(d.glob(f"*front*{m.group(1)}*.png")):
+            if cand != p and _is_single_standing(cand):
+                return str(cand)
+
+    # ③ mtime 兜底
+    try:
+        ft = p.stat().st_mtime
+    except Exception:
+        return None
+    best, best_gap = None, 20 * 60
+    for cand in d.glob("*view_front*.png"):
         try:
-            with Image.open(cand) as im:
-                w, h = im.size
+            gap = ft - cand.stat().st_mtime
         except Exception:
             continue
-        if w < 600 and h > 600:
-            return str(cand)
-    return None
+        if 0 <= gap < best_gap and _is_single_standing(cand):
+            best, best_gap = cand, gap
+    return str(best) if best else None
+
+
+_WIDE_SIZES = ("全景", "远景", "wide", "establish", "long shot", "full shot")
+_ERA_ANCIENT_HINT = ("古", "仙", "宗门", "王朝", "江湖", "宫", "侠")
+
+
+def _outfit_choice(db, shot: Shot, name: str) -> str:
+    """本镜给"这个人"用的**换装参考**：镜头级手动指定 > 角色默认全身立绘 > 无。
+
+    手动指定复用 `ref_overrides_json[角色名]`（溯源窗口点一下就写这里），
+    所以"同一场戏换装"只要在那一镜点一张服装图，不必改角色资产。
+    """
+    ov = _ref_overrides(shot).get(name)
+    if ov and Path(ov).exists():
+        return ov
+    try:
+        from ..db import Character
+        c = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id, Character.name == name)).first()
+        if c is None:
+            return ""
+        lock = getattr(c, "face_lock_path", "") or ""
+        if lock and Path(lock).exists():
+            return _outfit_ref_for(lock) or ""
+        return _latest_front_board(db, c.id) or ""
+    except Exception:
+        return ""
 
 
 _PERSON_WORDS = ("passenger", "commuter", "rider", "driver", "conductor", "guard",
@@ -4279,6 +4383,8 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             # 用户的投诉正是从全景镜开始的（"人小、脸完全不是资产那个人"）。
             # 现在保留"脸 + 立绘"两张：脸定身份，立绘定服装配色体型。
             refs = refs[:2]
+            # 【#362】但位次反过来：全景优先立绘（见 `_prefer_outfit_first`）
+            refs = _prefer_outfit_first(refs)
         # 【2026-12-08】场景设计图进 Qwen 参考序列（全景/远景先开门）。
         # 现场证据：s2 全景 vs `p7_scene2_main_1298487580.png` —— 资产图里
         # "暖黄顶灯对撞冷蓝车窗"的冷暖反差在分镜里整个消失，整片被压成灰暗。
@@ -4295,7 +4401,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                 if init_from == "场景资产图":
                     # init 已经是这张场景图了，再当参考图喂一遍等于"空镜强化"，
                     # 人物会被环境吞掉（出成空车厢）。这时参考图只喂人物，且**保留脸**。
-                    refs = _face_ref_paths(db, shot, limit=2)[:2]
+                    refs = _prefer_outfit_first(_face_ref_paths(db, shot, limit=2)[:2])
                     _outfit_only = False
                     _sc = None
                 else:
@@ -5017,20 +5123,52 @@ def _age_clause_of(db, shot: Shot, name: str) -> str:
         return ""
 
 
+def _prefer_outfit_first(refs: list[str]) -> list[str]:
+    """全景/远景：把全身立绘提到 image_1，胸像特写降到 image_2。
+
+    【#362 为什么要换序】参考图在位次上是有权重的，image_1 最强。胸像特写（512×512）
+    排第一，等于告诉模型"把这颗头画大"——这就是全景合成图反复出成人占画高 70%、
+    纯文本压到 49% 就到顶的那股拉力。交换后语义不变：`_look_tokens` 写的是
+    "the same person as image_1 and image_2"，两张本来就是同一个人。
+    """
+    if len(refs) < 2:
+        return refs
+    try:
+        a, b = Path(str(refs[0])), Path(str(refs[1]))
+        if not _is_single_standing(a) and _is_single_standing(b):
+            print(f"[#362] 全景优先：立绘 {b.name} 提到 image_1（脸 {a.name} 降为 image_2）",
+                  flush=True)
+            return [str(refs[1]), str(refs[0])] + list(refs[2:])
+    except Exception:
+        pass
+    return refs
+
+
 def _refs_for_name(db, shot: Shot, name: str) -> list[str]:
-    """单人参考图：[面部特写, 同版正面立绘]（与 `_face_ref_paths` 同一取法）。"""
+    """单人参考图：面部特写 + 全身立绘（顺序按景别）。
+
+    【2026-12-23 全景优先喂立绘】全景/远景里脸只有几十像素，把 512×512 的胸像特写
+    排成 image_1 就是在跟模型说"把这颗头画大"——实测全景合成图人占画高 71%，
+    反复压到 49% 就到顶，真正的原因是参考图顺序。全景/远景把**全身立绘放第一位**，
+    胸像降为 image_2（只用来对五官）；特写/近景维持 [脸, 立绘]。
+    提示词侧不受影响：`_look_tokens` 写的是 "the same person as image_1 and image_2"，
+    两张都是同一个人，交换顺序不改语义。
+    """
     c = db.scalars(select(Character).where(
         Character.project_id == shot.project_id, Character.name == name)).first()
     if c is None:
         return []
     face = getattr(c, "face_lock_path", "") or ""
     if not face or not Path(face).exists():
-        return []
-    out = [face]
-    body = _outfit_ref_for(face)
-    if body:
-        out.append(body)
-    return out
+        body = _outfit_choice(db, shot, name)
+        return [body] if body else []
+    body = _outfit_choice(db, shot, name)
+    if not body:
+        return [face]
+    size = str(getattr(shot, "shot_size", "") or "")
+    if any(k in size for k in _WIDE_SIZES):
+        return [body, face]
+    return [face, body]
 
 
 # 多人布局/体位短语：单人版必须整段清掉，否则单人图里也会画出"第二个人"的站位

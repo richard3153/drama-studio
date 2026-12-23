@@ -2335,6 +2335,31 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     </div>))}
                   {!c.candidates.length ? <span style={{ fontSize: 11, color: 'var(--dim)' }}>（角色资产库暂无单人参考图）</span> : null}
                 </div>
+                {/* 👗 换装：点一套 = 本镜改用这套衣服（写进本镜 ref_overrides，不动角色资产） */}
+                {!!(c.outfits || []).length &&
+                  <div style={{ marginTop: 6 }}>
+                    <div style={{ fontSize: 11, color: 'var(--dim)' }}>
+                      👗 换装（点一套即对本镜生效，只影响这一镜）
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+                      {(c.outfits || []).map(o => {
+                        const on = c.used_path === o.path
+                        return (
+                          <div key={o.path} title={`${o.label}${on ? '（本镜在用）' : ' · 点击换用'}`}
+                            style={{ cursor: 'pointer' }}
+                            onClick={async () => {
+                              try {
+                                await post(`/shots/${refsFor}/outfit`, { path: on ? '' : o.path })
+                                setRefsData(await get(`/shots/${refsFor}/refs`))
+                                setGenMsg(on ? `已取消 ${c.name} 的换装` : `${c.name} 本镜换装：${o.label}（重新出图生效）`)
+                              } catch (e) { alert('换装失败：' + e.message) }
+                            }}>
+                            {refImg(o.path, 56, on ? { border: '2px solid #d0a030' } : { border: '1px solid var(--border-strong)' })}
+                            <div style={{ fontSize: 10, textAlign: 'center', color: on ? '#d0a030' : 'var(--dim)' }}>{o.label}</div>
+                          </div>)
+                      })}
+                    </div>
+                  </div>}
               </div>))}
             <div style={{ marginTop: 12, borderTop: '1px solid #2a3a4a', paddingTop: 8 }}>
               <div style={{ fontSize: 12 }}>
@@ -4185,6 +4210,7 @@ function AssetsPage({ project, refreshTasks, setStage }) {
   const [stashBusy, setStashBusy] = useState(false)
   const [styleLib, setStyleLib] = useState(false)
   const [textEdit, setTextEdit] = useState(null)   // 正在「📝 改字」的道具（含最新 image_id）
+  const [wardrobeFor, setWardrobeFor] = useState(null)   // 正在看衣橱的角色
 
   // 串行号防串页：切项目时上一条请求可能后到，把旧项目的角色/场景盖到新项目页上
   // （点了立刻切走 → 页面标题是项目 B、卡片却是项目 A 的）。
@@ -4334,6 +4360,10 @@ function AssetsPage({ project, refreshTasks, setStage }) {
                   : '挂入场景组：同一辆公交/同一个房间的不同机位填同一个组名，外观与 seed 会锁在一起'}
                   style={{ position: 'absolute', top: 8, left: 8 }}
                   onClick={e => { e.stopPropagation(); editSceneGroup(a) }}>🔗 同组</button>}
+              {etype === 'character' &&
+                <button className="small ghost" title="角色衣橱：8 套换装定妆图（同一张脸只换衣服）。换装在分镜页「参考溯源」里点一套即对那一镜生效"
+                  style={{ position: 'absolute', top: 8, left: 8 }}
+                  onClick={e => { e.stopPropagation(); setWardrobeFor(a) }}>👗 服装</button>}
               {a.image_ids.length > 0 &&
                 <button className="small" title={etype === 'scene'
                   ? '在最新一张场景设计图上框住门额/牌匾/招牌文字局部重绘：框外墙面/光影不动，不耗 token、不调云端'
@@ -4375,6 +4405,8 @@ function AssetsPage({ project, refreshTasks, setStage }) {
       {wall(data.characters, 'character')}
       {wall(data.scenes, 'scene', true)}
       {wall(data.props, 'prop')}
+      {wardrobeFor && <WardrobeModal character={wardrobeFor} refreshTasks={refreshTasks}
+        onClose={() => { setWardrobeFor(null); load() }} />}
       {editing && <AssetEditor asset={editing} models={models} refreshTasks={refreshTasks}
         onDeleted={load}
         onTextEdit={a => { const et = editing._etype; setEditing(null); openTextEdit(a, et) }}
@@ -4385,6 +4417,70 @@ function AssetsPage({ project, refreshTasks, setStage }) {
       {styleLib && <StyleLibraryModal project={project} onClose={() => setStyleLib(false)}
         onApplied={() => load()} />}
       <WizardBar stage="assets" setStage={setStage || (() => {})} nextLabel="下一步：分镜镜头卡 →" />
+    </div>
+  )
+}
+
+/* ---------- 角色衣橱：8 套换装（#362） ---------- */
+function WardrobeModal({ character, refreshTasks, onClose }) {
+  const [items, setItems] = useState([])
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [tick, setTick] = useState(0)
+  const pid = character.project_id
+  const loadW = () => get(`/characters/${character.id}/wardrobe`)
+    .then(r => setItems(r.outfits || [])).catch(e => setMsg(`读取失败：${e.message}`))
+  useEffect(() => { loadW() }, [character.id])
+  // 生成本身是一条 GPU 任务（8 张 ≈ 5–7 分钟）：轮询到结束再刷新列表
+  const gen = async (redo = false) => {
+    setBusy(true); setMsg(redo ? '重出 8 套（约 5–7 分钟）…' : '补齐缺的套装…')
+    try {
+      const r = await post(`/characters/${character.id}/wardrobe`, { redo })
+      if (!r.task_id) { setMsg(r.skipped || '已齐'); setBusy(false); loadW(); return }
+      if (refreshTasks) refreshTasks()
+      const t0 = Date.now()
+      const poll = async () => {
+        try {
+          const t = await get(`/tasks/${r.task_id}`)
+          if (t.status === 'done') { setMsg('完成'); setBusy(false); loadW(); return }
+          if (['failed', 'cancelled', 'interrupted'].includes(t.status)) {
+            setMsg(`失败：${t.error || t.status}`); setBusy(false); loadW(); return
+          }
+          setMsg(`${Math.round((t.progress || 0) * 100)}% · ${t.stage || t.status} · 已跑 ${Math.round((Date.now() - t0) / 60000)} 分`)
+          setTick(tick + 1)
+        } catch (e) { setMsg(`查询失败：${e.message}`); setBusy(false) }
+        setTimeout(poll, 5000)
+      }
+      poll()
+    } catch (e) { setMsg(`入队失败：${e.message}`); setBusy(false) }
+  }
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="modal" onClick={e => e.stopPropagation()} style={{ width: 'min(860px, 94vw)', maxHeight: '86vh', overflowY: 'auto' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <b>👗 {character.name} · 角色衣橱</b>
+          <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+            同一张脸、同一个体型、同一个画风，只换衣服；换装在分镜页「参考溯源」里点一套即可对那一镜生效
+          </span>
+          <button className="small ghost" style={{ marginLeft: 'auto' }} onClick={onClose}>关闭</button>
+        </div>
+        <div className="row" style={{ margin: '10px 0' }}>
+          <button className="small accent" disabled={busy} onClick={() => gen(false)}>🎽 补齐 8 套</button>
+          <button className="small ghost" disabled={busy} onClick={() => gen(true)}>🔁 全部重出</button>
+          <span style={{ fontSize: 11, color: 'var(--dim)' }}>{msg}{busy ? '' : `｜已有 ${items.length} 套`}</span>
+        </div>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          {items.map(x => (
+            <div key={x.key || x.path} title={x.label}>
+              <img src={`/api/asset-file-by-path?path=${encodeURIComponent(x.path)}&p=${pid}`}
+                style={{ width: 108, height: 158, objectFit: 'cover', borderRadius: 4, border: '1px solid var(--border-strong)', cursor: 'zoom-in' }}
+                onClick={() => window.open(`/api/asset-file-by-path?path=${encodeURIComponent(x.path)}&p=${pid}`)} />
+              <div style={{ fontSize: 10, textAlign: 'center', color: 'var(--dim)' }}>{x.label}</div>
+            </div>
+          ))}
+          {!items.length && <span style={{ fontSize: 12, color: 'var(--dim)' }}>还没有服装图：点「补齐 8 套」开始（需要角色已有正面全身立绘）</span>}
+        </div>
+      </div>
     </div>
   )
 }

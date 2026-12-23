@@ -1068,6 +1068,15 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
         eth_label = ETHNICITY_PRESETS.get(eth_v, (eth_v, ""))[0]
     sheet_path, face_path = _compose_turn21(files[:3], face_bust, proj_id, eid, seed,
                                             name, eth_label)
+    # 【#362】把"这个角色的正/侧/背是哪三张"落账：立绘文件名里**没有版本 hash**，
+    # 脸锁与立绘只能靠生成时记下的这份索引关联（否则全景"优先喂立绘"永远查不到图）。
+    if eid is not None and len(files) >= 3:
+        try:
+            from .shot_service import _view_index_write
+            _view_index_write(save_root, eid, files[0], files[1], files[2],
+                              sheet_path, face_path)
+        except Exception as e:
+            print(f"[#362] 写立绘索引失败（不阻断）：{e}", flush=True)
 
     update_progress(db, task, 0.95, "写入资产库")
     await comfy.free_memory()
@@ -1100,6 +1109,275 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
     except Exception as e:
         print(f"[turn21] auto face_lock failed: {e}")
     return {"assets": saved, "model_key": model_key, "compose": "A", "layout": "turn21x9"}
+
+
+# ── #362 角色衣橱：一个角色 8 套服装（换装用）─────────────────────────────
+# 用户口径：「像场景设计图组合一样，在角色"三视图+特写"图这边再加一组关联角色人物的
+# 8 个服装图，用于不同场景换装。」
+# 为什么不是"平铺服装图"：分镜要的是"这个人穿着这套衣服"——平铺的衣物图进首帧只会
+# 把衣服画成一堆布料。所以每张都是**同一张脸、同一个体型、同一个画风、立姿正面全身**，
+# 只有衣服在换，直接可以当首帧/合成图的换装参考喂进去。
+WARDROBE_ANCIENT = [
+    ("daily", "日常常服", "a simple everyday long robe in muted {pal}, hemp cloth, cloth sash at the waist, "
+                          "soft cloth boots, no armor"),
+    ("battle", "战斗劲装", "a fitted combat outfit with narrow sleeves and a tight waist sash, leather bracers, "
+                           "small lamellar shoulder plates, hair tied up tight, sturdy boots"),
+    ("formal", "礼宴华服", "an ornate layered ceremonial robe with wide sleeves, subtle woven pattern, "
+                           "jade pendant at the belt, embroidered collar"),
+    ("night", "夜行黑衣", "an all-black close-fitting night-walking robe, narrow sleeves, cloth sash, "
+                          "plain high crossed collar, cloth straps crossed over the chest, "
+                          "soft-soled cloth boots, no head covering, natural visible face"),
+    ("sect", "宗门制服", "a sect disciple uniform robe with crossed collar, the sect emblem embroidered on the chest, "
+                         "white inner collar, straight hem, cloth boots"),
+    ("worn", "粗布旧衣", "a worn patched hemp robe, frayed cuffs and hem, rope belt, dust on the fabric, "
+                         "mended with visible stitches"),
+    ("cloak", "厚裘斗篷", "a heavy fur-lined cloak over a plain long robe, thick collar, snow boots, "
+                          "the cloak hangs open at the front"),
+    ("inner", "寝衣内衫", "a plain pale inner robe worn loose, soft cloth sash, no outer layers, cloth socks, "
+                          "hair untied and down"),
+]
+
+# 固定槽位号（两套词表 key 一致），文件名按它编号，不跟循环下标走
+_WARDROBE_SLOT = {k: i + 1 for i, (k, _l, _en) in enumerate(WARDROBE_ANCIENT)}
+
+
+WARDROBE_MODERN = [
+    ("daily", "日常便装", "a casual everyday shirt with an open jacket, plain trousers, sneakers"),
+    ("battle", "行动装备", "a tactical jacket with straps and pouches, fingerless gloves, cargo trousers, "
+                           "sturdy boots"),
+    ("formal", "正装礼服", "a tailored dark suit with a crisp shirt, no tie, polished leather shoes"),
+    ("night", "夜行黑衣", "an all-black hooded outfit, gloves, slim trousers, soft-soled shoes"),
+    ("sect", "职业制服", "a work uniform that matches the character's job, badge on the chest, "
+                         "plain shirt underneath"),
+    ("worn", "旧衣磨破", "a faded worn t-shirt, scuffed jacket, ripped jeans, dusty shoes"),
+    ("cloak", "长风衣", "a long wool overcoat over a knit sweater, scarf, boots"),
+    ("inner", "家居服", "a loose cotton home outfit, soft pants, slippers, relaxed"),
+]
+
+# 【#362 五次修·踩坑】别在负向里堆「脸」相关的词。夜行黑衣重出时负向同时含
+# "different face" + "face covered / veil over the face"，正负两张脸互相拽，模型
+# 直接把脸画成一个空白椭圆（asset 3230）——比戴口罩还糟。负向只留「换人/多余人/
+# 画幅/排版」这四类，服装本身的问题靠正向词条解决。
+_WARDROBE_NEG = ("a different character, another person's face, extra person, two people, "
+                 "second figure, reflection copy, "
+                 "cropped feet, cut off at the ankles, bare feet, "
+                 "collage, multiple views, grid, split panels, text, watermark, logo, "
+                 "full body sheet, character sheet, color palette, arrows, annotations")
+
+
+def _era_neg(era: str) -> str:
+    """【#362 实测补丁】古代词条里写了「胸前一对手工布带」，模型照样画成现代战术
+    背带 + 钉扣皮带 + 军靴（P23 夜行黑衣首版即此）。时代感靠负向词硬压。"""
+    if era != "ancient":
+        return ""
+    return (", modern tactical gear, nylon webbing, plastic buckles, metal D-rings, "
+            "zippers, cargo trousers, combat boots, tactical vest, shoulder holster, "
+            "military uniform, wristwatch, modern footwear")
+
+
+def _palette_of(slots: dict) -> str:
+    """从角色现有服装槽里抽颜色词，保证 8 套衣服和角色原设定同一个色系。"""
+    import re as _re
+    blob = " ".join(str(slots.get(k) or "") for k in ("clothing", "appearance", "identity")).lower()
+    hits = [w for w in ("black", "white", "grey", "gray", "brown", "blue", "red", "green",
+                        "beige", "cream", "crimson", "navy", "ink", "silver", "gold")
+            if _re.search(rf"\b{w}\b", blob)]
+    if not hits:
+        return "deep ink and off-white"
+    return ", ".join(dict.fromkeys(hits[:3]))
+
+
+def _era_of(db, project_id: int, slots: dict, name: str) -> str:
+    """古装 / 现代：按角色槽位 + 剧名先判，判不出再看项目风格锁。"""
+    from .prompt_optimizer import _premodern
+    blob = " ".join(str(slots.get(k) or "") for k in ("clothing", "identity", "appearance"))
+    try:
+        if _premodern({"scene_name": name, "image_prompt": blob, "characters": name}):
+            return "ancient"
+    except Exception:
+        pass
+    low = blob.lower()
+    if any(k in blob for k in ("袍", "衫", "裙", "裳", "襟", "袖", "靴", "冠", "簪")):
+        return "ancient"
+    if any(k in low for k in ("shirt", "suit", "jeans", "hoodie", "jacket", "uniform")):
+        return "modern"
+    try:
+        proj = db.get(Project, project_id)
+        preset = str(getattr(proj, "style_preset", "") or "")
+        if any(k in preset for k in ("xianxia", "wuxia", "guofeng", "ancient")):
+            return "ancient"
+    except Exception:
+        pass
+    return "modern"
+
+
+def _wardrobe_prompt(slots: dict, preset: str, outfit_en: str, palette: str, era: str) -> str:
+    lock = ""
+    try:
+        lock = style_lock_for("character", preset)
+    except Exception:
+        lock = ""
+    who = str(slots.get("identity") or "").strip()
+    era_clause = ("period-accurate ancient Chinese tailoring, layered fabric, natural drape"
+                  if era == "ancient" else "contemporary tailoring, real fabric texture")
+    parts = [
+        lock,
+        f"the same person as in image_1 and image_2, {who}".strip(),
+        "full body, standing straight, front view, arms relaxed at the sides, whole figure in frame "
+        "with space above the head and below the feet, keep the same body build and stance",
+        f"wearing {outfit_en}",
+        f"colour palette: {palette}, {era_clause}",
+        "keep the face, hairstyle, body build, height and skin tone exactly identical to image_1",
+        "single figure, plain light grey studio background, soft even lighting",
+        "the face is clearly rendered with natural eyes, nose and mouth",
+    ]
+    return ", ".join(x for x in parts if x)
+
+
+async def generate_character_wardrobe(db, task, params: dict) -> dict:
+    """给一个角色出 8 套服装定妆图（同一张脸，只换衣服），落 `AssetImage.kind="wardrobe"`。
+
+    params: project_id / character_id / keys(可选，只重出某几套) / redo / seed
+    """
+    from ..db import Character, Project
+    from ..scheduler.queue import update_progress
+
+    pid = int(params["project_id"])
+    cid = int(params["character_id"])
+    ch = db.get(Character, cid)
+    if ch is None:
+        raise RuntimeError(f"角色 {cid} 不存在")
+    try:
+        slots = json.loads(ch.prompt_json or "{}")
+    except Exception:
+        slots = {}
+    if not isinstance(slots, dict):
+        slots = {}
+    try:
+        proj = db.get(Project, pid)
+        preset = str(getattr(proj, "style_preset", "") or "anime_2d")
+    except Exception:
+        preset = "anime_2d"
+
+    era = _era_of(db, pid, slots, ch.name)
+    table = WARDROBE_ANCIENT if era == "ancient" else WARDROBE_MODERN
+    palette = _palette_of(slots)
+    only = params.get("keys") or []
+    if isinstance(only, str):
+        only = [x.strip() for x in only.split(",") if x.strip()]
+    if only:
+        table = [t for t in table if t[0] in only]
+
+    # 两个输入：正面全身立绘（定体型/发型/画风）+ 脸裁图（定五官）
+    from .shot_service import (_outfit_ref_for, _latest_front_board,
+                               _qwen_t2i, _inject_ref_nodes)
+    front = ""
+    face = getattr(ch, "face_lock_path", "") or ""
+    if face and Path(face).exists():
+        front = _outfit_ref_for(face) or ""
+    if not front:
+        front = _latest_front_board(db, cid) or ""
+    if not front or not Path(front).exists():
+        raise RuntimeError(f"角色「{ch.name}」没有可用的正面全身立绘，先出三视图再生成服装")
+    # 【#362 四次修】脸裁图放 image_1、立绘放 image_2：Qwen 对第一张参考图的权重
+    # 明显更重——夜行黑衣重出时脸直接换成另一个人（asset 3229），改成脸优先。
+    imgs = [front]
+    if face and Path(face).exists() and Path(face).name != Path(front).name:
+        imgs = [face, front]
+
+    # 【#362 二次修·性能】原用 FP8 Edit-2511（staged 19.5GB）跑 8G 卡：实测首步就
+    # 18~30 s/it，20 步 = 6~10 分钟/张、8 套近一小时，第二张起还会在 RAM/VRAM 之间反复
+    # 换页卡死。改用快档 Qwen-Image 2.1 int8 + `char_qwen_img2img.json`（同尺寸 70~80s/张），
+    # 身份锁改成两路输入：
+    #   init（LoadImage→VAEEncode, denoise 0.6）= 正面全身立绘 → 保体型/发型/画风/站姿；
+    #   image_1（TextEncodeQwenImage21.images）= 脸裁图 → 保五官。
+    # 语义编辑强度比 Edit-2511 弱，但 8 套是「换衣服」不是「换场景」，0.6 去噪够用。
+    model_key, model = await pick_model("image_edit", "high", model_key="img_qwen_image",
+                                        allowed_families=frozenset(("qwen_image",)))
+    task.model_key = model_key
+    task.vram_gb = model.get("vram_gb", 13.5)
+    comfy = ComfyUIAdapter()
+    save_root = ASSETS_ROOT / str(pid) / "assets"
+    save_root.mkdir(parents=True, exist_ok=True)
+
+    saved = []
+    total = max(1, len(table))
+    for i, (key, label, outfit_en) in enumerate(table):
+        # 【#362】取消要真停：任务被置 cancelled 后旧协程曾继续把剩下 7 套全排进
+        # ComfyUI 队列（上一版实测，取消后仍跑了 20s/it 的孤儿作业占满 GPU）。
+        try:
+            db.refresh(task)
+            if str(getattr(task, "status", "") or "") in ("cancelled", "failed"):
+                print(f"[#362] {ch.name} 衣橱任务已取消，停在 {i}/{total}", flush=True)
+                return {"character_id": cid, "saved": saved, "cancelled": True}
+        except Exception:
+            pass
+        update_progress(db, task, i / (total + 0.6), f"服装 {i + 1}/{total}：{label}")
+        prompt = _wardrobe_prompt(slots, preset, outfit_en.format(pal=palette), palette, era)
+        seed = int(params.get("seed") or 0) or random.randint(0, 2**31 - 1)
+        # 文件名用固定槽位号，不能拿循环下标（keys=["night"] 时会把夜行衣写成 _01，
+        # 和日常常服撞名，人和文件对不上）
+        slot = _WARDROBE_SLOT.get(key, i + 1)
+        prefix = f"drama_studio/p{pid}_wardrobe_{cid}_{slot:02d}"
+        try:
+            # 【#362 三次修】不用 img2img 了：第一张实测（wardrobe_55_01）虽然衣服对，
+            # 但 0.6 去噪把立绘底子里的「仙山 + 云雾 + 背后长剑」整片带了过来，
+            # 衣服也基本还是原来那件。改成**纯文生图 + 两张参考图**
+            # （image_1 正面全身立绘定体型/发型/画风，image_2 脸裁图定五官），
+            # 背景、构图、服装全部由文字重新生成，不再继承底图。
+            p = await _qwen_t2i(comfy, model, prompt, _WARDROBE_NEG + _era_neg(era),
+                                [str(x) for x in imgs], 832, 1216, seed,
+                                save_root, prefix)
+            out = [p]
+        except Exception as e:
+            print(f"[#362] {ch.name} 服装「{label}」失败（继续下一套）：{e}", flush=True)
+            continue
+        if not out:
+            continue
+        p = Path(out[0])
+        meta = {"kind": "wardrobe", "era": era, "outfit_key": key, "label": label,
+                "seed": seed, "character_id": cid, "entity_type": "character",
+                "entity_id": cid, "refs": [str(x) for x in imgs]}
+        img = AssetImage(project_id=pid, kind="wardrobe", character_id=cid,
+                         file_path=str(p), prompt=prompt,
+                         meta_json=json.dumps(meta, ensure_ascii=False))
+        db.add(img)
+        db.commit()
+        db.refresh(img)
+        saved.append({"asset_id": img.id, "path": str(p), "key": key, "label": label})
+
+    update_progress(db, task, 0.97, f"衣橱完成 {len(saved)}/{total}（{era}）")
+    try:
+        await comfy.free_memory()
+    except Exception:
+        pass
+    print(f"[#362] {ch.name} 衣橱：{len(saved)}/{total} 套（{era}，参考 {len(imgs)} 张）", flush=True)
+    return {"character_id": cid, "name": ch.name, "era": era,
+            "outfits": saved, "total": total}
+
+
+def wardrobe_of(db, cid: int) -> list[dict]:
+    """某角色已有的服装图（按 outfit_key 去重，保留最新一套）。"""
+    from sqlalchemy import select as _sel
+    rows = db.scalars(_sel(AssetImage).where(
+        AssetImage.character_id == cid, AssetImage.kind == "wardrobe")
+        .order_by(AssetImage.id.desc())).all()
+    seen, out = set(), []
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        key = str(meta.get("outfit_key") or r.id)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"path": r.file_path, "key": key,
+                    "label": str(meta.get("label") or key), "asset_id": r.id,
+                    "era": meta.get("era") or ""})
+    order = {k: i for i, (k, _, _) in enumerate(WARDROBE_ANCIENT)}
+    out.sort(key=lambda x: order.get(x["key"], 99))
+    return out
 
 
 # ── 21:9 角色三视图（#316）──────────────────────────────────────────────────
