@@ -3100,6 +3100,8 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "image_prompt": s.image_prompt, "end_frame_prompt": s.end_frame_prompt,
         "video_prompt": s.video_prompt, "needs_end_frame": s.needs_end_frame,
         "first_frame_path": s.first_frame_path, "end_frame_path": s.end_frame_path,
+        # 【#361】合成图（角色+场景+道具 → 一张基准图）：前端靠它显示「🧩 合成图 ✓」
+        "composite_path": s.composite_path or "",
         "video_path": s.video_path, "status": s.status,
         # 场景锚定图（缩略图法）：该镜首帧生成时会注入此图锁环境一致
         "scene_anchor_path": scene_anchor or "",
