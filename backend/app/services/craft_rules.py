@@ -59,6 +59,7 @@ _ANGLE_CLAUSE = {
 
 _EMPTY_CLAUSE = ("completely empty location, establishing plate, no people, no characters, "
                  "no human figures, nobody in frame, no silhouettes, no mannequins, "
+                 "bare swept ground plane, uncluttered floor, "
                  "clean architectural plate of the set only")
 
 # 反打要拍「进门那面墙」。场景设定里只要写了落地窗/城市夜景，模型无论机位怎么写都会
@@ -118,10 +119,32 @@ def angle_of(camera_angle: str) -> str:
     return "front"
 
 
+# 【#365】空景里不能有"剧情道具"：P25 试剑台三张空景全在地上躺一把两米长剑。
+# 根因是场景 `elements` 里写了 "a floating broken sword in the center"，空景直接继承
+# 主视角提示词，于是把**手持/剧情道具**当成固定陈设画进了定标图 —— 定标图是给分镜
+# 锁空间的底图，底图自带一把巨剑，后面 33 镜的环境参考就都错位了。
+# 只摘"可移动的剧情道物"这一类；松树、山、石阶、栏杆、灯笼、烛台属于环境陈设，保留。
+_PROP_SEG_RE = re.compile(
+    r"\b(swords?|blades?|sab(?:re|er)|daggers?|knives|knife|spears?|halberds?|axes|"
+    r"bows?|arrows?|jade (?:slip|tablet|pendant)|scrolls?|books?|letters?|envelopes?|"
+    r"photographs?|photos?|portraits? photo|maps?|talismans?|amulets?|tokens?|"
+    r"cups?|goblets?|bowls?|jars?|vases?|pouches?|bells?|mirrors?|fans?|masks?|"
+    r"crowns?|hairpins?|necklaces?|rings?|bracelets?|pendants?)\b|"
+    r"(剑|刀|匕首|长枪|戟|弓箭|玉佩|玉简|卷轴|书卷|信件|照片|地图|符|令牌|"
+    r"杯|碗|坛|罐|香炉|铜镜|面具|珠钗|项链)", re.I)
+
+
+def strip_prop_segments(prompt: str) -> str:
+    """把提示词里"剧情道具"那一段整句摘掉（空景定标专用）。"""
+    segs = [s.strip() for s in str(prompt or "").replace("；", ",").split(",")]
+    keep = [s for s in segs if s and not _PROP_SEG_RE.search(s)]
+    return ", ".join(keep)
+
+
 def empty_plate_prompt(base: str, angle: str) -> str:
-    """空景定标提示词：原场景提示词 + 机位句 + 绝对无人句。"""
+    """空景定标提示词：原场景提示词（摘掉剧情道具）+ 机位句 + 绝对无人句。"""
     a = angle if angle in _ANGLE_CLAUSE else "front"
-    body = str(base or "").strip().rstrip(", ")
+    body = strip_prop_segments(str(base or "")).strip().rstrip(", ")
     return ", ".join(x for x in (body, _ANGLE_CLAUSE[a], _EMPTY_CLAUSE) if x)
 
 
@@ -599,17 +622,62 @@ def _short(text: str, n: int = 220) -> str:
     return s[:n]
 
 
+def _seg_join(*parts, limit: int = 260) -> str:
+    """按**逗号分句**拼锚点句：去重、去空、去 ", ,"，并且不把最后一个词切一半。
+
+    【#365】原版用 `_short(..., 260)` 直接砍字符，P25 的空间锚点被切成
+    "wind blowing dust ac"——半个单词进提示词，模型只会当成乱码。
+    """
+    segs: list[str] = []
+    for p in parts:
+        for s in str(p or "").replace("；", ",").split(","):
+            s = " ".join(s.split())
+            if s and s not in segs:
+                segs.append(s)
+    out: list[str] = []
+    for s in segs:
+        if len(", ".join(out + [s])) > limit:
+            break
+        out.append(s)
+    return ", ".join(out)
+
+
+# 角色板版式语汇：这些句子属于"设定板怎么排版"，一旦混进锚点，分镜里就会
+# 长出拼版（P25 s1 合成图提示词里就带着 "character design sheet, side panels of
+# outfit pieces, blank panels, no text, no labels"，模型于是把人物画成板子）。
+_BOARD_LAYOUT_RE = re.compile(
+    r"character design sheet|design sheet|turnaround sheet|side panels?|outfit pieces|"
+    r"expression heads?|material close-?ups?|warm parchment|parchment background|"
+    r"blank panels?|character sheet|model sheet|三视图|设定板", re.I)
+
+
+def strip_board_layout(text: str) -> str:
+    """摘掉"设定板版式"分句（角色锚点专用）。"""
+    segs = [s.strip() for s in str(text or "").replace("；", ",").split(",")]
+    keep = [s for s in segs if s and not _BOARD_LAYOUT_RE.search(s)]
+    return ", ".join(keep)
+
+
 def build_anchor_lexicon(db, project) -> dict:
     """从资产库抽一套**整集固定**的英文锚点词，落盘供每次组装提示词复用。
 
     只放"必须一模一样"的东西：风格锁、每个空间的固定陈设句、每个角色的固定外观句、
     关键道具的固定外观句。不放动作/情绪/机位——那些本来就该逐镜变。
+
+    【#365】两条根因修复：
+    ① 角色锚点原来直接取 `characters.base_prompt`（那是**角色设定板**的出图提示词，
+       开头就是 "character design sheet, ... blank panels, no text, no labels"），
+       于是每个镜头的提示词都在要求模型画拼版、并且把 "no text" 当名词画。现在改取
+       槽位里的长相/发型/服装（identity / appearance / face / hair / clothing）。
+    ② 空间锚点把场景 `elements` 原样搬进来，而 elements 里有剧情道具
+       （试剑台： "a floating broken sword in the center"）→ 每个镜头都凭空多一把巨剑。
+       现在先摘掉道具分句再加进来。
     """
     from ..db import Character, Prop
     from ..style_presets import style_lock_for
     pid = int(project.id)
     try:
-        style = _short(style_lock_for("shot", project.style_preset) or "", 320)
+        style = _seg_join(style_lock_for("shot", project.style_preset) or "", limit=320)
     except Exception:
         style = ""
     lx: dict = {"style": style, "space": {}, "characters": {}, "props": {},
@@ -620,15 +688,26 @@ def build_anchor_lexicon(db, project) -> dict:
                 slots = json.loads(sc.prompt_json or "{}")
             except Exception:
                 slots = {}
-            body = _short(", ".join(str(slots.get(k) or "") for k in
-                                    ("space", "elements", "material", "light")), 260)
+            elems = strip_prop_segments(str(slots.get("elements") or ""))
+            body = _seg_join(slots.get("space"), elems, slots.get("material"),
+                             slots.get("light"), limit=260)
             if body:
                 lx["space"][str(sc.name)] = body
     except Exception:
         pass
     try:
         for ch in db.query(Character).filter(Character.project_id == pid).all():
-            body = _short(ch.base_prompt or ch.description or "", 260)
+            try:
+                slots = json.loads(ch.prompt_json or "{}")
+            except Exception:
+                slots = {}
+            body = _seg_join(*[slots.get(k) for k in
+                               ("identity", "ethnicity", "appearance", "face", "hair",
+                                "clothing")], limit=240)
+            if not body:
+                # 老数据没有槽位：退回去从 base_prompt 里摘掉版式句与"no text"补丁
+                body = _seg_join(strip_board_layout(_strip_neg_sentences(
+                    ch.base_prompt or ch.description or "")), limit=240)
             if body:
                 lx["characters"][str(ch.name)] = body
     except Exception:
@@ -639,7 +718,8 @@ def build_anchor_lexicon(db, project) -> dict:
                 slots = json.loads(pr.prompt_json or "{}")
             except Exception:
                 slots = {}
-            body = _short(slots.get("subject") or pr.description or "", 200)
+            body = _seg_join(strip_board_layout(str(slots.get("subject")
+                                                     or pr.description or "")), limit=200)
             if body:
                 lx["props"][str(pr.name)] = body
     except Exception:
@@ -648,6 +728,17 @@ def build_anchor_lexicon(db, project) -> dict:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(lx, ensure_ascii=False, indent=1), encoding="utf-8")
     return lx
+
+
+_NEG_SENT_RE = re.compile(r"(?:^|,)\s*(?:absolutely\s+)?(?:no|never|without|not)\s[^,]*", re.I)
+
+
+def _strip_neg_sentences(text: str) -> str:
+    """把 "no text, no labels, never X" 这类否定分句整段删掉（不属于外观描述）。"""
+    segs = [s.strip() for s in str(text or "").replace("；", ",").split(",")]
+    keep = [s for s in segs if s and not re.match(r"^(?:absolutely\s+)?(?:no|never|without|not)\b",
+                                                  s, re.I)]
+    return ", ".join(keep)
 
 
 def anchor_lexicon(db, project) -> dict:

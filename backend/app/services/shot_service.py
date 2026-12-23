@@ -374,6 +374,13 @@ def _text_clause(items: list[tuple[str, str]]) -> str:
             "the rest of the page stays clean without extra rows of small text")
 
 
+# 【#365 P25】风格锁里原本混在正向的否定从句，统一搬到这里走 negative_text：
+# positive 里写 "not X" 会被底模当成名词画出来（P22 卡带、P24 砖石柱同病）。
+PRESET_EXTRA_NEG = {
+    "xianxia": "anime cel shading, flat colors, flat vector fill, cel-shaded outline",
+}
+
+
 def negative_for(preset_key: str, genre: str = "", no_hands: bool = False,
                  beauty: str = "") -> str:
     """按风格族取负向（2026-11-26）：3D/动漫族不能带 "cgi plastic look / 3d render look"，
@@ -424,6 +431,9 @@ def negative_for(preset_key: str, genre: str = "", no_hands: bool = False,
     out = ("nsfw, lowres, bad anatomy, bad hands, " + extra + ", text, watermark, "
            "signature, jpeg artifacts, worst quality, blurry, deformed, "
            + NO_PANEL_NEG + ", " + anti_over_render_neg(preset_key, beauty))
+    _pn = PRESET_EXTRA_NEG.get(str(preset_key or ""), "")
+    if _pn:
+        out = out + ", " + _pn
     _ft, _fn = _fam_anchor(preset_key)
     if _ft:
         out = out + (", " + _fn if _fn else "")
@@ -1828,7 +1838,14 @@ def _scene_env_split(db, shot: Shot) -> tuple[str, str]:
     try:
         _pj0 = json.loads(getattr(sc, "prompt_json", "") or "{}") if sc is not None else {}
         _sp = _ascii_only(_pj0.get("space") or "")
-        _el = _ascii_only(_pj0.get("elements") or "")
+        # 【#365】场景 `elements` 里的剧情道具必须摘掉：P25 试剑台 elements 写着
+        # "a floating broken sword in the center"，这句话跟着空间词进每一个镜头的
+        # 合成图/首帧，于是 33 镜环境里都凭空躺一把两米长剑（s1 合成图实拍）。
+        try:
+            from . import craft_rules as _craft
+            _el = _ascii_only(_craft.strip_prop_segments(_pj0.get("elements") or ""))
+        except Exception:
+            _el = _ascii_only(_pj0.get("elements") or "")
         if _sp:
             txt = ", ".join(x for x in (_sp, _el) if x)
     except Exception:
@@ -7814,6 +7831,19 @@ async def compose_shot_plate(db, task, shot: Shot, project: Project, params: dic
                     f"合成图：{len(used['characters'])} 角色 + 场景 + {len(used['props'])} 道具 → 一张基准图")
     print(f"[#361] s{shot.idx} 合成图参考 {len(refs)} 张：{used}", flush=True)
     path = await _qwen_t2i(comfy, model, prompt, neg, refs, qw, qh, seed, save_root, prefix)
+    # 【#365】落盘验收：后端在 8G 上崩过一次（libcrypto 0xc0000005），留下一个
+    # 长度正确、内容全 0 的 png 并被记成成功；首帧拿它当 init 直接出黑图。
+    # 这里在写库前必须能真的打开一次，打不开就抛错让任务失败重跑，绝不入库。
+    try:
+        from PIL import Image as _Img
+        with _Img.open(path) as _im:
+            _im.verify()
+    except Exception as _e:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise RuntimeError(f"合成图落盘损坏（{path}）：{_e}")
     # 【#361②】旧合成图不丢：打进候选区，人一眼能对照"有/无景别约束"两版。
     # 候选里带 `kind: "plate"`，点它就等于把这张换回 `composite_path`（见 select-candidate）。
     _old = (shot.composite_path or "").strip()

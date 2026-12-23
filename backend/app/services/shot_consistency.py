@@ -143,6 +143,31 @@ def _as_list(v) -> list[str]:
     return [str(x).strip() for x in (v or []) if str(x).strip()]
 
 
+_DLG_SPEAKER_RE = re.compile(r"^\s*([^：:（(]{1,16})\s*(?:[（(][^）)]*[）)])?\s*[：:]")
+
+
+def _speaker_of(sh: dict) -> str:
+    """取本镜说话人。
+
+    【#365 P25 现场】`dialogue` 在库里是**字符串**（`角色名（语气）：台词` 多行），
+    早期曾短暂用 `{"speaker":..,"text":..}` 字典，`fix_cast_mentions` 只按字典取，
+    玄幻集拆解到 93% 直接 `AttributeError: 'str' object has no attribute 'get'`
+    把整集 66 镜的成果全废掉。这里两种形态都认：字典取 speaker，字符串从首行
+    `名字：` / `名字（语气）：` 里剥出说话人。
+    """
+    d = sh.get("dialogue")
+    if isinstance(d, dict):
+        return str(d.get("speaker") or "").strip()
+    text = str(d or "").strip()
+    if not text:
+        return ""
+    for line in text.splitlines():
+        m = _DLG_SPEAKER_RE.match(line)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
 def _fix_self_object(text: str, actor: str, other: str) -> str:
     rx = re.compile(_SELF_OBJ_RE.format(actor=re.escape(actor)))
     return rx.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{other}", text)
@@ -384,7 +409,7 @@ def fix_cast_mentions(shots: list[dict]) -> dict:
     """
     roster = _names(shots)
     for sh in shots or []:
-        sp = str((sh.get("dialogue") or {}) and (sh.get("dialogue") or {}).get("speaker") or "").strip()
+        sp = _speaker_of(sh)
         if sp and sp not in roster:
             roster.append(sp)
     _OFFSCREEN = re.compile(r"(画外音|声音|喊声|哭声|笑声|回忆里|记忆里|电话里|对讲机里|身后传来)")
@@ -394,7 +419,7 @@ def fix_cast_mentions(shots: list[dict]) -> dict:
         act = str(sh.get("action") or "")
         if not act:
             continue
-        sp = str(((sh.get("dialogue") or {}) or {}).get("speaker") or "").strip()
+        sp = _speaker_of(sh)
 
         def _offscreen(n: str) -> bool:
             return any(_OFFSCREEN.search(act[max(0, m.start() - 6):m.start()])

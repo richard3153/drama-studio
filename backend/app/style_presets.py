@@ -477,16 +477,18 @@ CHAR_SHEET_SPEC_PHOTO = ("photorealistic character design board of ONE single pe
                          "expressions (calm, frowning, surprised); lower left = two material "
                          "detail close-ups (fabric weave, leather and metal accessory); lower "
                          "right = the person's personal props as small objects; thin hand-drawn "
-                         "arrows beside each element; blank backdrop, absolutely no text, no "
-                         "letters, no labels, no writing anywhere on the board; a "
+                         "arrows beside each element; clean empty backdrop; a "
                          "short row of four color swatches along the bottom; consistent identity "
-                         "and outfit in every panel, no other people, no clothing catalog grid")
+                         "and outfit in every panel, one person only, plain studio grey")
 
 # 短版设计图版式（2026-11-27）：SDXL 同样吃 77 token 分块，版式规格放在 1800 字
 # 长串末尾会被稀释成"单人立绘"（实测两版对比）。所以把版式写最前、只留 ~15 词。
 CHAR_DESIGN_SPEC_SHORT = ("character design sheet, one large full-body figure in the center, "
                           "side panels of outfit pieces, expression heads and material "
-                          "close-ups, warm parchment background, blank panels, no text, no labels")
+                          "close-ups, warm parchment background, empty clean panels")
+# 【#365 P25】原来写 "blank panels, no text, no labels"、"absolutely no text, no letters..."——
+# 正向里的 no X 会被底模当名词画出来（P22 卡带 / P24 砖石柱同病），
+# 板面文字统一交给 CHAR_SHEET_NEG（含 text/labels/letters 一整族）。
 
 CHAR_SHEET_NEG = ("three view lineup, turnaround, orthogonal front side back views, "
                   "four views side by side, duplicate full-body figures of the same pose, "
@@ -1264,7 +1266,10 @@ SHOT_STYLE_SHORT = {
     # P23 s1 首帧出成日式动画（平涂、黑描边），与写实半厚涂的角色板/场景板断裂。
     # 补上媒材词（厚涂笔触 + 非动画）把镜头拉回资产板那一套。
     "xianxia": ("chinese fantasy illustration, thick painterly brushwork, semi-realistic "
-                "proportions, painted shadows, not anime cel shading, not flat colors"),
+                "proportions, painted shadows"),
+    # 【#365 P25】原来这条尾巴写着 "not anime cel shading, not flat colors"——
+    # 正向里带 not X，底模会把 X 当名词画出来（P22 卡带同病）。改由
+    # shot_service.PRESET_EXTRA_NEG["xianxia"] 走 negative_text。
     # 风格库扩充（2026-11-28）：分镜只留一个定调锚，防止 77-token 块被画风词挤爆
     "anime_thick": "japanese 2.5D thick-paint anime",
     "guoman": "chinese donghua animation",

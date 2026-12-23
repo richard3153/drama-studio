@@ -10,22 +10,22 @@
 
 ---
 
-## 界面一览（当前版本实拍，2026-12-21）
+## 界面一览（当前版本实拍，2026-12-23 · P25 玄幻仙侠）
 
 十个阶段一屏一岗，左侧竖排导航即流水线顺序，点哪步改哪步，任何一步都可重跑。
 
 | 阶段 | 界面 | 这一页干什么 |
 |---|---|---|
-| 🎬 项目 | ![项目中心](docs/screenshots/p21/p21_01_projects.png) | 建项目、选风格，项目卡带题材与一句话描述 |
-| 📝 剧本 | ![剧本工作台](docs/screenshots/p21/p21_02_script.png) | 全局风格锁 / 题材词库 / 画幅 / 光影与颜值层；大纲→分集→剧本→结构化拆解，每步可改可重跑 |
-| 🎭 资产 | ![资产库](docs/screenshots/p21/p21_03_assets.png) | 角色走「三视图+胸像」21:9 长条设计图；场景/道具走设计板。改提示词、换档位、重新渲染都在这 |
-| 🎞️ 分镜 | ![分镜](docs/screenshots/p21/p21_04_storyboard.png) | 镜头卡＝视频的"运动说明书"：首帧/尾帧/视频/质检/超分/转场/重链逐镜可动 |
-| 🖼️ 画布 | ![无限画布](docs/screenshots/p21/p21_05_canvas.png) | 节点式工作台：拖素材、连线即关系、改参考图不必回分镜页 |
-| 🎙️ 配音 | ![配音](docs/screenshots/p21/p21_06_voice.png) | 按角色锁音色、逐句配 TTS，时间轴按镜显示有没有视频 |
-| 📤 成片 | ![成片](docs/screenshots/p21/p21_08_export.png) | 拼接 + 混音 + 字幕烧录 + BGM 闪避；一键出 mp4 与 SRT |
-| ✂️ 剪辑 | ![剪辑](docs/screenshots/p21/p21_07_edit.png) | 时间线粗剪（入出点/变速/叠化）→ 特效层 → 分轨导出 → 按工程渲染 |
-| 🧠 技能 | ![技能总览](docs/screenshots/p21/p21_09_skills.png) | 47 项内置能力的状态账本：实装 / 边界 / 需依赖 / 默认关，一眼看清哪些在跑 |
-| 📡 雷达 | ![研究雷达](docs/screenshots/p21/p21_10_radar.png) | 每天自动抓 GitHub / arXiv / hf-mirror，先跟本程序比，再判可行性，按适配度排序 |
+| 🎬 项目 | ![项目中心](docs/screenshots/p25/p25_01_projects.png) | 建项目、选风格，项目卡带题材与一句话描述 |
+| 📝 剧本 | ![剧本工作台](docs/screenshots/p25/p25_02_script.png) | 全局风格锁 / 题材词库 / 画幅 / 光影与颜值层；大纲→分集→剧本→结构化拆解，每步可改可重跑 |
+| 🎭 资产 | ![资产库](docs/screenshots/p25/p25_03_assets.png) | 角色走「三视图+胸像」21:9 长条设计图；场景/道具走设计板。改提示词、换档位、重新渲染都在这 |
+| 🎞️ 分镜 | ![分镜](docs/screenshots/p25/p25_04_storyboard.png) | 镜头卡＝视频的"运动说明书"：首帧/尾帧/视频/质检/超分/转场/重链逐镜可动 |
+| 🖼️ 画布 | ![无限画布](docs/screenshots/p25/p25_05_canvas.png) | 节点式工作台：拖素材、连线即关系、改参考图不必回分镜页 |
+| 🎙️ 配音 | ![配音](docs/screenshots/p25/p25_06_voice.png) | 按角色锁音色、逐句配 TTS，时间轴按镜显示有没有视频 |
+| 📤 成片 | ![成片](docs/screenshots/p25/p25_08_export.png) | 拼接 + 混音 + 字幕烧录 + BGM 闪避；一键出 mp4 与 SRT |
+| ✂️ 剪辑 | ![剪辑](docs/screenshots/p25/p25_07_edit.png) | 时间线粗剪（入出点/变速/叠化）→ 特效层 → 分轨导出 → 按工程渲染 |
+| 🧠 技能 | ![技能总览](docs/screenshots/p25/p25_09_skills.png) | 47 项内置能力的状态账本：实装 / 边界 / 需依赖 / 默认关，一眼看清哪些在跑 |
+| 📡 雷达 | ![研究雷达](docs/screenshots/p25/p25_10_radar.png) | 每天自动抓 GitHub / arXiv / hf-mirror，先跟本程序比，再判可行性，按适配度排序 |
 
 ---
 
@@ -248,6 +248,45 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 | `failed` | 真失败，带错误 | 「重试」；同一参数重试仍失败就查 `_server.err.log` |
 
 ---
+
+## 本轮（#365，2026-12-23）玄幻冒烟与修复
+
+新建 **P25「冒烟P25-玄幻仙侠」**（`style_preset=xianxia`、`genre=xuanhuan_xianxia`、9:16），
+一句话 → 大纲 → 剧本 → 拆解（33 镜 / 1 场景 / 4 角色 / 4 道具）→ 资产 9 张 → 三空景 → 合成图 14 镜 → 首帧 3 镜 → 视频 1 镜。
+这轮的重点不是"又跑通一部"，而是**挖出一条从设定卡一路污染到每一帧画面的提示词污染链**，八处全部修在写提示词的源头。
+
+**1. 每个分镜都在要求画四格拼版（最要命的一条）。** 锚点词库把 `characters.base_prompt`（那是**角色设定板**的出图提示词，
+开头就是 `character design sheet … blank panels`）和 `scenes.elements`（含剧情道具）原样收进整集固定措辞，
+于是每一镜都在要"设计板"，还把 `no text` 当名词画出来。修：角色只取 `identity/ethnicity/appearance/face/hair/clothing` 五个槽，
+空间取 `space + 摘掉道具的 elements + material + light`，并新增 `_seg_join()`（按逗号分句去重，不再切出 `wind blowing dust ac` 这种半截词）。
+
+**2. 三张空景每张地面躺一把两米长剑。** 场景设定里写着 `a floating broken sword in the center`，空景和每镜都直接继承。
+修：`strip_prop_segments()` 按中英道具词表摘掉整句，`_EMPTY_CLAUSE` 补 `bare swept ground plane, uncluttered floor`；
+**同一个清洗函数也接进每镜的环境分句**，这才是"每镜凭空一把巨剑"的真正出口。
+
+**3. 拆解 93% 崩栈。** `fix_cast_mentions` 把 `dialogue` 当字典取说话人，人一多必炸。修：`_speaker_of()` 正则抽「名字：台词」。
+
+**4. 风格锁正向里带否定从句。** xianxia 档写着 `not anime, not cel shading`——正向里的 `no X` 会被画出来。改纯正向，
+负向改走 `PRESET_EXTRA_NEG`（`anime cel shading / flat colors / cel-shaded outline`）。
+
+**5. 角色设计板正反向自相矛盾。** 版式正文明写 `no text, no labels`，于是板面被画满假字。改纯正向（`empty clean panels`），
+板面文字交给已含 `text/letters` 的 `CHAR_SHEET_NEG` 兜。
+
+**6. 道具比例护栏只认"柜台/货架"。** 玄幻场景完全不适用。改中性措辞：按周围建筑与身旁真人量尺寸、只占画面一小部分。
+
+**7. 零字节文件被当成成功落库（隐性但致命）。** 一张合成图 **1539748 字节全为 0x00**，ComfyUI 侧的源文件却是好的——
+是后端写盘中途崩溃留下的空壳，还被记成 `composite_path`。修：下载即校验（非空/非全零/魔数），重取 3 次，先写 `.part` 再原子替换；
+写库前再用 PIL `verify()` 复核，坏了删文件抛错。
+
+**8. watchdog 不认新任务类型。** 合成图批量任务一崩就永久停在 interrupted。修：`$RESUMABLE` 补 `batch_plates` / `shot_plate` / `scene_angles`。
+
+**实测**：三空景修后重出，三张地面干净、院墙牌楼松树齐全；锚点词库重建后无拼版词；合成图重跑落库 14 镜，抽查人物/服装/画风正确；
+首帧 s1/s4/s5 出图；s1 视频经 watchdog 续跑 3 次后落盘。**残余缺陷**：手部爪状畸形、角色跪坐在一块无来由的绿色石板上、
+石碑满布伪汉字——属底模能力问题，记在下轮。
+
+**环境侧（这轮的真凶）**：机器进入 `0xc0000005` 崩溃循环，后端崩在 `libcrypto-3-x64.dll`，连 PowerShell 也以 `-1073741819` 退出，
+批量任务反复被标"服务重启中断"、ComfyUI 每次冷启 2~3 分钟。对策：批量改**幂等驱动脚本反复补缺**（不押一条大 batch）+ watchdog 自动 resume；
+截图改 Playwright 驱动 Edge（`--headless=old --screenshot` 会在 XHR 回来前定格，只能截到空态）。
 
 ## 本轮（#320，2026-12-19）冒烟与修复
 

@@ -7336,9 +7336,9 @@ def _prop_scale_guard(prompt: str, framing: str, n_cast: int) -> str:
         return p
     fixed = p.replace(
         "key object centered, sharp detail",
-        "the key object sits in the scene at its true real-world size, scaled against "
-        "the counter, the shelves and the person beside it, never oversized, "
-        "never pushed into the foreground as a hero product shot")
+        "the key object keeps its true real-world size in the scene, measured against "
+        "the architecture around it and the person standing beside it, occupying only a "
+        "small part of the frame")
     return fixed
 
 

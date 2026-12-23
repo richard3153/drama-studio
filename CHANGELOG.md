@@ -1,5 +1,44 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#365 玄幻冒烟 P25：提示词污染链根除（八处）+ 零字节落盘守卫 + watchdog 认新任务**（2026-12-23，用户口径「新跑一个玄幻题材的冒烟测试，发现问题并修复，之后截图新的每个界面截图，更新替换Readme并同步到Github」）
+
+  新项目 **P25「试剑台血祭：记忆换首杀」**（`style_preset=xianxia`、`genre=xuanhuan_xianxia`、`beauty_level=glow`、9:16）：
+  大纲 → 剧本 → 拆解出 **33 镜 / 1 场景（试剑台·外·日）/ 5 角色候选 / 4 道具**；资产 9 张全出（角色 64 沈砚、65 镇魔司使、66 堕仙、67 古青；场景 25 试剑台；道具 36 旧照片 / 37 长剑 / 38 断剑 / 39 玉简）。
+  本轮价值不在"跑通"，在于**把一条从设定卡一路污染到每帧画面的提示词污染链挖干净**，全部改动都在写提示词的源头。
+
+  **① 拆解 93% 崩溃**：`shot_consistency.fix_cast_mentions` 把 `dialogue` 当字典 `.get()`，说话人一多必炸。
+  改 `_DLG_SPEAKER_RE` 抽 `「名字：台词」` + `_speaker_of(shot)`，两处调用点统一走它。
+
+  **② 风格锁里带否定从句**：xianxia 档正向尾巴写着 `not anime, not cel shading`——正向里的 `no X` 会被底模当名词画出来（用户老规矩）。
+  `style_presets._CARRIER_TAIL["xianxia"]` 改纯正向；新增 `shot_service.PRESET_EXTRA_NEG = {"xianxia": "anime cel shading, flat colors, flat vector fill, cel-shaded outline"}` 在 `negative_for` 末尾追加。
+
+  **③ 道具比例护栏写死行业**：`script_service._prop_scale_guard` 只会说"柜台/货架"，玄幻场景完全失效。改中性措辞（按周围建筑与身旁真人量尺寸、只占画面一小部分）。
+
+  **④ 角色设计板正向自相矛盾**：`CHAR_DESIGN_SPEC_SHORT` / `CHAR_SHEET_SPEC_PHOTO` 里写着 `no text, no labels`，于是板面上被画出一堆假字。
+  改纯正向（`empty clean panels` / `clean empty backdrop` / `one person only, plain studio grey`），板面文字交给已含 `text/letters` 的 `CHAR_SHEET_NEG` 兜。
+
+  **⑤ 空景/每镜把剧情道具当陈设**（P25 最直观的病灶：三张空景每张地面躺一把两米长剑、每镜凭空出现巨剑）。
+  根因是 `scenes.prompt_json.elements` 写着 `a floating broken sword in the center`，而空景与每镜都直接继承。
+  `craft_rules` 新增 `_PROP_SEG_RE`（中英武器/纸类/佩饰词表）+ `strip_prop_segments()`，接进 `empty_plate_prompt()`、`_EMPTY_CLAUSE` 补 `bare swept ground plane, uncluttered floor`，**同一个清洗函数也接进 `shot_service._scene_env_split`**（`elements` 直接进每镜提示词那条路径）。
+
+  **⑥ 锚点词库污染整集提示词**（最关键）。`build_anchor_lexicon` 原先原样收录 `characters.base_prompt`（那是**角色设定板**的出图提示词，开头就是 `character design sheet … blank panels, no text, no labels`）与 `scenes.elements`（含剧情道具）。
+  结果：**每个分镜提示词都在要求画四格拼版，并把 `no text` 当名词画**——这就是"合成图里有拼版感 + 满屏伪汉字"的总根。
+  改为：角色只取槽位 `identity/ethnicity/appearance/face/hair/clothing`；空间取 `space + strip_prop_segments(elements) + material + light`；
+  新增 `_seg_join()`（按逗号分句去重、不切半个单词，修掉 `wind blowing dust ac` 这种截断）、`strip_board_layout()`、`_strip_neg_sentences()`。重建后词库实测干净。
+
+  **⑦ 零字节落盘被当成功**（隐性、但会让整批废掉）。`p25_s1_comp_00003_.png` **1539748 字节全为 0x00**，而 ComfyUI `output/` 里同名文件是完好 PNG、`/view` 取回也完好——是后端在写盘中途崩溃留下的空壳，却被记成 `composite_path` 成功。
+  两处加固：`comfyui_adapter._download_outputs` 写入前校验字节（非空、非全零、png/jpg/webp 魔数），不合格重取 3 次，先写 `.part` 再原子替换；
+  `shot_service.compose_shot_plate` 写库前用 PIL `verify()` 复核，坏了删文件抛错。
+
+  **⑧ watchdog 不认新任务类型**：`$RESUMABLE` 只列了老类型，合成图批量任务一崩就永久停在 interrupted。补 `batch_plates` / `shot_plate` / `scene_angles`。实测日志出现 `[resume] 任务 #2492 batch_plates 第 1 次继续`。
+
+  **实测**：三空景修复后重出（task 2490）三张地面干净、院墙牌楼松树齐全；锚点词库重建后（`POST /projects/25/anchor-lexicon`，**没有** `/anchor-lexicon/rebuild` 这个路由）实建 1 风格 + 1 空间 + 4 角色 + 4 道具且无拼版词；合成图重跑落库 **14 镜**（s1,4,5,6,7,8,9,10,11,12,13,14,16,19），抽查新 s1 设计板语汇消失、人物/服装/画风正确；首帧 s1/s4/s5 出图并过 VL 质检。**残余缺陷**：Qwen 手部爪状畸形仍在、角色跪坐在一块无来由的绿色石板上、右侧石碑满布伪汉字、空间仍偏云海山峦——属底模能力问题，不在本轮修复范围。
+
+  **环境侧（重要）**：本轮机器进入 **0xc0000005（access violation）崩溃循环**，后端 python 崩在 `libcrypto-3-x64.dll`（事件日志 APPCRASH + WER 1001），连 PowerShell 进程也以 `-1073741819` 退出——**是机器级内存/驱动不稳，不是单一模块逻辑错**。
+  后果：批量任务反复被标「服务重启导致中断」，ComfyUI 每次都冷启 2~3 分钟，起来前提交一律连不上；8G 显存（RTX 4070 Laptop）同时挂约 30 个带 GPU 上下文的进程，Qwen 档 `vram_gb=13.5` 大幅换页是崩溃高发场景。
+  对策：批量改用**幂等驱动脚本反复补缺**（不跑一条大 batch，避免一条崩全废）+ watchdog 自动 resume；本轮因此视频段未能跑完，链路上限完成到「合成图 + 首帧」。
+  截图侧：内置浏览器（`omni_device_use`）在过载时返回 `BrowserUse sending window binding timed out`，改本机 Chrome 无头——`--headless=new` 会因页面长连接挂死，**`--headless=old` + `--virtual-time-budget` 可用**，产物落 `docs/screenshots/p25/`。
+
 - **#364 五条制作硬规矩落地：锁空间 / 稳走位 / 零色偏 / 省成本 / 声画合一**（2026-12-23，用户口径「锁空间：场景增加多角度三空景定标(正面+左45°+右反打)；稳走位：能一镜到底，绝对不硬切；零色偏：尾段续拍接力(续写或倒数3-5清晰帧)；省成本：局部编辑精修（只改5%瑕疵）；声画合一：固定锚点词库+5秒原声母带」）
 
   新增 `services/craft_rules.py` 承载全部五条，接进资产/分镜/视频/剪辑四处；文档 `docs/craft_five_rules.md`。

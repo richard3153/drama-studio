@@ -113,7 +113,11 @@ function Start-Comfy {
 $RESUMABLE = @("full_pipeline", "rechain_from", "batch_frames", "batch_videos",
                "batch_transitions", "bake", "export_final", "tts", "breakdown", "script",
                "outline", "asset", "asset_board", "shot_frame", "shot_video",
-               "episode_qc", "stitch", "edit_render")
+               "episode_qc", "stitch", "edit_render",
+               # 【#365】合成图/空景这两类也是幂等的（只补缺的镜头/角度），P25 实测
+               # 后端一崩（0xc0000005）batch_plates 就停在 interrupted，守望不认这两个
+               # 类型，33 镜合成图只能人工一条条点「继续」。
+               "batch_plates", "shot_plate", "scene_angles")
 
 Log "watchdog 启动（pid=$PID）"
 $script:beWait = 0

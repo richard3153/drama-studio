@@ -760,13 +760,48 @@ class ComfyUIAdapter:
                         "subfolder": item.get("subfolder", ""),
                         "type": item.get("type", "output"),
                     }
-                    r = await client.get(f"{self.base}/view", params=params)
-                    r.raise_for_status()
+                    content = b""
+                    # 【#365】后端在 8G 上高负载时会 0xc0000005 崩溃（libcrypto），
+                    # 崩在 write_bytes 中间就留下一个**长度正确、内容全 0** 的 png：
+                    # 任务被记成成功、库里写了路径，后端重启后首帧拿它当 init 直接黑图。
+                    # P25 s1 合成图就是这么坏掉的（1539748 字节，全部 0x00）。
+                    # 现在：① 先校验字节（非空、不是全零、图片有魔数），不合格就重取；
+                    #       ② 写临时文件再原子替换，中途崩溃不会污染正式文件。
+                    for attempt in range(3):
+                        r = await client.get(f"{self.base}/view", params=params)
+                        r.raise_for_status()
+                        content = r.content or b""
+                        if self._bytes_look_valid(item.get("filename", ""), content):
+                            break
+                        print(f"[#365] /view 取到的 {item.get('filename')} 不可用"
+                              f"（{len(content)}B，前 8 字节 {content[:8].hex()}），重取"
+                              f"第 {attempt + 1} 次", flush=True)
+                        content = b""
+                    if not content:
+                        raise RuntimeError(f"ComfyUI 取图失败（内容为空或全零）：{item.get('filename')}")
                     local = Path(self.save_root) / item["filename"]
                     local.parent.mkdir(parents=True, exist_ok=True)
-                    local.write_bytes(r.content)
+                    tmp = local.with_suffix(local.suffix + ".part")
+                    tmp.write_bytes(content)
+                    tmp.replace(local)
                     saved.append(local)
         return saved
+
+    @staticmethod
+    def _bytes_look_valid(name: str, content: bytes) -> bool:
+        """粗判下载内容是否可用：非空、不是全零、图片扩展名要有正确魔数。"""
+        if not content or len(content) < 64:
+            return False
+        if not any(content[:512]):
+            return False
+        low = str(name or "").lower()
+        if low.endswith(".png"):
+            return content[:8] == b"\x89PNG\r\n\x1a\n"
+        if low.endswith((".jpg", ".jpeg")):
+            return content[:2] == b"\xff\xd8"
+        if low.endswith(".webp"):
+            return content[:4] == b"RIFF"
+        return True
 
     # ---------- 显存治理 ----------
 
