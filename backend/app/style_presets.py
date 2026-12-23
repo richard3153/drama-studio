@@ -1655,6 +1655,34 @@ def assemble_character_prompt(slots: dict, preset_key: str, mode: str = "sheet",
     return ", ".join(p for p in parts if p)
 
 
+def scene_negative_extra(slots: dict) -> str:
+    """场景专用负向追加（2026-12-23 #363 P24）。
+
+    两次现场都证明：把 "no exposed brickwork / no open sky" 写进**正向**提示词，
+    底模会把它当名词画出来（画室长砖石柱、屋顶开口见月）。否向词必须走 negative。
+    """
+    if not isinstance(slots, dict):
+        return ""
+    space = str(slots.get("space") or "")
+    era = str(slots.get("era") or "")
+    blob = (space + " " + era).lower()
+    neg = []
+    _IN = ("interior", "indoor", "room", "studio", "office", "apartment", "loft",
+           "warehouse", "storage", "classroom", "hospital", "corridor", "hallway",
+           "basement", "室内", "屋里", "房间", "画室", "办公室", "仓库", "走廊", "教室")
+    _MOD = ("modern", "contemporary", "modern-day", "present day", "urban",
+            "当代", "现代", "都市")
+    if any(w in blob for w in _IN):
+        neg.append("open sky, night sky overhead, visible moon, rooftop, missing roof, "
+                   "open-air courtyard, unfinished wall top, cutaway roofless box")
+    if any(w in blob for w in _MOD):
+        neg.append("exposed brickwork, rough stone masonry, stacked rubble columns, "
+                   "broken concrete, construction debris, wet pavement puddle, "
+                   "abandoned site, antique oil lamp, kerosene lamp, carved wooden ceiling "
+                   "beams, chinese antique furniture, lace tablecloth, period drama set")
+    return ", ".join(neg)
+
+
 def assemble_scene_prompt(slots: dict, preset_key: str, lifelike: bool = True,
                           fallback_subject: str = "", design_sheet: bool = True) -> str:
     """场景提示词组装（第二章公式）；空镜不加皮肤瑕疵，只加真实光影与去过度渲染。
@@ -1681,13 +1709,46 @@ def assemble_scene_prompt(slots: dict, preset_key: str, lifelike: bool = True,
     if design_sheet:
         parts.append(SCENE_DESIGN_SPEC)
     parts.append(style_lock_for("scene", preset_key))
+    era_v = ""
     for key in ("era", "elements", "light"):
         v = _take(slots, key)
         if v:
             parts.append(v)
+            if key == "era":
+                era_v = v          # #363：_take 会 pop，下面判现代时必须用这里留的副本
     mood = _take(slots, "mood")
     if mood:
         parts.append(f"mood: {mood}")
+    # 【#363 P24 现场】现代室内必踩的坑：底模把 "modern studio / loft / warehouse"
+    # 一律画成**工业废墟风**（裸露砖石柱、碎砖、水泥碴、室外湿地面倒影），
+    # P24 的"林默画室"五张分景里三张是工地。这里对现代/当代场景补一句完成面约束，
+    # 只在 era 明确是现代时加，古装/废土/战争场景不受影响。
+    _era_l = (era_v or "").lower() + " " + space.lower()
+    if any(w in _era_l for w in ("modern", "contemporary", "modern-day", "present day",
+                                 "urban", "当代", "现代", "都市")):
+        # 只写"要什么"：否定从句留在正向文本里会被底模当名词画出来
+        # （"no exposed brickwork" 反而长出砖柱，与 #357 卡带同名病灶一致）。
+        # 否向词统一走 scene_negative_extra() → negative_text。
+        parts.append("renovated working interior, smooth painted plaster walls in muted "
+                     "teal and off-white, smooth cast concrete or painted steel columns, "
+                     "sealed clean floor, ordinary studio furniture in real human scale, "
+                     "modern electric light fixtures")
+    # 【#363 P24 二次现场】"室内"被底模画成**露天屋顶平台**：画室/仓储间三张分景头顶
+    # 一片夜空 + 月亮 + 断墙，室内没有天花板。凡是 space 明确是室内（room/studio/
+    # 画室/办公室/室内…），统一补"封闭空间 + 完整天花板 + 镜头在室内"；
+    # open sky / moon / rooftop 进负向；外景（街道/山野/天台）不受影响。
+    _IN_DOOR = ("interior", "indoor", "room", "studio", "office", "apartment", "loft",
+                "warehouse", "storage", "classroom", "hospital", "corridor", "hallway",
+                "basement", "室内", "屋里", "房间", "画室", "办公室", "仓库", "走廊", "教室")
+    if any(w in _era_l for w in _IN_DOOR):
+        parts.append("a fully enclosed interior space, a solid continuous ceiling overhead "
+                     "covering the whole room, camera standing inside the room looking "
+                     "across it at eye level, window openings set into solid walls")
+        # 现场三连：室内画室的地面上总会凭空长出 2–3 块"粗石块/废石墩"（把 studio 读成
+        # 废墟片场），负向词条压不住。改成**正向枚举地面陈设**：把"地上有什么"说死，
+        # 模型就没有空位塞石头。
+        parts.append("the floor is kept clear, all set dressing stands on easels, shelves, "
+                     "tables or leans against the walls, a plain sealed concrete floor")
     # 场景里出现的牌匾/招牌/门额文字：把字写进提示词，生成时就争取写对，
     # 写不对再用资产卡「📝 改字」局部重绘（中文/英文都支持）。
     text_content = (_take(slots, "text_content") or _take(slots, "text") or "").strip()

@@ -1810,13 +1810,37 @@ def _scene_env_split(db, shot: Shot) -> tuple[str, str]:
     于是"顶灯亮"这句基本等于没写（s2 三版实测）。插回场景词后面才吃得到权重。
     """
     sc = _scene_row(db, shot)
-    txt = ((getattr(sc, "description", "") or "") if sc else "")
-    txt = txt if txt and txt.isascii() else (getattr(sc, "base_prompt", "") or "")
+    # 【#363 P24】旧实现用 `txt.isascii()` 一票否决：description 里只要混进一个中文
+    # 逗号（P24 场景描述是 "modern studio: large windows, easels, canvases，foreground…"），
+    # 整段空间词就被清空 → 合成图/首帧只剩光位词，模型自由发挥出一间"民国木梁房"。
+    # 改法：先取槽位里的英文 space+elements（最干净），再退到 description，
+    # 两种都用**逐字符去非 ASCII**（不是整段否决）。
+    def _ascii_only(s: str) -> str:
+        s = re.sub(r"[^\x20-\x7E]+", " ", str(s or ""))
+        s = re.sub(r"\s*[,;:]\s*(?=[,;:])", "", s)
+        # 分景锚句 "interior of the same room as 「中文母场景名」" 去掉中文名后会剩
+        # "of the same room as," 这种断句，模型会照着造一间"莫名的同一间屋"。
+        s = re.sub(r"\bsame\s+room\s+as\s*(?=[,;:]|$)", "same room", s, flags=re.I)
+        s = re.sub(r"\bas\s*,\s*", ", ", s)
+        return " ".join(s.split()).strip(" ,.;:")
+
+    txt = ""
+    try:
+        _pj0 = json.loads(getattr(sc, "prompt_json", "") or "{}") if sc is not None else {}
+        _sp = _ascii_only(_pj0.get("space") or "")
+        _el = _ascii_only(_pj0.get("elements") or "")
+        if _sp:
+            txt = ", ".join(x for x in (_sp, _el) if x)
+    except Exception:
+        txt = ""
+    if not txt:
+        txt = _ascii_only((getattr(sc, "description", "") or "") if sc else "")
     for cut in ("environment design sheet", "design sheet", "concept board", "one large",
                 "warm beige parchment"):
         if cut in txt:
             txt = txt.split(cut)[0]
     txt = txt.strip(" ,.")
+    txt = _ascii_only(txt)
     # 【2026-12-08】把场景资产的 `light` 槽也带出来。
     # 现场证据：`p7_scene2_main` 的资产图是"暖黄顶灯 + 冷蓝窗光"的冷暖对撞，
     # 而分镜首帧整片灰暗、一处暖光都没有。查下来 `_scene_env_tokens` 只取了
@@ -7442,6 +7466,10 @@ def _record_frame(db, shot: Shot, frame_type: str, path: Path) -> None:
 _PLATE_CLAUSE = (
     "one single composed frame, one single image filling the whole canvas, "
     "the referenced character stands inside the referenced location, "
+    "the character keeps exactly the same face, facial features, hairstyle and age "
+    "as the character reference images, same body type and same outfit as the reference, "
+    "the location keeps exactly the same architecture, wall colour, windows and furniture "
+    "as the location reference image, "
     "the referenced prop is in frame, clearly visible and correctly scaled to the hand holding it, "
     "one consistent light direction and one consistent rendering style across the whole frame, "
     "the person is small relative to the set, correct human-to-environment scale, "
@@ -7585,6 +7613,29 @@ def _plate_refs(db, shot: Shot) -> tuple[list[str], dict]:
     return refs[:4], used
 
 
+def _scene_era_mod(db, shot: Shot) -> tuple[str, str]:
+    """按场景槽位的 era 返回 (正向补强, 负向词)。
+
+    【#363 P24】合成图里整间画室冒出煤油灯、雕花木檐、蕾丝桌布——时代错位。
+    场景资产侧已经按 era 管过（`style_presets.scene_negative_extra`），但**分镜通道
+    （合成图/首帧）从来没接**，于是老式道具又回来了。这里复用同一份判据。
+    """
+    try:
+        from ..style_presets import scene_negative_extra
+        sc = _scene_row(db, shot)
+        if sc is None:
+            return "", ""
+        slots = json.loads(getattr(sc, "prompt_json", "") or "{}")
+        neg = scene_negative_extra(slots)
+        blob = (str(slots.get("space") or "") + " " + str(slots.get("era") or "")).lower()
+        pos = ""
+        if any(w in blob for w in ("modern", "contemporary", "urban", "当代", "现代", "都市")):
+            pos = "modern electric light fixtures, contemporary fittings"
+        return pos, neg
+    except Exception:
+        return "", ""
+
+
 def _plate_prompt(db, shot: Shot, project: Project | None) -> tuple[str, list[str]]:
     """合成图提示词：本镜的镜头卡提示词 + 景别硬约束 + "把这三类参考合成一张"。
 
@@ -7613,6 +7664,15 @@ def _plate_prompt(db, shot: Shot, project: Project | None) -> tuple[str, list[st
             base = ", ".join(_parts[:2] + [etok] + _parts[2:])
     except Exception:
         pass
+    # 【#363】时代补强/否向（场景 era 是现代时压掉煤油灯、雕花木檐、蕾丝桌布）
+    try:
+        _epos, _eneg = _scene_era_mod(db, shot)
+        if _epos and _epos.lower() not in base.lower():
+            base = base.rstrip(" ,.") + ", " + _epos
+        if _eneg:
+            extra_neg = extra_neg + [x.strip() for x in _eneg.split(",") if x.strip()]
+    except Exception:
+        pass
     # 景别硬约束：**头尾各一次**（#361②）。
     # 只放尾部实测不够：全景镜头出成人占 71% 画高——角色参考图是胸像特写，模型天然
     # 把脸画大，尾部一句压不住前段"人物立绘"的先验。这里在风格锁之后先钉一次
@@ -7626,6 +7686,21 @@ def _plate_prompt(db, shot: Shot, project: Project | None) -> tuple[str, list[st
         base = ", ".join(_parts[:2] + [_sz_clause] + _parts[2:])
         base = base.rstrip(" ,.") + ", " + _sz_clause
     extra_neg = extra_neg + list(_sz_neg)
+    # 【#363 P24】合成图里角色被"减龄"：林默设定 32 岁，出图是 20 出头的小生脸。
+    # 原因是提示词里"颜值层"的 handsome / clear skin / bright eyes 权重比年龄词高。
+    # 这里把每个出场角色的**年龄锚**插到风格锁之后（前段权重最高）。
+    try:
+        _ages = []
+        for _nm in _plate_names(shot):
+            _a = (_age_clause_of(db, shot, _nm) or "").strip()
+            if _a and _a.lower() not in base.lower():
+                _ages.append(_a)
+        if _ages:
+            _parts = [x.strip() for x in base.split(",") if x.strip()]
+            base = ", ".join(_parts[:2] + [", ".join(_ages)] + _parts[2:])
+            print(f"[#363] s{shot.idx} 合成图补年龄锚：{_ages}", flush=True)
+    except Exception as _e:
+        print(f"[#363] s{shot.idx} 年龄锚注入失败：{_e}", flush=True)
     return base.rstrip(" ,.") + ", " + _PLATE_CLAUSE, extra_neg
 
 

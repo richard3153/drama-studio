@@ -1709,11 +1709,36 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 return name
             return f"{name}，{d}"[:60]
 
+        # 【#363】配饰证据：人物描述 + 全剧剧本原文。补全模型会自己给角色"送"项链/手表，
+        # 这些词一旦进 base_prompt 就会出现在每一帧里（见 sanitize_asset_slots 注释）。
+        _ev_box: dict = {}
+
+        def _ev_text() -> str:
+            if "v" not in _ev_box:
+                try:
+                    _eps = db.scalars(
+                        select(Episode).where(Episode.project_id == pid)).all()
+                    _ev_box["v"] = " ".join((e.script_text or "") for e in _eps)
+                except Exception:
+                    _ev_box["v"] = ""
+            return _ev_box["v"]
+
+        _scene_names = [x.name for x in (body.scenes or [])]
+
         def _slots_for(etype: str, c: CandidateList) -> dict:
+            _ev = (c.description or "") + " " + _ev_text() if etype == "character" else ""
+
+            def _fin(v: dict) -> dict:
+                # 【#363 P24】分景（画室地面/画室角落…）必须绑回母场景，
+                # 否则补全模型每个分景当独立地点写，出图变成"室外工地/别处房间"。
+                if etype == "scene":
+                    script_service.link_sub_scenes([(c.name, v)], _scene_names)
+                return v
+
             if not _slots_weak(c.slots):
                 # 前端可能把上一次（未清洗）的槽位直接传回来：入库前统一过一遍
                 # 清洗（角色只留中性表情/站姿、道具纸面不留可读文字）
-                return script_service.sanitize_asset_slots(etype, c.slots)
+                return _fin(script_service.sanitize_asset_slots(etype, c.slots, evidence=_ev))
             got = filled.get((etype, c.name), {}) or {}
             # 批量补全漏项时，退回原槽位里的非空字段（category 之类）不至于丢，
             # 主体词由调用方 fallback_subject 兜底
@@ -1726,9 +1751,9 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 src_cat = str((c.slots or {}).get("category") or "").strip().lower()
                 if src_cat in ("core", "bond"):
                     merged["category"] = src_cat
-                return script_service.sanitize_asset_slots(etype, merged)
-            return script_service.sanitize_asset_slots(
-                etype, c.slots if isinstance(c.slots, dict) else {})
+                return _fin(script_service.sanitize_asset_slots(etype, merged, evidence=_ev))
+            return _fin(script_service.sanitize_asset_slots(
+                etype, c.slots if isinstance(c.slots, dict) else {}, evidence=_ev))
 
         def _sync_desc(etype: str, row, slots: dict) -> None:
             """槽位补全成功后，把资产卡上的占位描述换成可读摘要。
@@ -2987,6 +3012,29 @@ async def regenerate(body: RegenerateIn):
             fixed = ensure_paper_slots(getattr(entity, "name", "") or "", slots)
             if fixed != slots:
                 slots = fixed
+                entity.prompt_json = json.dumps(slots, ensure_ascii=False)
+                db.commit()
+        # 【#363 P24 二次现场】重出通道原来**不过清洗**：confirm 阶段剔掉的配饰还躺在
+        # prompt_json 里，regenerate 直接拿它重组装 → 林默的"怀表链项链 + 戒指"又画回来
+        # （assets/p24_portrait60_sheet_866912952.png）。这里在出图前统一过一遍：
+        # 角色按「人物描述 + 全剧剧本」做配饰证据过滤，场景按母场景兜分景锚点。
+        if slots:
+            from .services import script_service as _ss
+            if body.entity_type == "character":
+                try:
+                    _eps = db.scalars(
+                        select(Episode).where(Episode.project_id == body.project_id)).all()
+                    _ev = ((getattr(entity, "description", "") or "") + " "
+                           + " ".join((e.script_text or "") for e in _eps))
+                except Exception:
+                    _ev = getattr(entity, "description", "") or ""
+                slots = _ss.sanitize_asset_slots("character", slots, evidence=_ev)
+                entity.prompt_json = json.dumps(slots, ensure_ascii=False)
+                db.commit()
+            elif body.entity_type == "scene":
+                _names = [x.name for x in db.scalars(
+                    select(Scene).where(Scene.project_id == body.project_id)).all()]
+                _ss.link_sub_scenes([(entity.name, slots)], _names)
                 entity.prompt_json = json.dumps(slots, ensure_ascii=False)
                 db.commit()
         if slots:

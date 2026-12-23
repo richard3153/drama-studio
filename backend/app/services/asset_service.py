@@ -1176,12 +1176,29 @@ def _era_neg(era: str) -> str:
 
 
 def _palette_of(slots: dict) -> str:
-    """从角色现有服装槽里抽颜色词，保证 8 套衣服和角色原设定同一个色系。"""
+    """从角色现有服装槽里抽颜色词，保证 8 套衣服和角色原设定同一个色系。
+
+    【#363 P24 现场】只认英文色名，而本项目槽位是中文写的（「黑色风衣」「灰夹克」），
+    于是全部落到 "deep ink and off-white" 兜底色——8 套衣服与角色设定脱色。
+    补一张中文色名映射（按词长从长到短匹配，避免「米白」被「白」抢走）。
+    """
     import re as _re
     blob = " ".join(str(slots.get(k) or "") for k in ("clothing", "appearance", "identity")).lower()
     hits = [w for w in ("black", "white", "grey", "gray", "brown", "blue", "red", "green",
                         "beige", "cream", "crimson", "navy", "ink", "silver", "gold")
             if _re.search(rf"\b{w}\b", blob)]
+    _zh = {"米白": "cream", "藏青": "navy", "深灰": "grey", "浅灰": "grey", "墨绿": "green",
+           "酒红": "crimson", "黑": "black", "白": "white", "灰": "grey", "褐": "brown",
+           "棕": "brown", "蓝": "blue", "红": "red", "绿": "green", "银": "silver",
+           "金": "gold", "米": "beige"}
+    _b = blob.replace("黑眼圈", "").replace("金属", "").replace("黑影", "")
+    for zh in sorted(_zh, key=len, reverse=True):
+        # 「黑眼圈」「金属」「金色 logo」这类不是服装色：先摘掉再匹配
+        if zh in _b:
+            en = _zh[zh]
+            if en not in hits:
+                hits.append(en)
+            _b = _b.replace(zh, " ")     # 长词吃掉短词：米白 之后不再算 白/米
     if not hits:
         return "deep ink and off-white"
     return ", ".join(dict.fromkeys(hits[:3]))
@@ -2862,7 +2879,13 @@ async def generate_scene_board(db, task, params: dict) -> dict:
     # 外观锚追加到三个"画面"格（平面草图是线稿工具图，不吃材质/涂装词）
     if canon:
         jobs = [(k, p if k == "plan" else f"{p}, {canon}", w, h, n) for k, p, w, h, n in jobs]
-    jobs = [(k, p, w, h, _board_part_negative("scene", preset, n, k)) for k, p, w, h, n in jobs]
+    # 【#363 P24】场景否向词：室内禁露天/断顶、现代禁砖石废墟。走 negative_text，
+    # 不写进正向（正向上写 "no X" 会被底模当名词画出来，画室就是这么长出砖柱的）。
+    from ..style_presets import scene_negative_extra as _sne
+    _sneg = _sne(slots)
+    jobs = [(k, p, w, h, _board_part_negative("scene", preset,
+                                              ", ".join(x for x in (n, _sneg) if x), k))
+            for k, p, w, h, n in jobs]
     # 分格原图落到 `assets/_parts/`：它们是拼版原料，不是成品资产图。
     # 混在 assets/ 顶层会被人工和脚本当成"第 N 版资产图"，之前已经造成过误选。
     got = await _run_board_parts(comfy, model, family, template_name, jobs,

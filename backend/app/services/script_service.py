@@ -377,8 +377,25 @@ def _en_size(v: str) -> str:
     return SHOT_SIZE_EN.get((v or "").strip(), (v or "").strip())
 
 
+# 机位别名：本地模型并不守 `camera_angle` 的枚举，实测给出过「低角」「高角」
+# 「平拍」「正拍」这些不在表里的写法。旧行为是查不到就原样输出，
+# 于是英文提示词里直接出现中文「低角」（P24 s6 现场）。
+_ANGLE_ALIAS = {
+    "低角": "仰拍", "低机位": "仰拍", "仰视": "仰拍", "低角度": "仰拍",
+    "高角": "俯拍", "高机位": "俯拍", "俯视": "俯拍", "高角度": "俯拍",
+    "平拍": "平视", "正拍": "平视", "正面": "平视", "水平": "平视",
+    "斜拍": "斜角", "荷兰角": "斜角", "倾角": "斜角",
+    "肩后": "过肩", "过肩镜": "过肩", "主观镜头": "POV",
+}
+
+
 def _en_angle(v: str) -> str:
-    return ANGLE_EN.get((v or "").strip(), (v or "").strip())
+    a = (v or "").strip()
+    a = _ANGLE_ALIAS.get(a, a)
+    if a in ANGLE_EN:
+        return ANGLE_EN[a]
+    # 表里没有、也不是别名：宁可不出机位词，也不往英文提示词里灌中文
+    return "" if any("\u4e00" <= ch <= "\u9fff" for ch in a) else a
 
 
 def _s(v) -> str:
@@ -1691,7 +1708,8 @@ def _solo_action(blocking: str | None, action: str | None = "",
 # 所以口径放到这里：部位特写不写外观锚词（`char_short` 置空、服装交给立绘参考图），
 # 景别槽直接写死"只手"，动作句前面补主语短语。
 _PART_NOUN_ZH = re.compile(r"手|指|掌|腕|拳|脚|踝")
-_PART_ANATOMY_ZH = re.compile(r"指节|指尖|手指|掌心|手掌|手腕|拳头|指甲|踝|脚|双手|只手")
+_PART_ANATOMY_ZH = re.compile(r"指节|指尖|手指|食指|拇指|中指|无名指|小指|掌心|手掌|手腕|"
+                             r"拳头|指甲|手背|虎口|脚|踝|双手|只手")
 _PART_FACE_ZH = re.compile(r"脸|面部|眼|目光|眼神|表情|嘴|嘴角|眉|五官|泪|脸颊|下巴|头发")
 # 物件/别处为主的近景：喉结、手机屏、屏幕这些虽然带"手"字，画面主体不是手
 _PART_OFF_ZH = re.compile(r"喉|脖|颈|手机|屏幕|键盘")
@@ -1701,10 +1719,12 @@ _PART_OFF_ZH = re.compile(r"喉|脖|颈|手机|屏幕|键盘")
 # 纸面上（还带印刷字）。所以"物件特写"的判据必须再加一条：动作里出现身体部位，
 # 就说明人得在画内（只是局部构图），不能按空镜处理。
 _BODY_CONTACT_ZH = re.compile(r"肩|后背|背|手臂|胳膊|小臂|前臂|臂|肘|腕|手背|手掌|掌心|"
-                              r"指腹|指节|指尖|手指|指甲|胸口|胸|腰|腹|颈|脖|腿|膝|脚|踝|"
+                              r"指腹|指节|指尖|手指|食指|拇指|中指|无名指|小指|指甲|"
+                              r"胸口|胸|腰|腹|颈|脖|腿|膝|脚|踝|"
                               r"皮肤|发梢|鬓|耳根|虎口")
 # 动作里点名的道具：这类"手+物"特写要把物件留在画内，不能拍成空拳
 _PART_PROP_ZH = re.compile(r"工牌|文件|芯片|手机|信封|钥匙|书|册|票|卡|药|刀|绳|"
+                           r"笔|钢笔|红笔|铅笔|毛笔|"
                            r"灯|灯笼|纱灯|兔子灯|剪纸|红纸|纸|鼓|伞|扇|簪|符|镜|碗|盏|杯|卷轴")
 
 
@@ -1854,14 +1874,21 @@ def _part_shot_vars(zh_action: str, shot_size: str, props: str = "") -> dict | N
 
 # 物件"贴身"的部位（#355 P22 s7）：动作拍的是"身体某处 + 压在它上面的东西"，
 # 既不是整张脸的特写，也不是只有物件的空镜。
-_BODY_ANCHOR_ZH = ("肩膀", "肩头", "肩", "后背", "背部", "胸口", "胸膛", "腰", "腰侧",
-                   "膝盖", "手腕", "脖颈", "脖子", "手臂", "小臂", "手背", "掌心", "指腹")
+# 【#363 P24 现场】顺序=优先级，远端小部位优先：
+# s23 动作写「手掌包裹着变红的红笔，手指关节扣死在笔杆上，手臂青筋凸起」，
+# 旧顺序把最靠前的「手臂」当锚点，出图成了"上臂特写"——观众看不到笔，也看不到手。
+# 有掌心/手背/指腹/手腕可拍时，绝不退到上臂/肩。
+_BODY_ANCHOR_ZH = ("掌心", "手掌", "手背", "指腹", "指节", "指尖", "手指",
+                   "手腕", "拳头", "手臂", "小臂", "肩膀", "肩头", "肩", "后背", "背部",
+                   "胸口", "胸膛", "腰", "腰侧", "膝盖", "脖颈", "脖子")
 _BODY_ANCHOR_EN = {
     "肩膀": "shoulder", "肩头": "shoulder", "肩": "shoulder",
     "后背": "upper back", "背部": "back", "胸口": "chest", "胸膛": "chest",
     "腰": "waist", "腰侧": "side of the waist", "膝盖": "knee", "手腕": "wrist",
     "脖颈": "back of the neck", "脖子": "neck", "手臂": "upper arm",
-    "小臂": "forearm", "手背": "back of the hand", "掌心": "palm", "指腹": "fingertip pad",
+    "小臂": "forearm", "手背": "back of the hand", "掌心": "palm", "手掌": "palm",
+    "指腹": "fingertip pad", "指节": "knuckles", "指尖": "fingertip",
+    "手指": "fingers", "拳头": "fist",
 }
 
 
@@ -1908,6 +1935,14 @@ def _body_detail_vars(zh_action: str, shot_size: str, props, char_names,
             part = w
             break
     if not part:
+        return None
+    # 【#363 P24 s11/s19 现场】动作是「陈野持刀抵住**林默**的肩膀」，特写却按
+    # characters=['陈野'] 组装，锚点部位其实是**另一个角色**的肩 —— 出图会把
+    # 凶手的肩当成受害者的肩来拍，观众读不出"刀抵在谁身上"。
+    # 判据：锚点前面紧贴「X的」且 X 不在本镜 cast 里 → 这不是本镜的人体局部特写，
+    # 退回普通构图（刀 + 两人关系由景别/站位去表达）。
+    _m = re.search(r"([\u4e00-\u9fff]{2,3})的\s*" + re.escape(part), z)
+    if _m and _m.group(1) not in [str(c).strip() for c in (char_names or [])]:
         return None
     en = _BODY_ANCHOR_EN.get(part) or "shoulder"
     # 【#355】服装写死：只靠参考图会被换成别的颜色/款式（灰西装→蓝衬衫）。
@@ -3398,17 +3433,34 @@ def _place_key(name: str) -> str:
 
 
 def _merge_same_place(scenes: list[dict]) -> list[dict]:
-    """同地点两名归并：后面的场并进第一条（场号/名字/内外景/时段沿用第一条）。"""
+    """同地点两名归并：**相邻**才合并 blocks；不相邻的只统一名字（保叙事顺序）。
+
+    【#363 P24 现场】原实现把所有同名地点一律 `prev["blocks"].extend(...)` 塞进
+    第一次出现的那一场，于是「2-1 画室门口 → 3-1 画室中央 → 4-1 画室角落 →
+    5-1 画室中央 → 6-1 画室地面 → 7-1 画室门口 → …」被压成
+    2-1(吃掉 7-1 的戏) → 3-1(吃掉 5-1/8-1) → …，pp24 拆出来第 6 镜就是
+    「警察 B：都别动！谁先动手谁死！」（7-1 的台词跑到第 2 场），叙事顺序整段错乱。
+    现在：只有**紧挨着的上一场**是同地点才合并（LLM 把每个节拍开新场的场景）；
+    非相邻同名场保留独立场次（顺序、台词都不动），只把名字统一到第一次出现的写法，
+    场景资产仍按名字复用同一张设计图，不会多建一套空间。
+    """
     out: list[dict] = []
     seen: dict[tuple, dict] = {}
     for sc in scenes:
         key = (_place_key(sc.get("name") or ""), sc.get("int_ext"), sc.get("tod"))
         prev = seen.get(key)
-        if prev is not None:
+        if prev is None:
+            seen[key] = sc
+            out.append(sc)
+            continue
+        if out and out[-1] is prev:
             prev["blocks"].extend(sc.get("blocks") or [])
             prev.setdefault("_merged_from", []).append(sc.get("no"))
             continue
-        seen[key] = sc
+        # 非相邻：独立成场，名字沿用首场（资产复用），并记下"同一地点"
+        if prev.get("name"):
+            sc["name"] = prev["name"]
+        sc.setdefault("_same_place_as", prev.get("no"))
         out.append(sc)
     return out
 
@@ -6464,7 +6516,15 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 def _onpipe(phase, done, total, _b=_base, _s=_span, _nm=scene["name"], _si=si):
                     label = {"plan": "镜头表", "candidates": "新实体补全",
                              "detail": "单镜画面"}.get(phase, phase)
-                    update_progress(db, task, _b + _s * 0.9 * (done - 1) / max(total, 1),
+                    # 【#363 P24 现场】原公式 (done-1)/total 让两个阶段各自从 0 起算：
+                    # 镜头表跑到 2/2（=0.45 段内进度）后切到单镜画面 1/14（=0），
+                    # 进度条从 29% 掉回 23%，用户看起来像任务重跑了。
+                    # 现在把一场的进度切成「镜头表 0→25% + 单镜画面 25%→95%」。
+                    _frac = {"plan": 0.25 * (done - 1) / max(total, 1),
+                             "candidates": 0.25,
+                             "detail": 0.25 + 0.70 * (done - 1) / max(total, 1),
+                             }.get(phase, 0.0)
+                    update_progress(db, task, _b + _s * _frac,
                                     f"拆解场景 {_si + 1}/{len(scenes)}：{_nm} {label} {done}/{total}")
                 try:
                     _sec = sum(len(str(b.get("text") or "")) for b in (scene.get("blocks") or [])) / 4.0
@@ -6902,7 +6962,10 @@ def _zh2en_cache_save(cache: dict) -> None:
 def _zh2en_key(text: str) -> str:
     # 【#355】加版本盐：翻译规则变了（人名走占位符）就整体失效一次旧缓存，
     # 否则 `阿俊` 被译成 `A Xian` 的旧译文会一直命中缓存，改代码也修不动画面。
-    return hashlib.sha1(("n1|" + text.strip()).encode("utf-8")).hexdigest()[:16]
+    # 【#363 升到 n2】职业化角色名改走 `_ROLE_EN`（警察 A → police officer A）：
+    # 缓存的**整句译文**里已经把 "Jing Cha A" 烘进去了，光改人名表不生效，
+    # 必须换盐让这些句子重新翻一遍。
+    return hashlib.sha1(("n2|" + text.strip()).encode("utf-8")).hexdigest()[:16]
 
 
 _NAME_PH_RE = re.compile(r"[@＠]+\s*N\s*(\d+)\s*[@＠]+", re.I)
@@ -6941,8 +7004,54 @@ def _unmask_names(text: str, idx2name: dict, name_en: dict) -> str:
     return _NAME_PH_RE.sub(_rep, text)
 
 
+# 职业/身份类角色名 → 英文称谓。剧本（尤其都市/刑侦/职场题材）大量用
+# 「警察 A」「特警队」「护士 2」这种功能性名字，这类名字不能转拼音：
+# "Jing Cha A" 在英文提示词里是一个叫 Jing Cha 的人，模型会照字面画。
+# 匹配规则：从长到短找前缀，剩下的「A / B / 2 / 甲」当编号拼在后面。
+_ROLE_EN = {
+    "特警队": "SWAT team", "特警": "SWAT officer", "警察": "police officer",
+    "刑警": "detective", "警探": "detective", "法医": "forensic examiner",
+    "画像师": "police sketch artist", "法官": "judge", "律师": "lawyer",
+    "检察官": "prosecutor", "医生": "doctor", "护士": "nurse", "保安": "security guard",
+    "保镖": "bodyguard", "司机": "driver", "乘客": "passenger", "记者": "reporter",
+    "主持人": "host", "服务员": "waiter", "店长": "shop manager", "店员": "shop assistant",
+    "秘书": "secretary", "助理": "assistant", "管家": "butler", "保姆": "nanny",
+    "快递员": "courier", "外卖员": "delivery rider", "工人": "worker", "士兵": "soldier",
+    "军官": "officer", "路人": "bystander", "群众": "bystander", "学生": "student",
+    "老师": "teacher", "同学": "classmate", "同事": "colleague", "邻居": "neighbour",
+}
+_ROLE_TAIL_RE = re.compile(r"^[\s\-_·]*([A-Za-z0-9甲乙丙丁一二三四五])?$")
+
+
+def _role_en(name: str) -> str:
+    """「警察 A」→ "police officer A"；不是职业名的返回 ""。"""
+    n = str(name or "").strip()
+    if not n or not _has_cn(n):
+        return ""
+    for zh in sorted(_ROLE_EN, key=len, reverse=True):
+        if not n.startswith(zh):
+            continue
+        tail = n[len(zh):]
+        m = _ROLE_TAIL_RE.match(tail)
+        if not m:
+            return ""
+        en = _ROLE_EN[zh]
+        tag = (m.group(1) or "").strip()
+        if tag:
+            en = f"{en} {tag.upper() if tag.isascii() else tag}"
+        return en
+    return ""
+
+
 async def _en_name_map(shots: list, cache: dict, model: str = "") -> dict:
-    """片内人名 → 英文名，一次译完并缓存（不同的人必须不同拼法）。"""
+    """片内人名 → 英文名，一次译完并缓存（不同的人必须不同拼法）。
+
+    【#363 P24 现场】原实现把所有中文名一律丢给 LLM「转拼音」，于是剧本里的
+    **职业化角色名**「警察 A」被译成 "Jing Cha A"、"警察 B" 被译成 "police officer B"
+    （同片两种写法，且前者在英文提示词里等于一个叫 Jing Cha 的人）。
+    职业/身份类角色名先按 `_ROLE_EN` 表直译（警察 A → police officer A），
+    只有真正的姓名才走拼音。
+    """
     names: list = []
     for sh in shots:
         for n in (sh.get("characters") or []):
@@ -6953,11 +7062,18 @@ async def _en_name_map(shots: list, cache: dict, model: str = "") -> dict:
         return {}
     out, miss = {}, []
     for n in names:
+        # 职业名先判、且优先于缓存：旧缓存里存过拼音版（"Jing Cha A"），
+        # 一旦先读缓存，角色称谓映射永远不生效（P24 s5 现场）。
+        role = _role_en(n)
+        if role:
+            out[n] = role
+            cache["name::" + n] = role
+            continue
         v = cache.get("name::" + n)
         if isinstance(v, str) and v.strip() and not _has_cn(v):
             out[n] = v.strip()
-        else:
-            miss.append(n)
+            continue
+        miss.append(n)
     if not miss:
         return out
     payload = {f"n{i}": n for i, n in enumerate(miss)}
@@ -8846,7 +8962,54 @@ SLOT_GUIDE = {
 }
 
 
-def sanitize_asset_slots(etype: str, slots: dict) -> dict:
+def link_sub_scenes(items: list, all_names: list | None = None) -> list:
+    """把「同一间屋里的分景」绑回母场景（P24 #363）。
+
+    【现场】剧本把一场戏拆成 林默画室 / 画室门口 / 画室中央 / 画室角落 / 画室地面 /
+    画室特写，拆解为每个分景各补一套槽位。补全模型不知道它们是**同一间画室**，
+    于是「画室地面」被写成 `wet muddy patches, distorted reflections on polished
+    concrete` —— 出图成**深夜室外工地**：砖柱、积水倒影、远景小树，和母场景里的
+    落地窗画室完全不是一个地方。分镜在同一场戏里来回切，观众直接看出穿帮。
+
+    规则：分景名以某个母场景名的一部分开头（「画室地面」←「林默画室」）时，
+    给它的 space 前置室内锚，并把母场景的空间/光线当成硬上下文，
+    末尾加一句"室内、不是室外街道"的强约束。
+
+    `items` = [(name, slots), ...]，就地改 slots 并返回同一个列表。
+    `all_names` 可显式给出同场的全部场景名（逐个补全时用），缺省取 items 里的名字。
+    """
+    names = [str(n or "").strip() for n in (all_names or [])] or \
+            [str(n or "").strip() for n, _ in items]
+    for nm, slots in items:
+        if not nm or not isinstance(slots, dict):
+            continue
+        # 找母场景：另一个以本名前 2~3 字**结尾**的场景名
+        # （「画室地面」←「林默画室」；而同为 4 字的「画室中央」不算，它不以「画室」结尾）
+        parent = ""
+        for other in names:
+            if other == nm or len(other) < 2:
+                continue
+            if other.endswith(nm[:2]) or (len(nm) >= 3 and other.endswith(nm[:3])):
+                parent = other
+                break
+        if not parent:
+            continue
+        space = str(slots.get("space") or "").strip()
+        if space and "same room" in space.lower():
+            continue
+        slots["space"] = (f"interior of the same room as 「{parent}」, "
+                          f"strictly indoors, same walls, same window, same floor, "
+                          f"{space}" if space else
+                          f"interior of the same room as 「{parent}」, strictly indoors")
+        el = str(slots.get("elements") or "").strip()
+        _add = (f"identical architecture to 「{parent}」, camera is inside that room looking "
+                f"at one part of it, continuous space with the established location")
+        slots["elements"] = (el + "; " + _add) if el and "identical architecture" not in el else (el or _add)
+        slots["_parent_scene"] = parent
+    return items
+
+
+def sanitize_asset_slots(etype: str, slots: dict, evidence: str = "") -> dict:
     """槽位的**代码侧兜底清洗**（提示词写了规则，模型照样会违反）。
 
     2026-12-07 冒烟实测：新项目的「林默」槽位被补成
@@ -8921,6 +9084,38 @@ def sanitize_asset_slots(etype: str, slots: dict) -> dict:
             segs = [s.strip() for s in acc.split(",") if s.strip()
                     and not any(w in s.lower() for w in (" in hand", "holding", "gripping",
                                                          "clutch", "grip", "hand-held"))]
+            # 【#363 P24 现场】补全模型爱给角色"送"配饰：林默（刑侦画像师）被加了
+            # `silver pocket watch chain around neck`、陈野被加了 `silver chain necklace`、
+            # 警察 B 被加了 `tactical watch` —— 剧本里一个字都没提。这些词一旦进
+            # base_prompt，就会在**每一张**三视图、首帧、视频里出现，等于给全片换造型，
+            # 而且和"孤僻、冷硬"的人物气质打架。
+            # 判据：配饰的词根在 evidence（人物描述 + 全剧剧本）里出现过才留；
+            # 没给 evidence 时保持旧行为（不动），避免误删用户手写的配饰。
+            _ev = str(evidence or "").strip()
+            if segs and _ev:
+                _ACC_GROUP = {
+                    "necklace": ("necklace", "chain", "pendant", "locket", "choker",
+                                 "项链", "挂坠", "项圈"),
+                    "watch": ("watch", "wristwatch", "timepiece", "表", "手表"),
+                    "ring": ("ring", "band on finger", "戒指", "指环"),
+                    "earring": ("earring", "earrings", "耳环", "耳钉"),
+                    "bracelet": ("bracelet", "bangle", "手链", "手镯"),
+                    "glasses": ("glasses", "spectacles", "eyewear", "眼镜", "墨镜"),
+                    "earphone": ("earphone", "earbuds", "headphone", "headset",
+                                 "耳机", "耳麦"),
+                    "brooch": ("brooch", "胸针"),
+                    "scarf": ("scarf", "muffler", "围巾"),
+                }
+                _keep = []
+                for s in segs:
+                    low = s.lower()
+                    grp = next((g for g, ws in _ACC_GROUP.items()
+                                if any(w in low for w in ws)), "")
+                    if grp and not any(w in _ev.lower() for w in _ACC_GROUP[grp]
+                                       if len(w) > 1):
+                        continue        # 剧本里没有 → 这是模型自己加的
+                    _keep.append(s)
+                segs = _keep
             if segs:
                 out["accessories"] = ", ".join(segs)
             else:

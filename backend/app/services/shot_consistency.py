@@ -31,6 +31,8 @@ _MICRO_MOTION = "雨丝持续斜落，衣角与发丝被风扯动，画面不冻
 _SELF_OBJ_RE = r"({actor})([^，。；]{{0,6}}?)(扣住|抓住|掐住|勒住|按住|捏住)({actor})"
 
 _PUNCT_RE = re.compile(r"[\s，,。.、；;：:「」“”\"'（）()！!？?~—\-]+")
+# 台词里的「（冷硬/拍桌）」这类情绪+动作注记：比对重复台词时要先剥掉
+_DLG_PAREN_RE = re.compile(r"[（(][^）)]{0,20}[）)]")
 
 # 高信息量镜（点名、破碎、见血、爆发）：任何"合并"都不许删它们，
 # 否则上限一压就把"抓碎令牌"这种全片 pay-off 删掉（P19 实测：s22/s23 被删）。
@@ -226,6 +228,47 @@ def _beat_key(sh: dict) -> tuple:
             str(sh.get("shot_size") or ""), tokens[0] if tokens else "")
 
 
+def _dlg_key(text) -> str:
+    """台词的归一化键：剥掉「（情绪/动作）」与全部标点空格，只留说话人和字。"""
+    t = _DLG_PAREN_RE.sub("", str(text or ""))
+    return _PUNCT_RE.sub("", t)
+
+
+def dedupe_dialogue(shots: list[dict]) -> tuple[list[dict], list[tuple]]:
+    """同一场里同一句台词只允许挂在一镜上。
+
+    【#363 P24 现场】层 2 镜头表把「警察 B：把那个侧写图交出来」同时挂给了
+    第 8、9 两镜（一版写 `（命令）`、一版写 `(命令/指画)`，只差括号全/半角），
+    「陈野：那就别怪我不客气了」同时挂给第 18、19 两镜。成片里 TTS 会**把同一句
+    台词念两遍**，观众听到的是复读；两镜画面又几乎一样，等于白烧两次显卡。
+    处理：同台词 + 同景别 + 同道具且动作相近 → 后一镜整镜删掉；
+    机位/景别确实不同的（正反打）→ 保留画面，只把后一镜的台词清空。
+    """
+    keep: dict[tuple, dict] = {}
+    out: list[dict] = []
+    dropped: list[tuple] = []
+    for sh in shots or []:
+        k = _dlg_key(sh.get("dialogue"))
+        if not k:
+            out.append(sh)
+            continue
+        key = (sh.get("scene_no"), k)
+        prev = keep.get(key)
+        if prev is None:
+            keep[key] = sh
+            out.append(sh)
+            continue
+        same_frame = (str(prev.get("shot_size") or "") == str(sh.get("shot_size") or "")
+                      and "|".join(_as_list(prev.get("props"))) == "|".join(_as_list(sh.get("props"))))
+        sim = _sim(_norm_action(prev.get("action") or ""), _norm_action(sh.get("action") or ""))
+        if same_frame and sim >= 0.35:
+            dropped.append((sh.get("idx"), prev.get("idx"), "同台词重复镜（台词只念一次）"))
+            continue
+        sh["dialogue"] = ""
+        out.append(sh)
+    return out, dropped
+
+
 def dedupe_shots(shots: list[dict], cap: int = 24, thresh: float = 0.82) -> dict:
     """近重复镜合并 + 单集镜数上限（同场同 cast，动作文本高度重合即视为同一拍）。"""
     shots = shots or []
@@ -322,14 +365,86 @@ def fix_self_vfx(shots: list[dict]) -> list[tuple]:
     return fixed
 
 
+def fix_cast_mentions(shots: list[dict]) -> dict:
+    """**被动作点名的人必须在 cast 里，说话人必须在 cast 里**（P24 s5/s7/s11/s19）。
+
+    【#363 P24 现场】层2 写 char 列表时经常漏人：
+      · s7 动作「警察 B 站在右侧前景…」+ 台词「警察 B：把侧写图交出来」，
+        但 characters 仍是 ['警察 A','陈野'] —— 说话人不在 cast，出图时没人说这句，
+        参考图还喂了错的警察 A；
+      · s5 动作「警察 A …左手推搡陈野的胸口」cast=['警察 A','陈野']，被推的
+        **林默**（同场其它镜的主角）整个不在画内；
+      · s11/s19「陈野…抵住林默肩膀」cast=['陈野'] —— 只有凶手，没有受害者，
+        下文的人体局部特写因此把刀抵在凶手的肩上来拍。
+    规则（只补不删，守住"画面里谁在场"这个事实）：
+      1. 动作里点名 + 名字在全片卡司里 → 补进 cast（画外音/回忆里提到的除外）；
+      2. 台词说话人不在 cast，但动作里点名 → 补进 cast；动作里也没提 → 只记 warn；
+      3. cast 扩到 3 人以上时，把"既没被动作提到、也不是说话人"的挂名成员剔掉
+        （否则参考图一路塞进去，多人镜越拍越乱）。
+    """
+    roster = _names(shots)
+    for sh in shots or []:
+        sp = str((sh.get("dialogue") or {}) and (sh.get("dialogue") or {}).get("speaker") or "").strip()
+        if sp and sp not in roster:
+            roster.append(sp)
+    _OFFSCREEN = re.compile(r"(画外音|声音|喊声|哭声|笑声|回忆里|记忆里|电话里|对讲机里|身后传来)")
+    fixed, warn = [], []
+    for sh in shots or []:
+        cast = _as_list(sh.get("characters"))
+        act = str(sh.get("action") or "")
+        if not act:
+            continue
+        sp = str(((sh.get("dialogue") or {}) or {}).get("speaker") or "").strip()
+
+        def _offscreen(n: str) -> bool:
+            return any(_OFFSCREEN.search(act[max(0, m.start() - 6):m.start()])
+                       for m in re.finditer(re.escape(n), act))
+
+        add: list[str] = []
+        for n in roster:
+            if not n or n in cast or n in add or n not in act:
+                continue
+            # "画外音/身后传来"这类只是听见，不在画内
+            if _offscreen(n):
+                continue
+            add.append(n)
+        if sp and sp not in cast and sp not in add:
+            if sp in act and not _offscreen(sp):
+                add.append(sp)
+            else:
+                warn.append((sh.get("idx"), f"说话人 {sp} 不在本镜 cast 也不在动作里"))
+        if not add:
+            continue
+        new_cast = cast + add
+        if len(new_cast) >= 3:
+            keep = [n for n in new_cast if n == sp or (n in act and not _offscreen(n))]
+            new_cast = keep[:3] if keep else new_cast[:3]
+        sh["characters"] = new_cast
+        j = sh.get("characters_json")
+        if isinstance(j, (str, list)):
+            import json as _json
+            try:
+                sh["characters_json"] = _json.dumps(new_cast, ensure_ascii=False)
+            except Exception:
+                pass
+        note = f"cast 补人：+{'、'.join([n for n in new_cast if n not in cast])}"
+        sh["state"] = (str(sh.get("state") or "") + f"｜{note}")[:80]
+        fixed.append((sh.get("idx"), note))
+    return {"fixed": fixed, "warn": warn}
+
+
 def apply(shots: list[dict], cap: int = 24) -> dict:
     off = fix_offcast_subjects(shots)
     orph = fix_orphan_action(shots)
+    cm = fix_cast_mentions(shots)
+    _dl, dlg_dropped = dedupe_dialogue(shots)
+    shots = _dl
     dd = dedupe_shots(shots, cap=cap)
     shots = dd["shots"]
     fr = de_freeze(shots)
     sv = fix_self_vfx(shots)
     return {"offcast_fixed": off["fixed"], "offcast_warn": off["warn"],
             "orphan_action_fixed": orph,
-            "dropped": dd["dropped"], "freeze_fixed": fr, "self_vfx_fixed": sv,
+            "cast_fixed": cm["fixed"], "cast_warn": cm["warn"],
+            "dropped": dlg_dropped + dd["dropped"], "freeze_fixed": fr, "self_vfx_fixed": sv,
             "shots": shots}
