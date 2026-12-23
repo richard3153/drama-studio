@@ -74,3 +74,62 @@ shop counter / market stall / furniture in the foreground`）。`_PLATE_CLAUSE` 
   精修会把这个构图**继承下去**。这是合成图的本质（锁构图），要改景别得先改合成图。
 - P23 这个项目的风格锁是 2D 动画，而镜头卡提示词自带 "semi-realistic / thick painterly
   brushwork"，QC 判 `style` 不一致——这是项目级风格冲突，与合成图无关，另案处理。
+
+## 景别硬约束：合成图是"锁构图"的，所以景别必须在合成图这一层定死
+
+**问题**：s3 的卡写「全景」，但合成图给的是"人占画高 71%"的构图，首帧 img2img（denoise 0.32）
+原样继承——改首帧提示词没用，因为构图已经被合成图锁死。用户口径：「景别是合成图锁死的」。
+
+**修法**：`_plate_size_clause(shot) -> (正向句, 附加 neg)`，按 `shot_size` 分四档：
+
+| 档 | 正向要写死的 | 附加 neg |
+|---|---|---|
+| 远景/全景 | `wide establishing shot / extreme long shot / camera pulled far back / horizon at middle / ground plane takes bottom half / figure about one quarter of frame height / stands in lower third / small lone figure dwarfed by the location` | `close-up, portrait, large face, figure filling the frame, cropped legs, tight framing, medium shot, half body, upper body only, zoomed in` |
+| 中景 | knees up、约半幅 | 同上裁剪类 |
+| 近景 | chest up、约 2/3 幅 | 全身类 |
+| 特写 | subject fills frame、浅景深 | 全景类 |
+
+`_plate_prompt` 先 `_split_negations` 抠否定，再过 `_force_style_head`，然后把景别句
+**插到第 3 段 + 尾部再重复一次**（头尾双钉），最后接 `_PLATE_CLAUSE`。
+
+**实测（P23 s3，同一镜连出 4 版）**：仅清洗 71% → 景别句只放尾部 62% → 头尾双钉 + 强 neg
+**49%**（画面最干净，采用）→ 再加 "extreme long shot/wide-angle lens" 53% 且云海回涌（弃）。
+
+**结论**：纯文本对 Qwen 的景别控制大约在 50% 附近到平台期，压不到「人占高 ≤1/3」。剩余拉力
+来自 `image_1` 那张胸像特写（`*portrait55*face*`）；`_outfit_ref_for` 想按
+`*front*{版本hash}*.png` 反查全身立绘，但 P23 的立绘命名是 `p23_view_front_00001..4.png`
+（无版本 hash），反查不到，未强行改映射。要更小的比例，下一步得换成"全景优先喂全身立绘"或
+把构图交给 previz 深度控制，不是再加形容词。
+
+## 旧合成图不丢：进候选区，并且可以和底图互换
+
+`compose_shot_plate` 覆盖 `composite_path` 之前，把旧路径以
+`{kind:"plate", verdict:"plate", score:0, note:"旧合成图（上一版，无景别硬约束）"}`
+插到 `candidates_json` 首位。前端候选条对 `kind==='plate'` 显示「合成底图」，
+`POST /api/shots/{sid}/select-candidate` 命中 plate 候选时不是换首帧、而是**换底图**：
+把该路径写成 `composite_path`，新底图移出候选、旧底图放回候选（互换语义），
+返回 `{"composite": path}`。这样"重出一版更好/更差"可以来回对照，不再是一次性覆盖。
+
+## 否定从句搬移（#361②）不只在合成图，已扩到普通首帧主通道
+
+`_strip_negations`（只删）升级为 `_split_negations(text) -> (干净正文, 待否名词列表)`：
+删掉会把真判据一起丢掉（`no sea of clouds` / `no moon` / `not anime cel shading`），
+所以改成**搬进 neg**。接入四处：
+
+1. `_qwen_frame`（主通道，用户点名）：`key object→main subject` 清洗之后立即搬，
+   日志 `[#361] sN 正向剔除 N 条否定从句 → neg`。该函数后续所有 `neg = …` 都是追加式，
+   不会被覆盖。
+2. `_qwen_multi_compose`（双人镜单人图）：出单人前对 `p` 同样搬。
+3. `_qwen_plate_refine`：搬 + 追加景别句 + `_PLATE_CLAUSE`。
+4. `_plate_prompt`：搬 + 景别双钉。
+
+**两个必须留的闸**：
+
+- **含人物词的从句，在有人物的镜头里直接丢弃**（`people_present=True`）。P23 s5 的卡明明是
+  人物特写，提示词里却带着 `no person in frame`（空镜守卫误伤）：留着→画出多余的人，搬进 neg
+  →把主角一起否掉。两头都不能去，只能丢。日志 `[#361] 丢弃误伤从句：no person in frame`。
+- 短于 3 字符、或只剩 `person/people` 的空壳从句不入 neg。
+
+**实测**：s5（特写）搬走 14 条、s3（全景）搬走 14 条，全部是 `no shelves / no moon /
+no extra limbs` 这类真否定，没有一条正向要求被误搬；`_qwen_frame` 内后续 `neg` 赋值逐条核对
+均为追加（`_empty_neg` / `_PANEL_NEG` 分支），不会被覆盖。

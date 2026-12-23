@@ -1,5 +1,16 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#361b 景别硬约束 + 否定从句搬移扩到首帧主通道**（2026-12-23，用户两条验收原话：「景别是合成图锁死的 ——补一张，原合成图放候选图里」「这个同款『no X 被当名词画』的病在普通首帧 T2I（`_qwen_frame`）里仍然存在，把清洗扩到主通道」）
+
+  **① 景别**：新增 `_plate_size_clause(shot)`，按 `shot_size` 四档给正向句 + 附加 neg（全景写死 `extreme long shot / camera pulled far back / figure about one quarter of frame height / stands in lower third`，neg 压 `close-up / portrait / figure filling the frame / cropped legs / medium shot / upper body only`）；`_plate_prompt` 改成头尾双钉（第 3 段 + 尾部各钉一次）。**旧合成图不丢**：覆盖 `composite_path` 前把旧路径以 `kind:"plate"` 插进候选，`select-candidate` 命中 plate 时换的是底图不是首帧，且新旧互换。
+
+  **实测**（P23 s3 / shot 144 / 全景单人）：71% → 62%（只钉尾）→ **49%（头尾双钉，采用）** → 53% 且云海回涌（弃）。**纯文本对 Qwen 的景别控制在 ~50% 到平台期**，压不到「≤1/3」；剩余拉力来自 `image_1` 那张胸像特写，下一步要么改喂全身立绘、要么走 previz 深度控制。以 00004 为底图精修出的新首帧 `p23_s3_first_00012_.png`：人占高 47%、废墟干净、剑在手、墨袍正确。
+
+  **② 清洗**：`_strip_negations`（只删）升级为 `_split_negations(text, people_present) -> (净正文, 否定词列表)`——删掉会连真判据一起丢（`no sea of clouds / no moon / not anime cel shading`），所以改成搬进 neg。四处接入：`_qwen_frame`（主通道，用户点名）、`_qwen_multi_compose`（双人单人图）、`_qwen_plate_refine`、`_plate_prompt`。
+
+  **新踩的坑**：s5 的卡是人物特写，提示词里却带 `no person in frame`（空镜守卫误伤）。留着→画出多余的人；搬进 neg→把主角一起否掉。两头都不能去，只能**丢弃**（`people_present=True` + `_NEG_PEOPLE_RE` 命中即丢，日志 `[#361] 丢弃误伤从句`）。实跑验证：s5 搬走 14 条（`no moon / no extra limbs / ...`）、s3 搬走 14 条，全是真否定，无正向要求被误搬。
+
+  **顺带定位（未修）**：s5 首帧仍是**白袍**，根因不是串味也不是清洗——该镜提示词里**一条服装描述都没有**（只有 `blinding white light`），服装全靠参考图，于是模型按"白光"先验给了白袍。特写镜需要补服装锚（`wearing the same ink-black layered hanfu as image_1`），待定后另案。
 - **#361 新增「合成图」阶段：资产 → 合成图 → 首帧 → 视频**（2026-12-23，用户口径「资产后、分镜生视频前，增加一步图生图，将角色资产、场景资产、道具资产，根据分镜需求先结合生图」）
 
   **定位**：原首帧是"一轮 Qwen 文生图 + 三类资产当参考图"，参考图只是条件，构图/站位/道具全靠提示词一次到位；错了没有中间态可审，只能整张重掷，且每版站位都不一样。现在拆两级：① **合成图**（`shots.composite_path`）把角色脸锁/立绘 + 场景锚图 + 道具主图一起喂，先出"这个人站在这个场景里、手里拿着这个道具"的基准图，落库可看可重跑；② **首帧**以合成图为 init 做 img2img（denoise 0.32），只补细节/修手/统一画风，构图被锁住。

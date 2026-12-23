@@ -1861,8 +1861,13 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   }
   const pickCand = async (s, path) => {
     try {
-      await post(`/shots/${s.id}/select-candidate`, { path })
-      setGenMsg(`第 ${s.idx} 镜已选定候选：${path.split('\\').pop()}（可作为首帧出视频）`)
+      const r = await post(`/shots/${s.id}/select-candidate`, { path })
+      // 【#361②】合成图候选（kind=plate）：点它=换回这张当底图，不是当首帧
+      if (r && r.composite) {
+        setGenMsg(`第 ${s.idx} 镜合成图已换回：${path.split('\\').pop()}（再点「🖼 首帧」会以它为底图精修）`)
+      } else {
+        setGenMsg(`第 ${s.idx} 镜已选定候选：${path.split('\\').pop()}（可作为首帧出视频）`)
+      }
       load()
     } catch (e) { setGenMsg('选定失败：' + e.message) }
   }
@@ -1993,6 +1998,13 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                         onClick={() => window.open(`/api/shots/${s.id}/frame-file?which=first`)} />
                     : <div className="shot-empty" style={{ width: 128, height: 72 }}>待生成</div>}
                 </div>}
+              {s.composite_path &&
+                <div className="shot-thumb-wrap">
+                  <div style={{ color: '#7ad3a0' }} title="合成图：角色+场景+道具先合成的一张基准图；出首帧时以它为底图精修（denoise 0.32），构图被锁住">合成图 🧩</div>
+                  <img src={`/api/asset-file-by-path?path=${encodeURIComponent(s.composite_path)}&p=${projectId}`}
+                    className="shot-thumb" style={{ width: 128, height: 72, objectFit: 'cover', borderColor: 'rgba(122,211,160,.45)' }}
+                    onClick={() => window.open(`/api/asset-file-by-path?path=${encodeURIComponent(s.composite_path)}&p=${projectId}`)} />
+                </div>}
               <div className="shot-thumb-wrap">
                 <div>尾帧{s.end_frame_path ? '' : (s.needs_end_frame ? '（未生成）' : '（固定镜·无需）')}</div>
                 {s.end_frame_path
@@ -2023,19 +2035,21 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
               {/* 【#245】候选条：同一镜多张候选并列，分数在下方，点哪张哪张当选 */}
               {cands[s.id] ? (
                 <div className="shot-thumb-wrap" style={{ maxWidth: 236 }}>
-                  <div title="同镜多张候选，逐张已过视觉质检，按分数排序；点缩略图即定为该镜首帧">候选 {cands[s.id].length} 张 · 点选</div>
+                  <div title="同镜多张候选，逐张已过视觉质检，按分数排序；点缩略图即定为该镜首帧（合成图候选=换回底图）">候选 {cands[s.id].length} 张 · 点选</div>
                   <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                     {cands[s.id].map((c, i) => (
                       <div key={i} style={{ textAlign: 'center' }}>
                         <img
                           src={`/api/shots/${s.id}/candidate-file?path=${encodeURIComponent(c.path)}&v=${encodeURIComponent(c.path.split('\\').pop())}`}
-                          title={`${c.score} 分 · ${c.verdict === 'pass' ? '质检通过' : c.verdict === 'fail' ? '质检不通过' : '质检异常'}${c.note ? '：' + c.note : ''}`}
+                          title={c.kind === 'plate'
+                            ? `合成图候选：${c.note || ''}（点它＝换回这张当底图）`
+                            : `${c.score} 分 · ${c.verdict === 'pass' ? '质检通过' : c.verdict === 'fail' ? '质检不通过' : '质检异常'}${c.note ? '：' + c.note : ''}`}
                           onClick={() => pickCand(s, c.path)}
                           style={{ width: 68, display: 'block', borderRadius: 4, cursor: 'pointer',
                             border: c.selected ? '2px solid var(--accent-strong)' : '1px solid var(--border)',
                             boxShadow: c.selected ? '0 0 0 1px rgba(90,160,255,.35)' : 'none' }} />
                         <div style={{ fontSize: 10, color: c.selected ? 'var(--accent-strong)' : 'var(--dim)' }}>
-                          {c.selected ? '✔ ' : ''}{c.score}
+                          {c.kind === 'plate' ? '合成底图' : <>{c.selected ? '✔ ' : ''}{c.score}</>}
                         </div>
                       </div>
                     ))}

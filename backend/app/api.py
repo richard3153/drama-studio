@@ -4680,6 +4680,21 @@ def shot_select_candidate(sid: int, body: CandidatePickIn):
             raise HTTPException(400, "这张不是本镜的候选")
         if not Path(body.path).is_file():
             raise HTTPException(400, "候选文件已丢失")
+        # 【#361②】合成图候选：点它 = 把这张换回本镜的合成图底图（不是当首帧），
+        # 用来在"有/无景别硬约束"两版之间来回切，切完重出首帧即可。
+        if str(hit.get("kind") or "") == "plate":
+            prev = (s.composite_path or "").strip()
+            s.composite_path = body.path
+            # 换底图＝两张互换：新选的从候选里拿走，旧底图放回候选，避免同一张
+            # 既当底图又躺在候选里（点两次会看起来"没反应"）
+            rows = [r for r in rows if str(r.get("path")) not in (body.path, prev)]
+            if prev and prev != body.path and Path(prev).is_file():
+                rows.insert(0, {"path": prev, "score": 0, "verdict": "plate",
+                                "note": "上一版合成图", "selected": False,
+                                "kind": "plate"})
+            s.candidates_json = json.dumps(rows, ensure_ascii=False)
+            db.commit()
+            return {"shot_id": sid, "composite": body.path}
         for r in rows:
             r["selected"] = (str(r.get("path")) == body.path)
         s.candidates_json = json.dumps(rows, ensure_ascii=False)

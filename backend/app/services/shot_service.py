@@ -3317,6 +3317,24 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     if prompt:
         prompt = re.sub(r"\bkey\s+(object|element|subject|item)\b", "main subject",
                         prompt, flags=re.I)
+    # 【#361】"no X" 从句搬到 neg（主通道同样中招）。
+    # 现场：P23 s3（荒野废墟·全景）的镜头卡带着 `no shop shelves, no product displays,
+    # no store counter` 三句补丁，首帧左右两边就长出一整套货架 + 柜台 + 成排商品
+    # （旧首帧 00006 的桌椅门楼同病）。Qwen 只认名词不认否定，正向里写"没有货架"
+    # 等于点名要画货架。这里统一把否定从句剔出正文，被否掉的名词追加进 neg
+    # —— `no sea of clouds`/`no moon`/`not anime cel shading` 这类真判据不会丢。
+    _neg_extra: list[str] = []
+    if prompt:
+        try:
+            _nchar = len([x for x in json.loads(shot.characters_json or "[]") if str(x).strip()])
+        except Exception:
+            _nchar = 0
+        _p_clean, _neg_extra = _split_negations(prompt, people_present=_nchar > 0)
+        if _neg_extra:
+            prompt = _p_clean
+            neg = ", ".join([x for x in ([neg or ""] + _neg_extra) if x])
+            print(f"[#361] s{shot.idx} 正向剔除 {len(_neg_extra)} 条否定从句 → neg",
+                  flush=True)
     task.model_key = model_key
     task.vram_gb = model["vram_gb"]
     qw, qh = _qwen_hires(w, h)
@@ -5806,6 +5824,11 @@ async def _qwen_multi_compose(db, task, shot: Shot, project: Project, *, prompt:
                     p = (p.rstrip(" ,.") +
                          f', the paper carries legible Chinese characters "{_pw1[0][1][:12]}", '
                          "characters correct and sharp, following the paper surface")
+        # 【#361】单人图同样要清 "no X" 从句：Qwen 只认名词不认否定，正向写
+        # "no shop shelves" 就等于点名画货架（主通道 `_qwen_frame` 同款修法）。
+        p, _xneg1 = _split_negations(p, people_present=True)  # 双人镜单人图：必然有人物
+        if _xneg1:
+            neg = ", ".join([x for x in ([neg or ""] + _xneg1) if x])
         out = await _qwen_t2i(comfy, model, p, neg, refs, qw, qh, seed + i,
                              save_root, f"{prefix}_solo{i + 1}")
         solos.append(out)
@@ -7295,21 +7318,91 @@ _PLATE_NEG = (
     "furniture in the foreground")
 
 
-def _strip_negations(text: str) -> str:
-    """把提示词里的 "no .../never .../without ..." 从句删掉（#361）。
+_NEG_LEAD = re.compile(r"^(?:no|not|never|without|avoid|excluding)\b[\s:,-]*", re.I)
+_NEG_FILLER = re.compile(r"^(?:any|at all|more|single|one|the)\b[\s]*", re.I)
 
-    【为什么非删不可】镜头卡提示词是给**正向条件**写的老手，里面塞了大量
+
+_NEG_PEOPLE_RE = re.compile(r"\b(person|people|human|figure|silhouette|bust|portrait)\b", re.I)
+
+
+def _split_negations(text: str, people_present: bool = False) -> tuple[str, list[str]]:
+    """把提示词里的 "no .../never .../without ..." 从句**搬到 neg 文本**（#361）。
+
+    【为什么非搬不可】镜头卡提示词是给**正向条件**写的老手，里面塞了大量
     "no shop shelves, no product displays, no store counter" 这类补丁句。这些句子
     放在正向文本里，Qwen 只认名词不认否定——实测 P23 s3（荒野废墟）合成图与首帧
     都在画面左右两边长出了**货架 + 柜台 + 成排商品**，正是这三句里的名词。
-    否定的活本来就该由 neg 文本干（`_PLATE_NEG` 已含同类词），正向里只留肯定描述。
+
+    【为什么不是简单丢掉】这些从句里也有真判据（`no sea of clouds`、`no moon`、
+    `not anime cel shading`、`no bare feet`）。直接删等于放开约束，天上会重新长云海
+    和月亮。所以正文只留肯定描述，被否掉的名词挪进 neg——否定本来就该由 neg 干。
+
+    返回 `(干净的正文, 该否掉的名词列表)`。
     """
-    if not text:
-        return text
-    parts = [p.strip() for p in text.split(",")]
-    keep = [p for p in parts
-            if p and not re.match(r"^(no|not|never|without|avoid|excluding)\b", p, re.I)]
-    return ", ".join(keep)
+    pos: list[str] = []
+    extra: list[str] = []
+    for part in (text or "").split(","):
+        p = part.strip()
+        if not p:
+            continue
+        m = _NEG_LEAD.match(p)
+        if not m:
+            pos.append(p)
+            continue
+        rest = p[m.end():].strip(" .;:")
+        rest = _NEG_FILLER.sub("", rest).strip(" .;:")
+        # 【#361②】"no person in frame" 这类从句在**有人物**的镜头里两头都不能去：
+        # 留在正文 → 模型照着画出一个人（哪怕这一镜本来没人）；挪进 neg → 把该有的
+        # 主角一起否掉（P23 s5 实测：镜头卡明明有人，却带着 `no person in frame`，
+        # 这是空镜守卫误伤）。有人物时这类从句直接丢，语义交给 characters/布局词。
+        if people_present and _NEG_PEOPLE_RE.search(rest):
+            print(f"[#361] 丢弃误伤从句：no {rest}", flush=True)
+            continue
+        if len(rest) >= 3 and rest.lower() not in ("people", "person"):
+            extra.append(rest)
+    return ", ".join(pos), extra
+
+
+def _strip_negations(text: str) -> str:
+    """只要干净正文（合成图 `_plate_prompt` 旧调用点用）。"""
+    return _split_negations(text)[0]
+
+
+def _plate_size_clause(shot: Shot) -> tuple[str, list[str]]:
+    """合成图的**景别直接约束**（#361②）。
+
+    【为什么要有这一句】合成图的价值是"锁构图"，但第一版实测：镜头卡写「全景、
+    人物占高不到三分之一」，出来的人占 71% 画高——因为角色参考图是**胸像特写**，
+    模型天然把脸画大；而合成图锁住的构图会被首帧精修原样继承（denoise 0.32），
+    景别错了就是整镜错。QC 那边"站姿全景不设占高门槛"，也不会拦。
+
+    所以景别必须在**尾段**再说一次（文本编码器对尾部最近的一句最敏感），并且
+    配套压掉"特写/大头/人撑满画幅"的负向词。返回 `(正向句, 额外负向词)`。
+    """
+    s = str(getattr(shot, "shot_size", "") or "")
+    if any(k in s for k in ("远景", "全景", "wide", "establish")):
+        return ("wide establishing shot, extreme long shot, wide-angle lens, the camera pulled "
+                "far back, the horizon sits at the middle of the frame, the ground plane takes "
+                "the bottom half of the frame, the figure occupies about one quarter of the "
+                "frame height and stands in the lower third, a small lone figure dwarfed by the "
+                "vast location, the location fills almost the whole frame, lots of empty space "
+                "around the figure",
+                ["close-up", "portrait", "large face", "figure filling the frame",
+                 "cropped legs", "tight framing", "medium shot", "half body",
+                 "upper body only", "zoomed in"])
+    if any(k in s for k in ("中景", "medium")):
+        return ("medium shot framed from the knees up, the figure occupies about half of "
+                "the frame height, the location still readable around the character",
+                ["close-up", "large face", "figure filling the frame"])
+    if any(k in s for k in ("近景", "close")):
+        return ("medium close-up framed from the chest up, the figure occupies about two "
+                "thirds of the frame height, the location visible behind the character",
+                ["full body", "wide empty background"])
+    if any(k in s for k in ("特写", "detail")):
+        return ("tight close-up, the subject fills the frame, shallow depth of field, "
+                "the location softly readable behind",
+                ["full body", "wide shot"])
+    return ("", [])
 
 
 def _plate_names(shot: Shot) -> list[str]:
@@ -7354,19 +7447,21 @@ def _plate_refs(db, shot: Shot) -> tuple[list[str], dict]:
     return refs[:4], used
 
 
-def _plate_prompt(db, shot: Shot, project: Project | None) -> str:
-    """合成图提示词：本镜的镜头卡提示词 + 一句"把这三类参考合成一张"的硬约束。
+def _plate_prompt(db, shot: Shot, project: Project | None) -> tuple[str, list[str]]:
+    """合成图提示词：本镜的镜头卡提示词 + 景别硬约束 + "把这三类参考合成一张"。
 
-    这里是**构图层**，不是细节层：景别/站位/动作/道具都来自镜头卡，画风锁照旧
-    钉在最前面（`_force_style_head`），末尾再压一遍"不要拼贴/不要三视图"——
-    因为角色参考图是三视图、场景参考图是四格设计板，不压就一定会出拼版。
+    这里是**构图层**，不是细节层：站位/动作/道具来自镜头卡，画风锁照旧钉在最前面
+    （`_force_style_head`），景别约束放在**最后一段**（尾部服从度最高），最末再接
+    `_PLATE_CLAUSE`。参考图是三视图/设计板，不压就一定会出拼版，所以负向也要加厚。
+
+    返回 `(正向提示词, 由 "no …" 从句搬来的额外负向词)`。
     """
     base = (getattr(shot, "image_prompt", "") or "").strip() \
         or (getattr(shot, "key_frame_prompt", "") or "").strip()
     if not base:
         raise RuntimeError(f"镜头 #{shot.idx} 的提示词为空，先点「重组装提示词」再出合成图")
-    # 【#361】先把正向文本里的 "no …" 补丁句清掉：它们会被 Qwen 当名词画进画面
-    base = _strip_negations(base)
+    # 【#361】正向文本里的 "no …" 补丁句会被 Qwen 当名词画进画面 → 搬进 neg
+    base, extra_neg = _split_negations(base, people_present=bool(_plate_names(shot)))
     preset = (getattr(project, "style_preset", "") or "anime_2d") if project else "anime_2d"
     _lk = _style_lock_text(preset)
     if _lk:
@@ -7380,7 +7475,20 @@ def _plate_prompt(db, shot: Shot, project: Project | None) -> str:
             base = ", ".join(_parts[:2] + [etok] + _parts[2:])
     except Exception:
         pass
-    return base.rstrip(" ,.") + ", " + _PLATE_CLAUSE
+    # 景别硬约束：**头尾各一次**（#361②）。
+    # 只放尾部实测不够：全景镜头出成人占 71% 画高——角色参考图是胸像特写，模型天然
+    # 把脸画大，尾部一句压不住前段"人物立绘"的先验。这里在风格锁之后先钉一次
+    # （第 3 段），尾部再重复一次，并在 neg 里压掉特写/半身/人撑满画幅。
+    try:
+        _sz_clause, _sz_neg = _plate_size_clause(shot)
+    except Exception:
+        _sz_clause, _sz_neg = "", []
+    if _sz_clause:
+        _parts = [x.strip() for x in base.split(",") if x.strip()]
+        base = ", ".join(_parts[:2] + [_sz_clause] + _parts[2:])
+        base = base.rstrip(" ,.") + ", " + _sz_clause
+    extra_neg = extra_neg + list(_sz_neg)
+    return base.rstrip(" ,.") + ", " + _PLATE_CLAUSE, extra_neg
 
 
 async def _qwen_plate_refine(db, task, shot: Shot, project: Project, *, prompt: str, neg: str,
@@ -7395,7 +7503,12 @@ async def _qwen_plate_refine(db, task, shot: Shot, project: Project, *, prompt: 
     _model_key, _model = await pick_model("scene", "high", model_key="img_qwen_image",
                                           allowed_families=frozenset(("qwen_image",)))
     # 与合成图同一套清洗：正向文本里的 "no …" 会被当成名词画进去（#361）
-    prompt = _strip_negations(prompt) + ", " + _PLATE_CLAUSE
+    prompt, _xneg = _split_negations(prompt, people_present=bool(_plate_names(shot)))
+    _sz_clause, _sz_neg = _plate_size_clause(shot)
+    if _sz_clause:
+        prompt = prompt.rstrip(" ,.") + ", " + _sz_clause
+    prompt = prompt.rstrip(" ,.") + ", " + _PLATE_CLAUSE
+    neg = ", ".join([x for x in ([neg or ""] + _xneg + _sz_neg + [_PLATE_NEG]) if x])
     qw, qh = _qwen_hires(w, h)
     wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
         "positive_text": prompt, "negative_text": neg,
@@ -7430,10 +7543,10 @@ async def compose_shot_plate(db, task, shot: Shot, project: Project, params: dic
     refs, used = _plate_refs(db, shot)
     if not refs:
         raise RuntimeError(f"镜头 #{shot.idx} 没有任何可用资产参考图（角色/场景/道具）")
-    prompt = _plate_prompt(db, shot, project)
+    prompt, extra_neg = _plate_prompt(db, shot, project)
     preset = (getattr(project, "style_preset", "") or "anime_2d") if project else "anime_2d"
     genre = (getattr(project, "genre", "") or "") if project else ""
-    neg = negative_for(preset, genre) + ", " + _PLATE_NEG
+    neg = ", ".join([negative_for(preset, genre)] + extra_neg + [_PLATE_NEG])
     w, h = _frame_res(project)
     try:
         seed = int(params.get("seed") or (int(datetime.now().timestamp()) % 1_000_000_000))
@@ -7451,6 +7564,19 @@ async def compose_shot_plate(db, task, shot: Shot, project: Project, params: dic
                     f"合成图：{len(used['characters'])} 角色 + 场景 + {len(used['props'])} 道具 → 一张基准图")
     print(f"[#361] s{shot.idx} 合成图参考 {len(refs)} 张：{used}", flush=True)
     path = await _qwen_t2i(comfy, model, prompt, neg, refs, qw, qh, seed, save_root, prefix)
+    # 【#361②】旧合成图不丢：打进候选区，人一眼能对照"有/无景别约束"两版。
+    # 候选里带 `kind: "plate"`，点它就等于把这张换回 `composite_path`（见 select-candidate）。
+    _old = (shot.composite_path or "").strip()
+    if _old and Path(_old).is_file() and _old != str(path):
+        try:
+            rows = json.loads(shot.candidates_json or "[]")
+        except Exception:
+            rows = []
+        rows = [r for r in rows if str(r.get("path")) != _old]
+        rows.insert(0, {"path": _old, "score": 0, "verdict": "plate",
+                        "note": "旧合成图（上一版，无景别硬约束）", "selected": False,
+                        "kind": "plate"})
+        shot.candidates_json = json.dumps(rows, ensure_ascii=False)
     shot.composite_path = str(path)
     _meta = {"shot_id": shot.id, "episode_id": shot.episode_id, "shot_idx": shot.idx,
              "kind": "shot_composite", "prompt": prompt, "refs": used, "seed": seed,

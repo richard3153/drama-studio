@@ -240,4 +240,6 @@ $py = "D:\WFMJ\drama-studio\backend\.venv\Scripts\python.exe"
 $c = Get-NetTCPConnection -LocalPort 8766 -State Listen; if ($c) { Stop-Process -Id $c.OwningProcess -Force }
 Start-Process $py -ArgumentList "-m","uvicorn","app.main:app","--host","127.0.0.1","--port","8766" `
   -WorkingDirectory "D:\WFMJ\drama-studio\backend" -WindowStyle Hidden
-```
+```| 8 | s5 首帧永远是**白袍**（林尘应为墨黑袍），连续 3 轮复现 | 本轮定位到根因：该镜提示词**一条服装锚都没有**（只有 `blinding white light`），服装全靠参考图 → 模型按白光先验给白袍。修法：特写/近景镜补 `wearing the same ink-black layered hanfu as image_1`（待定） |
+| 9 | s5/s3 云海 + 明月回涌（`no sea of clouds / no moon` 已进 neg） | 未修：Qwen 对 neg 的服从度低，`_sky_guard` 只能靠正向改写压制，需换措辞或换镜位 |
+| 10 | 全景"人占画高 ≤1/3"做不到 | 平台期：纯文本最好 49%，下一步改喂全身立绘 / previz 深度控制 |
