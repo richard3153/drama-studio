@@ -35,6 +35,7 @@
 | B18 | P1 | 合成图里角色与资产立绘**不是同一张脸**（年轻十余岁、五官不同），场景也不照场景锚 | `_PLATE_CLAUSE` 只写"the referenced character stands inside the referenced location"，没有"必须是参考图里的那张脸/那间屋" | 补身份与场景一致性约束：`keeps exactly the same face, facial features, hairstyle and age as the character reference images`、`same body type and same outfit`、`the location keeps exactly the same architecture, wall colour, windows and furniture as the location reference image` |
 | B19 | P1 | 合成图人物被"减龄"到 20 出头（林默设定 32 岁、气质冷硬） | 颜值层词块（`handsome / clear skin / bright eyes`）权重高于年龄词 | `_plate_prompt` 在风格锁之后注入每个出场角色的年龄锚（`_age_clause_of`），前段权重最高；实测 32 岁设定仍偏年轻，见 K7 |
 | B20 | P2 | 整集合成图任务的进度条一直停在 20%、文案只显示单镜那句 | `batch_shot_plates` 只更新外层 `i/len(todo)`，`compose_shot_plate` 内部又写 0.2/0.9，把外层盖回去 | 待修：批量循环里传 `p0/p1` 区间给单镜，或批量时禁用内层 `update_progress`。本轮先记录（不影响出图） |
+| B21 | P1 | 首帧通道**完全没有年代负向**：现代画室的首帧又长出煤油灯、雕花木檐、蕾丝桌布（`p24_s3_first_00002_.png`） | 首帧只有 `_PREMODERN_CUES` 那一段（管"前现代禁电灯"），没有反向的"现代禁年代道具"；合成图侧我加的 `_scene_era_mod` 当时只接进了 `_plate_prompt` | `_gen_frame` 里补：现代场景 → 正向 `modern electric light fixtures, contemporary fittings` + 负向 `antique oil lamp, kerosene lamp, carved wooden ceiling beams, chinese antique furniture, lace tablecloth, period drama set`。**状态：已写码，待重启生效**（改的时候整集首帧批次正在队列里跑，为避免杀掉批次没有立刻重启） |
 
 ## 三、挂账（已定位，本轮未改）
 

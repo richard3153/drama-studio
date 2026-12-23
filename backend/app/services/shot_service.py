@@ -6656,6 +6656,17 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
                 prompt = prompt + ", " + _pm_pos
     except Exception as _e:
         print(f"[#325] 年代负面注入失败：{_e}", flush=True)
+    # 【#363 P24】反向也成立：**现代场景**里模型会自己装年代道具——P24 现代画室的首帧
+    # 反复长出煤油灯、雕花木檐、蕾丝桌布、复古书架，整片变民国戏。上面那段只管"前现代
+    # 禁电灯"，这里补"现代禁油灯/古家具"，正向再钉一句现代照明。
+    try:
+        _epos, _eneg = _scene_era_mod(db, shot)
+        if _epos and _epos.lower() not in (prompt or "").lower():
+            prompt = (prompt or "").rstrip(" ,.") + ", " + _epos
+        if _eneg:
+            neg += ", " + _eneg
+    except Exception as _e:
+        print(f"[#363] 时代负面注入失败：{_e}", flush=True)
     # 【#242】道具尺度/结构防线（用户点名的三类画面病：物品像海报、多一双手、杯子悬空）
     # 正向已经写死了物理尺寸，负向再挡一遍"尺度失控 + 结构断裂"：
     # 悬浮物、没人拿的物体、多出来的手臂/手、物体与手分离。
