@@ -7834,10 +7834,12 @@ async def compose_shot_plate(db, task, shot: Shot, project: Project, params: dic
     # 【#365】落盘验收：后端在 8G 上崩过一次（libcrypto 0xc0000005），留下一个
     # 长度正确、内容全 0 的 png 并被记成成功；首帧拿它当 init 直接出黑图。
     # 这里在写库前必须能真的打开一次，打不开就抛错让任务失败重跑，绝不入库。
+    # 【#366】`verify()` 只查结构/CRC，截断图照样过（P25 s4/s7 就是这么入库的），
+    # 必须 `load()` 真正解码一遍。
     try:
         from PIL import Image as _Img
         with _Img.open(path) as _im:
-            _im.verify()
+            _im.load()
     except Exception as _e:
         try:
             Path(path).unlink(missing_ok=True)
@@ -8113,6 +8115,118 @@ def backfill_char_looks(db, episode_id: int) -> int:
     return fixed
 
 
+# 【#366】职能占位词：拆解 LLM 常把"反派/男主"这类职能当人名写进镜头名单，
+# 而候选确认时人只确认了真名（堕仙/沈砚），于是 preflight 永久卡"角色不在资产库"，
+# 整集既不能出图也不能导出——P25 s26 的「反派」就是这么卡住的。
+# 处理口径：①角色可自带别名表（`prompt_json.aliases`），别名一律归到真名；
+# ②没登记别名的职能词，若全项目只有一个角色的描述/身份里写着这个词，就自动认领并回写别名；
+# ③仍认不出来的职能词只警告、不挡路（画不出"反派"这张脸，硬挡只会让人去改数据库）。
+CHAR_ROLE_LABELS = {
+    "反派", "反派头目", "大反派", "主角", "男主", "女主", "男二", "女二", "男配", "女配",
+    "配角", "群演", "路人", "众人", "旁白", "画外音", "未知角色", "面具人",
+}
+
+
+def _char_aliases(c) -> list[str]:
+    """角色别名表（存 prompt_json.aliases，资产页可改）；坏 JSON/缺字段一律当空表。"""
+    try:
+        pj = json.loads(c.prompt_json or "{}")
+    except Exception:
+        return []
+    if not isinstance(pj, dict):
+        return []
+    raw = pj.get("aliases") or []
+    if isinstance(raw, str):
+        raw = [x for x in re.split(r"[,，/、\s]+", raw) if x]
+    return [str(x).strip() for x in raw if str(x).strip()]
+
+
+def _char_blob(c) -> str:
+    """角色的全部可读文本，用来判断"这个词是不是在描述这个角色"。"""
+    parts = [getattr(c, "name", ""), getattr(c, "description", "") or ""]
+    try:
+        pj = json.loads(c.prompt_json or "{}")
+        if isinstance(pj, dict):
+            for k in ("identity", "appearance", "role", "title"):
+                v = pj.get(k)
+                if isinstance(v, str):
+                    parts.append(v)
+    except Exception:
+        pass
+    return " ".join(parts)
+
+
+def resolve_role_aliases(db, episode_id: int) -> list[str]:
+    """把镜头名单里的别名 / 职能占位词归到真名并落库，返回「旧→新」记录。"""
+    from ..db import Character, Shot
+    shots = db.scalars(select(Shot).where(Shot.episode_id == episode_id)).all()
+    if not shots:
+        return []
+    project_id = shots[0].project_id
+    chars = db.scalars(select(Character).where(Character.project_id == project_id)).all()
+    if not chars:
+        return []
+    alias_map = {}
+    for c in chars:
+        alias_map[c.name] = c.name
+        for a in _char_aliases(c):
+            alias_map.setdefault(a, c.name)
+    changed = []
+
+    def _bind(label: str) -> str | None:
+        """职能词自动认领：只有一个角色的描述里出现这个词才算数。"""
+        hits = [c for c in chars if label in _char_blob(c)]
+        if len(hits) != 1:
+            return None
+        c = hits[0]
+        try:
+            pj = json.loads(c.prompt_json or "{}")
+            if not isinstance(pj, dict):
+                pj = {}
+        except Exception:
+            pj = {}
+        al = pj.get("aliases") or []
+        if isinstance(al, str):
+            al = [x for x in re.split(r"[,，/、\s]+", al) if x]
+        al = [str(x).strip() for x in al if str(x).strip()]
+        if label not in al:
+            al.append(label)
+        pj["aliases"] = al
+        c.prompt_json = json.dumps(pj, ensure_ascii=False)
+        alias_map[label] = c.name
+        print(f"[#366] 职能词「{label}」自动认领到角色「{c.name}」", flush=True)
+        return c.name
+
+    for s in shots:
+        try:
+            names = json.loads(s.characters_json or "[]") \
+                if isinstance(s.characters_json, str) else (s.characters_json or [])
+        except Exception:
+            names = []
+        if not names:
+            continue
+        out, touched = [], False
+        for n in names:
+            n = str(n).strip()
+            if not n:
+                continue
+            real = alias_map.get(n)
+            if real is None and n in CHAR_ROLE_LABELS:
+                real = _bind(n)
+            if real and real != n:
+                changed.append(f"s{s.idx} 「{n}」→「{real}」")
+                touched = True
+            nm = real or n
+            if nm not in out:
+                out.append(nm)
+        if touched and out != [str(x).strip() for x in names if str(x).strip()]:
+            s.characters_json = json.dumps(out, ensure_ascii=False)
+    if changed:
+        db.commit()
+        print(f"[#366] 角色别名归并 {len(changed)} 处", flush=True)
+    return sorted(set(changed))
+
+
 def preflight_episode(db, episode_id: int) -> dict:
     """开跑前体检（#243「资产先行」硬门禁）。
 
@@ -8125,6 +8239,7 @@ def preflight_episode(db, episode_id: int) -> dict:
     返回：{"ok": bool, "blockers": [...], "warnings": [...], "looks_filled": n}
     """
     from ..db import Scene
+    alias_fixed = resolve_role_aliases(db, episode_id)   # #366 先归并别名，再判定缺资产
     shots = db.scalars(select(Shot).where(Shot.episode_id == episode_id)
                        .order_by(Shot.idx)).all()
     if not shots:
@@ -8135,6 +8250,11 @@ def preflight_episode(db, episode_id: int) -> dict:
     by_name = {c.name: c for c in chars}
     scenes = db.scalars(select(Scene).where(Scene.project_id == project_id)).all()
     used_chars, blockers, warnings = set(), [], []
+    for a in alias_fixed:
+        warnings.append(f"角色别名归并：{a}")
+    if alias_fixed:
+        chars = db.scalars(select(Character).where(Character.project_id == project_id)).all()
+        by_name = {c.name: c for c in chars}
     for s in shots:
         try:
             names = json.loads(s.characters_json or "[]") \
@@ -8150,6 +8270,10 @@ def preflight_episode(db, episode_id: int) -> dict:
     for n in sorted(used_chars):
         c = by_name.get(n)
         if c is None:
+            if n in CHAR_ROLE_LABELS:
+                # 职能词画不出脸：不挡整集，只提示去资产页把同名别名挂到具体角色
+                warnings.append(f"「{n}」是职能占位词、没有对应的角色资产（本镜按「该职能由在场角色承担」出图）")
+                continue
             blockers.append(f"角色「{n}」不在资产库里（先确认角色资产再拆解/出图）")
             continue
         face = str(getattr(c, "face_lock_path", "") or "")

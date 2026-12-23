@@ -1,5 +1,29 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#367 冒烟续跑：截断图三道闸 + 角色别名归并 + 死任务占位锁**（2026-12-24，用户口径「继续」）
+
+  P25 往「首帧 → 视频 → 配音 → 字幕 → 成片」推进时，卡住的三个都不是"模型不行"，而是**上一轮崩溃在库里留下的假象**。
+
+  **① 别名当角色名，preflight 永远红**：`GET /episodes/13/preflight` 唯一 blocker 是 `角色「反派」不在资产库里`。
+  查库：只有 s26 的 `characters_json` 写成 `["反派","沈砚","镇魔司使"]`——候选确认那一步「反派」被判成与「堕仙」重名跳过，镜头里却留着一个职能词。
+  `shot_service` 新增 `CHAR_ROLE_LABELS`（反派/主角/配角/群演/众人/旁白/画外音/面具人…）、`_char_aliases`（读 `prompt_json.aliases`）、`resolve_role_aliases(db, episode_id)`：
+  别名→真名回写 `characters_json`；未登记的职能词若全项目只有一个角色描述含该词则自动认领。`preflight_episode` 开头调用，把「旧→新」记进 warnings；职能词只告警不拦。
+  实测：`ok True`、`blockers []`、`warnings` 含 `角色别名归并：s26 「反派」→「堕仙」`。
+
+  **② 截断 PNG 混过魔数校验**（#365 只挡住"全零壳"，没挡住"写到一半"）。
+  P25 资产里 4 张图 `PIL.open().load()` 直接报 broken data stream / cannot identify：`p25_portrait65_sheet|face`、`p25_s4_comp_00005_`、`p25_s7_comp_00003_`。
+  界面表现是镇魔司使卡片黑块；出图时表现是 **s2 首帧 LoadImage 失败 `av.error.ExternalError … avcodec_receive_frame()`**（ComfyUI 只说解码错，不说是哪张图）。
+  三道闸：
+  - `comfyui_adapter._bytes_look_valid`：魔数通过后还要 `Image.open(BytesIO()).load()` 真解码，失败即重取；
+  - `shot_service.compose_shot_plate` 落盘验收：`verify()` → `load()`（`verify()` 只查结构与 CRC，截断图照样过）；
+  - `comfyui_adapter.upload_image`：上传前先自己解码，坏图直接抛「参考图损坏，需重出该资产：<文件名>」，不再把天书式 avcodec 错误丢给用户。
+  数据侧：删 4 张坏图 + 清 `characters.face_lock_path` / `asset_images.file_path` / `shots.candidates_json` 里的指针，角色 65 走 `/regenerate` 重出（`p25_portrait65_sheet|face_1466814144.png`，2520×1080 / 512×512，均解码通过），s4/s7 指向的是更新版本（00006/00004），无需重出。
+
+  **③ 死任务当门神，同目标新任务一条也发不出去**（最隐蔽）。s2 首帧连派两轮都被 `cancelled`：`同一目标已有任务 #2505（running）`。
+  #2505 是崩溃前那个进程留下的（`created_at 06:15`），而 `queue._is_alive()` 先看 `_ticks` 心跳、后看启动时间——**watchdog 每 60s 会给库里所有陌生 running 任务补一笔心跳**（它以为"刚派发、先别误杀"），于是尸体被盖上"活着"的章，`_dedup_conflict` 认为真的在跑。
+  修：`_is_alive` 把「`created_at < _BOOT_WALL`（上个进程）→ 一定不在跑」提到心跳判断之前；watchdog 遇到上个进程的 running 直接收尸（`interrupted` + 写明原因 + 推 SSE），不再给它补心跳。
+  实测：重启后 #2505 自动变 `interrupted`，s2 立刻派出 #2513 正常开跑。
+
 - **#365 玄幻冒烟 P25：提示词污染链根除（八处）+ 零字节落盘守卫 + watchdog 认新任务**（2026-12-23，用户口径「新跑一个玄幻题材的冒烟测试，发现问题并修复，之后截图新的每个界面截图，更新替换Readme并同步到Github」）
 
   新项目 **P25「试剑台血祭：记忆换首杀」**（`style_preset=xianxia`、`genre=xuanhuan_xianxia`、`beauty_level=glow`、9:16）：

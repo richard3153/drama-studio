@@ -789,25 +789,56 @@ class ComfyUIAdapter:
 
     @staticmethod
     def _bytes_look_valid(name: str, content: bytes) -> bool:
-        """粗判下载内容是否可用：非空、不是全零、图片扩展名要有正确魔数。"""
+        """判下载内容是否可用：非空、不是全零、图片要有正确魔数**且能整张解码**。
+
+        【#366】只查魔数是不够的：P25 实测有 4 张“头 8 字节完全正确、中间被截断”的图
+        （`p25_portrait65_face/sheet` 报 broken data stream、两张合成图连 PIL 都不认），
+        魔数校验一路放行，直到 ComfyUI 的 LoadImage 去读它才炸：
+        `av.error.ExternalError: avcodec_receive_frame()`（PIL 读不了就退到 av 解码）。
+        所以这里改成**真解码一遍**：`Image.open(...).load()` 过不去就当取图失败、自动重取。
+        """
         if not content or len(content) < 64:
             return False
         if not any(content[:512]):
             return False
         low = str(name or "").lower()
+        magic_ok = True
         if low.endswith(".png"):
-            return content[:8] == b"\x89PNG\r\n\x1a\n"
-        if low.endswith((".jpg", ".jpeg")):
-            return content[:2] == b"\xff\xd8"
-        if low.endswith(".webp"):
-            return content[:4] == b"RIFF"
+            magic_ok = content[:8] == b"\x89PNG\r\n\x1a\n"
+        elif low.endswith((".jpg", ".jpeg")):
+            magic_ok = content[:2] == b"\xff\xd8"
+        elif low.endswith(".webp"):
+            magic_ok = content[:4] == b"RIFF"
+        if not magic_ok:
+            return False
+        if low.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
+            try:
+                from io import BytesIO
+                from PIL import Image
+                with Image.open(BytesIO(content)) as im:
+                    im.load()
+                return True
+            except Exception as e:
+                print(f"[#366] 图片解码失败（将重取）：{name} {len(content)}B {e}", flush=True)
+                return False
         return True
 
     # ---------- 显存治理 ----------
 
     async def upload_image(self, path: str | Path, subfolder: str = "drama_studio_in") -> str:
-        """上传本地图片到 ComfyUI input 目录，返回 LoadImage 可用的文件名。"""
+        """上传本地图片到 ComfyUI input 目录，返回 LoadImage 可用的文件名。
+
+        【#366】上传前先自己解码一遍：损坏的参考图传上去只会在 ComfyUI 里炸成
+        `LoadImage 节点失败 avcodec_receive_frame()`，完全看不出是哪张图坏了；
+        在这里拦住并点名文件，用户才知道该重出哪张资产。
+        """
         p = Path(path)
+        try:
+            from PIL import Image as _Img
+            with _Img.open(p) as _im:
+                _im.load()
+        except Exception as e:
+            raise RuntimeError(f"参考图损坏，需重出该资产：{p.name}（{e}）")
         async with httpx.AsyncClient(timeout=60) as c:
             with open(p, "rb") as f:
                 r = await c.post(f"{self.base}/upload/image",

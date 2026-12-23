@@ -207,12 +207,20 @@ def _is_alive(other: TaskRecord) -> bool:
         return True
     if other.id == _gpu_holder or other.id in _queued_ids or other.id in _waiting:
         return True
-    if other.id in _ticks:
-        return True
+    # 【#367】先把"上个进程留下的骨头"判死，再看心跳：
+    # 旧顺序是先看 `_ticks`，而 watchdog 会给库里所有 running 的陌生任务补一笔心跳
+    # （它以为那是"本进程刚派发"），于是上个进程的死任务被盖上"活着"的章，
+    # 同目标新任务永远被判「已合并」——P25 s2 就是这样一条也发不出去。
     try:
         created = other.created_at or datetime.now()
         if created < _BOOT_WALL:
             return False                      # 上个进程创建的：不可能还在跑
+    except Exception:
+        pass
+    if other.id in _ticks:
+        return True
+    try:
+        created = other.created_at or datetime.now()
         return (datetime.now() - created) < timedelta(minutes=_STALE_PENDING_MIN)
     except Exception:
         return True                           # 判不了就别误杀，宁可挡一次
@@ -779,6 +787,22 @@ async def watchdog(interval: float = 60.0, idle_limit: float = 5400.0):
                         # （前面那条长任务自己会被 _ticks 盯着）。不算假运行。
                         _ticks[t.id] = time.monotonic()
                         continue
+                    # 【#367】上个进程留下的 running：本进程根本没有这条任务的执行体，
+                    # 必须立刻收尸。以前这里会先给它补一笔心跳，等于把尸体判成活人，
+                    # 同目标的新任务被去重挡在门外（P25 s2 卡了两轮）。
+                    try:
+                        _born = t.created_at
+                        if _born is not None and _born < _BOOT_WALL:
+                            t.status = "interrupted"
+                            t.error = ("上个进程遗留的运行态（本进程无执行体），已自动标为中断；"
+                                       "点「继续」按原参数重跑")
+                            t.finished_at = now()
+                            db.commit()
+                            _ticks.pop(t.id, None)
+                            await publish("task_update", {"task": task_to_dict(t)})
+                            continue
+                    except Exception:
+                        pass
                     last = _ticks.get(t.id)
                     if last is None:          # 刚启动/刚派发，先记一笔不误杀
                         _ticks[t.id] = time.monotonic()
