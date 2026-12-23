@@ -24,6 +24,18 @@
   修：`_is_alive` 把「`created_at < _BOOT_WALL`（上个进程）→ 一定不在跑」提到心跳判断之前；watchdog 遇到上个进程的 running 直接收尸（`interrupted` + 写明原因 + 推 SSE），不再给它补心跳。
   实测：重启后 #2505 自动变 `interrupted`，s2 立刻派出 #2513 正常开跑。
 
+  **④ 取消/中断后 ComfyUI 仍在画**（同族漏网）：取消只撤了本进程的协程，ComfyUI 那边照样把那条 prompt 画完，
+  孤儿 prompt 继续占 GPU 5–10 分钟，后面排队的任务全被堵着；而 `/queue` 只显示 `running=1`、
+  `output/` 目录又一直没有新文件（ComfyUI 是跑完才落盘），非常容易被误判成"卡死"。
+  现在 `run_task` 收尾时若状态不是 `done` 且走的是 GPU 通道，就整队清一次（GPU 锁是串行的，安全）。
+
+  **⑤ 现场环境（非代码问题，但决定这一轮能跑多远）**：本机在 06:14–06:53 连续蓝屏，
+  代码 `0x50 PAGE_FAULT_IN_NONPAGED_AREA` / `0x3b SYSTEM_SERVICE_EXCEPTION` / `0xf7`，
+  同时 `taskhostw.exe`、`mpengine.dll`（Defender 引擎）、后端 python 都在 `0xc0000005`。
+  表现是后端每 1–4 分钟被系统杀掉一次、watchdog 反复拉起并 resume 同一条首帧任务，
+  首帧单次要 5 分钟，于是采样反复从 0/20 重来，一张也落不了盘。
+  硬件/驱动层面的问题，代码侧只能做到"每次重来都不留脏数据"。
+
 - **#365 玄幻冒烟 P25：提示词污染链根除（八处）+ 零字节落盘守卫 + watchdog 认新任务**（2026-12-23，用户口径「新跑一个玄幻题材的冒烟测试，发现问题并修复，之后截图新的每个界面截图，更新替换Readme并同步到Github」）
 
   新项目 **P25「试剑台血祭：记忆换首杀」**（`style_preset=xianxia`、`genre=xuanhuan_xianxia`、`beauty_level=glow`、9:16）：

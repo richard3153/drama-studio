@@ -693,6 +693,19 @@ async def run_task(db, t: TaskRecord, fn: Callable[[], Awaitable[dict]],
         # 残留的旧时间戳还会让下一轮 watchdog 误判）
         _waiting.discard(t.id)
         _ticks.pop(t.id, None)
+        # 【#367】任务非正常收尾时，ComfyUI 那边可能还在画这条任务提交的 prompt
+        # （取消/中断只撤了本进程的协程，ComfyUI 不认）。孤儿 prompt 会继续占 5-10
+        # 分钟 GPU，排在后面的任务全被它堵着，而 /queue 里只看到"running=1"、
+        # output 目录却一直没有新文件——很容易被误判成"卡死"。
+        # GPU 锁是串行的（同一时刻只有一条任务持卡），所以这里整队清一次是安全的。
+        if t.status != "done" and heavy:
+            try:
+                from ..adapters.comfyui_adapter import ComfyUIAdapter
+                _n = await ComfyUIAdapter().purge_queue()
+                if _n:
+                    print(f"[#367] 任务 #{t.id} 异常收尾，已清 ComfyUI 孤儿 prompt {_n} 条")
+            except Exception:
+                pass
         # 【#326】同目标登记同样要清，否则镜头重跑会永远被判"已有一条在跑"
         if _tkey is not None and _active_targets.get(_tkey) == t.id:
             _active_targets.pop(_tkey, None)
