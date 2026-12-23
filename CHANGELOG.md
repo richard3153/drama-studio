@@ -31,12 +31,22 @@
   API `GET/POST /projects/{pid}/anchor-lexicon`。音频侧 `_conform_audio` 在 loudnorm 后挂
   `native_master_af()` 包络：每镜**前 5 秒原生音轨 0dB（母带）**，5 秒后降到 -5dB 让位 BGM/配音/音效。
 
-  **实测到位的部分**：模块编译 + 导入；`angle_of` 中英写法都认；锚点词库实建；`tail_frames` 从
+  **实测**：模块编译 + 导入；`angle_of` 中英写法都认；锚点词库实建；`tail_frames` 从
   `p23_s1_video_00001__lc.mp4` 末尾抽到 3 张清晰帧；`color_lut` 产出的 `lutrgb` 式子 ffmpeg 实跑通过；
   5 秒包络 + loudnorm 组合在 6 秒音轨上实跑通过；`take_groups` 在 P24 ep12 上归成 18 组。
-  **没跑成**：三空景与局部精修的 GPU 实跑——ComfyUI 每次提交 Qwen 就整体重启
-  （`Initial CUDA memory: 2.54GB free / 8.00GB total`，空载已被占 5~7G），22:2x 整机进程还重启过一次，
-  连带把 P24 整集首帧批次（task 2456）打断。补跑命令：`python p24_craft_verify.py retouch 175` / `angles 21`。
+
+  **①④ GPU 实跑（补齐）**：④ 局部精修 `p24_s9_first_rt_02_` 逐像素比原合成图，差集 8.34%、
+  **框外不同像素 0**（全量扫描；第一版因羽化外洩差集 15.4%、框外有零星改动 → `_feather_mask`
+  改「模糊后乘硬框」，alpha 只往框内起坡）。① 三空景 front/left45/reverse 三张齐出，全无人；
+  **反打返工两次**：和正面同一版（落地窗仍在背景）→ ①机位句改写成 180° 转身（窗在镜头背后、
+  正前方是进门那面墙）②反打**换 seed**（`_run_board_parts` job 支持第 6 项单独 seed，同 seed 会
+  复用同一版布局）③反打**把设定里窗/夜景分句整段摘掉**（`strip_window_segments` + `REVERSE_WALL_CLAUSE`）
+  + 负向压窗景，第三版才是真的反打（背景是带门的素墙、窗在侧墙）。
+
+  **环境侧**：ComfyUI 提交即重启时任务报 `任务已从 ComfyUI 队列消失`；卡在「首帧质检」的整集批次
+  （task 2456）会**假死**在 5% 却已不在 ComfyUI 队列里、还占着 GPU 串行锁——要手动 cancel；
+  冷启动 7~14 分钟，起来前提交一律 `All connection attempts failed`（记 interrupted，可 retry）。
+  本轮还顺手修掉 `generate_scene_angles` 里 `Scene` 未导入的 `NameError`（scene_angles 任务 0% 即 failed）。
 
 - **#363 P24 冒烟（都市悬疑 / 电影写实）：拆解层 5 个 P0/P1 + 资产层 3 类串味**（2026-12-23，用户原话「新跑冒烟测试，查找问题和BUG并修复」）
 

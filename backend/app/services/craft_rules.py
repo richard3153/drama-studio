@@ -49,15 +49,34 @@ _ANGLE_CLAUSE = {
     "left45": ("camera rotated 45 degrees to the left of the centre axis, three-quarter view of "
                "the room, 24mm wide lens, camera height 1.55 m, eye level, the left wall and the "
                "back wall both visible in perspective"),
-    "reverse": ("reverse angle, camera placed on the opposite side of the room and aimed back at "
-                "the wall the front camera faces, 24mm wide lens, camera height 1.55 m, eye level, "
-                "the doorway and the foreground furniture now seen from behind, same room same "
-                "furniture same wall colour"),
+    "reverse": ("reverse angle, 180-degree turn: the camera stands where the far end of the room "
+                "is, with its back to the window and the window OUT of frame behind the lens, "
+                "aiming back across the room at the entrance wall — the door / doorway wall is "
+                "now the background directly ahead, the floor and the furniture between camera "
+                "and door lead away from the lens, 24mm wide lens, camera height 1.55 m, eye "
+                "level, same room same furniture same wall colour, lighting direction flipped"),
 }
 
 _EMPTY_CLAUSE = ("completely empty location, establishing plate, no people, no characters, "
                  "no human figures, nobody in frame, no silhouettes, no mannequins, "
                  "clean architectural plate of the set only")
+
+# 反打要拍「进门那面墙」。场景设定里只要写了落地窗/城市夜景，模型无论机位怎么写都会
+# 把那面窗端端正正画在背景（P24 画室连出两版都这样），所以反打这一张要把"窗"从句子里摘掉，
+# 靠负向再压一遍，画面才真的转到房间另一头。
+_WINDOW_SEG_RE = re.compile(
+    r"window|skyline|city ?view|cityscape|glass wall|floor[- ]to[- ]ceiling|night view|"
+    r"city lights|落地窗|大窗|窗景|窗外|夜景|城市天际", re.I)
+
+REVERSE_WALL_CLAUSE = ("the wall directly ahead is the plain entrance wall of the same room: "
+                       "painted plaster, a doorway, coat hooks, no glass, no view outside")
+
+
+def strip_window_segments(prompt: str) -> str:
+    """把提示词里提到窗/夜景的分句整段摘掉（反打专用）。"""
+    segs = [s.strip() for s in str(prompt or "").replace("；", ",").split(",")]
+    keep = [s for s in segs if s and not _WINDOW_SEG_RE.search(s)]
+    return ", ".join(keep)
 
 
 def assets_dir(pid: int) -> Path:
@@ -399,14 +418,23 @@ def color_lut_for_clips(prev_clip: dict, cur_clip: dict, work: Path) -> str:
 
 def _feather_mask(size: tuple[int, int], box: tuple[int, int, int, int],
                   feather: int = 24):
-    """在整图尺寸上生成一张"框内 255、边界羽化"的单通道遮罩。"""
-    from PIL import Image, ImageDraw, ImageFilter
+    """框内 255、**只往框内羽化**的单通道遮罩。
+
+    【#364 实测修】直接高斯模糊矩形会把 alpha 洇到框外（P24 s9 实测差集
+    15.4%、框外还有零星像素被改），"只改 5%~8% 面积"这条验收就不成立。
+    这里模糊后再乘一张硬框——边界处 alpha 从 0 起坡，框外恒为 0：
+    贴回去之后**框外像素与原图逐位相同**。
+    """
+    from PIL import Image, ImageDraw, ImageFilter, ImageChops
     w, h = size
     m = Image.new("L", (w, h), 0)
     d = ImageDraw.Draw(m)
     d.rectangle(box, fill=255)
     if feather > 0:
         m = m.filter(ImageFilter.GaussianBlur(feather))
+        hard = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(hard).rectangle(box, fill=255)
+        m = ImageChops.multiply(m, hard)
     return m
 
 

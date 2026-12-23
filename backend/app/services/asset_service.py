@@ -8,7 +8,7 @@ from pathlib import Path
 from ..adapters.comfyui_adapter import ComfyUIAdapter
 from ..aspect import asset_dims
 from ..config import ASSETS_ROOT
-from ..db import AssetImage, Project
+from ..db import AssetImage, Project, Scene
 from ..scheduler.vram import pick_model, registry
 from ..style_presets import (ANTI_OVER_RENDER_NEG, CHAR_SHEET_NEG, CHAR_VIEW_NEG,
                              QUALITY_SUFFIX, QUALITY_SUFFIX_ENV, character_view_prompt,
@@ -2704,14 +2704,19 @@ async def _run_board_parts(comfy, model, family, template_name, jobs, save_root:
     from ..scheduler.queue import update_progress
     got: dict[str, Path] = {}
     step = 0.72 / max(1, len(jobs))
-    for i, (key, prompt, pw, ph, neg) in enumerate(jobs):
+    for i, job in enumerate(jobs):
+        key, prompt, pw, ph, neg = job[:5]
+        # 【#364 实测】job 允许带第 6 项「单独 seed」：三空景共用一个 seed 时，
+        # 同一个潜空间布局会把反打也画成正面那一版（窗在背景、门在左），
+        # 换 seed 才能真的转到房间另一头。
+        jseed = int(job[5]) if len(job) > 5 else seed
         update_progress(db, task, 0.05 + i * step, f"{tag} {i + 1}/{len(jobs)}：{key}")
         overrides = {
             "positive_text": prompt,
             "negative_text": neg,
             "EmptyLatentImage.width": max(256, int(pw) // 16 * 16),
             "EmptyLatentImage.height": max(256, int(ph) // 16 * 16),
-            "KSampler.seed": seed,
+            "KSampler.seed": jseed,
         }
         overrides.update(_model_family_overrides(model, family))
         # 单格重试一次：ComfyUI 偶尔在换模型/显存碎片时直接报错（实测 "main failed" → 整张板报废），
@@ -3031,7 +3036,20 @@ async def generate_scene_angles(db, task, params: dict) -> dict:
     if not template_name:
         raise RuntimeError(f"family={family} role=scene 尚无模板")
 
-    jobs = [(a, craft.empty_plate_prompt(base, a), w, h, neg) for a in todo]
+    jobs = []
+    for a in todo:
+        jneg = neg
+        jseed = seed
+        jbase = base
+        if a == "reverse":
+            # 反打量的是「进门那面墙」：窗必须在镜头背后（正向已写死），
+            # 负向再压掉窗景，并且正向里把设定中的窗/夜景分句整段摘掉——
+            # 只写"窗在背后"没用，模型照样把落地窗端端正正摆在背景。
+            jbase = f"{craft.strip_window_segments(base)}, {craft.REVERSE_WALL_CLAUSE}"
+            jneg = (neg + ", big window wall, floor-to-ceiling window, city skyline through glass, "
+                          "window frame in the background, same framing as the front view")
+            jseed = seed + 9176
+        jobs.append((a, craft.empty_plate_prompt(jbase, a), w, h, jneg, jseed))
     comfy = ComfyUIAdapter()
     got = await _run_board_parts(comfy, model, family, template_name, jobs,
                                  craft.assets_dir(pid), pid, seed, db, task,
