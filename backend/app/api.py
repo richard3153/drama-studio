@@ -1456,6 +1456,12 @@ async def retry_task(tid: int):
         if t.status in ("running", "pending"):
             raise HTTPException(400, f"任务状态 {t.status} 不可重试")
         params = json.loads(t.params_json or "{}")
+        # 【#384b】角色锚点库按「补缺」语义续跑：原 params 里的 redo=true 是"整批重出"，
+        # 续跑沿用它会从第 1 格起把已出好的 8 格全部重画（4 分钟/张）。实测蓝屏打断在 5/6，
+        # watchdog 连续两次、每次都想重画 6 张。这里落成 redo=false，生成侧据此跳过已有项。
+        if t.type == "character_library" and params.get("redo"):
+            params["redo"] = False
+            t.params_json = json.dumps(params, ensure_ascii=False)
         # 独占类批量任务（整集/整链级别的编排）不允许两条同时跑：它们都会逐镜写同一批产物，
         # 并行就是互相碾压。典型现场：旧的重链被中断晾了几天，用户又点了「全链重刷」发起新链，
         # 之后回去点旧的「继续」→ 两条链同时改同一集的镜头。

@@ -1969,6 +1969,20 @@ async def generate_character_library(db, task, params: dict) -> dict:
         # 钉成 (cid, slot) 派生的稳定值后，同一张脸可以反复调 denoise 对比。
         seed = int(params.get("seed") or 0) or ((cid * 100003 + slot * 7919) % (2 ** 31 - 1))
         prefix = f"drama_studio/p{pid}_charlib_{lib}_{cid}_{slot:02d}"
+        # 【#384b】redo=false（点「继续」/ 看门狗自动续跑）只补缺：已有合格产物的条目直接跳过。
+        # 现场：整机蓝屏把 6 张动作任务打断在 5/6，watchdog 按原 params（redo=true）续跑，
+        # 从第 1 张起把已经合格的 4 张又画一遍 —— 4 分钟/张，24 分钟白烧；
+        # 而且新产物与旧产物同名（slot 固定 + seed 固定），覆盖前没有任何提示。
+        if not params.get("redo"):
+            _have = next((x for x in library_of(db, cid, lib)
+                          if x.get("key") == key and x.get("path") and Path(x["path"]).is_file()), None)
+            if _have:
+                print(f"[#384b] {ch.name} {LIB_LABELS.get(lib, lib)}「{label}」已有产物，"
+                      f"跳过（补缺模式）", flush=True)
+                saved.append({"asset_id": _have.get("asset_id"), "path": _have["path"],
+                              "key": key, "label": label, "anchor_en": anchor_en,
+                              "skipped": True})
+                continue
         try:
             if mode == "edit":
                 # 【#381 五修·正解】单图 edit：image1=正面全身立绘，指令只改姿势/手持物。
