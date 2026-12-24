@@ -1,5 +1,43 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#383 Pika Flex 6 步 × ref2va：接线成功、加速 3.1×，但抽帧判废，两个 Pika 档一并标 broken**（2026-12-24）
+
+  **接线**：ComfyUI 的 `models/loras/` 里原本有两份 Pika 蒸馏 LoRA，ref2va 那只
+  （`pika_h3_flex_ref2va_v1_bf16`，1.82 GB）一直没接。照官方模板
+  `video_pika_h3_flex_ref2va.json` 落成 `backend/workflows/video_h3_pika6_ref2va.json`：
+  `ref2va_pruned_int8_convrot` 底模 + `LoraLoaderModelOnly`(116, strength 1.0)（`BasicGuider.model`
+  接 LoRA 输出而非底模，接错等于没上蒸馏）+ `lcm` + `ManualSigmas` 七断点
+  `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0` + `MiniMaxH3ReferenceToVideo`
+  留在 104 号节点（`video_refs.attach()` 硬编码该 id）。`models.yaml` 加 `vid_h3_pika6_r2va`，
+  `shot_service.py` 四处登记（`VIDEO_WF_BY_MODEL` / r2v 触发元组 / `_R2V_TPL` / `_EST`）。
+
+  **跑通且快**：task 2560（shot 192 / seed 1234567 / 5 s / 544×960）**303.0 s 出片**，
+  比 `vid_h3_ref2va` 的 937.9 s 快 **3.1×**，日志「采样 1/6」正常推进。
+
+  **但画面是废的**：抽 0/1/2/3/4/4.9 s 六帧，整片只有蓝紫色块与几个深色斑团，
+  没有人形、没有试剑台、没有剑；邻像素差 0.67–1.48（正常帧 2–4），是"被抹平"不是"带噪点"。
+  回头抽同镜同 seed 的 `vid_h3_pika6`（fl2va 6 步）——**同样糊块，形态一模一样**；
+  而 `vid_h3_ref2va`（25 步）与 `vid_h3_turbo`（8 步 LoRA / 4 步）在同一台机器、同一只 VAE 上画面正常。
+  四格对照存 `docs/img/h3_pika_broken_ab.png`。
+
+  **两轮排除**：① 换官方同款 `minimax_h3_video_vae_int8_convrot`（task 2561）——画面没机会验证，
+  3 GB int8 VAE 与 20 GB staged 底模抢显存，加载 8 分钟、**17 分 45 秒仍未跑完一轮**，中断回滚；
+  ② 换 `res_multistep`（turbo 档验证可用的那只，task 2562）——**每步约 7 分钟**，
+  15 分钟才到「采样 2/6」，6 步需 40+ 分钟，已取消。
+
+  **结论**：Pika Flex 是**满分辨率蒸馏**（官方 1344×768 + `ResolutionSelector` 0.98 / 32 对齐），
+  本机 8G 只能跑 544×960（面积约 1/2.4），6 步没容错空间，直接塌成色块。
+  `vid_h3_pika6` 与 `vid_h3_pika6_r2va` 都标 `broken: true` + `broken_reason`，从下拉消失、
+  显式点名提交直接 400；工作流留盘并在文件顶部写判废说明。想要"参考图 + 快"现阶段只能吃
+  `vid_h3_ref2va` 的 ~940 s，或退回无参考图的 `vid_h3_turbo`（437 s）。
+
+  **顺手修**：侧车 `steps` 对 `ManualSigmas` 档会写死 25（只读 `BasicScheduler` / pi-Flow Scheduler）——
+  改成无 scheduler 节点时按 sigma 断点数 - 1 记，`scheduler` 记 `manual-sigmas`，
+  否则日后"按原配方区间重拍"会走出完全不同的 sigma 链。
+
+  **规律**：蒸馏档（步数 ≤8）对分辨率与画幅比极度敏感；`status=done` + 耗时正常 ≠ 出片，
+  视频档验收必须抽帧看图（#380 立过，这次又验证一遍）。
+
 - **#382 表情提示词公式库：59 条中文公式 + 英文肌肉串，进库 / 可取词 / 可按条出图**（2026-12-24）
 
   新增 `backend/app/services/expression_lib.py`：`ITEMS` 59 条（key 全英文短键 + 中文标签 + 中文公式原文 +

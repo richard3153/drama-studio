@@ -18,8 +18,8 @@ ComfyUI 模型根（本机）：`D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\Comfy
 | `minimax_h3_sol_vae_fp16.safetensors` | `vae` | 3.35 GB | 同上 fp16 版（8G 实测更慢，只留作对照） | `models.h3_vae = <文件名>` |
 | `minimax_h3_latent_upscaler_3d_v1_bf16.safetensors` | `latent_upscale_models` | 0.64 GB | latent 域 3D 放大（解码前放大，时序一致） | `models.h3_upscale` |
 | `minimaxh3_*.safetensors` ×10 | `embeddings` | 0.5–1.4 GB | 官方 10 个镜头语言母题 | `models.h3_embeds` |
-| `pika_h3_flex_fl2va_v1_bf16.safetensors` | `loras` | 1.82 GB | Pika 的 H3 6 步蒸馏 LoRA（fl2va） | 档位 `vid_h3_pika6` |
-| `pika_h3_flex_ref2va_v1_bf16.safetensors` | `loras` | 1.82 GB | 同上 ref2va 版（配 `vid_h3_ref2va` 用，**未接**） | — |
+| `pika_h3_flex_fl2va_v1_bf16.safetensors` | `loras` | 1.82 GB | Pika 的 H3 6 步蒸馏 LoRA（fl2va） | 档位 `vid_h3_pika6`（**实测判废**，见 §六） |
+| `pika_h3_flex_ref2va_v1_bf16.safetensors` | `loras` | 1.82 GB | 同上 ref2va 版（官方配 `ref2va_pruned_int8_convrot`） | 档位 `vid_h3_pika6_r2va`（**实测判废**，见 §六） |
 | `minimax_h3_fl2va_pruned_w6a8.safetensors` | `diffusion_models` | 14.89 GB | 6bit 权重 + 8bit 激活底模（比 int8 小 24%） | 档位 `vid_h3_w6a8` |
 
 明确**没下**（用户口径"7 不要"）：`minimax_h3_fl2va_bf16` / `ref2va_bf16`（各 61.7 GB）、
@@ -106,7 +106,8 @@ ComfyUI 模型根（本机）：`D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\Comfy
 
 | 档位 | 工作流 | 底模 | 说明 |
 | --- | --- | --- | --- |
-| `vid_h3_pika6` | `video_h3_pika6.json` | int8 + Pika fl2va LoRA | 6 步蒸馏：`lcm` 采样器 + `ManualSigmas` 七断点 `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0` |
+| `vid_h3_pika6` | `video_h3_pika6.json` | int8 + Pika fl2va LoRA | 6 步蒸馏：`lcm` 采样器 + `ManualSigmas` 七断点 `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0`；**实测出糊块，已标 `broken`（§六）** |
+| `vid_h3_pika6_r2va` | `video_h3_pika6_ref2va.json` | `ref2va_pruned_int8_convrot` + Pika ref2va LoRA | 同配方接到参考生视频（参考图装配与 `vid_h3_ref2va` 共用）；**实测出糊块，已标 `broken`（§六）** |
 | `vid_h3_w6a8` | `video_h3_w6a8.json` | `minimax_h3_fl2va_pruned_w6a8` | 与 turbo 同结构，只换权重；ComfyUI 的 `quant_ops` 里注册为 `w6a8_int8` |
 | `vid_h3_r2v` | 先按 `video_h3_i2v.json` 装，参考图齐了换 `video_h3_r2v.json` | int8 fl2va | 参考生视频（旧 #354 实验路径转正式档） |
 | `vid_h3_ref2va` | 同上，换 `video_h3_ref2va.json` | `minimax_h3_ref2va_pruned_int8_convrot` | **参考图专用底模**（本地早就有 19.53 GB 那份，一直没接） |
@@ -131,13 +132,14 @@ ComfyUI 模型根（本机）：`D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\Comfy
 | 档位 | 耗时 | 说明 |
 | --- | --- | --- |
 | `vid_h3_turbo`（冷启） | 655.3 s | ComfyUI 14:07 才把 20 GB int8 底模 staged 完，这 4 分钟不该算进模型速度 |
-| `vid_h3_pika6` | **413.6 s** | 复用缓存，LoRA 已挂 |
+| `vid_h3_pika6` | **413.6 s** | 复用缓存，LoRA 已挂；**耗时没错，但这档出的是糊块（§六），数字只作反面参考** |
 | `vid_h3_turbo`（热态） | **437 s** | 公平基线 |
 | `vid_h3_w6a8` | 552.7 s | 含 14.89 GB 权重冷加载；staged **15240 MB**（int8 是 19995 MB），省 24% 显存/磁盘 |
 
 结论：
 * **②Pika 6 步 vs turbo 4 步：热态几乎持平（413.6 s vs 437 s，快 5%）**，之前那个 1.58× 是拿 turbo 冷启
-  算的，不成立。既然不省时间，**不转默认档**，`vid_h3_pika6` 保留为可选档（画质风格另说，需人眼比）。
+  算的，不成立。既然不省时间，**不转默认档**；后续抽帧还发现它出的是糊块（§六），现**已判废并标 `broken`**。
+  省时间的正确选择是 `vid_h3_turbo`（4 步，热态 437 s，画面正常）。
 * **⑤w6a8 可以跑、不更快**：同一 turbo 4 步结构，只换权重，速度落在 int8 同量级；它的价值是省 5 GB 磁盘
   与 24% 显存，适合同时要开别的模型时用。
 * 时间大头不在采样：437 s 里视频 VAE 解码 ≈ 140 s（#370 实测），换成 Sol-VAE 也不减。
@@ -154,6 +156,7 @@ ComfyUI 模型根（本机）：`D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\Comfy
 | `vid_h3_r2v` | `video_h3_r2v.json` | fl2va int8 | 25 | **954.8 s**（3 张参考图） |
 | `vid_h3_ref2va` | `video_h3_ref2va.json` | ref2va int8 | 25 | **937.9 s**（3 张参考图，`ref_images=3`、`<Picture>` 编号 3 处都进了侧车） |
 | `vid_h3_ref2va_w6a8` | `video_h3_ref2va_w6a8.json` | ref2va w6a8 | 25 | **828.9 s，但整条片子是废片**（见下） |
+| `vid_h3_pika6_r2va` | `video_h3_pika6_ref2va.json` | ref2va int8 + Pika ref2va LoRA | 6 | **303.0 s（3.1× 加速）但出糊块**，已判废（见 §六） |
 
 > 口径说明：`vid_h3_ref2va` 那次同时开着手动母题 `storm_magic`（两个变量），所以它的画面偏中近景，
 > 不能当"纯参考图"的构图基准；`<Picture>` 编号与 `ref_images=3` 是这一跑的证据，构图差异归 embedding。
@@ -178,7 +181,82 @@ task 2535 用 `vid_h3_ref2va_w6a8` 跑同一镜（shot 192 / seed 1234567 / 5 s 
 ![ref2va w6a8 废片帧](img/h3_ref2va_w6a8_broken.png)
 
 参考生视频比 turbo 4 步慢一个量级的原因很直白：这些模板走的是**全量 25 步**，不是蒸馏档。
-想要"参考图 + 快"，得等 Pika 的 ref2va LoRA（`pika_h3_flex_ref2va_v1_bf16` 已下完但还没接第二档 sigma）。
+「参考图 + 快」这条路 2026-12-24 试过了（`vid_h3_pika6_r2va`，303 s，快 3.1×），但画面废，见下节。
+
+## 五点五、Pika Flex 6 步 × ref2va 接线与判废（#383，2026-12-24）
+
+### 接线（已完成）
+
+ComfyUI 的 `models/loras/` 里原本就躺着**两份** Pika 蒸馏 LoRA，ref2va 那只一直没接：
+
+| LoRA | 已用档位 |
+| --- | --- |
+| `pika_h3_flex_fl2va_v1_bf16.safetensors` | `vid_h3_pika6` |
+| `pika_h3_flex_ref2va_v1_bf16.safetensors` | 本轮接成 `vid_h3_pika6_r2va` |
+
+官方模板 `video_pika_h3_flex_ref2va.json`（ComfyUI venv 的 `comfyui_workflow_templates_json/templates/`）
+给了配对配方，照着落成 `backend/workflows/video_h3_pika6_ref2va.json`：
+
+* 底模 `minimax_h3_ref2va_pruned_int8_convrot`（ref2va 专用，不是 fl2va）；
+* `LoraLoaderModelOnly` = `pika_h3_flex_ref2va_v1_bf16`，strength 1.0，**`BasicGuider.model` 必须接 LoRA 输出**（接底模等于没上蒸馏）；
+* `lcm` 采样器 + `ManualSigmas` 七断点 `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0`；
+* `MiniMaxH3ReferenceToVideo` 留在 **104 号节点**（`video_refs.attach()` 硬编码这个 id）。
+
+`models.yaml` 新增 `vid_h3_pika6_r2va`，`shot_service.py` 四处登记（`VIDEO_WF_BY_MODEL` / r2v 触发元组 /
+`_R2V_TPL` / `_EST`），参考图装配与 `vid_h3_ref2va` 完全共用。
+
+**跑通了、也快了**：task 2560（shot 192 / seed 1234567 / 5 s / 544×960）**303.0 s 出片**，
+比 int8 的 937.9 s 快 **3.1×**；日志里「采样 1/6」正常推进，说明 LoRA 与 sigma 链都生效了。
+
+### 但出的是糊块（抽帧判读）
+
+抽 0/1/2/3/4/4.9 s 六帧：整片只有蓝/紫大色块与几个深色斑团，**没有人形、没有试剑台、没有剑**。
+邻像素差 0.67–1.48（正常帧 2–4），也就是"画面被抹平"而不是"带噪点"。
+
+![Pika Flex 6 步 vs 正常档对照](img/h3_pika_broken_ab.png)
+
+同一镜、同一 seed 的四个档位放在一起看很清楚：上面两格是 Pika 6 步（fl2va / ref2va 两版都糊，形态一模一样），
+下面两格是 `vid_h3_ref2va`（25 步）与 `vid_h3_turbo`（8 步 LoRA / 4 步），画面正常。
+
+### 两轮排除性实验
+
+| 假设 | 做法 | 结果 |
+| --- | --- | --- |
+| VAE 不配（convrot 底模配了 fp16 VAE） | 换官方同款 `minimax_h3_video_vae_int8_convrot`（task 2561） | **画面没机会验证**：3 GB int8 VAE 与 20 GB staged 底模抢显存，加载 8 分钟、**17 分 45 秒仍未跑完一轮**（int8 全量 25 步才 937 s）→ 本机不可用，已中断并回滚 fp16 |
+| 采样器不对（`lcm` 在 H3 上不稳） | 换 `res_multistep`（turbo 档验证可用的那只，task 2562） | **每步约 7 分钟**，15 分钟才「采样 2/6」，6 步需 40+ 分钟 → 不可用，已取消 |
+
+反过来，`vid_h3_ref2va`（fp16 VAE + 25 步）和 `vid_h3_turbo`（fp16 VAE + 4 步）**同一台机器、同一只 VAE 都正常**，
+所以问题不在 VAE、不在显存、不在参考图装配，而在 **Pika Flex 这套 6 步蒸馏配方本身**。
+
+### 结论：判废
+
+官方模板给的是 **1344×768 满分辨率 + `ResolutionSelector`（0.98 缩放、32 对齐）**，蒸馏轨迹是在那个面积上标的；
+本机 8G 只能跑 544×960（面积约 1/2.4），6 步走完模型没收敛，直接塌成色块。
+这也是 `lcm` 6 步反而比 25 步更"模糊"的原因——步数少到没有容错空间。
+
+处置：
+
+* `models.yaml` 给 `vid_h3_pika6` 与 `vid_h3_pika6_r2va` 都标 `broken: true` + `broken_reason`；
+* 两者从所有下拉里消失（`_model_options()` 过滤），显式点名提交直接 400；
+* 工作流文件与权重保留在盘上（`video_h3_pika6_ref2va.json` 顶部写了判废说明），**别重跑**；
+* 想要"参考图 + 快"，现阶段只能接受 `vid_h3_ref2va` 的 ~940 s，或者走 `vid_h3_turbo`（无参考图，437 s）。
+
+> 如果哪天升到 16G+ 显存，值得用官方 1344×768 复测一次——那时才谈得上"Pika 6 步能不能用"。
+> 顺带记一条规律：**蒸馏档（步数 ≤8）对分辨率/画幅比极度敏感，抽帧验收必须做，跑通 ≠ 出片**。
+
+### 顺手修掉的一个记账 bug
+
+侧车 `*.json` 里 `steps` 对 `ManualSigmas` 档会写死 25（因为只读 `BasicScheduler` / pi-Flow Scheduler）。
+改成：没有 scheduler 节点时按 sigma 断点数 - 1 记，并把 `scheduler` 记成 `manual-sigmas`，
+否则日后"按原配方区间重拍"会走出完全不同的 sigma 链。
+
+## 六、还没验证 / 已知边界
+
+1. **`ltx_short_shot_*` 三个键只是修好了"能存"**，没有实跑验证对 LTX 短片分支的影响。
+2. **`vid_h3_ref2va_w6a8` 已判定废片并禁用**（见「五」末尾），根因未定，暂时别花时间重跑。
+3. **Pika Flex 6 步两档（fl2va / ref2va）已判废**（见「五点五」）：接线与加速都成立（303 s / 3.1×），
+   但 544×960 下出糊块，需 1344×768 满分辨率才有机会，8G 不具备条件。
+4. **`docs/img/h3_pika_broken_ab.png` 是这一判定的证据图**，四格对照同一镜同一 seed，可随时复看。
 
 ### 真 bug ①：侧车记的不是发出去的提示词
 
@@ -217,5 +295,6 @@ task 直接 `failed`，前面 16 分钟的采样全丢。两个任务（2530/253
 
 1. **`ltx_short_shot_*` 三个键只是修好了"能存"**，没有实跑验证对 LTX 短片分支的影响。
 2. **`vid_h3_ref2va_w6a8` 已判定废片并禁用**（见「五」末尾），根因未定，暂时别花时间重跑。
-3. **`pika_h3_flex_ref2va_v1_bf16`（1.96 GB）已下载但未接**：ref2va 档 + Pika 6 步 sigma 的组合没做，
-   接上才有可能把参考生视频从 25 步压到 6 步。
+3. **Pika Flex 6 步两档（fl2va / ref2va）已判废**（见「五点五」）：接线与加速都成立（303 s / 3.1×），
+   但 544×960 下出糊块，需 1344×768 满分辨率才有机会，8G 不具备条件。
+4. **`docs/img/h3_pika_broken_ab.png` 是这一判定的证据图**，四格对照同一镜同一 seed，可随时复看。

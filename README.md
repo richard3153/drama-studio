@@ -362,6 +362,35 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 
 ---
 
+## 本轮（#383，2026-12-24）Pika Flex 6 步 × ref2va：接线成功、快 3.1×，但出糊块，两版一并判废
+
+「参考生视频能不能也压到 6 步」这条线接通了：盘上那两份 Pika 蒸馏 LoRA 里，ref2va 那只
+（`pika_h3_flex_ref2va_v1_bf16`）从来没用过，本轮照官方模板 `video_pika_h3_flex_ref2va.json`
+落成新档 `vid_h3_pika6_r2va`（`ref2va_pruned_int8_convrot` 底模 + LoRA 1.0 + `lcm` +
+七断点 `ManualSigmas`，参考图装配与 `vid_h3_ref2va` 共用）。实跑 task 2560：
+**303.0 s 出片，比 int8 的 937.9 s 快 3.1×**，日志「采样 1/6」正常推进。
+
+**但抽帧一看是糊块**：整片只有蓝紫色块与几个深色斑团，没有人形、没有试剑台、没有剑。
+回头抽同镜同 seed 的 `vid_h3_pika6`（fl2va 6 步）——**同样糊，形态一模一样**；而
+`vid_h3_ref2va`（25 步）与 `vid_h3_turbo`（8 步 LoRA / 4 步）在同一台机器、同一只 VAE 上画面正常。
+
+| 假设 | 做法 | 结果 |
+|---|---|---|
+| VAE 不配 | 换官方同款 `minimax_h3_video_vae_int8_convrot` | 3 GB int8 VAE 与 20 GB 底模抢显存，17 分 45 秒没跑完一轮，中断回滚 |
+| 采样器不对 | 换 `res_multistep` | 每步约 7 分钟，6 步要 40+ 分钟，取消 |
+
+结论：Pika Flex 是**满分辨率蒸馏**（官方 1344×768 + `ResolutionSelector`），8G 只能跑 544×960
+（面积约 1/2.4），6 步没有容错空间，直接塌成色块。两档都标 `broken: true`
+（下拉隐藏、点名提交 400），工作流留盘并写了判废说明。想要「参考图 + 快」现阶段只能吃
+`vid_h3_ref2va` 的 ~940 s，或退回无参考图的 `vid_h3_turbo`（437 s）。
+
+![Pika Flex 6 步与正常档的四格对照](docs/img/h3_pika_broken_ab.png)
+
+顺手修了侧车记账：`ManualSigmas` 档原本会把 `steps` 写死 25，改成按 sigma 断点数 - 1 记、
+`scheduler` 记 `manual-sigmas`，否则按原配方区间重拍会走出另一条 sigma 链。
+
+---
+
 ## 本轮（#382，2026-12-24）表情提示词公式库：59 条中文公式进库，可取词、可按条出图
 
 把一份《AI 人物表情提示词公式》图表（七大情绪类共 59 条 + 末尾 11 个通用光影词）做成程序里的第三套表情资产：
@@ -497,8 +526,8 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 「定格」→「时间定格/画面定格」——母题挂错等于给模型一条假指令。
 
 **④ 四个新档位**：`vid_h3_pika6`（Pika 6 步蒸馏：int8 底模 + fl2va LoRA 1.0 + `lcm` + `ManualSigmas`
-七断点）、`vid_h3_w6a8`（14.89 GB 6bit 底模，`quant_ops` 里注册为 `w6a8_int8`）、`vid_h3_r2v` /
-`vid_h3_ref2va`（参考生视频：前者拿 fl2va 主模型硬吃参考图，后者用本地一直没接的
+七断点，**后经抽帧判废**，见下）、`vid_h3_w6a8`（14.89 GB 6bit 底模，`quant_ops` 里注册为 `w6a8_int8`）、
+`vid_h3_r2v` / `vid_h3_ref2va`（参考生视频：前者拿 fl2va 主模型硬吃参考图，后者用本地一直没接的
 `minimax_h3_ref2va_pruned_int8_convrot` 专用底模）。后两档在 `VIDEO_WF_BY_MODEL` 里**登记成
 `video_h3_i2v.json`**：r2v 模板没有 `MiniMaxH3ImageToVideo` 节点，参考图凑不出来时必须能退回纯 i2v，
 否则 `apply_overrides` 找不到节点直接 400。
@@ -508,22 +537,23 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 `ltx_short_shot_max` / `ltx_short_shot_enabled` 在 settings.yaml 与 UI 里都有却不在白名单，保存静默丢弃，
 补进白名单后又因 `DEFAULTS` 缺键 `KeyError`。两处都补齐，`PUT /api/settings` 越界直接 400。
 
-**未验证（照实写）**：`vid_h3_ref2va` 未出片；`h3_embeds` 的画面效果没人眼对比；`ref2va_pruned_w6a8`
-（14.89 GB）下到 2.3 GB 中断、档位未建；`ltx_short_shot_*` 只修好了「能存」。
+**未验证（照实写）**：`h3_embeds` 的画面效果只做过一次四格对比（`docs/img/h3_embed_ab.png`），
+未做多镜确认；`ref2va_pruned_w6a8`（14.89 GB）下到 2.3 GB 中断、档位未建；
+`ltx_short_shot_*` 只修好了「能存」。（`vid_h3_ref2va` 后来已出片，见 #378；Pika 6 步两档已判废，见 #383。）
 
 ### 一镜 A/B 结果（#377，shot 192 / seed 1234567 / 5 s / 124 帧 / 544×960）
 
 | 档位 | 耗时 | 口径 |
 |---|---|---|
 | `vid_h3_turbo` 冷启 | 655.3 s | 含 20 GB int8 底模 staged 的 4 分钟，不能算模型速度 |
-| `vid_h3_pika6` | **413.6 s** | 复用缓存 |
+| `vid_h3_pika6` | **413.6 s** | 复用缓存（**该档出的是糊块，见 #383**） |
 | `vid_h3_turbo` 热态 | **437 s** | 公平基线 |
 | `vid_h3_w6a8` | 552.7 s | 含 14.89 GB 权重冷加载；staged 15240 MB（int8 是 19995 MB） |
 
-**结论：Pika 6 步不转默认档。** 之前那个「1.58× 加速」是拿 turbo 冷启算出来的，热态一比只有 5%
-（413.6 vs 437 s），省不下时间就没有理由改默认。`vid_h3_w6a8` 能跑、不更快，价值在省 5 GB 磁盘与
-24% 显存。顺带把 `_EST` 耗时文案改成按档位查表 —— 之前 pika6 / w6a8 / ref2va 全被写成
-「int8 全量 25 步」，与实际步数不符。
+**结论：Pika 6 步不转默认档**，后来抽帧还发现它出的是糊块、两版都已标 `broken`（见 #383）。
+之前那个「1.58× 加速」是拿 turbo 冷启算出来的，热态一比只有 5%（413.6 vs 437 s）。`vid_h3_w6a8`
+能跑、不更快，价值在省 5 GB 磁盘与 24% 显存。顺带把 `_EST` 耗时文案改成按档位查表 —— 之前
+pika6 / w6a8 / ref2va 全被写成「int8 全量 25 步」，与实际步数不符。
 
 **embedding 解析已查实**：用 ComfyUI 自带 python 调 `load_embed(..., 5120, embed_key="qwen3vl_32b")`，
 10 个文件全部返回 `[N, 5120] bf16`；反向对照（故意写错名字）在最小工作流里**同样 success** ——
@@ -1378,7 +1408,10 @@ drama-studio/
 - 任务待办里的"前面还有 N 条"是创建时快照，不随后续执行刷新（措辞问题，不影响排队）。
 - H3 长采样在 8GB 上仍可能崩（20G 底模换页），长镜建议落 960 或改 WAN/LTX 档。
 - `minimax_h3_sol_vae_*` 在 8G 上**不解码提速**（int8 与原 fp16 持平、fp16 慢 2.5×），默认 `off`；16G 以上可试 `auto`。
-- `models.h3_upscale`（latent 域放大）与 `vid_h3_pika6` / `vid_h3_w6a8` / `vid_h3_ref2va` 三个档位**尚无整镜实跑数据**，只做了模板改写自检。
+- `models.h3_upscale`（latent 域放大）在 8G 上**不实用**（同镜跑到 50 分钟才过 3/4 步，未放大只要 437 s），默认 `0`。
+- `vid_h3_pika6` / `vid_h3_pika6_r2va`（Pika Flex 6 步蒸馏）**已判废**：544×960 竖屏出糊块，需官方 1344×768 满分辨率（#383）。
+- `vid_h3_ref2va` / `vid_h3_r2v` 已整镜实跑（937.9 s / 954.8 s）；`vid_h3_w6a8` 已实测能跑不更快。
+- `vid_h3_ref2va_w6a8` 出 8×8 块噪，已禁用（#380）。
 - 研究雷达只给建议，不会自己改代码；"采用"只是记账。
 
 ---

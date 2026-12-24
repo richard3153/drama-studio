@@ -94,6 +94,10 @@ VIDEO_WF_BY_MODEL = {
     # （14.89 GiB）下完后补的档位。与 int8 版只差 UNETLoader 的权重，
     # 8G 上 staged 从 19.5G 降到 14.9G，长片/多参考图时更不容易被换页拖死。
     "vid_h3_ref2va_w6a8": "video_h3_i2v.json",
+    # 【#383】Pika Flex 6 步 × ref2va：官方模板 video_pika_h3_flex_ref2va 的同款配方——
+    # ref2va 底模 + **ref2va 专用**的 pika_h3_flex_ref2va LoRA（与 fl2va 那只不是一份权重）
+    # + lcm + 6 段手动 sigma。同样先按 i2v 装模板，真模板在 r2v 分支里换。
+    "vid_h3_pika6_r2va": "video_h3_i2v.json",
     # 【#375】w6a8 6bit 底模档：模板与 turbo 完全一致，只把 UNETLoader 的权重换成
     # `minimax_h3_fl2va_pruned_w6a8.safetensors`（14.89 GiB，比 int8 小 24%）。
     "vid_h3_w6a8": "video_h3_w6a8.json",
@@ -9853,7 +9857,8 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         # 【#374】三个触发口：显式 `params.video_refs / params.r2v`（单镜试跑），
         # 或者干脆选了 `vid_h3_r2v` 档（整批/默认档）——档位本身就代表"要参考生视频"。
         if bool(params.get("video_refs") or params.get("r2v")
-                or model_key in ("vid_h3_r2v", "vid_h3_ref2va", "vid_h3_ref2va_w6a8")):
+                or model_key in ("vid_h3_r2v", "vid_h3_ref2va", "vid_h3_ref2va_w6a8",
+                                 "vid_h3_pika6_r2va")):
             try:
                 from . import video_refs as _vrefs
                 refs = await asyncio.to_thread(_vrefs.collect, db, shot)
@@ -9864,6 +9869,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                         "vid_h3_r2v": "video_h3_r2v.json",
                         "vid_h3_ref2va": "video_h3_ref2va.json",
                         "vid_h3_ref2va_w6a8": "video_h3_ref2va_w6a8.json",
+                        "vid_h3_pika6_r2va": "video_h3_pika6_ref2va.json",
                     }
                     wf = comfy.load_template(_R2V_TPL.get(model_key, "video_h3_r2v.json"))
                     _sent_prompt = _vrefs.prompt_prefix(refs) + prompt
@@ -9946,6 +9952,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             "vid_h3_r2v": "参考生视频：多 8 张参考图的 VAE 编码，比 i2v 慢一档",
             "vid_h3_ref2va": "参考生视频（ref2va 专用底模）：多 8 张参考图编码，比 i2v 慢一档",
             "vid_h3_ref2va_w6a8": "参考生视频（ref2va 6bit 底模）：省 24% 权重量，速度与 int8 同量级",
+            "vid_h3_pika6_r2va": "参考生视频（Pika 6 步蒸馏 + ref2va 底模）：参考图编码照旧，采样只 6 步",
             "vid_h3_pi2": "pi-H3 二步 DWD（草稿档，最快）",
             "vid_h3_pi4": "pi-H3 四步 DWD（质量档）",
         }
@@ -9993,13 +10000,21 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         _ks = next((n for n in wf.values() if n.get("class_type") == "KSamplerSelect"), {})
         _lo = next((n for n in wf.values() if n.get("class_type") == "LoraLoaderModelOnly"), None)
         _ad = next((n for n in wf.values() if n.get("class_type") == "Load LakonLab Adapter"), None)
+        _ms = next((n for n in wf.values() if n.get("class_type") == "ManualSigmas"), {})
+        _ms_sig = ((_ms or {}).get("inputs") or {}).get("sigmas") or ""
+        _steps = (_bs or _ps).get("inputs", {}).get("steps")
+        if _steps is None and _ms_sig:
+            # 【#383】ManualSigmas 档（Pika Flex 6 步这类）没有 BasicScheduler，
+            # 步数 = sigma 断点数 - 1。不补这一段，sidecar 会按默认 25 步记账，
+            # 区间重拍据此复现就会走出完全不同的 sigma 链。
+            _steps = max(1, len([x for x in str(_ms_sig).replace(",", " ").split() if x]) - 1)
         _recipe = {
             "model_key": model_key,
             # 【#360】pi-H3 档没有 BasicScheduler（走 pi-Flow Scheduler 的少步 sigma 链），
             # 步数必须从 pi 节点读，否则 sidecar 会写死 25 步，后续重拍/复现全错。
-            "steps": int((_bs or _ps).get("inputs", {}).get("steps", 25)),
+            "steps": int(_steps or 25),
             "scheduler": (_bs.get("inputs") or {}).get("scheduler") or (
-                "pi-flow" if _ps else "simple"),
+                "pi-flow" if _ps else ("manual-sigmas" if _ms_sig else "simple")),
             "sampler": (_ks.get("inputs") or {}).get("sampler_name", "res_multistep"),
             "lora": ((_lo or {}).get("inputs") or {}).get("lora_name"),
             "adapter": ((_ad or {}).get("inputs") or {}).get("adapter_name"),
