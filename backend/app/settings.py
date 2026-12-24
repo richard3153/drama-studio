@@ -66,10 +66,39 @@ DEFAULTS: dict[str, Any] = {
         # 视频跑到 70 分钟还停在采样 2/4。降到 960（约 0.5MP）把换页压力砍一半，
         # 16G 以上的卡可以调回 1344。
         "h3_long_side": 960,
+        # 【#370】H3 视频解码器：Sol-H3-VAE（24 层非因果、从 36 层原解码器蒸馏，
+        # 同 latent 进、同帧出，官方口径 768p 5 秒片段 12.5s→5.0s）。
+        #   auto      = 本地有 `minimax_h3_sol_vae_int8_convrot.safetensors` 就换，没有就用模板自带
+        #   off       = 强制用模板自带的 `minimax_h3_video_vae_fp16`（**当前默认**）
+        #   其它字符串 = 直接当文件名（bf16 底模可填 *_sol_vae_fp16）
+        # 只换"喂给 VAEDecode 的那只 VAELoader"，音频 VAE 与条件编码路径不动；
+        # pi-H3 档走 DWD Decode、根本不解码视频 latent，不受这里影响。
+        # 实测（544x960 / 73 帧 / 只解码不采样 / 8G 卡）：原 fp16 解码器 140.8s，
+        # Sol int8 140.9s（**没有更快**），Sol fp16 355.8s（慢 2.5 倍）。
+        # 原因是 8G 上解码瓶颈在换页与落盘、不在解码层数；速度没赚到，
+        # 而两版解码器输出帧间 PSNR 只有 28.9dB（画面确有差异），所以默认关。
+        # 16G 以上的卡想试再切 auto。
+        "h3_vae": "off",
+        # 【#371】H3 latent 域 3D 放大倍数（0=关）。解码前把视频 latent 放大，
+        # 由 `MiniMaxH3LatentUpscaleWithModel` + `minimax_h3_latent_upscaler_3d_v1_bf16` 做，
+        # 时序一致（不像 Real-ESRGAN 逐帧超分那样逐帧闪），8G 卡上 1.5 已经吃满，
+        # 2.0 只在 16G 以上试。目标尺寸按倍数×当前画幅，向上对齐 32。
+        "h3_upscale": 0.0,
+        # 【#372】官方 10 个镜头语言 embeddings（minimaxh3_*）注入视频提示词：
+        #   auto = 命中镜头内容关键词就挂（最多 2 个），没有相关词就不挂
+        #   off  = 完全不挂
+        # 只在 H3 系提示词里生效（Wan/LTX 的编码器不认这个语法，写进去等于脏词）。
+        "h3_embeds": "auto",
         # LTX-2.3（#204）：长边像素。22B fp8 + Gemma 12B 编码器在 8G 上全靠分页，
         # 512 长边（9:16 → 288x512）是"先跑通"的档；16G 以上可以调到 768/960 换画质。
         # 帧数上限由 shot_service._ltx_length 控（8k+1 @25fps，最多 121 帧≈4.8s）。
         "ltx_long_side": 512,
+        # 【#376】"短镜头优先档"：不超过 N 秒的普通镜自动走 LTX-2.3（8G 上约 2 分钟，
+        # H3 要 5–45 分钟）；0 或 enabled=false 关闭。这两个键原先**只存在于
+        # data/settings.yaml**、DEFAULTS 里没有，于是面板一保存就 KeyError / 被白名单静默丢弃
+        # （settings.yaml 里的值能读，但改不动）——现在补齐。
+        "ltx_short_shot_enabled": False,
+        "ltx_short_shot_max": 3.0,
         # 视频任务"多久没进度就判卡死"。只对"收到过 ws 进度事件"的任务生效，
         # 到点会主动中断 ComfyUI 并报错（可重试），不会无限占着显卡。
         "video_stall_minutes": 45,
@@ -180,6 +209,9 @@ _ALLOWED = {
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
                "default_video", "ref_video", "talk_video", "upscale_model",
                "h3_long_side", "video_stall_minutes", "video_sampling", "video_shift",
+               "ltx_short_shot_enabled", "ltx_short_shot_max",
+               # 【#370/#371/#372】H3 模型补齐落地新增的三个开关
+               "h3_vae", "h3_upscale", "h3_embeds",
                "previz_control", "previz_control_patch", "previz_control_strength",
                "previz_control_end"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
@@ -238,6 +270,22 @@ def save(patch: dict) -> dict:
                 continue
             if isinstance(DEFAULTS[grp][k], bool):
                 v = _to_bool(v)
+            elif grp == "models" and k == "h3_upscale":
+                # 【#371】latent 放大倍数是**小数**（1.5），不是档位名。
+                # 走下面任何一条分支都会被毁：int 分支把 1.5 截成 1（等于关掉放大），
+                # models 分支直接丢弃。这里单独按 float 收，再夹到 0 或 1.01–2.0。
+                try:
+                    v = float(v)
+                except Exception:
+                    continue
+                v = 0.0 if v <= 1.0 else max(1.01, min(2.0, v))
+            elif isinstance(DEFAULTS[grp][k], float):
+                # 【#376】其它小数键（如 ltx_short_shot_max = 3.0）：同样不能进
+                # 下面那条"models 只收字符串"的分支，否则面板存了等于没存。
+                try:
+                    v = float(v)
+                except Exception:
+                    continue
             elif isinstance(DEFAULTS[grp][k], int) and not isinstance(v, str):
                 try:
                     v = int(v)

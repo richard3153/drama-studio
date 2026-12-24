@@ -317,16 +317,31 @@ def settings_put(body: dict):
                        "previz_control_strength", "previz_control_end"}
     # 【#310】`models` 组里还有两个**字符串参数**（不是档位名）：控制开关与权重文件名。
     # 不在这里放行的话，改它们会被当成"models.yaml 里没有这个档"直接 400。
-    _STR_MODEL_KEYS = {"previz_control", "previz_control_patch"}
+    _STR_MODEL_KEYS = {"previz_control", "previz_control_patch",
+                       # 【H3 落地】Sol-H3-VAE 解码器开关与官方镜头语言 embedding 开关
+                       "h3_vae", "h3_embeds"}
     for k, v in models.items():
         if k not in S._ALLOWED["models"]:
             continue
         if k in _STR_MODEL_KEYS:
             s = str(v or "").strip()
-            if k == "previz_control" and s.lower() not in ("auto", "off"):
-                errs.append("models.previz_control 只能是 auto / off")
+            if k in ("previz_control", "h3_embeds") and s.lower() not in ("auto", "off"):
+                errs.append(f"models.{k} 只能是 auto / off")
+            if k == "h3_vae" and s.lower() not in ("auto", "off") and not s.endswith(".safetensors"):
+                errs.append("models.h3_vae 只能是 auto / off 或 .safetensors 文件名")
             if k == "previz_control_patch" and s and not s.endswith(".safetensors"):
                 errs.append("models.previz_control_patch 必须是 .safetensors 文件名")
+            continue
+        # 【H3 落地】latent 放大倍数：0 = 关；开启必须是 1.01–2.0 之间（节点要求 32 对齐，
+        # 由 h3_extras.upscale_factor 夹住），范围外直接报错而不是静默夹。
+        if k == "h3_upscale":
+            try:
+                _u = float(str(v).strip())
+            except Exception:
+                errs.append(f"models.h3_upscale = {v!r}：必须是数字（0 = 关闭）")
+                continue
+            if _u != 0 and not (1.01 <= _u <= 2.0):
+                errs.append(f"models.h3_upscale = {v!r}：只能填 0（关闭）或 1.01–2.0")
             continue
         if k in _NUM_MODEL_KEYS:
             try:

@@ -5253,6 +5253,28 @@ function SettingsModal({ open, onClose }) {
                       </button>}
                   </div>
                 </CfgField>
+                <CfgField label="H3 视频解码器" hint="Sol-H3-VAE：原 36 层解码器蒸馏成 24 层非因果（同 latent 进、同帧出）。8G 实测：原 fp16 140.8s / Sol int8 140.9s（没更快）/ Sol fp16 355.8s，所以默认 off；16G 以上想试再切 auto">
+                  <select className="cfg-select" value={cfg.models?.h3_vae || 'off'}
+                    onChange={e => set('models', 'h3_vae', e.target.value)}>
+                    <option value="off">off（保持模板 fp16，8G 实测最快）</option>
+                    <option value="auto">auto（有 Sol-VAE 就换）</option>
+                  </select>
+                </CfgField>
+                <CfgField label="H3 latent 放大" hint="解码前在 latent 域做 3D 放大（时序一致，不逐帧闪）。0 = 关；1.5 = 0.5MP→1.1MP。8G 卡 2.0 容易 OOM">
+                  <div className="cfg-inline">
+                    <input className="cfg-input" type="number" step="0.1" min="0" max="2"
+                      value={cfg.models?.h3_upscale ?? 0}
+                      onChange={e => set('models', 'h3_upscale', Number(e.target.value))} />
+                    <button className="cfg-mini" onClick={() => set('models', 'h3_upscale', 0)}>关闭</button>
+                  </div>
+                </CfgField>
+                <CfgField label="H3 镜头语言 embedding" hint="官方 10 个 minimaxh3_* 母题（魔法爆发/四季/子弹时间…）：auto = 命中镜头关键词就挂，最多 2 个；只对 H3 系提示词生效">
+                  <select className="cfg-select" value={cfg.models?.h3_embeds || 'auto'}
+                    onChange={e => set('models', 'h3_embeds', e.target.value)}>
+                    <option value="auto">auto（按镜头内容命中）</option>
+                    <option value="off">off（不挂）</option>
+                  </select>
+                </CfgField>
                 <CfgField label="LTX 视频长边" hint="LTX-2.3 的长边（9:16 时短边按 32 对齐）。8G 实测 768 比 512 清楚得多，出片只多 30 秒——慢的是权重换页，不是分辨率">
                   <input className="cfg-input" type="number" step="32" min="384" max="1536"
                     value={cfg.models?.ltx_long_side ?? 768}

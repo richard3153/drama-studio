@@ -29,6 +29,7 @@ from ..style_presets import ANTI_OVER_RENDER_NEG, anti_over_render_neg, style_fa
 from .dialects import clamp_duration, negative_for as dialect_negative, wrap_video_prompt
 from .prompt_templates import neg_for
 from . import character_bible as cbible
+from . import h3_embeds, h3_extras
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,24 @@ VIDEO_WF_BY_MODEL = {
     # 配方 sidecar 的 lora 字段会空着，改由 adapter 字段记（见下方 _recipe）。
     "vid_h3_pi2": "video_h3_pi2.json",
     "vid_h3_pi4": "video_h3_pi4.json",
+    # 【#373】Pika H3 Flex：Pika 在 H3 上后训练的 6 步蒸馏 LoRA（PDMD 蒸馏 + ReFL/DPO），
+    # 走官方模板口径：lcm 采样器 + 手动 sigma 表（1.0→0.0 七个断点）+ fl2va LoRA。
+    # 与 turbo 档同一份 int8 底模，只是 LoRA 与调度不同，缓存可复用。
+    "vid_h3_pika6": "video_h3_pika6.json",
+    # 【#374】H3 参考生视频（ref2va）正式档位：模板是 `video_h3_r2v.json`
+    # （MiniMaxH3ReferenceToVideo，最多 9 图参考）。这里登记 i2v 模板而不是 r2v 模板，
+    # 是因为 r2v 模板**没有** ImageToVideo 节点：参考图凑不出来时硬套 i2v 的
+    # overrides 会直接 400（"模板中不存在节点 class_type=MiniMaxH3ImageToVideo"）。
+    # 真正切模板在下面 r2v 分支里做，参考图齐了才换。
+    "vid_h3_r2v": "video_h3_i2v.json",
+    # 【#374】同名家族的第二档：`vid_h3_ref2va` 用官方**参考图专用**底模
+    # （minimax_h3_ref2va_pruned_int8_convrot，本地早就有 19.53G 那份，一直没接）。
+    # 与 r2v 档的区别只有 UNETLoader 的权重：r2v 拿 fl2va 主模型硬吃参考图，
+    # ref2va 是专门按参考图训练的，身份/场景保真度更好。同样先按 i2v 装模板。
+    "vid_h3_ref2va": "video_h3_i2v.json",
+    # 【#375】w6a8 6bit 底模档：模板与 turbo 完全一致，只把 UNETLoader 的权重换成
+    # `minimax_h3_fl2va_pruned_w6a8.safetensors`（14.89 GiB，比 int8 小 24%）。
+    "vid_h3_w6a8": "video_h3_w6a8.json",
     # 【#204】LTX-2.3 22B distilled（本地权重）单阶段 i2v：25fps、原生音频 latent，
     # 模板由 ComfyUI blueprint `image_to_video_ltx_2_3` 简化而来（去掉了需要
     # ltx-2.3-spatial-upscaler 的二阶段上采样，本机没有那份权重）。
@@ -9688,6 +9707,16 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     except Exception as e:
         logger.warning("镜间接力句失败 %s: %s", getattr(shot, "id", "?"), e)
 
+    # 【#372】官方镜头语言 embeddings：只在 H3 系挂（Wan/LTX 的编码器不认这个语法）。
+    # 放在所有清洗/守卫之后 —— clean_video_prompt 会把 "embedding:xxx" 当普通词丢掉，
+    # 挂早了等于没挂。命中什么进日志，成片不对时能直接看出是哪个母题带的运镜。
+    if is_h3:
+        _emb_text = f"{getattr(shot, 'video_prompt', '') or ''} {_vp or ''}"
+        prompt, _emb_hits = h3_embeds.inject(prompt, _emb_text)
+        if _emb_hits:
+            logger.info("[#372] 镜 %s 挂镜头语言 embedding：%s",
+                        shot.idx, "、".join(f"minimaxh3_{h}" for h in _emb_hits))
+
     update_progress(db, task, 0.1, f"上传首帧/尾帧（{model_key}，{duration}s / {length} 帧）")
     comfy = ComfyUIAdapter()
     wf = comfy.load_template(wf_name)
@@ -9803,13 +9832,19 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         # 一起喂进官方 MiniMaxH3ReferenceToVideo，让身份/场景/构图在三处同时被钉住。
         # 只在本镜被显式要求（params.video_refs / r2v）时启用：参考图越多越慢，
         # 不该无差别套到 24 镜上；装配失败一律退回纯 i2v，不让整条视频挂掉。
-        if bool(params.get("video_refs") or params.get("r2v")):
+        # 【#374】三个触发口：显式 `params.video_refs / params.r2v`（单镜试跑），
+        # 或者干脆选了 `vid_h3_r2v` 档（整批/默认档）——档位本身就代表"要参考生视频"。
+        if bool(params.get("video_refs") or params.get("r2v")
+                or model_key in ("vid_h3_r2v", "vid_h3_ref2va")):
             try:
                 from . import video_refs as _vrefs
                 refs = await asyncio.to_thread(_vrefs.collect, db, shot)
                 if refs:
                     ups = [await comfy.upload_image(r["path"]) for r in refs]
-                    wf = comfy.load_template("video_h3_r2v.json")
+                    # 选 ref2va 档就换 ref2va 模板（只有底模不同），否则用 r2v 模板
+                    wf = comfy.load_template("video_h3_ref2va.json"
+                                             if model_key == "vid_h3_ref2va"
+                                             else "video_h3_r2v.json")
                     overrides = {
                         "MiniMaxH3ReferenceToVideo.prompt": _vrefs.prompt_prefix(refs) + prompt,
                         "MiniMaxH3ReferenceToVideo.width": w,
@@ -9828,6 +9863,10 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                 logger.warning("[#354] 镜 %s r2v 装配失败，退回纯 i2v：%s", shot.id, e)
                 wf = comfy.load_template(wf_name)
         wf = comfy.apply_overrides(wf, overrides)
+        # 【#370/#371】解码器换成 Sol-H3-VAE + 可选 latent 域放大。
+        # 放在 apply_overrides 之后：五套模板（i2v/turbo/turbo8/funcontrol/r2v）走的是
+        # 同一个出口，一处接线覆盖全部；pi-H3 档没有 VAEDecode，这里会自动跳过。
+        wf, _h3x = h3_extras.apply(wf, w, h)
     else:
         neg = dialect_negative(family, _shot_neg("shot_video", preset, extra=_struct_neg, genre=genre))
         aneg = _action_tokens(shot, "negative")
@@ -10431,6 +10470,8 @@ async def generate_transition_clip(db, task, params: dict) -> dict:
         })
     overrides.update(video_sampling_overrides(wf))
     wf = comfy.apply_overrides(wf, overrides)
+    if family == "minimax_h3":
+        wf, _h3x = h3_extras.apply(wf, w, h)   # 【#370/#371】转场镜同一套收尾
     out = await comfy.run(wf, timeout=0, save_root=save_root,
                           filename_prefix=f"drama_studio/p{src.project_id}_trans_{src.idx}_{dst.idx}")
     await comfy.free_memory()
@@ -10539,6 +10580,8 @@ async def extend_shot_video(db, task, params: dict) -> dict:
         overrides["WanFirstLastFrameToVideo.end_image"] = None   # 单帧续写
     overrides.update(video_sampling_overrides(wf))
     wf = comfy.apply_overrides(wf, overrides)
+    if is_h3:
+        wf, _h3x = h3_extras.apply(wf, w, h)   # 【#370/#371】续写段同一套收尾
     update_progress(db, task, 0.4, f"{model_key} 续写推理（+{duration}s / {length} 帧）")
     try:
         out = await comfy.run(wf, filename_prefix=f"drama_studio/p{shot.project_id}_s{shot.idx}_ext",

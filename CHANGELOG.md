@@ -1,5 +1,51 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#370–#376 MiniMax-H3 模型包补齐并接进链路（Sol-VAE / latent 放大 / 10 个镜头语言 embedding / Pika 6 步 / w6a8 / ref2va）**（2026-12-24，用户口径「从 hf-mirror 官库下载所有模型到 ComfyUI 对应目录，之后与本程序集成，分析后查缺补漏」+「1+4+6 先做，之后 2 做一镜 A/B 再决定要不要转默认档，再之后 3 单独立项，最后 5，7 不要」）
+
+  **「全量下载」这个前提本身不成立**：官方仓库 40 个文件合计 **535.4 GB**，D 盘只剩 **523 GB**。所以这一轮改成
+  「按流水线真正缺的环节补 7 个 = 39.3 GiB」，逐个接线；用户点名不要的三份（union bf16 ×2 + `ref2va_pruned_bf16`）
+  已从队列摘掉。下载只走 `resolve/...?download=true` 直链 + Range 续传（`snapshot_download` 会被 hf-mirror 的
+  10000 req/5min 配额打成 429 整体退出，第一次尝试已作废 7.7 GB）。
+
+  **①Sol-H3-VAE 解码器（`models.h3_vae`）—— 实测没提速，默认关**
+  新增 `services/h3_extras.py`：只找 `VAEDecode` → 顺 `vae` 输入找到那只 `VAELoader` → 换 `vae_name`。
+  音频 VAE、条件编码路径不动；pi-H3 档走 DWD Decode（无 `VAEDecode`）自动跳过。之所以能只换一只 VAE，
+  是因为本地这份 `sol_vae_int8_convrot` 表头里**同时含 encoder 116 个 key + latents_mean/std**，换上去连
+  条件编码一起是 Sol 的编码器（省一只 2GB VAE）。
+  **8G 实测（544×960 / 73 帧 / 同一空 latent / 只解码不采样，含 PNG 落盘）**：原 fp16 解码器 **140.8s**，
+  Sol int8 **140.9s（持平，官方口径的提速在 8G 上没出现）**，Sol fp16 **355.8s（慢 2.5×）**；
+  两种解码器输出帧间 PSNR 只有 28.9 dB（画面确有差异）。结论：**默认 `off`**，开关留着给 16G 以上的卡。
+  坑：8G 上解码瓶颈是权重换页 + PNG 编码，不是解码层数——这也解释了为什么"少 12 层"一点都不快。
+
+  **②latent 域 3D 放大（`models.h3_upscale`，0=关）**：解码**前**插 `LatentUpscaleModelLoader` +
+  `MiniMaxH3LatentUpscaleWithModel`，目标尺寸按画幅×倍数向上对齐 32（544×960 ×1.5 → 832×1440）。
+  与"出片后 Real-ESRGAN 逐帧超分"的区别是时序一致。8G 上 1.5 已吃满，2.0 未测（大概率 OOM）。
+
+  **③官方 10 个镜头语言 embedding（`models.h3_embeds`，默认 auto）**：`MiniMaxH3Tokenizer` 继承
+  `SD1Tokenizer`，`clip.tokenize()` 会解析 `embedding:<文件名>`，所以提示词里写 `embedding:minimaxh3_storm_magic`
+  就等于挂上"雷劫"整套母题。`services/h3_embeds.py` 做中英关键词表 → 按优先级命中、**最多 2 个**，
+  幂等追加，且必须挂在提示词清洗**之后**（`clean_video_prompt` 会把 `embedding:xxx` 当普通词扔掉）。
+  命中进日志，便于成片不对时回溯。关键词刻意收紧过：「咒」→「诅咒/咒术/咒印」，「定格」→「时间定格/画面定格」，
+  避免把没有该母题的镜头也挂上（等于给模型一条假指令）。
+
+  **④新档位四处**：`vid_h3_pika6`（官方口径：int8 底模 + Pika fl2va LoRA 1.0 + `lcm` + `ManualSigmas`
+  七断点 `1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0`）、`vid_h3_w6a8`（14.89 GB 6bit 底模，
+  ComfyUI `quant_ops` 里注册为 `w6a8_int8`）、`vid_h3_r2v` 与 `vid_h3_ref2va`（参考生视频：
+  前者用 fl2va 主模型硬吃参考图，后者用本地**一直没接**的 `minimax_h3_ref2va_pruned_int8_convrot` 专用底模）。
+  后两档的模板在 `VIDEO_WF_BY_MODEL` 里**登记成 `video_h3_i2v.json`**：r2v 模板里没有 `MiniMaxH3ImageToVideo`
+  节点，参考图凑不出来时必须能退回纯 i2v，否则 `apply_overrides` 找不到节点直接 400。参考图装配顺序仍是
+  首帧 → 出场角色三视图 → 场景主图，上限 8 张（`video_refs.collect`）。
+
+  **⑤顺手修掉两处"面板存了等于没存"**：`models.h3_upscale` 是小数（1.5），`settings.save()` 的类型分派只认
+  `bool/int/str`，`1.5` 会被 int 分支截成 `1` 或直接被「models 只收字符串」丢弃 → 增加 float 分支并夹到
+  0 或 1.01–2.0；`ltx_long_side` / `ltx_short_shot_max` / `ltx_short_shot_enabled` 三个键在 settings.yaml 与 UI
+  里都有，却不在 `_ALLOWED` 白名单 → 保存静默丢弃；补进白名单后又因 `DEFAULTS` 缺键 `KeyError`
+  （取类型那步直接下标），三个键同时补进两处。`PUT /api/settings` 校验也补齐（越界 400，不静默夹值）。
+
+  **未验证（照实记）**：`vid_h3_pika6` 只落了工作流与档位，没做同首帧同 seed 的一镜 A/B（转默认档要看这个）；
+  `h3_upscale` 只过了离线改写自检，没整镜实跑；`h3_embeds` 没在真实出片里确认画面变化；`w6a8` 文件已落盘、
+  `UNETLoader` 选项里能看到，但显存/速度/画质都没跑；`vid_h3_ref2va` 是新接线，未出片。
+
 - **#369 每集自动加「集数开头卡 + 未完待续/全剧终」片尾卡（做成真分镜，不是贴片特效）**（2026-12-24，用户口径「每个项目的每一集的开头和结尾，增加集数开头分镜和结尾未完待续或完结类分镜」）
 
   结论先说：卡不是渲染时贴上去的，而是**落成分镜**（片头 `idx=0`、片尾 `idx=max+1`，`shots.card_kind` 标记）。

@@ -352,6 +352,53 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 
 ---
 
+## 本轮（#370–#376，2026-12-24）MiniMax-H3 模型包补齐：五项落地，一项实测后默认关
+
+`Comfy-Org/MiniMax-H3` 官方 40 个文件 **535.4 GB**，D 盘只剩 523 GB ——「全量下载」这个前提本身不成立。
+改成按流水线真正缺的环节补 **7 个文件（39.3 GiB）**，逐个接到生成链路上（详见
+[`docs/h3_model_pack.md`](docs/h3_model_pack.md)）。用户口径「7 不要」的三份大权重（union bf16 ×2 +
+`ref2va_pruned_bf16`）已从下载队列摘除。
+
+**① Sol-H3-VAE 解码器 —— 官方说快 2.5×，8G 实测一点也不快，默认关。**
+新增 `services/h3_extras.py`：只找 `VAEDecode` → 顺 `vae` 输入找到那只 `VAELoader` → 换 `vae_name`；
+音频 VAE 与条件编码路径不动，pi-H3 档走 DWD Decode 自动跳过。能「只换一只 VAE」是因为本地这份
+`sol_vae_int8_convrot` 表头里同时含 encoder 116 个 key + `latents_mean/std`。
+
+| 解码器（544×960 / 73 帧 / 只解码） | 耗时 |
+|---|---|
+| 模板自带 `minimax_h3_video_vae_fp16` | **140.8 s** |
+| `minimax_h3_sol_vae_int8_convrot` | **140.9 s**（持平） |
+| `minimax_h3_sol_vae_fp16` | 355.8 s（慢 2.5×） |
+
+瓶颈不在解码层数：8G 上整片非因果解码是权重换页 + PNG 落盘在拖时间。两版解码器输出帧的帧间 PSNR
+只有 28.9 dB（画面确有差异），所以「速度没赚到、画面变了」没有理由默认开 → `models.h3_vae` 默认 **off**。
+
+**② latent 域 3D 放大（`models.h3_upscale`，默认 0=关）**：解码**前**插
+`LatentUpscaleModelLoader` + `MiniMaxH3LatentUpscaleWithModel`，目标尺寸按画幅×倍数向上对齐 32
+（544×960 ×1.5 → 832×1440）。相对「出片后逐帧 Real-ESRGAN」的好处是时序一致（一个 clip 一起算，不逐帧猜细节）。
+
+**③ 官方 10 个镜头语言 embedding（`models.h3_embeds`，默认 auto）**：`MiniMaxH3Tokenizer` 继承
+`SD1Tokenizer`，`clip.tokenize()` 会解析 `embedding:<文件名>`，所以提示词写
+`embedding:minimaxh3_storm_magic` 就等于挂上「雷劫」整套母题（运镜 + 特效 + 光照）。
+`services/h3_embeds.py` 是中英关键词表 → 按优先级命中、最多 2 个；必须挂在提示词清洗**之后**
+（否则被 `clean_video_prompt` 当普通词扔掉），命中写进日志。关键词刻意收紧过：「咒」→「诅咒/咒术/咒印」，
+「定格」→「时间定格/画面定格」——母题挂错等于给模型一条假指令。
+
+**④ 四个新档位**：`vid_h3_pika6`（Pika 6 步蒸馏：int8 底模 + fl2va LoRA 1.0 + `lcm` + `ManualSigmas`
+七断点）、`vid_h3_w6a8`（14.89 GB 6bit 底模，`quant_ops` 里注册为 `w6a8_int8`）、`vid_h3_r2v` /
+`vid_h3_ref2va`（参考生视频：前者拿 fl2va 主模型硬吃参考图，后者用本地一直没接的
+`minimax_h3_ref2va_pruned_int8_convrot` 专用底模）。后两档在 `VIDEO_WF_BY_MODEL` 里**登记成
+`video_h3_i2v.json`**：r2v 模板没有 `MiniMaxH3ImageToVideo` 节点，参考图凑不出来时必须能退回纯 i2v，
+否则 `apply_overrides` 找不到节点直接 400。
+
+**⑤ 顺手修掉两处「面板存了等于没存」**：`models.h3_upscale` 是小数，`settings.save()` 只认
+`bool/int/str`，`1.5` 会被截成 `1` 或被「models 只收字符串」丢弃；`ltx_long_side` /
+`ltx_short_shot_max` / `ltx_short_shot_enabled` 在 settings.yaml 与 UI 里都有却不在白名单，保存静默丢弃，
+补进白名单后又因 `DEFAULTS` 缺键 `KeyError`。两处都补齐，`PUT /api/settings` 越界直接 400。
+
+**未验证（照实写）**：`vid_h3_pika6` 没做同首帧同 seed 的一镜 A/B（转默认档要看这个）；`h3_upscale`
+只过了离线改写自检，没整镜实跑；`h3_embeds` 没在真实出片里确认画面变化；`w6a8` 与 `vid_h3_ref2va` 未出片。
+
 ## 本轮（#367，2026-12-24）P25 续跑：三道闸拦住"坏图"，一处锁解开"死任务"
 
 玄幻冒烟从「合成图 + 首帧」往「视频 + 配音 + 字幕 + 成片」推进时，卡住的三件事都不是模型不行，
@@ -1147,6 +1194,7 @@ drama-studio/
 | `docs/director_rules_323.md` | 导演执法 14 条规则 + 5 条网络来源 + 分层关系表 |
 | `docs/queue_concurrency_cfg_320.md` | 轻量通道并发与后台配置 |
 | `docs/healthcheck_318.md` | 全程序自查清单 |
+| `docs/h3_model_pack.md` | MiniMax-H3 模型包：补了哪 7 个文件、五个开关/档位、8G 实测数据与未验证项 |
 | `CHANGELOG.md` | 逐条变更流水（体量大，按需检索） |
 
 ---
@@ -1159,6 +1207,8 @@ drama-studio/
 - 风格锁在 init=场景图的高 denoise 出图里仍可能漂移（本轮补强了负面与正向双保险，长prompt 被裁时优先保风格头）。
 - 任务待办里的"前面还有 N 条"是创建时快照，不随后续执行刷新（措辞问题，不影响排队）。
 - H3 长采样在 8GB 上仍可能崩（20G 底模换页），长镜建议落 960 或改 WAN/LTX 档。
+- `minimax_h3_sol_vae_*` 在 8G 上**不解码提速**（int8 与原 fp16 持平、fp16 慢 2.5×），默认 `off`；16G 以上可试 `auto`。
+- `models.h3_upscale`（latent 域放大）与 `vid_h3_pika6` / `vid_h3_w6a8` / `vid_h3_ref2va` 三个档位**尚无整镜实跑数据**，只做了模板改写自检。
 - 研究雷达只给建议，不会自己改代码；"采用"只是记账。
 
 ---
