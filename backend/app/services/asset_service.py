@@ -2,6 +2,7 @@
 import asyncio
 import json
 import random
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -1395,6 +1396,576 @@ def wardrobe_of(db, cid: int) -> list[dict]:
     order = {k: i for i, (k, _, _) in enumerate(WARDROBE_ANCIENT)}
     out.sort(key=lambda x: order.get(x["key"], 99))
     return out
+
+
+# ── #381 角色锚点库：习惯动作 / 常用表情 / 随身道具配饰，各 8 项 ────────────
+# 用户口径：「如服装一样关联角色那般，增加该角色不重样的习惯动作 8 个、不重样的
+# 常用表情 8 个、不重样的常用道具配饰 8 个。这些之后在生图时可以作为角色锚点，
+# 互相搭配生成更形象的角色。」
+#
+# 三条设计约束（照衣橱那套踩过的坑定）：
+# 1. **同一张脸**：动作/配饰图都吃「脸裁图 + 正面全身立绘」两路参考，只换姿势与随身物；
+#    表情图只吃脸裁图（胸像），否则模型会把"表情"画成"换个人"。
+# 2. **一项一个意思，绝不重复**：8 项之间动作部位/肌肉/物件都不许撞（用户明确要"不重样"）。
+#    撞了等于同一个锚点出现两次，搭配时互相打架。
+# 3. **正向词里不写 no / 不写否定**：`no sword` 会被当成名词画出一把剑（本项目老毛病）。
+#    不想要的东西一律进 negative。
+#
+# anchor_en 是"锚点句"：在别处生图时可以直接拼进正向提示词，比中文机翻可靠。
+CHAR_ACTIONS_ANCIENT = [
+    ("sleeve", "整袖拢手", "standing, both hands tucked into opposite sleeves in front of the chest, "
+                           "shoulders relaxed, chin slightly lowered, calm and self-possessed"),
+    ("behind", "背手而立", "standing, both hands clasped behind the back, chest open, weight on one leg, "
+                           "looking straight ahead, quiet authority"),
+    # 原「按剑而立」：edit 通道不会凭空补出剑（立绘本来没有剑），出成双手垂站 → 换成抱臂。
+    # 'sword' 这个键留给「随身配饰」组的佩剑，两处不重样。
+    ("arms", "抱臂而立", "standing, arms folded across the chest, one hand gripping the opposite upper arm, "
+                         "weight on one leg, chin slightly lifted, cool and watchful"),
+    # 拂袖：写「mid-turn」会出成侧身 45° + 一大团半透明重影（原站姿没消干净），
+    # 改成身体朝前、只让一侧袖子外扫，位移小了重影就没了
+    ("flick", "拂袖转身", "standing with the body facing front, one arm swept outward to the side so the wide "
+                          "sleeve swings up and the fabric flares, robe hem lifted by the motion, "
+                          "head turned slightly to look aside"),
+    ("drink", "举壶仰饮", "one hand raising a wine gourd to the mouth, head tilted back slightly, "
+                          "the other arm hanging down, elbow up"),
+    ("kneel", "单膝点地", "kneeling on one knee, one hand braced on the ground for support, "
+                          "the other forearm resting on the raised knee, head lifted"),
+    # 原「双指掐诀」：Qwen edit 画不准"中指食指并拢、其余收进掌心"，两次都出成普通举手 → 换竖掌。
+    # 整只手做单位、手指并拢朝上，是这个模型唯一稳定能画对的手型。
+    ("mudra", "单掌竖胸", "standing, right palm raised vertically in front of the chest with the fingers "
+                          "together pointing straight up and the palm facing outward, elbow tucked in, "
+                          "left hand held at the waist, chin slightly lowered, solemn"),
+    # 原「负手缓行」：单图 edit 只改站姿不搬腿，出成正面站着 → 换成作揖（手与上身变化大、古装常用）
+    ("salute", "拱手作揖", "standing, both hands clasped together in front of the chest in a cupped-fist salute, "
+                           "elbows slightly out, upper body inclined forward, head lowered a little, respectful"),
+]
+
+CHAR_ACTIONS_MODERN = [
+    ("pocket", "双手插兜", "standing, both hands in the jacket pockets, shoulders slightly hunched, "
+                           "chin tucked, casual and guarded"),
+    ("phone", "低头看手机", "standing, holding a phone in one hand at chest height, head tilted down, "
+                           "thumb on the screen, the other hand at the side"),
+    ("collar", "拎领口散热", "standing, one hand pulling the collar away from the neck, head slightly back, "
+                             "exhaling, the other hand on the hip"),
+    ("lean", "靠墙斜倚", "leaning one shoulder against a wall, arms crossed, one ankle crossed over the other, "
+                         "looking sideways"),
+    ("stretch", "抬手伸腰", "both arms stretched overhead, back arched slightly, head tilted back, "
+                            "shoulders lifted"),
+    ("smoke", "夹烟侧头", "holding a cigarette between two fingers near the mouth, head turned to the side, "
+                          "eyes narrowed against the smoke, the other hand in the pocket"),
+    ("sit", "翘腿而坐", "sitting with one leg crossed over the other, one elbow on the armrest, "
+                        "chin propped on the knuckles"),
+    ("run", "回头疾走", "mid-stride hurrying forward while looking back over the shoulder, "
+                       "one arm swinging, coat tail flying"),
+]
+
+# 表情用「肌肉变化」写，不用情绪形容词：模型认得"眉头压低/嘴角一侧上扬"，
+# 不认"他很愤怒"。8 项互不重叠，覆盖喜怒惊悲讥痛冷柔。
+CHAR_EXPRESSIONS = [
+    ("calm", "沉静凝视", "calm neutral face, lips together, gaze level and steady, brow relaxed"),
+    ("smile", "浅笑", "a faint closed-mouth smile, corners of the mouth slightly lifted, eyes softened"),
+    ("anger", "压抑怒意", "brows drawn down and together, jaw clenched, nostrils slightly flared, "
+                          "eyes fixed hard forward"),
+    ("shock", "震惊", "eyes wide open, brows raised high, mouth slightly open, breath caught"),
+    ("grief", "悲恸", "inner brows lifted and drawn together, lower eyelids tensed, mouth corners pulled down, "
+                      "eyes wet"),
+    ("sneer", "讥诮", "one corner of the mouth lifted in a smirk, one eyebrow raised, "
+                      "chin slightly lifted, eyes half-lidded"),
+    ("pain", "忍痛", "eyes squeezed shut, brows deeply furrowed, teeth clenched, "
+                     "a thin line of tension at the jaw"),
+    # 「柔和」不写 soft/gentle：这两个词会把 img2img 拽去"棚拍美颜写真"，
+    # 实测 tender 那张出来成了短发灰衬衫的另一个人（同批其余 7 张都正常）。
+    # 只写肌肉状态：眼睑松、上睑多盖一点虹膜、眉不皱、唇角平。
+    ("tender", "柔和", "lower eyelids relaxed, upper eyelids covering slightly more of the iris, "
+                       "brows level and unknitted, lips closed with the corners level, "
+                       "gaze steady and warm, all facial muscles relaxed"),
+]
+
+# 随身道具配饰：每项都是"拿在手上/戴在身上"的具体物件，同角色 8 项不重复品类
+# （剑/扇/葫芦/玉佩/斗笠/念珠/笔/铃），方便与动作、表情交叉搭配。
+# 配饰一律「拿到手上举示」而不是"挂在腰上"：全身立绘腰间的物件只有几十像素，
+# 出图不是消失就是糊成一团（第一版念珠直接没画出来、玉佩变成胸口一块大圆牌）。
+# 手托/手拎能让模型看清形态，作为生图参考也更好用。
+CHAR_ACCESSORIES_ANCIENT = [
+    ("sword", "佩剑", "a straight single-handed jian sword in a plain dark scabbard with a bronze guard, "
+                      "worn at the left hip, hilt angled back"),
+    ("fan", "折扇", "a folded paper fan with a bamboo frame held loosely in one hand, "
+                    "plain ink-wash surface with no lettering"),
+    ("gourd", "酒葫芦", "a small dried-gourd wine flask with a cord loop, held up in one hand by the loop, "
+                        "clearly showing its waist-pinched gourd shape"),
+    ("jade", "玉佩", "a round white jade pendant carved with a cloud pattern, laid flat in the open palm "
+                     "of one raised hand, a silk cord hanging down from it"),
+    ("hat", "斗笠", "a wide conical woven bamboo hat with a clearly pointed top, held up at chest height "
+                    "in one hand and tilted so the cone faces the camera"),
+    ("beads", "念珠", "a string of dark wooden prayer beads dangling from the fingers of one raised hand, "
+                      "two full loops clearly visible"),
+    ("brush", "判官笔", "a short heavy iron rod shaped like a giant writing brush, plain cylindrical tip "
+                        "and dark metal ferrule, held upright in one hand"),
+    ("bell", "铜铃", "a small bronze bell held up between two fingers at chest height, "
+                     "its short cloth cord hanging below the hand"),
+]
+
+CHAR_ACCESSORIES_MODERN = [
+    ("watch", "腕表", "a plain steel wristwatch with a dark dial on the left wrist"),
+    ("glasses", "墨镜", "black-framed sunglasses, either worn or hooked on the collar"),
+    ("lighter", "打火机", "a worn metal lighter held in one hand, lid flipped open"),
+    ("phone", "手机", "a plain dark smartphone held in one hand, screen off"),
+    ("lanyard", "工牌挂绳", "a staff badge on a plain lanyard around the neck, blank card"),
+    ("bag", "工具包", "a small canvas tool pouch on a shoulder strap, buckled flap"),
+    ("cig", "烟盒", "a battered metal cigarette case held in one hand, lid open"),
+    ("earbuds", "耳机", "a single wireless earbud in one ear, the other held between two fingers"),
+]
+
+# 固定槽位号：文件名按它编号，不跟循环下标走（同衣橱的教训：keys=["x"] 时下标会撞名）
+def _slots(table: list) -> dict:
+    return {k: i + 1 for i, (k, _l, _a) in enumerate(table)}
+
+
+_LIB_TABLES = {
+    "action": (CHAR_ACTIONS_ANCIENT, CHAR_ACTIONS_MODERN),
+    "expression": (CHAR_EXPRESSIONS, CHAR_EXPRESSIONS),   # 表情不分古今
+    "accessory": (CHAR_ACCESSORIES_ANCIENT, CHAR_ACCESSORIES_MODERN),
+}
+
+LIB_LABELS = {"action": "习惯动作", "expression": "常用表情", "accessory": "道具配饰"}
+_LIB_SLOT = {lib: _slots(t[0]) for lib, t in _LIB_TABLES.items()}
+# img2img 的 cfg：与单人图同源（Qwen 系在 1.0 附近最稳，靠 NAGuidance 压负向）
+QWEN_CFG_LIB = 1.0
+# 表情走 img2img 的强度：0.42 身份很稳但表情变化太弱（calm/anger 几乎一摸一样），
+# 0.5 起眉眼嘴能明显变；0.82 是实跑档（2542 全量 8 张同一人、表情可辨）。
+# 注意：这个常量必须叫 LIB_EXPR_DENOISE —— 本模块 2900 行后另有设定卡「表情格」用的
+# EXPR_DENOISE=0.82，模块级赋值后者会覆盖前者，曾让 #381 以为在跑 0.5、实际一直跑 0.82。
+LIB_EXPR_DENOISE = 0.82
+# 动作/配饰的强度：姿势要能大改（站着→半跪、空手→握剑），所以比表情高一档；
+# 0.6 以上开始脱离立绘的服装质感，0.55 实测能改姿势又留住麻袍与乱发。
+BODY_DENOISE = 0.62
+
+# 动作/配饰是全身或大半身，表情是胸像：版式不同，负面词也分两套
+_LIB_NEG_BODY = ("a different character, another person's face, extra person, two people, "
+                 "second figure, reflection copy, cropped feet, cut off at the ankles, bare feet, "
+                 # 三修加的：t2i 那批出来是"仙侠网红戏服 + 高马尾 + 黑靴"，跟本人立绘两回事
+                 "different outfit, restyled hair, high ponytail, modern clothing, slim-fit costume, "
+                 "sneakers, dress shoes, leather boots, ankle boots, "
+                 "collage, multiple views, grid, split panels, text, watermark, logo, "
+                 "full body sheet, character sheet, color palette, arrows, annotations, "
+                 "empty background with no figure")
+_LIB_NEG_FACE = ("a different character, another person's face, a different man, a different woman, "
+                 "older face, younger face, hairstyle changed, restyled hair, "
+                 "extra person, two people, full body, wide shot, distant figure, "
+                 "modern shirt, business suit, t-shirt, necktie, corporate headshot, "
+                 "collage, multiple views, grid, split panels, text, watermark, logo, "
+                 "character sheet, color palette, blank face, featureless face, faceless, "
+                 "mask, heavy shadow over the eyes")
+
+
+def _costume_words(base_prompt: str) -> str:
+    """从角色 base_prompt 里抠出"人本身"的短语（服装/发型/肤色/体型/年龄）。
+
+    【为什么必须抠】动作图要改姿势 → denoise 必须升到 0.62，一升就丢服装：
+    实测「负手缓行」重绘成高马尾 + 干净灰袍 + 黑靴，跟立绘的乱发麻袍草履两个人。
+    init 图在 0.62 时只能给个底子，真正把衣服拉回来的得靠正向文本里写死
+    （"simple grey robe, worn wooden clogs, short black hair, slightly messy" 这些）。
+    反过来，base_prompt 开头那串 "character design sheet / side panels / parchment
+    background" 是设定卡版式指令，原样喂进去会画成设定卡，必须剔掉。
+    """
+    drop = ("sheet", "panel", "background", "parchment", "label", "text", "watermark",
+            "palette", "arrow", "annotation", "layout", "grid", "collage", "close-up",
+            "material", "swatch", "no ", "light", "catchlight", "luminous", "shadow",
+            "highlight", "painted", "brushwork", "proportions", "glossy", "rim ",
+            "presence", "posture:", "expression:")
+    outfit_hit = ("robe", "trouser", "boot", "clog", "sandal", "sleeve", "belt", "sash",
+                  "armor", "cloak", "hanfu", "jacket", "coat", "shirt", "dress", "hat",
+                  "cloth", "fabric", "linen", "silk", "leather", "tunic", "skirt")
+    hair_hit = ("hair", "braid", "beard", "scar")
+    body_hit = ("build", "ethnicity", "age", "male", "female", "skin", "lip", "eye",
+                "posture", "height", "thin", "frail")
+    outfit, hair, body, rest = [], [], [], []
+    for seg in str(base_prompt or "").split(","):
+        s = seg.strip()
+        if not s or len(s) > 90:
+            continue
+        low = s.lower()
+        if any(d in low for d in drop):
+            continue
+        if any(k in low for k in outfit_hit):
+            outfit.append(s)
+        elif any(k in low for k in hair_hit):
+            hair.append(s)
+        elif any(k in low for k in body_hit):
+            body.append(s)
+    # 顺序=重要性：先服饰鞋履，再发型，再体型年纪。渲染词（高光/轮廓光）已剔掉，
+    # 否则 10 条预算全被 "catchlight in both eyes" 之流占满，衣服反而进不来。
+    seq = outfit + hair + body + rest
+    seen, uniq = set(), []
+    for s in seq:
+        if s.lower() in seen:
+            continue
+        seen.add(s.lower())
+        uniq.append(s)
+    return ", ".join(uniq[:12])
+
+
+def _lib_prompt(slots: dict, preset: str, lib: str, anchor_en: str, era: str,
+                palette: str, i2i: bool = False, costume: str = "", edit: bool = False) -> str:
+    """锚点图提示词。三类共用"同一张脸"的锁，"景别"按类分开写死。
+
+    【为什么景别必须写死在这里】景别是锚点能不能用起来的前提：动作图要能看清手在
+    哪里（半身会把手切掉 → 这个锚点就废了），表情图要能看清眉嘴角（全身会糊成一个小点）。
+    """
+    try:
+        lock = style_lock_for("character", preset)
+    except Exception:
+        lock = ""
+    who = str(slots.get("identity") or "").strip()
+    if edit:
+        # 单图 edit：唯一的图像条件就是立绘。必须明说"原站姿要整条消失"——
+        # 不说这句，2511 会把新姿势画在原站姿下面，得到一个半透明重影
+        # （probe_kneel3 实测：上面一个雾状站立的鬼影）。
+        head = (f"Replace the pose of the man in image 1 completely; the standing figure of image 1 "
+                f"must disappear entirely, leaving one single figure in the new pose, {who}").strip()
+        keep = ("keep his face, his short messy black hair, his tattered grey robe, his cloth-wrapped "
+                "shins and his worn wooden sandals identical to image 1, keep the painterly "
+                "semi-realistic illustration style of image 1")
+    elif i2i:
+        # img2img：init 就是本人那张脸，"同一人"改成指输入图（没有 image_1/image_2 了）
+        head = f"the same person as the input image, {who}".strip()
+        keep = ("keep the identical facial structure, eye shape, nose, mouth, jawline, "
+                "hairstyle and hair colour, identical skin tone and age as the input image")
+    else:
+        head = f"the same person as in image_1 and image_2, {who}".strip()
+        keep = "keep the face, hairstyle, body build, height and skin tone exactly identical to image_1"
+    if lib == "expression":
+        body = ("close-up head-and-shoulders portrait, face fills most of the frame, "
+                "eyes at the upper third, the costume visible at the collar and shoulders, "
+                "plain light grey studio background, soft even frontal lighting, "
+                "natural skin texture, film-still realism")
+        extra = ("do not beautify, do not change age, the face is fully visible and evenly lit, "
+                 "only the expression changes")
+    elif lib == "action":
+        body = ("full body, whole figure in frame with space above the head and below the feet, "
+                "plain light grey studio background, soft even lighting, "
+                "hands fully inside the frame")
+        extra = f"wearing the character's standard outfit in {palette} tones, {costume}"
+    else:  # accessory
+        body = ("half body, chest up, the object clearly held or worn in view, "
+                "plain light grey studio background, soft even lighting")
+        extra = f"outfit in {palette} tones, {costume}"
+    # 顺序=权重。动作/配饰的姿势句必须紧跟角色头句，放到 body/keep 之后会被稀释：
+    # 实测 denoise 0.62「负手缓行」出来还是正面站立双手垂着（衣服对了、姿势没动）。
+    if lib == "expression":
+        parts = [lock, head, body, anchor_en, keep, extra,
+                 "single figure, clean composition, high detail"]
+    elif edit:
+        # edit 的锚点句要贴着 head 走（指令式 prompt，越靠前越算数）
+        parts = [lock, head, anchor_en, body, keep, extra,
+                 "single figure, clean composition, high detail"]
+    else:
+        parts = [lock, head, anchor_en, body, keep, extra,
+                 "single figure, clean composition, high detail"]
+    return ", ".join(x for x in parts if x)
+
+
+async def _qwen_i2i(comfy, model, prompt: str, neg: str, init_path: str, denoise: float,
+                    qw: int, qh: int, seed: int, save_root: Path, prefix: str) -> Path:
+    """Qwen-Image 2.1 img2img：以一张图作 init，低 denoise 只改"该改的地方"。
+
+    【#381 二次修】表情这类"只换五官肌肉、绝不能换人"的图，纯文生图锁不住身份：
+    首跑 8 张出来是 8 个不同的男人（脸型/眼型/发型全变）。改成以脸裁图为 init、
+    denoise 0.42 —— 像素底子就是本人，只有眉眼嘴被重绘。
+    """
+    from PIL import Image
+    with Image.open(init_path) as im0:
+        im = im0.convert("RGB")
+        tw_ratio, th_ratio = qw / im.width, qh / im.height
+        s = max(tw_ratio, th_ratio)
+        im = im.resize((max(qw, int(im.width * s) + 1), max(qh, int(im.height * s) + 1)),
+                       Image.LANCZOS)
+        left = (im.width - qw) // 2
+        top = (im.height - qh) // 2
+        im = im.crop((left, top, left + qw, top + qh))
+    # init 图放系统临时目录：早先落在资产目录里，一堆 *_init.png 混进资产库
+    init = Path(tempfile.gettempdir()) / "drama_studio_i2i" / f"{prefix.split('/')[-1]}_init.png"
+    init.parent.mkdir(parents=True, exist_ok=True)
+    im.save(init)
+    uploaded = await comfy.upload_image(str(init))
+    wf = comfy.apply_overrides(comfy.load_template("char_qwen_img2img.json"), {
+        "positive_text": prompt, "negative_text": neg,
+        "LoadImage.image": uploaded,
+        "ImageScale.width": qw, "ImageScale.height": qh,
+        "KSampler.denoise": denoise,
+        "KSampler.seed": seed,
+        "KSampler.cfg": QWEN_CFG_LIB,
+        "UNETLoader.unet_name": model["weight"],
+    })
+    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
+    if not out:
+        raise RuntimeError(f"Qwen img2img 没有返回文件（{prefix}）")
+    return out[0]
+
+
+async def _qwen_edit_two(comfy, model, prompt: str, neg: str, img_a: str, img_b: str,
+                         qw: int, qh: int, seed: int, save_root: Path, prefix: str) -> Path:
+    """Qwen-Image-Edit 2511 双图编辑：image1 定"这个人"，image2 定"这个姿势/这个物件"。
+
+    【#381 四修 —— 这才是动作锚点的正解】
+    走了三条弯路的实测结论：
+      · 纯 t2i（脸 + 立绘两张参考）：姿势能改，但换人换装（8 张全是高马尾仙侠戏服）；
+      · img2img 0.5~0.62（立绘当 init）：人对了，姿势**完全改不动**（"单膝点地"出成站立，
+        "负手缓行"还是正面站着）；
+      · t2i + 从 base_prompt 抠出的服装词：草履和姿势都对了，衣服质感仍被改"新"。
+    Edit 多图一次给两个条件：身份/服装/画风全从 image1 抄，只按指令把姿势换成 image2 的。
+    """
+    uploaded_a = await comfy.upload_image(str(img_a))
+    wf = comfy.load_template("char_qwen_edit_multi.json")
+    ov = {
+        "TextEncodeQwenImageEditPlus.prompt": prompt,
+        "LoadImage@0.image": uploaded_a,
+        "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
+        "KSampler.seed": seed,
+        "KSampler.steps": int((model or {}).get("steps") or 20),
+        "KSampler.cfg": float((model or {}).get("cfg") or 2.5),
+        "UNETLoader.unet_name": model["weight"],
+    }
+    idx = comfy.index_by_class(wf)
+    if neg:
+        # 模板负向默认是 ConditioningZeroOut（等于没负向）：换成 CLIPTextEncode 再接线
+        ov["CLIPTextEncode.text"] = neg
+        _neg_nodes = idx.get("CLIPTextEncode") or []
+        if _neg_nodes:
+            ov["ConditioningZeroOut.conditioning"] = [str(_neg_nodes[0]), 0]
+    wf = comfy.apply_overrides(wf, ov)
+    enc = (idx.get("TextEncodeQwenImageEditPlus") or [None])[0]
+    if img_b:
+        ov_b = await comfy.upload_image(str(img_b))
+        wf = comfy.apply_overrides(wf, {"LoadImage@1.image": ov_b})
+    elif enc:
+        # 【#381 五修】只喂 image1：实测喂两张时 2511 把 image2 当"素材"整张抄过来
+        # （灰棉袍 + 黑袜皮鞋 + 影棚光全跟着走），指令里写多少遍"只看它的姿势"都没用。
+        # 单图 edit 才是它真正擅长的"保人改动作"。摘掉 image2 槽与对应占位节点，
+        # 否则 ComfyUI 会因为 placeholder_b.png 不存在直接 400。
+        wf[enc]["inputs"].pop("image2", None)
+        for nid in [n for n in list(wf) if wf[n].get("class_type") == "LoadImage"]:
+            if str(wf[nid]["inputs"].get("image", "")).startswith("placeholder"):
+                wf.pop(nid, None)
+    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
+    if not out:
+        raise RuntimeError(f"Qwen edit 双图没有返回文件（{prefix}）")
+    return out[0]
+
+
+async def generate_character_library(db, task, params: dict) -> dict:
+    """给一个角色出 8 张锚点图（动作 / 表情 / 配饰 三选一），落 `AssetImage.kind=<lib>`。
+
+    params: project_id / character_id / lib(action|expression|accessory) / keys / redo / seed
+    """
+    from ..db import Character, Project
+    from ..scheduler.queue import update_progress
+
+    pid = int(params["project_id"])
+    cid = int(params["character_id"])
+    lib = str(params.get("lib") or "action")
+    if lib not in _LIB_TABLES:
+        raise RuntimeError(f"未知锚点类别 {lib}（只认 action/expression/accessory）")
+    ch = db.get(Character, cid)
+    if ch is None:
+        raise RuntimeError(f"角色 {cid} 不存在")
+    try:
+        slots = json.loads(ch.prompt_json or "{}")
+    except Exception:
+        slots = {}
+    if not isinstance(slots, dict):
+        slots = {}
+    try:
+        proj = db.get(Project, pid)
+        preset = str(getattr(proj, "style_preset", "") or "anime_2d")
+    except Exception:
+        preset = "anime_2d"
+
+    era = _era_of(db, pid, slots, ch.name)
+    ancient, modern = _LIB_TABLES[lib]
+    table = ancient if era == "ancient" else modern
+    palette = _palette_of(slots)
+    only = params.get("keys") or []
+    if isinstance(only, str):
+        only = [x.strip() for x in only.split(",") if x.strip()]
+    if only:
+        table = [t for t in table if t[0] in only]
+    if not table:
+        return {"character_id": cid, "lib": lib, "saved": [], "skipped": "没有要出的项"}
+
+    from .shot_service import (_outfit_ref_for, _latest_front_board,
+                               _qwen_t2i, _inject_ref_nodes, _qwen_frame)
+    front = ""
+    face = getattr(ch, "face_lock_path", "") or ""
+    if face and Path(face).exists():
+        front = _outfit_ref_for(face) or ""
+    if not front:
+        front = _latest_front_board(db, cid) or ""
+    if not front or not Path(front).exists():
+        raise RuntimeError(f"角色「{ch.name}」没有可用的正面全身立绘，先出三视图再生成锚点图")
+    # 脸优先：Qwen 对第一张参考图权重更重（衣橱 #362 四次修踩过换脸）
+    imgs = [front]
+    if face and Path(face).exists() and Path(face).name != Path(front).name:
+        imgs = [face, front]
+    # 【#381 首跑踩坑】表情**不能**只喂脸裁图：8 张跑出来是 8 个不同的男人（照片级影棚头像），
+    # 连发型和衣服都变了。原因是脸裁图分辨率小、只带五官，没有画风/发型/服装锚，
+    # 模型每张都重新"编"一个人。现在三类统一喂「脸裁图 + 正面全身立绘」两张，
+    # 景别靠提示词里的 close-up 锁（首跑证明：景别靠文字能锁住，身份靠单图锁不住）。
+
+    # 出图模式：edit=单图 edit（立绘定人、指令改姿势，动作/配饰默认）；
+    # i2i=立绘/img 作 init 低 denoise 重绘（表情默认）；t2i=两图参考文生图。
+    mode = str(params.get("mode") or "").strip().lower()
+    if mode not in ("t2i", "i2i", "edit"):
+        mode = "i2i" if lib == "expression" else "edit"
+    if mode == "edit":
+        model_key, model = await pick_model("image_edit", "high", model_key="img_qwen_edit_2511",
+                                            allowed_families=frozenset(("qwen_image_edit",)))
+    else:
+        model_key, model = await pick_model("image_edit", "high", model_key="img_qwen_image",
+                                            allowed_families=frozenset(("qwen_image",)))
+    task.model_key = model_key
+    task.vram_gb = model.get("vram_gb", 13.5)
+    comfy = ComfyUIAdapter()
+    save_root = ASSETS_ROOT / str(pid) / "assets"
+    save_root.mkdir(parents=True, exist_ok=True)
+
+    # 尺寸：表情是胸像（832×1024），动作/配饰是竖图（832×1216）
+    if lib == "expression":
+        qw, qh = 832, 1024
+    else:
+        qw, qh = 832, 1216
+
+    saved = []
+    total = max(1, len(table))
+    for i, (key, label, anchor_en) in enumerate(table):
+        try:
+            db.refresh(task)
+            if str(getattr(task, "status", "") or "") in ("cancelled", "failed"):
+                print(f"[#381] {ch.name} {LIB_LABELS[lib]}任务已取消，停在 {i}/{total}", flush=True)
+                return {"character_id": cid, "lib": lib, "saved": saved, "cancelled": True}
+        except Exception:
+            pass
+        update_progress(db, task, i / (total + 0.6),
+                        f"{LIB_LABELS[lib]} {i + 1}/{total}：{label}")
+        # 【#381 三修】动作/配饰原来走 t2i（脸 + 立绘两张参考），实测整组换人换装：
+        # 8 张全是"高马尾 + 干净仙侠戏服 + 黑靴"，跟沈砚的乱发灰麻袍草履完全不是一个角色
+        # （t2i 里参考图只是弱条件，模型每张自己编）。改成和表情同一条 i2i 路线：
+        # 动作以正面全身立绘为 init（构图本来就是全立姿），配饰同样用立绘，
+        # denoise 0.55 让姿势/手持物能改、但发型服装画风从像素里继承下来。
+        use_i2i = bool(face and Path(face).exists())
+        costume = _costume_words(getattr(ch, "base_prompt", "") or "")
+        prompt = _lib_prompt(slots, preset, lib, anchor_en, era, palette,
+                             i2i=(mode == "i2i" and use_i2i), costume=costume,
+                             edit=(mode == "edit"))
+        neg = (_LIB_NEG_FACE if lib == "expression" else _LIB_NEG_BODY) + _era_neg(era)
+        if mode == "edit":
+            neg += (", ghost, semi-transparent figure, a second figure behind, fading duplicate, "
+                    "outline of the original standing pose, afterimage, double exposure")
+        seed = int(params.get("seed") or 0) or random.randint(0, 2**31 - 1)
+        slot = _LIB_SLOT[lib].get(key, i + 1)
+        prefix = f"drama_studio/p{pid}_charlib_{lib}_{cid}_{slot:02d}"
+        try:
+            if mode == "edit":
+                # 【#381 五修·正解】单图 edit：image1=正面全身立绘，指令只改姿势/手持物。
+                # 实测这是唯一同时满足"同脸同装 + 姿势真能变"的通道；img2img 到 0.62
+                # 姿势仍一动不动，喂两张时 2511 又会把第二张的衣服整段抄走。
+                p = await _qwen_edit_two(comfy, model, prompt, neg, front, None,
+                                         qw, qh, seed, save_root, prefix)
+            elif mode == "i2i" and use_i2i:
+                # 表情以脸裁图为 init（只重绘眉眼嘴）；动作/配饰以全身立绘为 init（改姿势不改人）
+                init = face if lib == "expression" else front
+                dn = LIB_EXPR_DENOISE if lib == "expression" else BODY_DENOISE
+                p = await _qwen_i2i(comfy, model, prompt, neg, init, dn,
+                                    qw, qh, seed, save_root, prefix)
+            else:
+                p = await _qwen_t2i(comfy, model, prompt, neg,
+                                    [str(x) for x in imgs], qw, qh, seed, save_root, prefix)
+        except Exception as e:
+            print(f"[#381] {ch.name} {LIB_LABELS[lib]}「{label}」失败（继续下一项）：{e}", flush=True)
+            continue
+        if not p:
+            continue
+        p = Path(p)
+        meta = {"kind": lib, "lib": lib, "era": era, "item_key": key, "label": label,
+                "anchor_en": anchor_en, "seed": seed, "character_id": cid,
+                "entity_type": "character", "entity_id": cid,
+                "refs": [str(x) for x in imgs]}
+        img = AssetImage(project_id=pid, kind=lib, character_id=cid,
+                         file_path=str(p), prompt=prompt,
+                         meta_json=json.dumps(meta, ensure_ascii=False))
+        db.add(img)
+        db.commit()
+        db.refresh(img)
+        saved.append({"asset_id": img.id, "path": str(p), "key": key,
+                      "label": label, "anchor_en": anchor_en})
+
+    update_progress(db, task, 0.97, f"{LIB_LABELS[lib]}完成 {len(saved)}/{total}（{era}）")
+    try:
+        await comfy.free_memory()
+    except Exception:
+        pass
+    print(f"[#381] {ch.name} {LIB_LABELS[lib]}：{len(saved)}/{total} 项"
+          f"（{era}，参考 {len(imgs)} 张）", flush=True)
+    return {"character_id": cid, "name": ch.name, "lib": lib, "era": era,
+            "items": saved, "total": total}
+
+
+def library_of(db, cid: int, lib: str) -> list[dict]:
+    """某角色某一类锚点图（按 item_key 去重，保留最新一版）。"""
+    from sqlalchemy import select as _sel
+    if lib not in _LIB_TABLES:
+        return []
+    rows = db.scalars(_sel(AssetImage).where(
+        AssetImage.character_id == cid, AssetImage.kind == lib)
+        .order_by(AssetImage.id.desc())).all()
+    seen, out = set(), []
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        key = str(meta.get("item_key") or r.id)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"path": r.file_path, "key": key, "asset_id": r.id,
+                    "label": str(meta.get("label") or key),
+                    "anchor_en": str(meta.get("anchor_en") or ""),
+                    "era": meta.get("era") or ""})
+    order = _LIB_SLOT[lib]
+    out.sort(key=lambda x: order.get(x["key"], 99))
+    return out
+
+
+def library_all(db, cid: int) -> dict:
+    """三类的合集，给前端一次取完（GET /characters/{cid}/library）。"""
+    return {lib: library_of(db, cid, lib) for lib in ("action", "expression", "accessory")}
+
+
+def library_anchor_text(db, cid: int, picks: dict) -> str:
+    """把「动作 / 表情 / 配饰」三个 key 拼成一句英文锚点串（生图正向提示词直接用）。
+
+    picks: {"action": key, "expression": key, "accessory": key}，缺的项跳过。
+    返回空串 = 什么都没选（调用方据此不注入）。
+    """
+    parts = []
+    for lib in ("action", "expression", "accessory"):
+        k = str((picks or {}).get(lib) or "").strip()
+        if not k:
+            continue
+        for x in library_of(db, cid, lib):
+            if x["key"] == k and x.get("anchor_en"):
+                parts.append(x["anchor_en"])
+                break
+    return ", ".join(parts)
+
+
+def library_path_of(db, cid: int, lib: str, key: str) -> str:
+    """取某一项的图路径（落库时写进镜头参考用）。"""
+    for x in library_of(db, cid, lib):
+        if x["key"] == key:
+            return x["path"]
+    return ""
 
 
 # ── 21:9 角色三视图（#316）──────────────────────────────────────────────────

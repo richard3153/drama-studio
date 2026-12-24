@@ -2426,6 +2426,50 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     </div>
                   </div>}
               </div>))}
+            {/* 🎭 角色锚点（#381）：动作 / 表情 / 配饰 三项点一下即挂到本镜，再出图就带上 */}
+            {refsData.characters.map(c => !(c.library && (c.library.action.length || c.library.expression.length || c.library.accessory.length)) ? null : (
+              <div key={`lib-${c.name}`} style={{ marginTop: 12, borderTop: '1px solid #2a3a4a', paddingTop: 8 }}>
+                <div style={{ fontSize: 12 }}>
+                  <b>🎭 {c.name} · 锚点</b>
+                  <span style={{ marginLeft: 8, color: 'var(--dim)' }}>
+                    动作 → 姿态/手部词，表情 → 面部词，配饰 → 多喂一张参考图；只对本镜生效
+                  </span>
+                </div>
+                {[['action', '动作'], ['expression', '表情'], ['accessory', '配饰']].map(([lib, cn]) => {
+                  const list = (c.library || {})[lib] || []
+                  if (!list.length) return null
+                  const cur = (c.anchor_picks || {})[lib] || ''
+                  return (
+                    <div key={lib} style={{ marginTop: 6 }}>
+                      <div style={{ fontSize: 11, color: 'var(--dim)' }}>
+                        {cn}{cur ? `（本镜已挂：${(list.find(x => x.key === cur) || {}).label || cur}）` : ''}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, marginTop: 4, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+                        {list.map(x => {
+                          const on = cur === x.key
+                          return (
+                            <div key={x.key} title={`${x.label}${on ? '（本镜在用，点击取消）' : ' · 点击挂到本镜'}`}
+                              style={{ cursor: 'pointer' }}
+                              onClick={async () => {
+                                try {
+                                  const body = { action: (c.anchor_picks || {}).action || '',
+                                                 expression: (c.anchor_picks || {}).expression || '',
+                                                 accessory: (c.anchor_picks || {}).accessory || '' }
+                                  body[lib] = on ? '' : x.key
+                                  await post(`/shots/${refsFor}/char-anchor`, body)
+                                  setRefsData(await get(`/shots/${refsFor}/refs`))
+                                  setGenMsg(on ? `已取消 ${c.name} 的${cn}锚点`
+                                    : `${c.name} 本镜${cn}锚点：${x.label}（重新出图生效）`)
+                                } catch (e) { alert(`挂锚点失败：${e.message}`) }
+                              }}>
+                              {refImg(x.path, 48, on ? { border: '2px solid #2a7' } : { border: '1px solid var(--border-strong)' })}
+                              <div style={{ fontSize: 10, textAlign: 'center', color: on ? '#2a7' : 'var(--dim)' }}>{x.label}</div>
+                            </div>)
+                        })}
+                      </div>
+                    </div>)
+                })}
+              </div>))}
             <div style={{ marginTop: 12, borderTop: '1px solid #2a3a4a', paddingTop: 8 }}>
               <div style={{ fontSize: 12 }}>
                 <b>场景锚⚓ {refsData.scene.name || '（未设置场景）'}</b>
@@ -4276,6 +4320,7 @@ function AssetsPage({ project, refreshTasks, setStage }) {
   const [styleLib, setStyleLib] = useState(false)
   const [textEdit, setTextEdit] = useState(null)   // 正在「📝 改字」的道具（含最新 image_id）
   const [wardrobeFor, setWardrobeFor] = useState(null)   // 正在看衣橱的角色
+  const [libraryFor, setLibraryFor] = useState(null)     // 正在看锚点库的角色（#381）
 
   // 串行号防串页：切项目时上一条请求可能后到，把旧项目的角色/场景盖到新项目页上
   // （点了立刻切走 → 页面标题是项目 B、卡片却是项目 A 的）。
@@ -4429,6 +4474,10 @@ function AssetsPage({ project, refreshTasks, setStage }) {
                 <button className="small ghost" title="角色衣橱：8 套换装定妆图（同一张脸只换衣服）。换装在分镜页「参考溯源」里点一套即对那一镜生效"
                   style={{ position: 'absolute', top: 8, left: 8 }}
                   onClick={e => { e.stopPropagation(); setWardrobeFor(a) }}>👗 服装</button>}
+              {etype === 'character' &&
+                <button className="small ghost" title="角色锚点库：习惯动作 / 常用表情 / 随身道具配饰 各 8 项（同一张脸只换姿势·表情·随身物）。分镜页「参考溯源」里点一项即对本镜生效"
+                  style={{ position: 'absolute', top: 8, left: 68 }}
+                  onClick={e => { e.stopPropagation(); setLibraryFor(a) }}>🎭 锚点</button>}
               {a.image_ids.length > 0 &&
                 <button className="small" title={etype === 'scene'
                   ? '在最新一张场景设计图上框住门额/牌匾/招牌文字局部重绘：框外墙面/光影不动，不耗 token、不调云端'
@@ -4472,6 +4521,8 @@ function AssetsPage({ project, refreshTasks, setStage }) {
       {wall(data.props, 'prop')}
       {wardrobeFor && <WardrobeModal character={wardrobeFor} refreshTasks={refreshTasks}
         onClose={() => { setWardrobeFor(null); load() }} />}
+      {libraryFor && <LibraryModal character={libraryFor} pid={project.id} refreshTasks={refreshTasks}
+        onClose={() => { setLibraryFor(null); load() }} />}
       {editing && <AssetEditor asset={editing} models={models} refreshTasks={refreshTasks}
         onDeleted={load}
         onTextEdit={a => { const et = editing._etype; setEditing(null); openTextEdit(a, et) }}
@@ -4545,6 +4596,116 @@ function WardrobeModal({ character, refreshTasks, onClose }) {
           ))}
           {!items.length && <span style={{ fontSize: 12, color: 'var(--dim)' }}>还没有服装图：点「补齐 8 套」开始（需要角色已有正面全身立绘）</span>}
         </div>
+      </div>
+    </div>
+  )
+}
+
+/* ---------- 角色锚点库：动作 / 表情 / 配饰 各 8 项（#381） ---------- */
+const LIB_TABS = [
+  ['action', '🎬 习惯动作', '同一张脸、同一套衣服，只换姿势：整袖、背手、按剑、拂袖…八项不重复'],
+  ['expression', '😐 常用表情', '胸像特写，只换眉/眼/嘴的肌肉变化：沉静、浅笑、压抑怒、震惊…八项不重复'],
+  ['accessory', '🎒 道具配饰', '佩剑、折扇、酒葫芦、玉佩、斗笠…八项不重复品类，可与动作/表情交叉搭配'],
+]
+function LibraryModal({ character, pid, refreshTasks, onClose }) {
+  const [tab, setTab] = useState('action')
+  const [groups, setGroups] = useState({ action: [], expression: [], accessory: [] })
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [pick, setPick] = useState({ action: '', expression: '', accessory: '' })
+  // pid 由调用方传 project.id：/api/characters 只回 id/name/voice，取不到 character.project_id（会拼出 p=undefined → 422）
+  const loadL = () => get(`/characters/${character.id}/library`)
+    .then(r => setGroups(r.groups || {})).catch(e => setMsg(`读取失败：${e.message}`))
+  useEffect(() => { loadL() }, [character.id])
+  const gen = async (redo = false) => {
+    setBusy(true); setMsg(redo ? '重出这一类 8 项（约 9–12 分钟）…' : '补齐缺的项…')
+    try {
+      const r = await post(`/characters/${character.id}/library`, { lib: tab, redo })
+      if (!r.task_id) { setMsg(r.skipped || '已齐'); setBusy(false); loadL(); return }
+      if (refreshTasks) refreshTasks()
+      const t0 = Date.now()
+      const poll = async () => {
+        try {
+          const t = await get(`/tasks/${r.task_id}`)
+          if (t.status === 'done') { setMsg('完成'); setBusy(false); loadL(); return }
+          if (['failed', 'cancelled', 'interrupted'].includes(t.status)) {
+            setMsg(`失败：${t.error || t.status}`); setBusy(false); loadL(); return
+          }
+          setMsg(`${Math.round((t.progress || 0) * 100)}% · ${t.stage || t.status} · 已跑 ${Math.round((Date.now() - t0) / 60000)} 分`)
+        } catch (e) { setMsg(`查询失败：${e.message}`); setBusy(false) }
+        setTimeout(poll, 5000)
+      }
+      poll()
+    } catch (e) { setMsg(`入队失败：${e.message}`); setBusy(false) }
+  }
+  const items = groups[tab] || []
+  // 组合出的锚点句（三项随便挑，缺项自动跳过）：可直接贴到任意生图提示词里
+  const anchor = LIB_TABS.map(([k]) => {
+    const it = (groups[k] || []).find(x => x.key === pick[k])
+    return it ? it.anchor_en : ''
+  }).filter(Boolean).join(', ')
+  const info = LIB_TABS.find(x => x[0] === tab)
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="modal" onClick={e => e.stopPropagation()}
+        style={{ width: 'min(940px, 95vw)', maxHeight: '88vh', overflowY: 'auto' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <b>🎭 {character.name} · 角色锚点库</b>
+          <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+            同一张脸、同一个画风，只换姿势 / 表情 / 随身物；点「组合」把选中的三项拼成一句锚点，可挂到分镜上
+          </span>
+          <button className="small ghost" style={{ marginLeft: 'auto' }} onClick={onClose}>关闭</button>
+        </div>
+        <div className="row" style={{ margin: '10px 0 6px', gap: 6 }}>
+          {LIB_TABS.map(([k, label]) => (
+            <button key={k} className={`small ${tab === k ? 'accent' : 'ghost'}`}
+              onClick={() => setTab(k)}>{label}（{(groups[k] || []).length}/8）</button>
+          ))}
+        </div>
+        <div style={{ fontSize: 11, color: 'var(--dim)', marginBottom: 8 }}>{info[2]}</div>
+        <div className="row" style={{ margin: '0 0 10px' }}>
+          <button className="small accent" disabled={busy} onClick={() => gen(false)}>✨ 补齐 8 项</button>
+          <button className="small ghost" disabled={busy} onClick={() => gen(true)}>🔁 全部重出</button>
+          <span style={{ fontSize: 11, color: 'var(--dim)' }}>{msg}{busy ? '' : `｜已有 ${items.length} 项`}</span>
+        </div>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          {items.map(x => {
+            const on = pick[tab] === x.key
+            return (
+              <div key={x.key} title={`${x.label}${on ? '（已选入组合）' : ' · 单击选入组合，双击看大图'}`}
+                style={{ cursor: 'pointer' }}
+                onDoubleClick={() => window.open(`/api/asset-file-by-path?path=${encodeURIComponent(x.path)}&p=${pid}`)}
+                onClick={() => setPick({ ...pick, [tab]: on ? '' : x.key })}>
+                <img src={`/api/asset-file-by-path?path=${encodeURIComponent(x.path)}&p=${pid}`}
+                  style={{
+                    width: tab === 'expression' ? 96 : 108, height: tab === 'expression' ? 118 : 158,
+                    objectFit: 'cover', borderRadius: 4,
+                    border: on ? '2px solid #2a7' : '1px solid var(--border-strong)',
+                  }} />
+                <div style={{ fontSize: 10, textAlign: 'center', color: on ? '#2a7' : 'var(--dim)' }}>{x.label}</div>
+              </div>)
+          })}
+          {!items.length && <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+            这一类还没有图：点「补齐 8 项」开始（需要角色已有正面全身立绘 + 脸锁）
+          </span>}
+        </div>
+        {!!(pick.action || pick.expression || pick.accessory) &&
+          <div className="card" style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 12 }}><b>锚点组合</b>
+              <span style={{ color: 'var(--dim)', marginLeft: 8 }}>
+                动作 {pick.action || '—'} / 表情 {pick.expression || '—'} / 配饰 {pick.accessory || '—'}
+              </span>
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 4, wordBreak: 'break-all' }}>{anchor}</div>
+            <div className="row" style={{ marginTop: 6 }}>
+              <button className="small ghost" onClick={() => {
+                navigator.clipboard?.writeText(anchor); setMsg('锚点句已复制，可直接贴进任意生图提示词')
+              }}>📋 复制锚点句</button>
+              <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+                挂到某一镜：到分镜页「参考溯源」里点同名项（对那一镜生效）
+              </span>
+            </div>
+          </div>}
       </div>
     </div>
   )

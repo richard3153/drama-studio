@@ -679,6 +679,14 @@ def _char_ref_paths(db, shot: Shot, limit: int = 2) -> list[str]:
     by_name = {c.name: c for c in chars}
     out: list[str] = []
     for n in names:
+        # 【#381】随身配饰锚点（"角色名#acc"）：同一角色多喂一张图，位置在该角色脸锁之后、
+        # 下一个角色之前。不占 ref_overrides_json[角色名] 那个槽位——那个槽位是"换装"用的，
+        # 两者可以同时生效（换装 + 挂配饰）。
+        acc = overrides.get(f"{n}#acc")
+        if acc and Path(acc).exists():
+            out.append(acc)
+            if len(out) >= limit + 1:
+                break
         ov = overrides.get(n)
         if ov and Path(ov).exists():
             out.append(ov)

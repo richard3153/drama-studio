@@ -930,6 +930,7 @@ async def _run_task(task_id: int):
             "asset_compose": lambda: generate_portrait_composed(db, t, params),
             "asset_board": lambda: asset_service.generate_portrait_board(db, t, params),
             "character_wardrobe": lambda: asset_service.generate_character_wardrobe(db, t, params),
+            "character_library": lambda: asset_service.generate_character_library(db, t, params),
             "rebuild_slots": lambda: script_service.rebuild_slots(db, t, params),
             "ref_redraw": lambda: asset_service.generate_from_reference(db, t, params),
             "upscale": lambda: asset_service.upscale_asset(db, t, params),
@@ -1125,6 +1126,181 @@ async def make_wardrobe(cid: int, body: WardrobeIn):
     return {"task_id": tid, "task_type": "character_wardrobe",
             "keys": todo or [],
             "todo": len(todo) if todo is not None else 8}
+
+
+class LibraryIn(BaseModel):
+    """角色锚点库：一次出一类（动作 / 表情 / 配饰）各 8 项。"""
+    lib: str = "action"                    # action / expression / accessory
+    redo: bool = False                     # true=已存在的重出；false=只补缺的
+    keys: list[str] | None = None          # 只出某几项
+    mode: str | None = None                # t2i / i2i；不填=表情 i2i、动作配饰 t2i
+    seed: int | None = None
+
+
+@router.get("/characters/{cid}/library")
+def get_library(cid: int, lib: str | None = None):
+    """角色锚点库：习惯动作 / 常用表情 / 随身道具配饰，各 8 项。
+
+    不带 `lib` 时三类一次全返回（前端一个面板三个标签）。
+    """
+    from .services import asset_service
+    with SessionLocal() as db:
+        ch = db.get(Character, cid)
+        if not ch:
+            raise HTTPException(404, "角色不存在")
+        if lib:
+            if lib not in asset_service._LIB_TABLES:
+                raise HTTPException(400, f"未知类别 {lib}（只认 action/expression/accessory）")
+            return {"character_id": cid, "name": ch.name,
+                    "lib": lib, "items": asset_service.library_of(db, cid, lib)}
+        return {"character_id": cid, "name": ch.name,
+                "groups": asset_service.library_all(db, cid)}
+
+
+@router.post("/characters/{cid}/library")
+async def make_library(cid: int, body: LibraryIn):
+    """给角色出 8 张锚点图（同一张脸，只换姿势 / 表情 / 随身物）。
+
+    与衣橱同一条路：`redo=false` 只补缺的，避免每点一次就重烧 8×70s。
+    """
+    from .services import asset_service
+    lib = str(body.lib or "action")
+    if lib not in asset_service._LIB_TABLES:
+        raise HTTPException(400, f"未知类别 {lib}（只认 action/expression/accessory）")
+    with SessionLocal() as db:
+        ch = db.get(Character, cid)
+        if not ch:
+            raise HTTPException(404, "角色不存在")
+        have = {x["key"] for x in asset_service.library_of(db, cid, lib)}
+        keys = body.keys or None
+        if keys:
+            todo = [k for k in keys if body.redo or k not in have]
+        elif body.redo:
+            todo = None
+        else:
+            table = asset_service._LIB_TABLES[lib][0]
+            todo = [k for k, _l, _a in table if k not in have]
+            if not todo:
+                return {"task_id": None,
+                        "skipped": f"{asset_service.LIB_LABELS[lib]} 8 项已齐（要重出请勾「重出」）"}
+        t = task_queue.create_task(db, "character_library",
+                                   {"project_id": ch.project_id, "character_id": cid,
+                                    "lib": lib, "keys": todo or [],
+                                    "redo": bool(body.redo),
+                                    "mode": (body.mode or "").strip().lower(),
+                                    "seed": int(body.seed or 0)})
+        db.commit()
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "character_library", "lib": lib,
+            "keys": todo or [], "todo": len(todo) if todo is not None else 8}
+
+
+class ShotAnchorIn(BaseModel):
+    """本镜锚点：{"action": key, "expression": key, "accessory": key}（空串=清掉该项）。"""
+    action: str = ""
+    expression: str = ""
+    accessory: str = ""
+
+
+@router.post("/shots/{sid}/char-anchor")
+def set_shot_char_anchor(sid: int, body: ShotAnchorIn):
+    """把角色的锚点（动作/表情/配饰）挂到**本镜**，让生图时"这个人"长这样。
+
+    三条通道，各走各的既有机制（不新开表、不动角色资产）：
+      · 动作 → `motion_json.posture/gesture`（本来就会被拼进正向提示词）；
+      · 表情 → `motion_json.expression`（同上，`facial state:` 那句）；
+      · 配饰 → `ref_overrides_json["角色名#acc"]`（比脸锁多喂一张图，由 `_char_ref_paths` 收）。
+    只对**本镜**生效：同一场戏换姿势/换配饰，点一下重出即可，不影响别的镜头。
+    """
+    from .services import asset_service
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        try:
+            names = [str(x).strip() for x in json.loads(s.characters_json or "[]")
+                     if str(x).strip()]
+        except Exception:
+            names = []
+        if not names:
+            raise HTTPException(400, "本镜没有角色，无需挂锚点")
+        name = names[0]
+        from .db import Character as _C
+        ch = db.scalars(select(_C).where(_C.project_id == s.project_id,
+                                        _C.name == name)).first()
+        if ch is None:
+            raise HTTPException(400, f"角色「{name}」不在本项目资产库里")
+        # 先校一遍 key，错 key 直接 400（不静默吞掉：锚点写错等于没挂，事后查不出来）
+        for lib, key in (("action", body.action), ("expression", body.expression),
+                         ("accessory", body.accessory)):
+            if key and not asset_service.library_path_of(db, ch.id, lib, key):
+                raise HTTPException(
+                    400, f"{name} 还没有「{asset_service.LIB_LABELS[lib]}」里的 {key} 图，"
+                         f"先去资产页生成")
+        try:
+            motion = json.loads(s.motion_json or "{}")
+            if not isinstance(motion, dict):
+                motion = {}
+        except Exception:
+            motion = {}
+        try:
+            ov = json.loads(s.ref_overrides_json or "{}")
+            if not isinstance(ov, dict):
+                ov = {}
+        except Exception:
+            ov = {}
+        # 动作：anchor 句首是姿态词（standing / walking / kneeling…），拆成 posture + gesture
+        # 两句落到 motion_json 的常规位置。清空时还原成"挂锚点之前"的原值（存 _prev），
+        # 不能一律置空——那会把导演自己写的姿态一起抹掉。
+        if body.action:
+            act = next(x for x in asset_service.library_of(db, ch.id, "action")
+                       if x["key"] == body.action)
+            if "anchor_action" not in motion:
+                motion["_prev_posture"] = str(motion.get("posture") or "")
+                motion["_prev_gesture"] = str(motion.get("gesture") or "")
+            _head, _, _tail = act["anchor_en"].partition(", ")
+            if _head in ("standing", "walking", "kneeling", "sitting", "leaning",
+                         "mid-turn", "mid-stride") or _head.startswith(("standing", "walking",
+                                                                        "kneeling", "sitting")):
+                motion["posture"] = _head
+                motion["gesture"] = _tail or act["anchor_en"]
+            else:
+                motion["posture"] = ""
+                motion["gesture"] = act["anchor_en"]
+            motion["anchor_action"] = body.action
+        else:
+            motion.pop("anchor_action", None)
+            motion["posture"] = motion.pop("_prev_posture", motion.get("posture") or "")
+            motion["gesture"] = motion.pop("_prev_gesture", motion.get("gesture") or "")
+        if body.expression:
+            ex = next(x for x in asset_service.library_of(db, ch.id, "expression")
+                      if x["key"] == body.expression)
+            if "anchor_expression" not in motion:
+                motion["_prev_expression"] = str(motion.get("expression") or "")
+            motion["expression"] = ex["anchor_en"]
+            motion["anchor_expression"] = body.expression
+        else:
+            motion.pop("anchor_expression", None)
+            motion["expression"] = motion.pop("_prev_expression", motion.get("expression") or "")
+        s.motion_json = json.dumps(motion, ensure_ascii=False)
+        # 配饰：多一张参考图（不动脸锁/服装那个槽位）
+        acc_key = f"{name}#acc"
+        if body.accessory:
+            p = asset_service.library_path_of(db, ch.id, "accessory", body.accessory)
+            if p:
+                ov[acc_key] = p
+        else:
+            ov.pop(acc_key, None)
+        s.ref_overrides_json = json.dumps(ov, ensure_ascii=False)
+        db.commit()
+        return {"shot_id": sid, "character": name,
+                "action": body.action, "expression": body.expression,
+                "accessory": body.accessory,
+                "anchor_text": asset_service.library_anchor_text(
+                    db, ch.id, {"action": body.action, "expression": body.expression,
+                                "accessory": body.accessory}),
+                "motion": motion, "ref_overrides": ov}
 
 
 @router.post("/shots/{sid}/outfit")
@@ -3499,15 +3675,30 @@ def shot_refs(sid: int):
                 elif cands:
                     used_path, used_kind, source = cands[0]["path"], cands[0]["kind"], "auto"
             outfits = []
+            lib = {"action": [], "expression": [], "accessory": []}
+            picks = {}
             if cid:
                 try:
                     from .services import asset_service as _asv
                     outfits = [x for x in _asv.wardrobe_of(db, cid) if Path(x["path"]).exists()]
+                    for _lib in ("action", "expression", "accessory"):
+                        lib[_lib] = [{"key": x["key"], "label": x["label"], "path": x["path"]}
+                                     for x in _asv.library_of(db, cid, _lib)
+                                     if Path(x["path"]).exists()]
+                    try:
+                        _m = json.loads(s.motion_json or "{}")
+                    except Exception:
+                        _m = {}
+                    # #381 本镜已挂的锚点：动作/表情在 motion_json，配饰在 ref_overrides
+                    picks = {"action": str((_m or {}).get("anchor_action") or ""),
+                             "expression": str((_m or {}).get("anchor_expression") or ""),
+                             "accessory": ("saved" if ov.get(f"{n}#acc") else "")}
                 except Exception:
                     outfits = []
             chars_out.append({"name": n, "character_id": cid, "used_path": used_path,
                               "used_kind": used_kind, "source": source,
-                              "candidates": cands, "outfits": outfits})
+                              "candidates": cands, "outfits": outfits,
+                              "library": lib, "anchor_picks": picks})
         # 场景：与生成链路同源（_scene_anchor 三级回退）；source 区分手动/锚点/自动回退
         scene_used, scene_src = "", ""
         if ov.get("__scene__") and Path(ov["__scene__"]).exists():

@@ -117,7 +117,7 @@ def gpu_busy_for(task_id: int | None) -> bool:
 _GPU_TYPES = frozenset({
     # 资产生图 / 修图 / 超分
     "portrait", "asset", "asset_compose", "asset_board", "ref_redraw",
-    "character_wardrobe",
+    "character_wardrobe", "character_library",
     "upscale", "upscale_shot", "upscale_shots", "polish", "text_edit",
     # 剧本/拆解（Ollama 也在显卡上）
     "outline", "continue_outline", "script", "breakdown", "refine",
@@ -176,10 +176,16 @@ def _target_key(t: TaskRecord) -> tuple[str, int] | None:
     except Exception:
         return None
     kind = str(p.get("entity_type") or p.get("role") or "").strip()
+    # 【#381】锚点库一条任务只出一类（lib=action/expression/accessory），三类共用
+    # 同一个 character_id。不把 lib 拼进键，连派三类会被判成"同一目标重复"，
+    # 后两条直接 cancelled —— 实测 2543/2544 就是这么被吞的。
+    sub = str(p.get("lib") or "").strip()
     for k in _DEDUP_KEYS:
         if p.get(k):
             try:
                 key = f"{t.type}:{kind}" if kind else str(t.type)
+                if sub:
+                    key = f"{key}:{sub}"
                 return (key, int(p[k]))
             except (TypeError, ValueError):
                 return None
