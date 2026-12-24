@@ -1,5 +1,39 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#377 H3 五项落地实跑收口：Pika 6 步不转默认档 / latent 放大 8G 判死 / w6a8 可用 / embedding 解析查实**（2026-12-24）
+
+  同一镜同 seed（shot 192 / 1234567 / 5 s / 124 帧 / 544×960）把 #370–#376 接的档位挨个真跑：
+
+  | 档位 | 耗时 | 口径 |
+  | --- | --- | --- |
+  | `vid_h3_turbo` 冷启 | 655.3 s | 含 20 GB int8 staged 的约 4 分钟，不该算进模型速度 |
+  | `vid_h3_pika6` | **413.6 s** | 复用缓存 |
+  | `vid_h3_turbo` 热态（task 2523） | **437 s** | 公平基线 |
+  | `vid_h3_w6a8`（task 2525） | 552.7 s | 含 14.89 GB 权重冷加载；staged **15240 MB** vs int8 **19995 MB** |
+
+  **②Pika 6 步：不转默认档。** 之前报的 1.58× 是「turbo 冷启 vs pika 缓存」造出来的假加速；热态一比
+  只快 5%（413.6 vs 437 s）。省不下时间就不动默认，`vid_h3_pika6` 保留可选（画质风格需人眼另比）。
+
+  **④latent 1.5× 放大：8G 判死。** `h3_upscale=1.5` + turbo 同镜跑到 **50 分钟才过「采样 3/4」**，
+  同镜未放大整条 437 s。显存没 OOM（7.3/8.2 GB 贴墙、GPU 100%），是权重换页在更大激活张量上来回搬，
+  单步被拖到 40 分钟量级 → task 2524 已 `cancel`、开关复位 `0.0`。文档写明只适合 16G 以上或静帧。
+
+  **⑤w6a8：可用、不更快。** ComfyUI 日志确认 `Model storage policy ... w6a8.safetensors` + `w6a8_int8`
+  量化路径正常加载，速度落在 int8 同量级，价值是省 5 GB 磁盘与 24% 显存。
+
+  **⑥embedding：把「怎么算验证过」这件事查实了。** 用 ComfyUI 自带 python 调
+  `comfy.sd1_clip.load_embed(name, dirs, 5120, embed_key="qwen3vl_32b")`，10 个文件全部返回
+  `[N, 5120] bf16`（N=50/123/94/59/118/142/97/131/137/90），维度正对 32B 编码器；继承链
+  `MiniMaxH3Tokenizer → SD1Tokenizer → Qwen3VLSDTokenizer → SDTokenizer`（`embedding_identifier="embedding:"`）
+  确认语法会被真正替换。**反向对照推翻了常规验证法**：故意写错名字的最小工作流
+  （`CLIPLoader → CLIPTextEncode → PreviewAny`）也返回 `success`，所以「跑通不报错」不能证明 embedding 生效。
+  真实出片（3777 字符提示词）里无母题词、`embedding:` 计数 0，属正确不挂；画面效果仍待人眼对比。
+
+  **顺手修：** `shot_service.py` 的 H3 耗时提示 `_EST` 从「turbo / 其它」两档改成按 `model_key` 查表 ——
+  之前 pika6（6 步）、w6a8、ref2va 都被写成「int8 全量 25 步」，用户在进度条上看到的是错的档位说明。
+
+  文档同步：`docs/h3_model_pack.md` 重写「A/B 实测数据」「还没验证」两节；README #370–#376 段补实测结论。
+
 - **#370–#376 MiniMax-H3 模型包补齐并接进链路（Sol-VAE / latent 放大 / 10 个镜头语言 embedding / Pika 6 步 / w6a8 / ref2va）**（2026-12-24，用户口径「从 hf-mirror 官库下载所有模型到 ComfyUI 对应目录，之后与本程序集成，分析后查缺补漏」+「1+4+6 先做，之后 2 做一镜 A/B 再决定要不要转默认档，再之后 3 单独立项，最后 5，7 不要」）
 
   **「全量下载」这个前提本身不成立**：官方仓库 40 个文件合计 **535.4 GB**，D 盘只剩 **523 GB**。所以这一轮改成

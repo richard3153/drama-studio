@@ -9912,9 +9912,20 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     # 耗时提示按模型档动态：turbo LoRA 4 步热态 2-4min/条；但 ComfyUI 刚重启时 20GB 底模
     # 要从磁盘 staged + 8G 卡换页，首条实测能到 15-30min（2026-11-26 #365 现场），别写"2-4 分钟"骗人
     if is_h3:
-        est = ("单条 15-40 分钟起（turbo 4 步；换页久，可调 models.h3_long_side 降分辨率）"
-               if "turbo" in model_key
-               else "约 15-30 分钟/条（int8 全量 25 步，建议 turbo 档）")
+        # 【#377】按档位给耗时提示。旧代码只有 turbo / 其它两档，于是 pika6（6 步）、
+        # turbo8（8 步）、w6a8、ref2va 全被写成"int8 全量 25 步" —— 与实际步数不符，
+        # 用户在进度条上看到的说明是错的。这里按 key 分开写。
+        _EST = {
+            "vid_h3_turbo": "turbo 4 步，热态 2-4 分钟/条；冷启换页时 15-40 分钟",
+            "vid_h3_turbo8": "turbo 8 步，约 turbo 的 2 倍耗时（收敛更稳）",
+            "vid_h3_pika6": "Pika 6 步蒸馏（lcm + 手动 sigma），步数比 turbo 多 2 步但每步更短",
+            "vid_h3_w6a8": "w6a8 6bit 底模（14.9G，比 int8 少换页）",
+            "vid_h3_r2v": "参考生视频：多 8 张参考图的 VAE 编码，比 i2v 慢一档",
+            "vid_h3_ref2va": "参考生视频（ref2va 专用底模）：多 8 张参考图编码，比 i2v 慢一档",
+            "vid_h3_pi2": "pi-H3 二步 DWD（草稿档，最快）",
+            "vid_h3_pi4": "pi-H3 四步 DWD（质量档）",
+        }
+        est = _EST.get(model_key, "int8 全量 25 步，建议 turbo 档（换页久，可调 models.h3_long_side 降分辨率）")
     else:
         # wan21 480p 4 步在 8G 卡上实测单步近千秒（#118 现场：40 分钟才走完 3/4 步），
         # 写"2-4 分钟/条"会让用户以为卡死。已取消总时长上限，慢就让它慢慢跑。

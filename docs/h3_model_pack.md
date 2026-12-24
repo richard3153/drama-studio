@@ -59,7 +59,12 @@ ComfyUI 模型根（本机）：`D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\Comfy
 `0` = 关（默认）；`1.01–2.0` = 倍数。开启时在 `VAEDecode` 之前插入
 `LatentUpscaleModelLoader` + `MiniMaxH3LatentUpscaleWithModel`，目标尺寸 = 画幅 × 倍数、向上对齐 32
 （544×960 × 1.5 → 832×1440）。与"出片后 Real-ESRGAN 逐帧超分"的区别是时序一致（一个 clip 一起算，
-不逐帧猜细节），代价是显存：8G 上 1.5 已接近上限，2.0 大概率 OOM。
+不逐帧猜细节）。
+
+**8G 实测：不实用，默认仍是 `0`。** `h3_upscale=1.5` + turbo 4 步同镜（shot 192 / seed 1234567）：
+**跑到 50 分钟才刚过「采样 3/4」**，而未放大的同一镜整条只要 **437 s**。显存没炸（`nvidia-smi` 7.3/8.2 GB
+贴着墙走、GPU 100%），但权重每次换页都要在更大的激活张量上来回搬，单步被拉到 40 分钟量级 → 任务已
+`cancel`（task 2524）并复位成 `0`。结论：8G 上放大等于"一个镜头换一条片子"，只适合 16G 以上或纯静帧出图。
 
 ### ③ `models.h3_embeds`（#372）—— 官方 10 个镜头语言 embedding
 
@@ -86,9 +91,16 @@ ComfyUI 模型根（本机）：`D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\Comfy
 （`clean_video_prompt` 会把 `embedding:xxx` 当普通词丢掉）。命中/未命中都进日志：
 `[#372] 镜 7 挂镜头语言 embedding：minimaxh3_storm_magic`。
 
-> 验证口径：embedding 名字写错时 ComfyUI **只 warning 并忽略**，画面不会报错。所以核对方式是
-> ①`models/embeddings` 里确实有同名 `.safetensors`（10 个全在）；②ComfyUI 控制台搜 `embedding`
-> 看有没有 `failed to load embedding` 之类告警。
+> 验证口径：embedding 名字写错时 ComfyUI 只会 `logging.warning` 然后**当作没挂**继续跑，画面不报错。
+> 本轮把这一环查实了：
+> * 用 ComfyUI 自带 python 调 `comfy.sd1_clip.load_embed(name, dirs, 5120, embed_key="qwen3vl_32b")`，
+>   10 个文件**全部返回 `[N, 5120] bf16`**（N = 50/123/94/59/118/142/97/131/137/90），维度正是 32B 编码器的 5120；
+> * 解析链确认：`MiniMaxH3Tokenizer` → `SD1Tokenizer` → `Qwen3VLSDTokenizer` → `SDTokenizer`
+>   （`embedding_identifier = "embedding:"`），所以 `embedding:minimaxh3_*` 会被真正替换成向量；
+> * 反向对照跑了两次最小工作流（`CLIPLoader(minimax)` → `CLIPTextEncode` → `PreviewAny`）：存在的名字与
+>   故意写错的名字**都返回 success** —— 证明"不报错"不能当验证依据，只能靠维度/加载检查。
+> * 本轮真实出片（shot 192，3777 字符提示词）里没有任何母题词，侧车 `video_prompt` 里 `embedding:` 出现
+>   0 次，属于"正确不挂"。**画面层面的效果仍未经人眼确认**（需要挑一个真含雷/魔气/花瓣的镜头重出对比）。
 
 ### ④ 新档位（`backend/data/models.yaml`）
 
@@ -114,14 +126,30 @@ ComfyUI 模型根（本机）：`D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\Comfy
 `PUT /api/settings` 的校验也补齐：`h3_vae` 只收 `auto` / `off` / `*.safetensors`，
 `h3_embeds` 只收 `auto` / `off`，`h3_upscale` 只收 `0` 或 `1.01–2.0`，越界直接 400 而不是静默夹值。
 
-## 四、还没验证 / 已知边界
+## 四、A/B 实测数据（#377，同镜同 seed：shot 192 / seed 1234567 / 5 s / 124 帧 / 544×960）
 
-1. **`vid_h3_pika6` 只落了工作流与档位，没出片对比**。官方模板口径已逐项对齐（int8 底模 +
-   pika LoRA 1.0 + `lcm` + 七断点 sigma + int8 视频 VAE + fp32 音频 VAE，无 SigmaShift 节点），
-   但"6 步 vs turbo 4 步"在同首帧同 seed 下谁更好、是否真快，仍要一镜 A/B 才能定默认档。
-2. **`h3_upscale` 没做过整镜实测**：插入链在模板改写层面自检通过（544×960→832×1440），
-   8G 上是否 OOM、要不要改走 `MiniMaxH3VAELoaderTiled` 还没跑。
-3. **`h3_embeds` 没在真实 H3 出片里验证过画面变化**，只验证了名字存在 + 命中逻辑。
-4. **`vid_h3_w6a8` 未实测**：文件已落盘、`UNETLoader` 选项里能看到，但显存占用/速度/画质未跑。
-5. **`vid_h3_ref2va` 未实测**：底模在本地很久了，这轮才接线，参考生视频的画质提升待验证。
+| 档位 | 耗时 | 说明 |
+| --- | --- | --- |
+| `vid_h3_turbo`（冷启） | 655.3 s | ComfyUI 14:07 才把 20 GB int8 底模 staged 完，这 4 分钟不该算进模型速度 |
+| `vid_h3_pika6` | **413.6 s** | 复用缓存，LoRA 已挂 |
+| `vid_h3_turbo`（热态） | **437 s** | 公平基线 |
+| `vid_h3_w6a8` | 552.7 s | 含 14.89 GB 权重冷加载；staged **15240 MB**（int8 是 19995 MB），省 24% 显存/磁盘 |
+
+结论：
+* **②Pika 6 步 vs turbo 4 步：热态几乎持平（413.6 s vs 437 s，快 5%）**，之前那个 1.58× 是拿 turbo 冷启
+  算的，不成立。既然不省时间，**不转默认档**，`vid_h3_pika6` 保留为可选档（画质风格另说，需人眼比）。
+* **⑤w6a8 可以跑、不更快**：同一 turbo 4 步结构，只换权重，速度落在 int8 同量级；它的价值是省 5 GB 磁盘
+  与 24% 显存，适合同时要开别的模型时用。
+* 时间大头不在采样：437 s 里视频 VAE 解码 ≈ 140 s（#370 实测），换成 Sol-VAE 也不减。
+
+## 五、还没验证 / 已知边界
+
+1. **`vid_h3_r2v` / `vid_h3_ref2va` 未出片**：接线完成（模板选择、`video_refs.collect` 取首帧+角色三视图+
+   场景主图、`<Picture N>` 前缀、参考图不足时退回 i2v），但没跑过真镜。这是用户口径里的「③单独立项」。
+2. **`h3_embeds` 画面效果未经人眼确认**：解析链与维度已查实（见上），但没有"挂与不挂"的同镜对比图。
+3. **`minimax_h3_ref2va_pruned_w6a8.safetensors` 没下完**：2.3 / 14.89 GB 处中断，下载进程已死，未续传；
+   对应档位也没建。
+4. **`ltx_short_shot_*` 三个键只是修好了"能存"**，没有实跑验证对 LTX 短片分支的影响。
+5. **`_EST` 档位文案（#377）需要重启后端才生效**：`shot_service.py` 里改成按 `model_key` 查表，
+   之前 pika6 / w6a8 / ref2va 都被写成"int8 全量 25 步"，与实际步数不符。
 6. `pika_h3_flex_ref2va_v1_bf16.safetensors` 已下载但**未接**（ref2va 档 + Pika 6 步的组合）。

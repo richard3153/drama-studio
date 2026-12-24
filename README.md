@@ -376,6 +376,8 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 **② latent 域 3D 放大（`models.h3_upscale`，默认 0=关）**：解码**前**插
 `LatentUpscaleModelLoader` + `MiniMaxH3LatentUpscaleWithModel`，目标尺寸按画幅×倍数向上对齐 32
 （544×960 ×1.5 → 832×1440）。相对「出片后逐帧 Real-ESRGAN」的好处是时序一致（一个 clip 一起算，不逐帧猜细节）。
+**8G 实测不实用**：`1.5` + turbo 4 步同镜跑到 **50 分钟才过「采样 3/4」**（未放大的同镜整条 437 s），
+显存没炸但权重换页在更大激活上反复搬 → 已取消并复位成 `0`，留给 16G 以上或静帧出图。
 
 **③ 官方 10 个镜头语言 embedding（`models.h3_embeds`，默认 auto）**：`MiniMaxH3Tokenizer` 继承
 `SD1Tokenizer`，`clip.tokenize()` 会解析 `embedding:<文件名>`，所以提示词写
@@ -396,8 +398,27 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 `ltx_short_shot_max` / `ltx_short_shot_enabled` 在 settings.yaml 与 UI 里都有却不在白名单，保存静默丢弃，
 补进白名单后又因 `DEFAULTS` 缺键 `KeyError`。两处都补齐，`PUT /api/settings` 越界直接 400。
 
-**未验证（照实写）**：`vid_h3_pika6` 没做同首帧同 seed 的一镜 A/B（转默认档要看这个）；`h3_upscale`
-只过了离线改写自检，没整镜实跑；`h3_embeds` 没在真实出片里确认画面变化；`w6a8` 与 `vid_h3_ref2va` 未出片。
+**未验证（照实写）**：`vid_h3_ref2va` 未出片；`h3_embeds` 的画面效果没人眼对比；`ref2va_pruned_w6a8`
+（14.89 GB）下到 2.3 GB 中断、档位未建；`ltx_short_shot_*` 只修好了「能存」。
+
+### 一镜 A/B 结果（#377，shot 192 / seed 1234567 / 5 s / 124 帧 / 544×960）
+
+| 档位 | 耗时 | 口径 |
+|---|---|---|
+| `vid_h3_turbo` 冷启 | 655.3 s | 含 20 GB int8 底模 staged 的 4 分钟，不能算模型速度 |
+| `vid_h3_pika6` | **413.6 s** | 复用缓存 |
+| `vid_h3_turbo` 热态 | **437 s** | 公平基线 |
+| `vid_h3_w6a8` | 552.7 s | 含 14.89 GB 权重冷加载；staged 15240 MB（int8 是 19995 MB） |
+
+**结论：Pika 6 步不转默认档。** 之前那个「1.58× 加速」是拿 turbo 冷启算出来的，热态一比只有 5%
+（413.6 vs 437 s），省不下时间就没有理由改默认。`vid_h3_w6a8` 能跑、不更快，价值在省 5 GB 磁盘与
+24% 显存。顺带把 `_EST` 耗时文案改成按档位查表 —— 之前 pika6 / w6a8 / ref2va 全被写成
+「int8 全量 25 步」，与实际步数不符。
+
+**embedding 解析已查实**：用 ComfyUI 自带 python 调 `load_embed(..., 5120, embed_key="qwen3vl_32b")`，
+10 个文件全部返回 `[N, 5120] bf16`；反向对照（故意写错名字）在最小工作流里**同样 success** ——
+说明「不报错」不能当验证依据，只能靠维度与加载检查。真实出片里提示词无母题词时 `embedding:` 出现 0 次，
+属正确不挂。
 
 ## 本轮（#367，2026-12-24）P25 续跑：三道闸拦住"坏图"，一处锁解开"死任务"
 
