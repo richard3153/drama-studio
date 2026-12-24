@@ -27,6 +27,10 @@
   `POST /episodes/13/cards` 幂等；`/episodes/13/edl/reset` → 9 段 clip，首段 `shot_idx=0 card=open`、末段 `shot_idx=34 card=finale`；
   渲染出的 `ep13_novoice.mp4` 34.17s，抽首帧/尾帧确认为「第 1 集」与「全剧终」，卡面在时间轴上的 0.2s 与 2.7s 两帧**文字包围盒完全一致**（无缓推，仅颗粒差）。
 
+  **成片页的老路径也接了**：`voice_service._make_still_seg` 加 `card` 参数（卡面不做缓推——和剪辑页同口径），
+  卡镜静图段单独命名 `still_ep{eid}_s{idx}_card.mp4`，否则按 mtime 幂等会把旧的无缓推规则产物直接复用。
+  实测 P25 ep13 走 `export-final` 兜底路径生成了 `still_ep13_s0_card.mp4` / `s34_card.mp4`，抽 0.2s 与 2.6s 两帧文字包围盒完全一致。
+
   **本段修掉的两个真 bug**：
   1. `edit_edl.normalize` 里 `int(c.get("shot_idx") or i+1)`——片头卡 idx=0 被当成"没给"，回落成 1，卡镜顶着第 1 镜的镜号，
      渲染端 `shots.get(1)` 拿到的是真第 1 镜（没有 card_kind），卡就认不出来、缓推照样加上去。改成按 `is None` 判。

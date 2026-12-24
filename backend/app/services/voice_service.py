@@ -625,7 +625,7 @@ def _make_fade_seg(a_video: Path, b_img: str, out_dir: Path, style: str,
 SEG_STILL_DEFAULT = 3.0
 
 
-def _make_still_seg(frame: Path, dur: float, out: Path) -> Path | None:
+def _make_still_seg(frame: Path, dur: float, out: Path, card: bool = False) -> Path | None:
     """首帧 → 静图段（2026-12-06）。
 
     原来 `export_final` 只收 `video_path` 存在的镜头，**有首帧但还没出视频的镜头被整段丢掉**：
@@ -640,17 +640,20 @@ def _make_still_seg(frame: Path, dur: float, out: Path) -> Path | None:
         # 让"没视频的镜"也是动的。失败就退回原来的纯定格，别让整条成片因为
         # 一个滤镜名不存在而挂掉。
         vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=24,setsar=1"
-        try:
-            from PIL import Image
-            from . import edit_motion
-            with Image.open(frame) as im:
-                w, h = im.size
-            w, h = int(w // 2 * 2), int(h // 2 * 2)
-            vf = (edit_motion.still_filter(w, h, 24.0, max(float(dur), 1.0),
-                                           zoom=0.10, pan=0.4, mode="in")
-                  + ",setsar=1")
-        except Exception as e:
-            print(f"[#297] 静图运镜不可用，退回定格：{e}", flush=True)
+        # 【#369】集数卡不做缓推：卡面是一行中文，缩放会把字边先糊掉，
+        # 而卡本来就该是"钉住的"（和剪辑页 _conform_video(card=True) 口径一致）。
+        if not card:
+            try:
+                from PIL import Image
+                from . import edit_motion
+                with Image.open(frame) as im:
+                    w, h = im.size
+                w, h = int(w // 2 * 2), int(h // 2 * 2)
+                vf = (edit_motion.still_filter(w, h, 24.0, max(float(dur), 1.0),
+                                               zoom=0.10, pan=0.4, mode="in")
+                      + ",setsar=1")
+            except Exception as e:
+                print(f"[#297] 静图运镜不可用，退回定格：{e}", flush=True)
         _run_ff([str(FFMPEG), "-y", "-loop", "1", "-framerate", "24", "-i", str(frame),
                  "-t", f"{max(float(dur), 1.0):.2f}",
                  "-vf", vf,
@@ -705,8 +708,11 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
         elif sh.first_frame_path and Path(sh.first_frame_path).is_file():
             # 还没出视频但有首帧：补一段静图，保证成片覆盖到这一镜
             dur = max(float(sh.duration or 0) or SEG_STILL_DEFAULT, 1.0)
-            still = export_dir0 / f"still_ep{eid}_s{sh.idx}.mp4"
-            made = _make_still_seg(Path(sh.first_frame_path), dur, still)
+            # 【#369】卡镜单独一个文件名：旧的无缓推版本按 mtime 幂等会被复用，
+            # 换个名字才能保证"改了规则就真的重出一段"。
+            _card = bool(getattr(sh, "card_kind", ""))
+            still = export_dir0 / f"still_ep{eid}_s{sh.idx}{'_card' if _card else ''}.mp4"
+            made = _make_still_seg(Path(sh.first_frame_path), dur, still, card=_card)
             if made:
                 segs.append({"idx": sh.idx, "video": made,
                              "dur": _ffprobe_duration(made) or dur,
