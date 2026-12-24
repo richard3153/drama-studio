@@ -93,6 +93,12 @@ VIDEO_WF_BY_MODEL = {
     # 【#378】ref2va 的 6bit 版：官方仓库那只 `minimax_h3_ref2va_pruned_w6a8`
     # （14.89 GiB）下完后补的档位。与 int8 版只差 UNETLoader 的权重，
     # 8G 上 staged 从 19.5G 降到 14.9G，长片/多参考图时更不容易被换页拖死。
+    # 【#385c】ref2va + 官方 ref2v 同族 4 步蒸馏 LoRA：模板拓扑与 #385b 的 guide 版完全一致，
+    # 只多一个 LoraLoaderModelOnly（minimax_h3_ref2v_turbo_4step_v0.1）且采样 25→4 步。
+    # 同镜同 seed 实测 13 分 06 秒 → **2 分 40 秒**，首帧差 6.3/255、帧锐度 2.55-3.00 与
+    # 25 步的 2.09-3.16 同档、末帧单调推进不回位（见 docs/img/h3_ref2v_lora4_ab.png）。
+    # 同样先按 i2v 装模板，真模板在 r2v 分支里换。
+    "vid_h3_ref2va_lora4": "video_h3_i2v.json",
     "vid_h3_ref2va_w6a8": "video_h3_i2v.json",
     # 【#383】Pika Flex 6 步 × ref2va：官方模板 video_pika_h3_flex_ref2va 的同款配方——
     # ref2va 底模 + **ref2va 专用**的 pika_h3_flex_ref2va LoRA（与 fl2va 那只不是一份权重）
@@ -125,7 +131,8 @@ REF_VIDEO_MODELS = ("vid_h3_ref2va", "vid_h3_turbo", "vid_h3_turbo8", "vid_wan22
 
 # 走 `MiniMaxH3ReferenceToVideo`（<Picture N> 多参考图，**无 first/last_frame 输入**）的档位家族。
 # 这些档只能做"纯参考图生视频"，不能做首尾帧约束；转场链路遇到它们要改派 turbo。
-_R2V_FAMILY = ("vid_h3_r2v", "vid_h3_ref2va", "vid_h3_ref2va_w6a8", "vid_h3_pika6_r2va")
+_R2V_FAMILY = ("vid_h3_r2v", "vid_h3_ref2va", "vid_h3_ref2va_lora4",
+               "vid_h3_ref2va_w6a8", "vid_h3_pika6_r2va")
 
 
 def default_video_model() -> str:
@@ -9901,6 +9908,8 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                     _R2V_TPL = {
                         "vid_h3_r2v": "video_h3_r2v.json",
                         "vid_h3_ref2va": "video_h3_ref2va_guide.json",
+                        # 【#385c】同一份 guide 拓扑 + ref2v 官方 4 步 LoRA（steps=4）
+                        "vid_h3_ref2va_lora4": "video_h3_ref2va_guide_lora4.json",
                         "vid_h3_ref2va_w6a8": "video_h3_ref2va_w6a8.json",
                         "vid_h3_pika6_r2va": "video_h3_pika6_ref2va.json",
                     }
@@ -10008,6 +10017,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             "vid_h3_w6a8": "w6a8 6bit 底模（14.9G，比 int8 少换页）",
             "vid_h3_r2v": "参考生视频：多 8 张参考图的 VAE 编码，比 i2v 慢一档",
             "vid_h3_ref2va": "参考生视频（ref2va 专用底模 + AddGuide 锁首帧）：多参考图编码，比 i2v 慢一档",
+            "vid_h3_ref2va_lora4": "参考生视频（ref2va 底模 + 官方 4 步蒸馏 LoRA + 锁首帧）：约 2-4 分钟/条（#385c 实测 2 分 40 秒）",
             "vid_h3_ref2va_w6a8": "参考生视频（ref2va 6bit 底模）：省 24% 权重量，速度与 int8 同量级",
             "vid_h3_pika6_r2va": "参考生视频（Pika 6 步蒸馏 + ref2va 底模）：参考图编码照旧，采样只 6 步",
             "vid_h3_pi2": "pi-H3 二步 DWD（草稿档，最快）",
