@@ -210,8 +210,99 @@ RIFE 插帧、音效点、Real-ESRGAN ×2）→ 分轨导出（整体 / 按镜�
 
 - Windows 10/11（本机实测 Win11；Linux 亦可，脚本需换成等价命令）
 - Python **3.13**（`backend/.venv`）、Node 18+（`frontend`）
-- ComfyUI（本机 `D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI`）+ Ollama（`qwen3.5:4b`、`qwen3-vl:2b`）
-- ffmpeg（带 libx264 / eq；本机 `D:\AI分镜\ffmpeg\ffmpeg.exe`）
+- **ComfyUI**（出图出片，默认 `127.0.0.1:8188`）——见下方「ComfyUI 安装与关联」
+- **Ollama**（出文：大纲/剧本/拆解/质检，默认 `127.0.0.1:11434`）——见下方「Ollama 安装与关联」
+- ffmpeg 完整版（需带 libx264 与 eq 滤镜）：`DRAMA_FFMPEG` 指定，否则依次找 `D:\WFMJ\tools\ffmpeg\bin\ffmpeg.exe` → PATH → ComfyUI 自带那份（裁剪版，缺 libx264/eq，成片会失败）
+
+### ComfyUI 安装与关联
+
+**程序不内嵌 ComfyUI**，只当客户端：把 `backend/workflows/*.json` 里的 API 格式工作流改好节点参数，
+POST 到 `/prompt`，再轮询 `/history` 取产物。所以「装好它 + 让它看得到权重」两件事必须手动做一次。
+
+**1. 地址与目录（都能用环境变量覆盖）**
+
+| 配置 | 环境变量 | 默认值 |
+|---|---|---|
+| 服务地址 | `DRAMA_COMFYUI_URL` | `http://127.0.0.1:8188` |
+| ComfyUI 根目录 | `DRAMA_COMFYUI_DIR` | `D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI` |
+| ComfyUI 的 python | `DRAMA_COMFYUI_PYTHON` | `<根目录>\ComfyUI\.venv\Scripts\python.exe` |
+| 额外模型路径 | `DRAMA_EXTRA_MODEL_PATHS` | `D:\Comfy-Desktop\extra_paths.yaml` |
+| input 共享目录 | `DRAMA_COMFYUI_INPUT_DIR` | `D:\Comfy-Desktop\ComfyUI-Shared\input` |
+
+也可以在界面里改：**⚙️ 配置 → 服务**（`comfyui_url` / `comfyui_dir` / `extra_model_paths`）。
+程序会用它拉起 ComfyUI（`adapters/comfy_supervisor.py`，`watchdog.ps1` 也每轮探活），
+启动参数固定为：`ComfyUI\main.py --enable-manager --extra-model-paths-config <extra_paths> --user-directory <根目录>\ComfyUI\user`。
+配置里把 `accel.attention` 改成 `sage` 会追加 `--use-sage-attention`——**前提是已装 `sageattention` 包，否则 ComfyUI 起不来**。
+
+**2. 权重放哪**
+
+- `backend/data/models.yaml`（从 `models.example.yaml` 复制一份）记录**文件名 + 预估显存 + 档位**，程序只传文件名不传绝对路径；
+- 权重文件本身不入库，放在 ComfyUI 能看到的目录（本机是 `D:\Comfy-Desktop\ComfyUI-Shared\models`），
+  再用 `extra_paths.yaml` 挂给 ComfyUI——照抄 [docs/extra_paths.example.yaml](docs/extra_paths.example.yaml) 追加即可；
+- 文件名必须和 `models.yaml` 的 `weight` 完全一致，否则出图报 `Value not in list: unet_name: 'xxx'`；
+- 换机器时先看 [工作流清单](backend/workflows/README.md)：每个工作流用得着哪些权重文件都列在「权重文件」那一列。
+
+**3. 必需的自定义节点**
+
+下面这些不是 ComfyUI 核心，缺了对应工作流直接红：
+
+| 节点包 | 提供的关键节点 | 用在哪 |
+|---|---|---|
+| ComfyUI-Manager | —（启动参数 `--enable-manager`） | 缺失节点一键补装 |
+| ComfyUI-GGUF | `UnetLoaderGGUF` | Qwen-Image 的 `Q5_K_M.gguf` 档 |
+| ComfyUI-WanVideoWrapper | `WanVideoModelLoader` / `WanVideoSampler` / `WanVideoImageToVideoMultiTalk` / `MultiTalkWav2VecEmbeds` | Wan 2.1/2.2 图生视频、口播 |
+| ComfyUI-piFlow | `pi-Flow Scheduler` / `WanFlowVelocity` / `Load LakonLab Adapter` | pi-H3 的 `pi2` / `pi4` / `r2v` / `retake` 四档 |
+| MiniMax H3 节点（本机用的是 `ComfyUI-MiniMaxH3-Easy` 一族） | `MiniMaxH3ImageToVideo` / `MiniMaxH3ReferenceToVideo` / `MiniMaxH3FunControlNetApply` / `MiniMaxH3SigmaShift` / `H3Retake` / `DWD Decode` | H3 主力视频档、Retake、r2v |
+| ComfyUI-RMBG | `BiRefNetRMBG` | 抠图 / 去背景 |
+| comfyui_controlnet_aux | `DepthAnythingV2Preprocessor` / `OpenposePreprocessor` | 深度与姿态约束 |
+| ComfyUI-VideoHelperSuite | `VHS_LoadVideoPath` | 视频抽帧、尾帧续写 |
+| ComfyUI-Easy-Use + comfyui_ipadapter_plus | `easy ipadapterApply` | 场景/首帧的参考锁风格 |
+| ComfyUI-SeedVR2_VideoUpscaler | `SeedVR2*` | 成片超分 |
+| ComfyUI-Hunyuan3DWrapper | `Hunyuan3Dv2Conditioning` / `VoxelToMesh` | 图生 3D 白模（比例校准） |
+| ComfyUI-SAM3DBody | `SAM3DBodyProcess` / `LoadSAM3DBodyModel` | 人体 3D 参考 |
+| ComfyUI-LTXVideo | `LTXVImgToVideoInplace` / `LTXAV*` | LTX-2.3 备选视频路线 |
+| RES4LYF | `CFGOverride` / `ManualSigmas` | 采样参数覆盖 |
+| **本仓库自带** `backend/workflows/custom_nodes/drama_flow_sampling` | `drama_flow_sampling` | 复制到 `ComfyUI/custom_nodes/` 后重启 |
+
+其余节点（`KSampler` / `VAE*` / `SaveImage` / `SaveVideo` / `CreateVideo` / `LoadAudio` / `Flux2*` …）都是 ComfyUI 自带；
+版本太旧会缺 Flux.2 / LTX 的新节点，建议跟着 ComfyUI 主线更新。
+一次装齐之后用 **⚙️ 配置 → ComfyUI →「工作流导入与体检」** 自检：把导出的 API JSON 粘进去，
+它会列出引用的模型与节点、并和本机文件逐个核对（`workflow_import.py`）。
+
+### Ollama 安装与关联
+
+**1. 装完拉模型**
+
+```powershell
+# 装好后默认就在 127.0.0.1:11434；确认活着
+curl http://127.0.0.1:11434/api/tags
+
+ollama pull qwen3.5:4b    # 大纲 / 剧本 / 拆解 / 续写（8G 卡默认档）
+ollama pull qwen3-vl:2b   # 首帧质检的视觉模型（对照镜头卡看画面）
+# 16G 以上显存可再拉 ollama pull qwen3:8b，并把 ollama_model 换成它
+```
+
+**2. 怎么和程序关联**
+
+| 配置 | 环境变量 | 界面位置 | 默认值 |
+|---|---|---|---|
+| 服务地址 | `DRAMA_OLLAMA_URL` | 配置 → 服务 `ollama_url` | `http://127.0.0.1:11434` |
+| 文本模型 | — | `ollama_model` | `qwen3.5:4b` |
+| 质检视觉模型 | — | `qc_model` | `qwen3-vl:2b` |
+| 上卡层数 | — | `ollama_num_gpu` | 留空（Ollama 自动分层）；填 `0` = 纯 CPU |
+
+`ollama_model` 改了**立即生效**（每次调用都读后台配置），不用重启后端；`ollama_url` 改完要重启后端。
+
+**3. 程序内部对 Ollama 的用法（决定了你该怎么调它）**
+
+- 走 `/api/chat`，`stream=false`、`keep_alive=2m`（不长期占显存）、`num_ctx=8192`、`think=false`
+  （qwen3 的思考通道整段吞掉输出预算，老版本 Ollama 不认 `think` 会自动降级重试）；
+- 输出预算按任务给（拆解要出 12–25 镜 JSON，给 `num_predict=12288`），超时按预算自适应（600–3600 s）；
+- 首 token 卡死时踢掉僵尸 runner 重试一次，并给 system 挂 `/no_think` 软开关；
+- **它和 ComfyUI 抢同一张卡**：提交前会先让 GPU（`_comfy_yield`），长视频排队时也会暂停文本任务。
+  8G 卡上要跑视频，建议先 `ollama stop qwen3.5:4b` 把显存让出来；
+- 现场踩过的坑：Ollama 0.40 在部分驱动上拉 `llama-server` 直接崩（`CUDA error: device kernel image is invalid`），
+  把 `ollama_num_gpu` 填 `0` 走纯 CPU 就能让剧本/拆解这些文本环节先跑通。
 
 ### 首次安装
 

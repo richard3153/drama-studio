@@ -1,5 +1,29 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#368 文档：README 补「ComfyUI / Ollama 安装配置与如何关联本程序」**（2026-12-24，用户口径「Readme中是否包含…如没有需要补充」）
+
+  查证结论：原 README 只有四处零散提及（首段总述、第 123 行环境行、安装章节一行、一键启动脚本），
+  **没有任何一处说清"装哪个版本、权重放哪、自定义节点缺哪些、地址在哪改、改了哪些立即生效"**——
+  换机器的人按原文档装完，第一张图必然栽在 `Value not in list: unet_name` 或某个 `WanVideo*` 节点缺失上。
+
+  补两节（README「安装与启动」下，位于「首次安装」之前）：
+
+  **① ComfyUI 安装与关联**：五个可覆盖项列成表（`DRAMA_COMFYUI_URL` / `_DIR` / `_PYTHON` / `_EXTRA_MODEL_PATHS` / `_INPUT_DIR`）+
+  程序实际用的启动参数（`--enable-manager --extra-model-paths-config … --user-directory …`，`accel.attention=sage` 会追加 `--use-sage-attention`，
+  未装 sageattention 则起不来）；权重只传文件名、由 `models.yaml` 登记、靠 extra_paths 挂载的机制；15 行自定义节点清单
+  （GGUF / WanVideoWrapper / piFlow / MiniMax H3 族 / RMBG / controlnet_aux / VHS / Easy-Use+ipadapter / SeedVR2 / Hunyuan3D / SAM3DBody / LTXVideo / RES4LYF / Manager / 仓库自带 `drama_flow_sampling`），
+  每行都标了「提供的关键节点」和「用在哪」，与 `backend/workflows/README.md` 的 35 个模板对得上。
+
+  **② Ollama 安装与关联**：`ollama pull qwen3.5:4b` + `qwen3-vl:2b`；四项配置（url / 文本模型 / 质检模型 / 上卡层数，
+  其中只有 url 需重启后端，模型名每调用即读）；程序侧调用约定（`stream=false`、`keep_alive=2m`、`num_ctx=8192`、`think=false` 及老版本降级、
+  `num_predict` 按任务给 12288、超时 600–3600s 自适应、首 token 卡死踢 runner + `/no_think` 重试、与 ComfyUI 抢卡时 `_comfy_yield` 让路）；
+  并写明现场那个坑：Ollama 0.40 拉 `llama-server` 报 `CUDA error: device kernel image is invalid` 时把 `ollama_num_gpu` 填 0 走纯 CPU。
+
+  另修正一处过期事实：环境要求里的 ffmpeg 路径原写 `D:\AI分镜\ffmpeg\ffmpeg.exe`，实际找的是 `D:\WFMJ\tools\ffmpeg\bin\ffmpeg.exe`，
+  并注明必须带 libx264 与 eq（ComfyUI 自带那份是裁剪版，成片会失败）。
+  新增 `docs/extra_paths.example.yaml`（仓库此前完全没有示例）：说明它解决的是"权重在默认 models 之外就看不到"，
+  给出 ComfyUI Desktop 公共库与自定义目录两套写法，并强调文件名必须与 `models.yaml.weight` 一致、改完要重启。
+
 - **#367 冒烟续跑：截断图三道闸 + 角色别名归并 + 死任务占位锁**（2026-12-24，用户口径「继续」）
 
   P25 往「首帧 → 视频 → 配音 → 字幕 → 成片」推进时，卡住的三个都不是"模型不行"，而是**上一轮崩溃在库里留下的假象**。
