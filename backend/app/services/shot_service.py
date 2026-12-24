@@ -90,6 +90,10 @@ VIDEO_WF_BY_MODEL = {
     # 与 r2v 档的区别只有 UNETLoader 的权重：r2v 拿 fl2va 主模型硬吃参考图，
     # ref2va 是专门按参考图训练的，身份/场景保真度更好。同样先按 i2v 装模板。
     "vid_h3_ref2va": "video_h3_i2v.json",
+    # 【#378】ref2va 的 6bit 版：官方仓库那只 `minimax_h3_ref2va_pruned_w6a8`
+    # （14.89 GiB）下完后补的档位。与 int8 版只差 UNETLoader 的权重，
+    # 8G 上 staged 从 19.5G 降到 14.9G，长片/多参考图时更不容易被换页拖死。
+    "vid_h3_ref2va_w6a8": "video_h3_i2v.json",
     # 【#375】w6a8 6bit 底模档：模板与 turbo 完全一致，只把 UNETLoader 的权重换成
     # `minimax_h3_fl2va_pruned_w6a8.safetensors`（14.89 GiB，比 int8 小 24%）。
     "vid_h3_w6a8": "video_h3_w6a8.json",
@@ -9720,6 +9724,12 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     update_progress(db, task, 0.1, f"上传首帧/尾帧（{model_key}，{duration}s / {length} 帧）")
     comfy = ComfyUIAdapter()
     wf = comfy.load_template(wf_name)
+    # 【#379】侧车要记「真正发出去的提示词」，不是发之前那一份。
+    # r2v 分支会在前面拼 `<Picture 1>...` 编号说明，之前只在 wf override 里拼，
+    # 侧车 video_prompt 记的还是没有编号的原文 —— 用侧车反查"这一镜到底给模型看了什么"
+    # 会得出"参考图没生效"的错误结论（本轮就踩了一次）。这里单独留一份发送版。
+    _sent_prompt = prompt
+    _r2v_refs = 0
     # 【#364 零色偏 ③ / 一镜到底 ②】续写起点：同场同人同景别的相邻镜，直接用上一镜
     # 末尾"最清晰的 3~5 张帧"里最后一张开拍，而不是拿本镜首帧重新起画。
     # 为什么：i2v 每镜都从一张静态图重新起画，段与段的色温/曝光一定跳（同一场戏
@@ -9835,18 +9845,23 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         # 【#374】三个触发口：显式 `params.video_refs / params.r2v`（单镜试跑），
         # 或者干脆选了 `vid_h3_r2v` 档（整批/默认档）——档位本身就代表"要参考生视频"。
         if bool(params.get("video_refs") or params.get("r2v")
-                or model_key in ("vid_h3_r2v", "vid_h3_ref2va")):
+                or model_key in ("vid_h3_r2v", "vid_h3_ref2va", "vid_h3_ref2va_w6a8")):
             try:
                 from . import video_refs as _vrefs
                 refs = await asyncio.to_thread(_vrefs.collect, db, shot)
                 if refs:
                     ups = [await comfy.upload_image(r["path"]) for r in refs]
-                    # 选 ref2va 档就换 ref2va 模板（只有底模不同），否则用 r2v 模板
-                    wf = comfy.load_template("video_h3_ref2va.json"
-                                             if model_key == "vid_h3_ref2va"
-                                             else "video_h3_r2v.json")
+                    # 【#378】档位 → 模板做成查表，避免再为「同一家族换个权重」加三元表达式
+                    _R2V_TPL = {
+                        "vid_h3_r2v": "video_h3_r2v.json",
+                        "vid_h3_ref2va": "video_h3_ref2va.json",
+                        "vid_h3_ref2va_w6a8": "video_h3_ref2va_w6a8.json",
+                    }
+                    wf = comfy.load_template(_R2V_TPL.get(model_key, "video_h3_r2v.json"))
+                    _sent_prompt = _vrefs.prompt_prefix(refs) + prompt
+                    _r2v_refs = len(refs)
                     overrides = {
-                        "MiniMaxH3ReferenceToVideo.prompt": _vrefs.prompt_prefix(refs) + prompt,
+                        "MiniMaxH3ReferenceToVideo.prompt": _sent_prompt,
                         "MiniMaxH3ReferenceToVideo.width": w,
                         "MiniMaxH3ReferenceToVideo.height": h,
                         "MiniMaxH3ReferenceToVideo.length": length,
@@ -9922,6 +9937,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             "vid_h3_w6a8": "w6a8 6bit 底模（14.9G，比 int8 少换页）",
             "vid_h3_r2v": "参考生视频：多 8 张参考图的 VAE 编码，比 i2v 慢一档",
             "vid_h3_ref2va": "参考生视频（ref2va 专用底模）：多 8 张参考图编码，比 i2v 慢一档",
+            "vid_h3_ref2va_w6a8": "参考生视频（ref2va 6bit 底模）：省 24% 权重量，速度与 int8 同量级",
             "vid_h3_pi2": "pi-H3 二步 DWD（草稿档，最快）",
             "vid_h3_pi4": "pi-H3 四步 DWD（质量档）",
         }
@@ -10166,11 +10182,13 @@ async def generate_shot_video(db, task, params: dict) -> dict:
              "height": int(h) if is_h3 else None, "end_frame": bool(end_name),
              "first_frame": Path(shot.first_frame_path).name if shot.first_frame_path else "",
              "end_frame_file": Path(shot.end_frame_path).name if end_name else "",
-             "video_prompt": prompt, "video_sampling": app_settings.get("models", "video_sampling", "flow"),
-             "seed": seed, "control_depth": _ctrl_rel}
+             "video_prompt": _sent_prompt, "video_sampling": app_settings.get("models", "video_sampling", "flow"),
+             "seed": seed, "control_depth": _ctrl_rel,
+             # 【#379】参考生视频实际挂了几张图（0 = 退回纯 i2v），查片时不用再翻 ComfyUI history
+             "ref_images": _r2v_refs}
     _write_meta_sidecar(out[0], _meta)
     db.add(AssetImage(project_id=shot.project_id, kind="shot_video",
-                      file_path=str(out[0]), prompt=prompt,
+                      file_path=str(out[0]), prompt=_sent_prompt,
                       meta_json=json.dumps(_meta, ensure_ascii=False)))
     db.commit()
     update_progress(db, task, 1.0, "成片写入镜头卡")

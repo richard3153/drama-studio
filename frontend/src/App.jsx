@@ -5268,12 +5268,14 @@ function SettingsModal({ open, onClose }) {
                     <button className="cfg-mini" onClick={() => set('models', 'h3_upscale', 0)}>关闭</button>
                   </div>
                 </CfgField>
-                <CfgField label="H3 镜头语言 embedding" hint="官方 10 个 minimaxh3_* 母题（魔法爆发/四季/子弹时间…）：auto = 命中镜头关键词就挂，最多 2 个；只对 H3 系提示词生效">
-                  <select className="cfg-select" value={cfg.models?.h3_embeds || 'auto'}
-                    onChange={e => set('models', 'h3_embeds', e.target.value)}>
-                    <option value="auto">auto（按镜头内容命中）</option>
-                    <option value="off">off（不挂）</option>
-                  </select>
+                <CfgField label="H3 镜头语言 embedding" hint="官方 10 个 minimaxh3_* 母题（魔法爆发/四季/子弹时间…）：auto = 命中镜头关键词就挂；也可以直接点名，如 storm_magic 或 storm_magic,blooming_flowers（最多 2 个，不看关键词强制挂）；off = 不挂。只对 H3 系生效">
+                  <div className="cfg-inline">
+                    <input className="cfg-input" type="text" placeholder="auto / off / dark_magic,storm_magic"
+                      value={cfg.models?.h3_embeds || 'auto'}
+                      onChange={e => set('models', 'h3_embeds', e.target.value)} />
+                    <button className="cfg-mini" onClick={() => set('models', 'h3_embeds', 'auto')}>auto</button>
+                    <button className="cfg-mini" onClick={() => set('models', 'h3_embeds', 'off')}>关闭</button>
+                  </div>
                 </CfgField>
                 <CfgField label="LTX 视频长边" hint="LTX-2.3 的长边（9:16 时短边按 32 对齐）。8G 实测 768 比 512 清楚得多，出片只多 30 秒——慢的是权重换页，不是分辨率">
                   <input className="cfg-input" type="number" step="32" min="384" max="1536"

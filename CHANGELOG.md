@@ -1,5 +1,41 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#378 镜头语言 embedding 支持手动点名（auto / off / 指定母题）**（2026-12-24）
+
+  `models.h3_embeds` 以前只有 `auto` / `off`：想给某个镜头强行挂「雷劫运镜」没有任何入口。
+  现在第三态 = 直接写母题名，逗号分隔、最多 2 个：`storm_magic`、`dark_magic,storm_magic`；
+  容错认 `minimaxh3_xxx` 与 `embedding:minimaxh3_xxx` 两种写法。
+
+  * `h3_embeds.py`：新增 `mode()` / `manual()`，`inject()` 改成"点名优先、否则按文本命中"；
+    不认识的名字 `logger.warning` 后丢弃（宁可不挂，也不给模型一条无意义 token）。
+  * `api.py`：`PUT /api/settings` 校验放宽到"认识的名字"，拼错或超过 2 个直接 400 —— 写错等于没挂，
+    而且画面不报错、事后查不出来，所以必须在这层拦。
+  * 前端配置页：`H3 镜头语言 embedding` 从下拉改成文本框（自动补 `auto` / `关闭` 两个快捷按钮）。
+
+  同镜验证（shot 192 / seed 1234567 / turbo 4 步 / 544×960，唯一变量是提示词尾部 33 字符）：不挂 →
+  大全景、剑光是一道细光；挂 `storm_magic` → 机位推近、剑身爆放射光斑与体积光。
+  对比图 `docs/img/h3_embed_ab.png`。副作用：embedding 自带运镜会改构图，景别被锁死的镜头慎挂。
+
+- **#379 ③参考生视频实跑 + 修掉两个真 bug（侧车提示词记错 / `len(int)` 在 90% 废片）**（2026-12-24）
+
+  **实跑结论**：`video_refs.collect`(shot 192) = 3 张（首帧 → 沈砚三视图 → 试剑台场景主图），
+  ComfyUI history 确认 `ref2v` 模板、`ref_images` 3~4 张、底模按档位正确切换。
+  `vid_h3_r2v` 实测 **954.8 s**（5 s / 124 帧 / 544×960）——参考生视频走的是全量 **25 步**，比 turbo 4 步慢一个量级。
+  想"参考图 + 快"得接 Pika 的 `pika_h3_flex_ref2va_v1_bf16`（已下完，未接）。
+
+  **bug① 侧车记的不是发出去的提示词**：`<Picture 1>…` 编号说明只拼在 workflow override 里，
+  `video_prompt` 记的是拼之前的 `prompt`。于是拿侧车反查"这一镜给模型看了什么"会得出
+  "参考图没生效"的错误结论（本轮为此白查一轮）。修：新增 `_sent_prompt`，r2v 拼完编号同步给它，
+  侧车 + `AssetImage.prompt` 都用它；侧车再加 `ref_images` 字段（0 = 退回纯 i2v）。
+
+  **bug② `len(int)` 把整条片子废在 90%**：`"ref_images": len(_r2v_refs)` —— `_r2v_refs` 存的已经是
+  `len(refs)`，于是在视频写完、进入「后期处理（光影稳定）」时抛
+  `TypeError: object of type 'int' has no len()`，task failed，前 16 分钟采样全丢（2530、2532 各栽一次）。
+  改成直接写标量。教训记进文档：写盘语句里只允许已算好的标量。
+
+  **下载补齐**：`minimax_h3_ref2va_pruned_w6a8.safetensors` 已下完（15.98 GB），7 个补包文件全部按官方
+  size 逐字节校验通过；对应档位 `vid_h3_ref2va_w6a8` + 模板 `video_h3_ref2va_w6a8.json` 就位。
+
 - **#377 H3 五项落地实跑收口：Pika 6 步不转默认档 / latent 放大 8G 判死 / w6a8 可用 / embedding 解析查实**（2026-12-24）
 
   同一镜同 seed（shot 192 / 1234567 / 5 s / 124 帧 / 544×960）把 #370–#376 接的档位挨个真跑：

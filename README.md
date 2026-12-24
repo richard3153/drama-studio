@@ -420,6 +420,28 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 说明「不报错」不能当验证依据，只能靠维度与加载检查。真实出片里提示词无母题词时 `embedding:` 出现 0 次，
 属正确不挂。
 
+## 本轮（#378–#379，2026-12-24）③参考生视频实跑 + 母题手动挂载 + 两个真 bug
+
+**参考图装配本来就通，是侧车骗了我。** `video_refs.collect`(shot 192) 返回 3 张：首帧 → 沈砚三视图 →
+试剑台场景主图；ComfyUI history 里 `ref2v` 模板 + `ref_images` 3~4 张、底模分档正确。
+`vid_h3_r2v` 实测 **954.8 s**（5 s / 124 帧 / 544×960，25 步全量）。
+
+**bug①侧车记错提示词**：`video_prompt` 记的是 `prompt` 变量，而 `<Picture 1>…` 编号说明只拼在
+workflow override 里 —— 拿侧车反查会得出"参考图没生效"的错误结论（本轮就白查一轮）。
+修法：单独留 `_sent_prompt`，r2v 拼完编号后同步，侧车与 `AssetImage.prompt` 都用它；新增 `ref_images`
+字段记录实际张数。
+
+**bug②`len(int)` 在 90% 处废片**：`"ref_images": len(_r2v_refs)` 里 `_r2v_refs` 本来就是 `len(refs)`，
+于是视频已经写完、跑到「后期处理（光影稳定）」90% 时抛 `TypeError`，task 直接 failed，
+两次 16 分钟采样白跑（2530 / 2532）。规矩：写盘语句里只放已算好的标量。
+
+**母题手动挂载（`models.h3_embeds` 三态）**：`auto` / `off` / 点名（`storm_magic`、
+`dark_magic,storm_magic`，最多 2 个，拼错直接 400）。同镜 A/B（同 seed、唯一变量是提示词尾部 33 字符）：
+不挂 → 大全景、剑光一道细光；挂 `storm_magic` → 机位明显推近、剑身爆放射光斑与体积光，
+对比图见 `docs/img/h3_embed_ab.png`。
+
+> 副作用要记住：embedding 自带运镜，会改构图。景别被合成图锁死、或分镜要求大全景的镜头别挂。
+
 ## 本轮（#367，2026-12-24）P25 续跑：三道闸拦住"坏图"，一处锁解开"死任务"
 
 玄幻冒烟从「合成图 + 首帧」往「视频 + 配音 + 字幕 + 成片」推进时，卡住的三件事都不是模型不行，

@@ -325,8 +325,21 @@ def settings_put(body: dict):
             continue
         if k in _STR_MODEL_KEYS:
             s = str(v or "").strip()
-            if k in ("previz_control", "h3_embeds") and s.lower() not in ("auto", "off"):
+            if k == "previz_control" and s.lower() not in ("auto", "off"):
                 errs.append(f"models.{k} 只能是 auto / off")
+            # 【#378】h3_embeds 除 auto / off 外还能点名母题（手动挂载，逗号分隔，最多 2 个）。
+            # 只校验"认识的名字"，避免把拼错的名字静默写进提示词（写错等于没挂，还查不出来）。
+            if k == "h3_embeds" and s.lower() not in ("auto", "off"):
+                from .services import h3_embeds as _he
+                for _part in s.replace(";", ",").replace("，", ",").split(","):
+                    _n = (_part.strip().lower().replace("embedding:", "")
+                          .replace("minimaxh3_", "").strip())
+                    if _n and _n not in _he.NAMES:
+                        errs.append(f"models.h3_embeds 里的 {_part.strip()!r} 不是官方母题"
+                                    f"（可选：{', '.join(_he.NAMES)}）")
+                if not errs and len([p for p in s.replace(";", ",").replace("，", ",").split(",")
+                                     if p.strip()]) > 2:
+                    errs.append("models.h3_embeds 最多点名 2 个母题")
             if k == "h3_vae" and s.lower() not in ("auto", "off") and not s.endswith(".safetensors"):
                 errs.append("models.h3_vae 只能是 auto / off 或 .safetensors 文件名")
             if k == "previz_control_patch" and s and not s.endswith(".safetensors"):

@@ -142,14 +142,62 @@ ComfyUI 模型根（本机）：`D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\Comfy
   与 24% 显存，适合同时要开别的模型时用。
 * 时间大头不在采样：437 s 里视频 VAE 解码 ≈ 140 s（#370 实测），换成 Sol-VAE 也不减。
 
-## 五、还没验证 / 已知边界
+## 五、③ 参考生视频（r2v / ref2va）实跑与两处真 bug（#378 / #379）
 
-1. **`vid_h3_r2v` / `vid_h3_ref2va` 未出片**：接线完成（模板选择、`video_refs.collect` 取首帧+角色三视图+
-   场景主图、`<Picture N>` 前缀、参考图不足时退回 i2v），但没跑过真镜。这是用户口径里的「③单独立项」。
-2. **`h3_embeds` 画面效果未经人眼确认**：解析链与维度已查实（见上），但没有"挂与不挂"的同镜对比图。
-3. **`minimax_h3_ref2va_pruned_w6a8.safetensors` 没下完**：2.3 / 14.89 GB 处中断，下载进程已死，未续传；
-   对应档位也没建。
-4. **`ltx_short_shot_*` 三个键只是修好了"能存"**，没有实跑验证对 LTX 短片分支的影响。
-5. **`_EST` 档位文案（#377）需要重启后端才生效**：`shot_service.py` 里改成按 `model_key` 查表，
-   之前 pika6 / w6a8 / ref2va 都被写成"int8 全量 25 步"，与实际步数不符。
-6. `pika_h3_flex_ref2va_v1_bf16.safetensors` 已下载但**未接**（ref2va 档 + Pika 6 步的组合）。
+**参考图装配是通的。** 拿 shot 192 直接调 `video_refs.collect`，返回 3 张（顺序即 `<Picture N>` 编号）：
+本镜首帧 → 沈砚的三视图（`p25_portrait64_sheet_*.png`）→ 试剑台场景主图
+（`p25_scene25_main_*.png`）。ComfyUI history 也对得上：`ref2v` 模板、`ref_images` 3–4 张、
+`UNETLoader` 分别是 `fl2va_pruned_int8_convrot`（r2v 档）与 `ref2va_pruned_int8_convrot`（ref2va 档）。
+
+| 档位 | 模板 | 底模 | 步数 | 实测（5s / 124 帧 / 544×960） |
+| --- | --- | --- | --- | --- |
+| `vid_h3_r2v` | `video_h3_r2v.json` | fl2va int8 | 25 | **954.8 s**（3 张参考图） |
+| `vid_h3_ref2va` | `video_h3_ref2va.json` | ref2va int8 | 25 | **937.9 s**（3 张参考图，`ref_images=3`、`<Picture>` 编号 3 处都进了侧车） |
+| `vid_h3_ref2va_w6a8` | `video_h3_ref2va_w6a8.json` | ref2va w6a8 | 25 | 未跑（权重已校验 15.98 GB） |
+
+> 口径说明：`vid_h3_ref2va` 那次同时开着手动母题 `storm_magic`（两个变量），所以它的画面偏中近景，
+> 不能当"纯参考图"的构图基准；`<Picture>` 编号与 `ref_images=3` 是这一跑的证据，构图差异归 embedding。
+
+参考生视频比 turbo 4 步慢一个量级的原因很直白：这些模板走的是**全量 25 步**，不是蒸馏档。
+想要"参考图 + 快"，得等 Pika 的 ref2va LoRA（`pika_h3_flex_ref2va_v1_bf16` 已下完但还没接第二档 sigma）。
+
+### 真 bug ①：侧车记的不是发出去的提示词
+
+`video_prompt` 记的是 `prompt` 变量，而 r2v 的 `<Picture 1>…` 编号说明只拼在 `wf` override 里，
+`clean_video_prompt` / embedding 注入又是另外两处改 `prompt`。结果：拿侧车反查"这一镜到底给模型看了什么"
+会得出"参考图没生效"的错误结论（本轮就因此白查了一轮）。修法：单独留 `_sent_prompt`，
+r2v 分支拼完编号后同步给它，侧车与 `AssetImage.prompt` 都用它；同时新增 `ref_images` 字段记录实际张数。
+
+### 真 bug ②：`len(int)` — 90% 处把整条片子废掉
+
+`"ref_images": len(_r2v_refs)` 里 `_r2v_refs` 早就存的是 `len(refs)`，于是写完视频、跑到
+「后期处理（光影稳定）」90% 时抛 `TypeError: object of type 'int' has no len()`，
+task 直接 `failed`，前面 16 分钟的采样全丢。两个任务（2530/2532）都栽在这。改成直接写 `_r2v_refs`。
+
+> 这类"落库前最后一步才崩"的写法值得单独立个规矩：sidecar 字段只允许**已经算好的标量**，
+> 不要在写盘语句里再套 `len()` / 索引 / 属性链。
+
+### embedding 手动挂载（#378）
+
+`models.h3_embeds` 从"只能 auto/off"扩成三态：
+
+* `auto` —— 按镜头文本命中关键词（原逻辑）；
+* `off` —— 不挂；
+* **点名** —— 直接写母题名，如 `storm_magic` 或 `dark_magic,storm_magic`（最多 2 个，不看关键词）。
+  容错写法 `minimaxh3_xxx` / `embedding:minimaxh3_xxx` 都认；拼错的名字在 `PUT /api/settings` 直接 400
+  （否则写进去等于没挂，且查不出来）。
+
+同镜 A/B（shot 192 / seed 1234567 / turbo 4 步 / 544×960，唯一变量是提示词尾部那 33 个字符）：
+不挂 → 大全景、剑光只是一道细光；挂 `storm_magic` → **机位明显推近、剑身爆出放射光斑与体积光**。
+`docs/img/h3_embed_ab.png` 是四格对比图。
+
+> 代价写在明面上：embedding 带**运镜**，会改构图。景别一旦被"合成图锁死"（#367 的做法），
+> 或这一镜的分镜明确要求大全景，就别挂——它会把小全景推成中近景。
+
+## 六、还没验证 / 已知边界
+
+1. **`ltx_short_shot_*` 三个键只是修好了"能存"**，没有实跑验证对 LTX 短片分支的影响。
+2. **`vid_h3_ref2va_w6a8` 未出片**：权重已按官方 size 逐字节校验（15.98 GB），档位与模板就位，
+   只差一镜实跑。
+3. **`pika_h3_flex_ref2va_v1_bf16`（1.96 GB）已下载但未接**：ref2va 档 + Pika 6 步 sigma 的组合没做，
+   接上才有可能把参考生视频从 25 步压到 6 步。

@@ -52,10 +52,41 @@ PRESETS: list[tuple[str, tuple[str, ...]]] = [
 
 ENABLED = "embedding:"
 
+NAMES: tuple[str, ...] = tuple(n for n, _ in PRESETS)
+
 
 def enabled() -> bool:
     return (app_settings.get("models", "h3_embeds") or "auto").strip().lower() not in (
         "off", "0", "false", "no")
+
+
+def mode() -> str:
+    """返回 auto / off / manual。"""
+    v = (app_settings.get("models", "h3_embeds") or "auto").strip().lower()
+    if v in ("off", "0", "false", "no"):
+        return "off"
+    if v in ("", "auto"):
+        return "auto"
+    return "manual"
+
+
+def manual(limit: int = 2) -> list[str]:
+    """手动模式：把配置值当母题名单（逗号/分号分隔，最多 limit 个）。
+
+    容错写法：`storm_magic`、`minimaxh3_storm_magic`、`embedding:minimaxh3_storm_magic`
+    都认；不认识的直接丢掉（宁可不挂，也不给模型一条无意义的 token）。
+    """
+    if mode() != "manual":
+        return []
+    raw = (app_settings.get("models", "h3_embeds") or "")
+    out: list[str] = []
+    for part in raw.replace(";", ",").replace("，", ",").split(","):
+        n = part.strip().lower().replace("embedding:", "").replace("minimaxh3_", "").strip()
+        if n in NAMES and n not in out:
+            out.append(n)
+        elif n:
+            logger.warning("[#378] h3_embeds 里有不认识的母题 %r（可选：%s）", part.strip(), ", ".join(NAMES))
+    return out[:limit]
 
 
 def match(text: str, limit: int = 2) -> list[str]:
@@ -73,13 +104,17 @@ def match(text: str, limit: int = 2) -> list[str]:
 
 
 def inject(prompt: str, text: str, limit: int = 2) -> tuple[str, list[str]]:
-    """把命中的 embedding 追加到提示词尾部；返回 (新提示词, 命中列表)。
+    """把母题 embedding 追加到提示词尾部；返回 (新提示词, 挂上的列表)。
 
-    幂等：提示词里已经有同名 token 就不再重复挂。
+    * `auto`：按镜头文本命中，最多 limit 个；
+    * `manual`：只挂配置里点名的母题（不看文本），用于"这个镜头我就是想要雷劫运镜"；
+    * `off`：不挂。
+    幂等：提示词里已有的同名 token 不再重复。
     """
     if not enabled() or not prompt:
         return prompt, []
-    hits = [h for h in match(f"{text}\n{prompt}", limit) if ENABLED + "minimaxh3_" + h not in prompt]
+    picked = manual(limit) or match(f"{text}\n{prompt}", limit)
+    hits = [h for h in picked if ENABLED + "minimaxh3_" + h not in prompt]
     if not hits:
         return prompt, []
     tokens = ", ".join(f"{ENABLED}minimaxh3_{h}" for h in hits)
