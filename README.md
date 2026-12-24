@@ -365,6 +365,93 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 
 ---
 
+## 本轮（#385b，2026-12-25）ref2va 也能锁首帧：参考图与 keyframe 共用一条 conditioning
+
+一句话：**「既吃参考图又锁首帧」做成了**。ref2va 底模先出参考图条件（`MiniMaxH3ReferenceToVideo`），
+再用 `MiniMaxH3AddGuide` 把第 0 帧写进**同一条 conditioning** 的 `minimax_keyframes`，两条通路并存。
+`vid_h3_ref2va` 已改走新模板 `video_h3_ref2va_guide.json`：同镜同 seed 下第 0 帧与已审首帧差
+**13.6/255**（#385 的纯参考档是 84.1/255），耗时 **13 分 06 秒/条**。
+
+![首帧锁定对照](docs/img/h3_ref2va_firstframe_lock.png)
+
+### 一、先证一个前提：ref2va 权重到底认不认 keyframe
+
+#385 的结论是"参考档不锁首帧"，但那条链走的是 `MiniMaxH3ReferenceToVideo` —— schema 里
+**根本没有** first_frame / last_frame。到底是"权重不吃 keyframe"还是"模板缺这条输入"，两者后果完全不同。
+于是先搭一份纯 i2v 模板（`video_h3_ref2va_i2v.json` = ref2va 权重 + `MiniMaxH3ImageToVideo` 首尾帧）跑同镜：
+
+| 做法 | 模板 | 第 0 帧与已审首帧差 | 耗时 |
+| --- | --- | --- | --- |
+| turbo 4 步（既有基准） | `video_h3_turbo.json` | 4.5/255 | 4 分 03 秒 |
+| ref2va + 纯参考图（#385） | `video_h3_ref2va.json` | 84.1/255 → 重画 | 15 分 38 秒 |
+| **ref2va + ImageToVideo 首尾帧** | `video_h3_ref2va_i2v.json` | **5.5/255 → 锁住** | 14 分 17 秒 |
+
+结论：**ref2va 权重认 keyframe 通路**，#385 那个"不锁首帧"是模板缺输入，不是权重缺能力。
+（差值的算法：把该片第 0 帧缩放到首帧尺寸后逐像素平均绝对差，0–255 制；turbo 与已审首帧同源
+所以只有 4–5 的 VAE 重建噪声，重画则直接 80+。）
+
+### 二、真正要的形状：参考图 + 首帧锚挂在一条 conditioning 上
+
+读 `comfy_extras/nodes_minimax_h3.py` L182–256：`MiniMaxH3AddGuide` 取
+`positive[0][1].get("minimax_keyframes", [])` **append** 一条 keyframe 后
+`conditioning_set_values` 写回 —— 它作用在**已有**的 conditioning 上，不会清掉参考图 block。
+所以接线是这样：
+
+```
+104 MiniMaxH3ReferenceToVideo   <Picture 1..N> → positive + AV latent
+ └ 120 MiniMaxH3AddGuide(frame_idx=0,   image=110 首帧)
+    └ 121 MiniMaxH3AddGuide(frame_idx=-1, image=111 尾帧)
+       └ 108 BasicGuider → 109 SamplerCustomAdvanced(latent_image=104:1)
+```
+
+同镜实测：第 0 帧差 **5.9/255**、13 分 32 秒/条，参考图 3 张（首帧 / 沈砚三视图 / 场景主图）。
+
+### 三、接进生产链路时踩到的坑：无尾帧时末帧会被拉回首帧
+
+没有真尾帧的镜，`LoadImage@1` 会退回首帧"防空跑"（既有口径）。如果 `121` 还挂在图上，
+等于**末帧也被钉在首帧上**。task 2587 就是这么跑的：
+
+| 帧 | 121 在链（2587） | 摘掉 121（2588） |
+| --- | --- | --- |
+| 第 0 帧 | 7.3 | 13.4 |
+| 第 110 帧 | 126.7（已跑飞成灯笼特写） | 103.6 |
+| 第 123 帧 | **28.2（弹回起手构图）** | **104.7（动作推进到位）** |
+
+![末帧回位对照](docs/img/h3_ref2va_lastframe_ab.png)
+
+修法：无尾帧时把 `121` 从图里摘掉、`BasicGuider.conditioning` 直接吃 `120`。改完重跑一镜（2588），
+末帧不再回位，首帧仍锁住。**这是本轮唯一的真缺陷，只有真跑生产链路才暴露**——探针那两条是手写
+workflow，尾帧一律喂首帧，同样有回位，只是当时没抽末帧看。
+
+### 四、改了哪几处
+
+| # | 位置 | 改动 |
+| --- | --- | --- |
+| 1 | `backend/workflows/video_h3_ref2va_guide.json` | **新增**：ReferenceToVideo + AddGuide@0/@-1，不预置参考图 LoadImage（交给 `video_refs.attach` 注入 200+ 号节点） |
+| 2 | `backend/workflows/video_h3_ref2va_i2v.json` | **新增**：ref2va 权重 + ImageToVideo 首尾帧（对照组，也是"参考图凑不出来"时的退路） |
+| 3 | `shot_service._R2V_TPL` | `vid_h3_ref2va` → `video_h3_ref2va_guide.json`（原来是 `video_h3_ref2va.json`） |
+| 4 | `shot_service.generate_shot_video()` r2v 分支 | 模板里有 `MiniMaxH3AddGuide` 才注入 `LoadImage@0/@1`（其余 r2v 模板没有 LoadImage，硬塞会抛"模板中不存在节点 class_type=LoadImage"）；无尾帧时摘 `121` 并改 Guider 输入 |
+| 5 | `backend/data/models.yaml`（不入库） | ref2va 的 `workflow` / `label` / `weight` 文案对齐到 guide 模板 |
+| 6 | `shot_service._EST` | 进度条文案改成"ref2va 专用底模 + AddGuide 锁首帧" |
+
+### 五、口径、代价与遗留
+
+- **默认档不变**：普通镜仍 `turbo`（4 分钟/条），只有明确要参考图的镜才走 `ref2va`。
+  区别是现在走 ref2va **不再牺牲开场**，硬切点不会因为"开场被重画"而跳。
+- **代价**：13 分钟/条 ≈ turbo 的 3.2 倍。一集 24 镜全开要 5 小时以上，所以"按镜分派"仍然是必要的。
+- **遗留**：ref2va + turbo 4 步 LoRA 是否兼容还没验（雷达待办第 ③ 条）。若兼容，13 分钟可望压到 5 分钟量级，
+  那时"参考档整集默认开"才真正划算。
+- 观察项：2588 这条中后段自己把镜头推成了近景（本镜标注是"推"），推的幅度比 turbo 明显 ——
+  运镜幅度是否需要额外约束，等下一批 3 镜 A/B 再看。
+
+### 六、自检
+
+`backend/_selfcheck385b.py` **25 项全绿**：guide 模板节点拓扑（两只 AddGuide 的 frame_idx / positive /
+latent 引用、Guider 默认吃 121、LoadImage 只有 110/111）、i2v 对照模板、`_R2V_TPL` 映射、
+无尾帧摘 121 的两处代码、`models.yaml` 档位、两份实测产物与两张对照图。
+
+---
+
 ## 本轮（#384b，2026-12-25）动作 8 格按新配方补出，以及"续跑＝整批重画"这个真 bug
 
 一句话：**沈砚的习惯动作 8 格已经全部按 #384 的配方（胸像/立绘 init + 固定 seed + edit 带脸特写）

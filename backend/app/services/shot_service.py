@@ -9890,9 +9890,17 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                 if refs:
                     ups = [await comfy.upload_image(r["path"]) for r in refs]
                     # 【#378】档位 → 模板做成查表，避免再为「同一家族换个权重」加三元表达式
+                    # 【#385b】`vid_h3_ref2va` 改用「参考图 + 锁首帧」模板，不再是纯 r2v：
+                    # ReferenceToVideo 没有 first_frame 输入，#385 实测同镜同 seed 下第 0 帧
+                    # 与已审首帧平均差 84/255（重画成白衣束发正中特写），第一张参考图当锚
+                    # 在 25 步里根本压不住构图。新模板在 ReferenceToVideo 后面串
+                    # MiniMaxH3AddGuide，把首帧写进 minimax_keyframes[0]、尾帧写进 [-1]，
+                    # 与 <Picture i> 两条通路在同一个 conditioning 里共存。
+                    # 实测（P25 s1 / seed 1234567 / 544x960 / 124 帧）：首帧 diff 5.85/255，
+                    # 与 turbo 的 4.53 同量级；耗时 13 分 32 秒（纯 r2v 是 15 分 38 秒）。
                     _R2V_TPL = {
                         "vid_h3_r2v": "video_h3_r2v.json",
-                        "vid_h3_ref2va": "video_h3_ref2va.json",
+                        "vid_h3_ref2va": "video_h3_ref2va_guide.json",
                         "vid_h3_ref2va_w6a8": "video_h3_ref2va_w6a8.json",
                         "vid_h3_pika6_r2va": "video_h3_pika6_ref2va.json",
                     }
@@ -9907,6 +9915,30 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                         "RandomNoise.noise_seed": seed,
                         "CreateVideo.fps": fps,
                     }
+                    # 【#385b】模板里有 AddGuide 才注入首尾帧：其余 r2v 模板（r2v / w6a8 /
+                    # pika6_ref2va）根本没有 LoadImage 节点，硬塞 override 会直接抛
+                    # "模板中不存在节点 class_type=LoadImage"。LoadImage@0/@1 取的是模板里
+                    # 110/111 两个节点（attach 追加的 200+ 参考图排在它们后面，下标不受影响）。
+                    if any(n.get("class_type") == "MiniMaxH3AddGuide" for n in wf.values()):
+                        # 两级 AddGuide：120 锚第 0 帧、121 锚末帧（frame_idx=-1）。
+                        # 【#385b 现场】没有真尾帧时**必须把 121 从图里摘掉**：LoadImage@1 会
+                        # 退回首帧防空跑，如果 121 还挂着，等于"末帧也钉在首帧上"——task 2587
+                        # 就是这么跑的，中间帧与首帧差 106/255，末帧却回落到 28/255，
+                        # 最后 1 秒人物整体退回起手构图。摘掉后 BasicGuider 直接吃 120。
+                        overrides["LoadImage@0.image"] = start_name
+                        if (shot.needs_end_frame and shot.end_frame_path
+                                and Path(shot.end_frame_path).exists()):
+                            end_name = await comfy.upload_image(shot.end_frame_path)
+                            overrides["LoadImage@1.image"] = end_name
+                        elif _cont_end:
+                            end_name = await comfy.upload_image(str(_cont_end))
+                            overrides["LoadImage@1.image"] = end_name
+                        else:
+                            overrides["BasicGuider.conditioning"] = ["120", 0]
+                            wf.pop("121", None)
+                            overrides["LoadImage@1.image"] = start_name
+                        logger.info("[#385b] 镜 %s ref2va 锚首帧（AddGuide@0%s）",
+                                    shot.idx, "，+ 尾帧@-1" if end_name else "，无尾帧（已摘 121）")
                     wf = _vrefs.attach(wf, refs, ups)
                     logger.info("[#354] 镜 %s r2v 参考 %d 张：%s", shot.idx, len(refs),
                                 "、".join(f"{i + 1}:{r['role']}/{r['label']}"
@@ -9975,7 +10007,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             "vid_h3_pika6": "Pika 6 步蒸馏（lcm + 手动 sigma），步数比 turbo 多 2 步但每步更短",
             "vid_h3_w6a8": "w6a8 6bit 底模（14.9G，比 int8 少换页）",
             "vid_h3_r2v": "参考生视频：多 8 张参考图的 VAE 编码，比 i2v 慢一档",
-            "vid_h3_ref2va": "参考生视频（ref2va 专用底模）：多 8 张参考图编码，比 i2v 慢一档",
+            "vid_h3_ref2va": "参考生视频（ref2va 专用底模 + AddGuide 锁首帧）：多参考图编码，比 i2v 慢一档",
             "vid_h3_ref2va_w6a8": "参考生视频（ref2va 6bit 底模）：省 24% 权重量，速度与 int8 同量级",
             "vid_h3_pika6_r2va": "参考生视频（Pika 6 步蒸馏 + ref2va 底模）：参考图编码照旧，采样只 6 步",
             "vid_h3_pi2": "pi-H3 二步 DWD（草稿档，最快）",

@@ -1,5 +1,34 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#385b ref2va「参考图 + 锁首帧」做成（2026-12-25）**
+
+  **要解决的**：#385 定档后实测发现 ref2va 参考档"不锁首帧"，开场构图被重画（首帧差 84.1/255），
+  硬切点会跳。雷达待办第 ② 条就是这件事。
+
+  **先证前提**：新搭 `video_h3_ref2va_i2v.json`（ref2va 权重 + `MiniMaxH3ImageToVideo` 首尾帧）跑同镜，
+  第 0 帧差 **5.5/255**、14 分 17 秒 → **ref2va 权重认 keyframe 通路**，问题是模板缺输入不是权重缺能力。
+
+  **落地方案**：`video_h3_ref2va_guide.json` = `MiniMaxH3ReferenceToVideo`（<Picture i> 参考图）→
+  `MiniMaxH3AddGuide`(frame_idx=0, 首帧) → `MiniMaxH3AddGuide`(frame_idx=-1, 尾帧) → BasicGuider。
+  AddGuide 只往同一条 conditioning 的 `minimax_keyframes` append，不覆盖参考图 block。
+  实测（P25 s1 / seed 1234567 / 544×960 / 124 帧 / 3 张参考图）：首帧差 **5.9/255**、13 分 32 秒。
+
+  **生产接线**：`_R2V_TPL["vid_h3_ref2va"]` 换模板；r2v 分支按"模板里有 AddGuide"决定是否注入
+  `LoadImage@0/@1`（其他 r2v 模板没有 LoadImage，硬塞会 400）。
+
+  **真缺陷（只有真跑生产链路才暴露）**：无尾帧的镜 `LoadImage@1` 退回首帧，而 `121` 还挂在图上 →
+  末帧被钉在首帧上。task 2587：第 110 帧 126.7、第 123 帧**弹回 28.2**（最后 1 秒回到起手构图）。
+  修法：无尾帧时 `wf.pop("121")` + `BasicGuider.conditioning=["120",0]`。task 2588 复跑：
+  末帧 104.7、动作推进到位，13 分 06 秒。
+
+  **产物**：`p25_s1_video_00013__lc.mp4`（有坑版）、`p25_s1_video_00014__lc.mp4`（修后）、
+  `docs/img/h3_ref2va_firstframe_lock.png`（6 格首帧对照）、
+  `docs/img/h3_ref2va_lastframe_ab.png`（末帧回位 A/B）。自检 `_selfcheck385b.py` 25 项全绿。
+
+  **遗留**：ref2va + turbo 4 步 LoRA 未验（若兼容 13 分钟可压到 5 分钟级）；2588 中后段自行推近景，
+  运镜幅度是否需要额外约束待下一批 A/B。
+
+
 - **#384b 动作 8 格按新配方补齐；修「看门狗续跑＝整批重画」（2026-12-25）**
 
   **补跑结果**：沈砚（char 64，P25）的习惯动作 8 格全部按 #384 配方出齐（立绘/胸像 init +
