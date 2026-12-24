@@ -112,6 +112,11 @@ def _model_options() -> dict:
     groups["upscale"].append({"key": "auto", "label": "自动 ESRGAN 4x（快速·秒级·默认）",
                               "family": "esrgan", "vram_gb": 1, "tier": "low"})
     for key, m in ms.items():
+        # 被实测判死的档（models.yaml 标 `broken: true`）不进任何下拉：
+        # 2026-12-24 vid_h3_ref2va_w6a8 实跑 828.9s 出整条 8×8 块噪，选它只会白等 14 分钟。
+        # 权重留在盘上不删（排查用），只是不给入口；显式点名仍会由 pick_model 报错拦住。
+        if m.get("broken"):
+            continue
         roles = m.get("role") or []
         if isinstance(roles, str):
             roles = [roles]
@@ -4826,6 +4831,14 @@ async def gen_shot_video_api(sid: int, body: ShotGenBody | None = None):
         s = db.get(Shot, sid)
         if not s:
             raise HTTPException(404, "镜头不存在")
+        # 实测判死的档在提交时就挡回去（models.yaml `broken: true`）：
+        # 原来只靠 pick_model 在后台任务里抛错，接口先回 200、任务再 failed，
+        # 前端看到的是"任务失败"而不是"这档不能用"。ref2va_w6a8 就属于这种情况。
+        if b.model_key:
+            _bm = (registry().get("models") or {}).get(b.model_key) or {}
+            if _bm.get("broken"):
+                raise HTTPException(400, _bm.get("broken_reason")
+                                    or f"模型 {b.model_key} 已被禁用（实测出片损坏）")
         t = TaskRecord(type="shot_video", status="pending",
                        params_json=json.dumps({"shot_id": sid, "prefer_tier": b.prefer_tier,
                                                "duration": b.duration,

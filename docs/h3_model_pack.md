@@ -153,10 +153,29 @@ ComfyUI 模型根（本机）：`D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\Comfy
 | --- | --- | --- | --- | --- |
 | `vid_h3_r2v` | `video_h3_r2v.json` | fl2va int8 | 25 | **954.8 s**（3 张参考图） |
 | `vid_h3_ref2va` | `video_h3_ref2va.json` | ref2va int8 | 25 | **937.9 s**（3 张参考图，`ref_images=3`、`<Picture>` 编号 3 处都进了侧车） |
-| `vid_h3_ref2va_w6a8` | `video_h3_ref2va_w6a8.json` | ref2va w6a8 | 25 | 未跑（权重已校验 15.98 GB） |
+| `vid_h3_ref2va_w6a8` | `video_h3_ref2va_w6a8.json` | ref2va w6a8 | 25 | **828.9 s，但整条片子是废片**（见下） |
 
 > 口径说明：`vid_h3_ref2va` 那次同时开着手动母题 `storm_magic`（两个变量），所以它的画面偏中近景，
 > 不能当"纯参考图"的构图基准；`<Picture>` 编号与 `ref_images=3` 是这一跑的证据，构图差异归 embedding。
+
+### 废弃结论：ref2va 的 6bit 版权重出的是噪声（该档已禁用）
+
+task 2535 用 `vid_h3_ref2va_w6a8` 跑同一镜（shot 192 / seed 1234567 / 5 s / 544×960 / 124 帧）：
+
+- **采样本身正常**：702 s 走完 25 步、828.9 s 出片，比 int8 的 937.9 s 还快 12%，显存也省 24% —— 单看日志一切正常；
+- **画面是废的**：整条片子是 8×8 块状彩噪。抽检帧 0/5/30/90/120 的相邻像素差只有 6.4–7.2（跟正常帧同量级），
+  所以"统计上看不出异常"，只有看图才发现是块噪——**这也是本轮的教训：视频档验收必须抽帧看图，不能只看任务 status 与耗时**；
+- **对照**：同参数 int8 ref2va（00010）出片正常；fl2va w6a8（00006）出片正常；
+  两个 w6a8 文件采样哈希（6 段 × 256 MB）不同，不是"镜像把同一个文件发了两遍"。
+- **未定的两种可能**：①镜像给的 `ref2va_w6a8` 权重与官方 ref2va 的条件化输入不匹配（8×8 块很像 latent patch 错位）；
+  ②`MiniMaxH3ReferenceToVideo` 节点没有对 w6a8 做正确的解量化。
+- **处置**：`models.yaml` 标 `broken: true`，`_model_options()` 不再列出，`pick_model()` 对显式点名直接报错
+  （老脚本/老任务点名会被拦住，不至于白等 14 分钟）；权重文件留在盘上不删，供后续排查。
+  **参考生视频一律走 `vid_h3_ref2va`（int8）。**
+
+第 30 帧原图证据（544×960，整屏 8×8 块噪，看不到任何画面内容）：
+
+![ref2va w6a8 废片帧](img/h3_ref2va_w6a8_broken.png)
 
 参考生视频比 turbo 4 步慢一个量级的原因很直白：这些模板走的是**全量 25 步**，不是蒸馏档。
 想要"参考图 + 快"，得等 Pika 的 ref2va LoRA（`pika_h3_flex_ref2va_v1_bf16` 已下完但还没接第二档 sigma）。
@@ -197,7 +216,6 @@ task 直接 `failed`，前面 16 分钟的采样全丢。两个任务（2530/253
 ## 六、还没验证 / 已知边界
 
 1. **`ltx_short_shot_*` 三个键只是修好了"能存"**，没有实跑验证对 LTX 短片分支的影响。
-2. **`vid_h3_ref2va_w6a8` 未出片**：权重已按官方 size 逐字节校验（15.98 GB），档位与模板就位，
-   只差一镜实跑。
+2. **`vid_h3_ref2va_w6a8` 已判定废片并禁用**（见「五」末尾），根因未定，暂时别花时间重跑。
 3. **`pika_h3_flex_ref2va_v1_bf16`（1.96 GB）已下载但未接**：ref2va 档 + Pika 6 步 sigma 的组合没做，
    接上才有可能把参考生视频从 25 步压到 6 步。

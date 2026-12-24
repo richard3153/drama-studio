@@ -68,7 +68,13 @@ async def pick_model(role: str, prefer_tier: str | None = None,
     if model_key:
         if model_key not in candidates:
             raise RuntimeError(f"模型 {model_key} 不支持 role={role}")
-        return model_key, candidates[model_key]
+        _mk = candidates[model_key]
+        if _mk.get("broken"):
+            # models.yaml 标 broken 的档实测废片（ref2va_w6a8 出 8×8 块噪）。
+            # 下拉里已经不列了，但老任务/脚本还会点名，这里必须硬拦：
+            # 放过去就是白白采样 14 分钟再吐一条噪声片。
+            raise RuntimeError(f"模型 {model_key} 已被禁用：{_mk.get('broken_reason') or '实测出片损坏'}")
+        return model_key, _mk
 
     # 自动选档排除专用档（auto: false）：文字渲染档（MOSS 中文 / Ideogram4 英文）体积
     # 15-26GB，只有「带文字道具」链路按语言显式点名才用；自动选档选中它们只会拖慢一切。
