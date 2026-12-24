@@ -1,0 +1,1924 @@
+{
+ "version": 1,
+ "deleted": [],
+ "overrides": {},
+ "custom": [
+  {
+   "id": "std_stair_tread",
+   "kind": "object",
+   "zh": [
+    "楼梯踏步宽度",
+    "踏步宽"
+   ],
+   "en": [
+    "stair tread depth, stair tread"
+   ],
+   "lo": 25.5,
+   "hi": 30.5,
+   "typ": 26.0,
+   "hint": "one shoe length, a single step you stand on",
+   "src": "GB 50096-2011 6.3.2 踏步宽≥260mm；住宅常用 260~300mm"
+  },
+  {
+   "id": "std_stair_riser",
+   "kind": "object",
+   "zh": [
+    "楼梯踏步高度",
+    "踏步高"
+   ],
+   "en": [
+    "stair riser height, riser"
+   ],
+   "lo": 15.0,
+   "hi": 17.5,
+   "typ": 16.0,
+   "hint": "about a hand span tall, one step up",
+   "src": "GB 50096-2011 6.3.2 踏步高≤175mm；2.8m 层高正好 16 步"
+  },
+  {
+   "id": "std_handrail",
+   "kind": "object",
+   "zh": [
+    "楼梯扶手",
+    "扶手高度"
+   ],
+   "en": [
+    "stair handrail, banister"
+   ],
+   "lo": 90.0,
+   "hi": 105.0,
+   "typ": 95.0,
+   "hint": "hip-high, an adult rests a hand on it",
+   "src": "GB 50096-2011 6.3.2 扶手≥0.90m，水平段栏杆≥1.05m"
+  },
+  {
+   "id": "std_balcony_rail",
+   "kind": "object",
+   "zh": [
+    "阳台栏杆",
+    "阳台护栏"
+   ],
+   "en": [
+    "balcony railing, balcony guardrail"
+   ],
+   "lo": 100.0,
+   "hi": 115.0,
+   "typ": 105.0,
+   "hint": "chest-high on an adult",
+   "src": "GB 50096-2011 5.6.3 六层及以下≥1.05m，七层及以上≥1.10m"
+  },
+  {
+   "id": "std_sill",
+   "kind": "object",
+   "zh": [
+    "窗台高",
+    "窗台高度"
+   ],
+   "en": [
+    "windowsill height, window sill"
+   ],
+   "lo": 85.0,
+   "hi": 100.0,
+   "typ": 90.0,
+   "hint": "at an adult's waist",
+   "src": "GB 50096-2011 5.8.1 窗台净高<0.90m 需防护；住宅常见 900~1000mm"
+  },
+  {
+   "id": "std_counter_h",
+   "kind": "object",
+   "zh": [
+    "厨房台面高",
+    "操作台高度"
+   ],
+   "en": [
+    "kitchen counter height, worktop height"
+   ],
+   "lo": 80.0,
+   "hi": 90.0,
+   "typ": 85.0,
+   "hint": "at an adult's hip, a hand can rest flat on it",
+   "src": "橱柜行业常规 800/850/900mm，住宅厨房台面 850mm 最常见"
+  },
+  {
+   "id": "std_wallcab_bottom",
+   "kind": "object",
+   "zh": [
+    "吊柜底沿高",
+    "吊柜下沿"
+   ],
+   "en": [
+    "wall cabinet bottom height"
+   ],
+   "lo": 140.0,
+   "hi": 155.0,
+   "typ": 150.0,
+   "hint": "above an adult's head, clears the counter",
+   "src": "常规 台面高 + 700~800mm；电商橱柜 SKU 标高 1400~1550mm"
+  },
+  {
+   "id": "std_hood_bottom",
+   "kind": "object",
+   "zh": [
+    "油烟机底沿高",
+    "烟机下沿"
+   ],
+   "en": [
+    "range hood bottom height"
+   ],
+   "lo": 65.0,
+   "hi": 75.0,
+   "typ": 70.0,
+   "hint": "chest height above the hob",
+   "src": "侧吸/欧式油烟机距灶台常规 650~750mm"
+  },
+  {
+   "id": "std_counter_d",
+   "kind": "object",
+   "zh": [
+    "厨房台面深",
+    "台面进深"
+   ],
+   "en": [
+    "kitchen counter depth, worktop depth"
+   ],
+   "lo": 55.0,
+   "hi": 65.0,
+   "typ": 60.0,
+   "hint": "about an arm's length short of a full reach",
+   "src": "橱柜台面常规 600mm（电商 SKU 550/600/650）"
+  },
+  {
+   "id": "std_corridor",
+   "kind": "object",
+   "zh": [
+    "过道净宽",
+    "走廊净宽"
+   ],
+   "en": [
+    "corridor clear width, passage width"
+   ],
+   "lo": 90.0,
+   "hi": 120.0,
+   "typ": 100.0,
+   "hint": "two people can pass shoulder to shoulder",
+   "src": "GB 50096-2011 5.7.1 入口过道≥1.20m，卧室过道≥1.00m，厨卫≥0.90m"
+  },
+  {
+   "id": "std_room_clear_h",
+   "kind": "object",
+   "zh": [
+    "室内净高",
+    "房间净高"
+   ],
+   "en": [
+    "room clear height, ceiling height"
+   ],
+   "lo": 240.0,
+   "hi": 290.0,
+   "typ": 270.0,
+   "hint": "well above an adult's raised hand",
+   "src": "GB 50096-2011 5.5.1 层高宜 2.80m；5.5.2 卧室起居室净高≥2.40m"
+  },
+  {
+   "id": "std_lift_car_h",
+   "kind": "object",
+   "zh": [
+    "电梯轿厢净高"
+   ],
+   "en": [
+    "elevator car height, lift car"
+   ],
+   "lo": 220.0,
+   "hi": 250.0,
+   "typ": 230.0,
+   "hint": "taller than a standing adult with headroom",
+   "src": "住宅 1000kg 电梯轿厢约 1.6×1.5×2.3m"
+  },
+  {
+   "id": "std_lift_door",
+   "kind": "object",
+   "zh": [
+    "电梯门净宽"
+   ],
+   "en": [
+    "elevator door width, lift door"
+   ],
+   "lo": 80.0,
+   "hi": 110.0,
+   "typ": 90.0,
+   "hint": "wide enough for a stretcher",
+   "src": "住宅电梯门净宽 800~1100mm（1000kg 常用 900mm）"
+  },
+  {
+   "id": "std_skirting",
+   "kind": "object",
+   "zh": [
+    "踢脚线高",
+    "踢脚高度"
+   ],
+   "en": [
+    "skirting height, baseboard"
+   ],
+   "lo": 8.0,
+   "hi": 12.0,
+   "typ": 10.0,
+   "hint": "ankle-high strip along the wall",
+   "src": "常规 80~120mm（电商 SKU 80/100/120）"
+  },
+  {
+   "id": "std_cornice",
+   "kind": "object",
+   "zh": [
+    "石膏线宽",
+    "顶角线"
+   ],
+   "en": [
+    "cornice width, ceiling molding"
+   ],
+   "lo": 6.0,
+   "hi": 15.0,
+   "typ": 10.0,
+   "hint": "a narrow band where wall meets ceiling",
+   "src": "常见 60~150mm 宽"
+  },
+  {
+   "id": "std_curtain_box",
+   "kind": "object",
+   "zh": [
+    "窗帘盒深"
+   ],
+   "en": [
+    "curtain box depth"
+   ],
+   "lo": 12.0,
+   "hi": 20.0,
+   "typ": 15.0,
+   "hint": "a hand-deep recess above the window",
+   "src": "单轨 120mm、双轨 180~200mm"
+  },
+  {
+   "id": "std_manhole",
+   "kind": "object",
+   "zh": [
+    "井盖直径",
+    "井盖"
+   ],
+   "en": [
+    "manhole cover, sewer cover"
+   ],
+   "lo": 60.0,
+   "hi": 70.0,
+   "typ": 68.0,
+   "hint": "flat disc in the pavement, one step across",
+   "src": "CJ/T 211 常见 600/700mm 圆形井盖"
+  },
+  {
+   "id": "std_tactile_tile",
+   "kind": "object",
+   "zh": [
+    "盲道砖"
+   ],
+   "en": [
+    "tactile paving tile, blind path tile"
+   ],
+   "lo": 25.0,
+   "hi": 30.5,
+   "typ": 30.0,
+   "hint": "square tile underfoot with raised bars",
+   "src": "GB 50763 盲道砖常规 300×300mm"
+  },
+  {
+   "id": "std_curb",
+   "kind": "object",
+   "zh": [
+    "路缘石高",
+    "马路牙子"
+   ],
+   "en": [
+    "curb height, kerb"
+   ],
+   "lo": 12.0,
+   "hi": 20.0,
+   "typ": 15.0,
+   "hint": "ankle-high step between road and pavement",
+   "src": "CJJ 1 城市道路缘石常见 150mm 高"
+  },
+  {
+   "id": "std_bolt_m6",
+   "kind": "object",
+   "zh": [
+    "M6六角螺栓"
+   ],
+   "en": [
+    "m6 hex bolt"
+   ],
+   "lo": 1.5,
+   "hi": 6.0,
+   "typ": 3.0,
+   "hint": "as long as a finger joint; head 10 mm across flats",
+   "src": "GB/T 5782-2016：M6 对边 s=10mm、头高 k=4mm、螺纹长 10~60mm"
+  },
+  {
+   "id": "std_bolt_m8",
+   "kind": "object",
+   "zh": [
+    "M8六角螺栓"
+   ],
+   "en": [
+    "m8 hex bolt"
+   ],
+   "lo": 2.0,
+   "hi": 8.0,
+   "typ": 4.0,
+   "hint": "shorter than a palm; head 13 mm across flats",
+   "src": "GB/T 5782-2016：M8 s=13mm、k=5.3mm、长度 16~80mm"
+  },
+  {
+   "id": "std_bolt_m10",
+   "kind": "object",
+   "zh": [
+    "M10六角螺栓"
+   ],
+   "en": [
+    "m10 hex bolt"
+   ],
+   "lo": 2.5,
+   "hi": 10.0,
+   "typ": 5.0,
+   "hint": "about a palm long; head 16 mm across flats",
+   "src": "GB/T 5782-2016：M10 s=16mm、k=6.4mm、长度 20~100mm"
+  },
+  {
+   "id": "std_bolt_m12",
+   "kind": "object",
+   "zh": [
+    "M12六角螺栓"
+   ],
+   "en": [
+    "m12 hex bolt"
+   ],
+   "lo": 3.0,
+   "hi": 12.0,
+   "typ": 6.0,
+   "hint": "one hand long; head 18 mm across flats",
+   "src": "GB/T 5782-2016：M12 s=18mm、k=7.5mm、长度 25~120mm"
+  },
+  {
+   "id": "std_bolt_m16",
+   "kind": "object",
+   "zh": [
+    "M16六角螺栓"
+   ],
+   "en": [
+    "m16 hex bolt"
+   ],
+   "lo": 4.0,
+   "hi": 16.0,
+   "typ": 8.0,
+   "hint": "longer than a hand; head 24 mm across flats",
+   "src": "GB/T 5782-2016：M16 s=24mm、k=10mm"
+  },
+  {
+   "id": "std_bolt_m20",
+   "kind": "object",
+   "zh": [
+    "M20六角螺栓"
+   ],
+   "en": [
+    "m20 hex bolt"
+   ],
+   "lo": 5.0,
+   "hi": 20.0,
+   "typ": 10.0,
+   "hint": "a hand and a half long; head 30 mm across flats",
+   "src": "GB/T 5782-2016：M20 s=30mm、k=12.5mm"
+  },
+  {
+   "id": "std_nut_m6",
+   "kind": "object",
+   "zh": [
+    "M6六角螺母"
+   ],
+   "en": [
+    "m6 hex nut"
+   ],
+   "lo": 0.9,
+   "hi": 1.1,
+   "typ": 1.0,
+   "hint": "smaller than a fingernail; 10 mm across flats",
+   "src": "GB/T 6170-2015：M6 对边 10mm、厚 5.2mm（此处取最大外形=对边）"
+  },
+  {
+   "id": "std_nut_m8",
+   "kind": "object",
+   "zh": [
+    "M8六角螺母"
+   ],
+   "en": [
+    "m8 hex nut"
+   ],
+   "lo": 1.2,
+   "hi": 1.4,
+   "typ": 1.3,
+   "hint": "fingertip-sized; 13 mm across flats",
+   "src": "GB/T 6170-2015：M8 对边 13mm、厚 6.5mm"
+  },
+  {
+   "id": "std_nut_m10",
+   "kind": "object",
+   "zh": [
+    "M10六角螺母"
+   ],
+   "en": [
+    "m10 hex nut"
+   ],
+   "lo": 1.6,
+   "hi": 1.6,
+   "typ": 1.6,
+   "hint": "16 mm across flats, between two fingers",
+   "src": "GB/T 6170-2015：M10 对边 16mm、厚 8mm"
+  },
+  {
+   "id": "std_nut_m12",
+   "kind": "object",
+   "zh": [
+    "M12六角螺母"
+   ],
+   "en": [
+    "m12 hex nut"
+   ],
+   "lo": 1.8,
+   "hi": 1.9,
+   "typ": 1.8,
+   "hint": "18 mm across flats, thumb-sized",
+   "src": "GB/T 6170-2015：M12 对边 18mm、厚 10mm"
+  },
+  {
+   "id": "std_washer_m6",
+   "kind": "object",
+   "zh": [
+    "M6平垫圈"
+   ],
+   "en": [
+    "m6 flat washer"
+   ],
+   "lo": 1.1,
+   "hi": 1.2,
+   "typ": 1.2,
+   "hint": "coin-sized ring",
+   "src": "GB/T 97.1-2002：M6 平垫外径 12mm"
+  },
+  {
+   "id": "std_washer_m8",
+   "kind": "object",
+   "zh": [
+    "M8平垫圈"
+   ],
+   "en": [
+    "m8 flat washer"
+   ],
+   "lo": 1.6,
+   "hi": 1.7,
+   "typ": 1.6,
+   "hint": "slightly larger than a coin",
+   "src": "GB/T 97.1-2002：M8 平垫外径 16mm"
+  },
+  {
+   "id": "std_washer_m10",
+   "kind": "object",
+   "zh": [
+    "M10平垫圈"
+   ],
+   "en": [
+    "m10 flat washer"
+   ],
+   "lo": 1.9,
+   "hi": 2.1,
+   "typ": 2.0,
+   "hint": "two-centimetre disc",
+   "src": "GB/T 97.1-2002：M10 平垫外径 20mm"
+  },
+  {
+   "id": "std_selftap_st4",
+   "kind": "object",
+   "zh": [
+    "自攻螺丝ST4",
+    "自攻钉"
+   ],
+   "en": [
+    "self-tapping screw, wood screw"
+   ],
+   "lo": 1.2,
+   "hi": 5.0,
+   "typ": 2.5,
+   "hint": "shorter than a finger; ST4 shank 4 mm",
+   "src": "GB/T 845 常见 ST4×16~50mm"
+  },
+  {
+   "id": "std_socket_m6",
+   "kind": "object",
+   "zh": [
+    "内六角螺栓M6"
+   ],
+   "en": [
+    "socket head cap screw, allen bolt"
+   ],
+   "lo": 1.0,
+   "hi": 6.0,
+   "typ": 3.0,
+   "hint": "cylindrical head 10 mm, hex socket in the top",
+   "src": "GB/T 70.1-2008：M6 头径 10mm、头高 6mm"
+  },
+  {
+   "id": "std_bearing_6200",
+   "kind": "object",
+   "zh": [
+    "深沟球轴承6200"
+   ],
+   "en": [
+    "ball bearing 6200"
+   ],
+   "lo": 2.9,
+   "hi": 3.1,
+   "typ": 3.0,
+   "hint": "coin-sized ring; 30 mm outer diameter",
+   "src": "GB/T 276：6200 内径10/外径30/宽9mm"
+  },
+  {
+   "id": "std_bearing_6202",
+   "kind": "object",
+   "zh": [
+    "深沟球轴承6202"
+   ],
+   "en": [
+    "ball bearing 6202"
+   ],
+   "lo": 3.4,
+   "hi": 3.6,
+   "typ": 3.5,
+   "hint": "35 mm outer diameter",
+   "src": "GB/T 276：6202 内径15/外径35/宽11mm"
+  },
+  {
+   "id": "std_bearing_6204",
+   "kind": "object",
+   "zh": [
+    "深沟球轴承6204"
+   ],
+   "en": [
+    "ball bearing 6204"
+   ],
+   "lo": 4.6,
+   "hi": 4.8,
+   "typ": 4.7,
+   "hint": "47 mm outer diameter, palm-sized",
+   "src": "GB/T 276：6204 内径20/外径47/宽14mm"
+  },
+  {
+   "id": "std_bearing_6206",
+   "kind": "object",
+   "zh": [
+    "深沟球轴承6206"
+   ],
+   "en": [
+    "ball bearing 6206"
+   ],
+   "lo": 6.1,
+   "hi": 6.3,
+   "typ": 6.2,
+   "hint": "62 mm outer diameter",
+   "src": "GB/T 276：6206 内径30/外径62/宽16mm"
+  },
+  {
+   "id": "std_bearing_6208",
+   "kind": "object",
+   "zh": [
+    "深沟球轴承6208"
+   ],
+   "en": [
+    "ball bearing 6208"
+   ],
+   "lo": 7.9,
+   "hi": 8.1,
+   "typ": 8.0,
+   "hint": "80 mm outer diameter, fills the palm",
+   "src": "GB/T 276：6208 内径40/外径80/宽18mm"
+  },
+  {
+   "id": "std_bottle_550",
+   "kind": "object",
+   "zh": [
+    "550ml矿泉水瓶",
+    "550ml瓶装水"
+   ],
+   "en": [
+    "550 ml water bottle"
+   ],
+   "lo": 21.5,
+   "hi": 23.5,
+   "typ": 22.7,
+   "hint": "one hand grips it, two hands to twist the cap",
+   "src": "农夫山泉 550ml 实测：总高≈227mm、瓶身直径≈64mm、瓶口≈30mm"
+  },
+  {
+   "id": "std_can_500",
+   "kind": "object",
+   "zh": [
+    "500ml易拉罐",
+    "大罐饮料"
+   ],
+   "en": [
+    "500 ml beverage can, tall boy"
+   ],
+   "lo": 16.0,
+   "hi": 17.2,
+   "typ": 16.8,
+   "hint": "about a hand tall, 66 mm across",
+   "src": "标准 500ml 铝罐：高 168mm、罐身直径 66mm"
+  },
+  {
+   "id": "std_can_250",
+   "kind": "object",
+   "zh": [
+    "250ml易拉罐",
+    "短罐"
+   ],
+   "en": [
+    "250 ml stubby can"
+   ],
+   "lo": 9.0,
+   "hi": 9.5,
+   "typ": 9.2,
+   "hint": "half a hand tall, 66 mm across",
+   "src": "Stubby 250ml 罐：高 92mm、直径 66mm"
+  },
+  {
+   "id": "std_can_250_slim",
+   "kind": "object",
+   "zh": [
+    "250ml细长罐"
+   ],
+   "en": [
+    "250 ml slim can"
+   ],
+   "lo": 13.0,
+   "hi": 13.8,
+   "typ": 13.4,
+   "hint": "tall and slim; 54 mm across",
+   "src": "Slim 250ml 罐：高 134mm、直径 54mm"
+  },
+  {
+   "id": "std_pet_500",
+   "kind": "object",
+   "zh": [
+    "500ml饮料瓶"
+   ],
+   "en": [
+    "500 ml plastic bottle, pet bottle"
+   ],
+   "lo": 19.0,
+   "hi": 22.0,
+   "typ": 20.5,
+   "hint": "one hand around the waist of the bottle",
+   "src": "常见 500ml PET 瓶：高≈200~210mm、直径≈65mm"
+  },
+  {
+   "id": "std_pet_1500",
+   "kind": "object",
+   "zh": [
+    "1.5L饮料瓶",
+    "大瓶饮料"
+   ],
+   "en": [
+    "1.5 l bottle, large soda bottle"
+   ],
+   "lo": 29.0,
+   "hi": 33.0,
+   "typ": 31.0,
+   "hint": "two hands, taller than a forearm",
+   "src": "常见 1.5L PET：高≈310mm、直径≈90mm"
+  },
+  {
+   "id": "std_pet_2l",
+   "kind": "object",
+   "zh": [
+    "2L可乐瓶",
+    "2升瓶"
+   ],
+   "en": [
+    "2 l soda bottle"
+   ],
+   "lo": 32.0,
+   "hi": 34.0,
+   "typ": 33.0,
+   "hint": "taller than a forearm, two hands to pour",
+   "src": "2L PET 瓶：高≈330mm、直径≈108mm"
+  },
+  {
+   "id": "std_beer_640",
+   "kind": "object",
+   "zh": [
+    "640ml啤酒瓶",
+    "大啤酒瓶"
+   ],
+   "en": [
+    "640 ml beer bottle"
+   ],
+   "lo": 28.0,
+   "hi": 31.0,
+   "typ": 29.5,
+   "hint": "one hand on the neck, one on the body",
+   "src": "640ml 玻璃啤酒瓶：高≈290~300mm、瓶身直径≈70mm"
+  },
+  {
+   "id": "std_cup_500",
+   "kind": "object",
+   "zh": [
+    "500ml奶茶杯",
+    "大杯"
+   ],
+   "en": [
+    "500 ml bubble tea cup"
+   ],
+   "lo": 12.5,
+   "hi": 15.0,
+   "typ": 13.5,
+   "hint": "one hand wraps it; 90 mm lid",
+   "src": "500ml 注塑杯：口径 90mm、高≈135mm"
+  },
+  {
+   "id": "std_cup_700",
+   "kind": "object",
+   "zh": [
+    "700ml奶茶杯",
+    "超大杯"
+   ],
+   "en": [
+    "700 ml bubble tea cup"
+   ],
+   "lo": 15.0,
+   "hi": 17.5,
+   "typ": 16.0,
+   "hint": "a hand and a half tall; 90 mm lid",
+   "src": "700ml 注塑杯：口径 90mm、高≈160mm"
+  },
+  {
+   "id": "std_cup_200",
+   "kind": "object",
+   "zh": [
+    "200ml一次性塑料杯",
+    "试饮杯"
+   ],
+   "en": [
+    "200 ml disposable cup"
+   ],
+   "lo": 7.5,
+   "hi": 9.0,
+   "typ": 8.5,
+   "hint": "palm-sized, one gulp cup",
+   "src": "200ml 塑料杯：口径 70mm、高≈85mm"
+  },
+  {
+   "id": "std_takeout_box",
+   "kind": "object",
+   "zh": [
+    "外卖打包盒",
+    "一次性餐盒"
+   ],
+   "en": [
+    "takeout box, food container"
+   ],
+   "lo": 15.0,
+   "hi": 18.0,
+   "typ": 17.0,
+   "hint": "two hands, fits a single portion",
+   "src": "500ml 长方餐盒 17×12×4cm（电商 SKU 常见规格）"
+  },
+  {
+   "id": "std_bubble_mailer",
+   "kind": "object",
+   "zh": [
+    "气泡信封袋",
+    "气泡袋"
+   ],
+   "en": [
+    "bubble mailer, padded envelope"
+   ],
+   "lo": 20.0,
+   "hi": 35.0,
+   "typ": 28.0,
+   "hint": "flat, one hand holds a corner",
+   "src": "常见 25×35cm（A4 文件袋尺寸档）"
+  },
+  {
+   "id": "std_microwave_20l",
+   "kind": "object",
+   "zh": [
+    "微波炉20L"
+   ],
+   "en": [
+    "20 l microwave oven"
+   ],
+   "lo": 40.0,
+   "hi": 48.0,
+   "typ": 45.0,
+   "hint": "sits on a counter, two hands to lift",
+   "src": "20L 微波炉 约 45×35×26cm（主流 SKU 参数）"
+  },
+  {
+   "id": "std_microwave_23l",
+   "kind": "object",
+   "zh": [
+    "微波炉23L"
+   ],
+   "en": [
+    "23 l microwave oven"
+   ],
+   "lo": 45.0,
+   "hi": 52.0,
+   "typ": 48.0,
+   "hint": "wider than a laptop, two hands to lift",
+   "src": "23L 微波炉 约 48×39×29cm"
+  },
+  {
+   "id": "std_kettle_17l",
+   "kind": "object",
+   "zh": [
+    "电水壶1.7L",
+    "烧水壶"
+   ],
+   "en": [
+    "1.7 l electric kettle"
+   ],
+   "lo": 20.0,
+   "hi": 26.0,
+   "typ": 24.0,
+   "hint": "knee-to-thigh tall on a counter; 15 cm base",
+   "src": "1.7L 电水壶：高≈240mm、底径≈150mm"
+  },
+  {
+   "id": "std_airfryer_45l",
+   "kind": "object",
+   "zh": [
+    "空气炸锅4.5L"
+   ],
+   "en": [
+    "4.5 l air fryer"
+   ],
+   "lo": 28.0,
+   "hi": 35.0,
+   "typ": 32.0,
+   "hint": "two hands, sits under the wall cabinet",
+   "src": "4.5L 空气炸锅 约 32×30×33cm"
+  },
+  {
+   "id": "std_washer_10kg",
+   "kind": "object",
+   "zh": [
+    "滚筒洗衣机10kg"
+   ],
+   "en": [
+    "front load washer 10 kg"
+   ],
+   "lo": 80.0,
+   "hi": 90.0,
+   "typ": 85.0,
+   "hint": "waist-high box, two people to move",
+   "src": "10kg 滚筒 约 60×60×85cm"
+  },
+  {
+   "id": "std_washer_top_8kg",
+   "kind": "object",
+   "zh": [
+    "波轮洗衣机8kg",
+    "顶开洗衣机"
+   ],
+   "en": [
+    "top load washer 8 kg"
+   ],
+   "lo": 85.0,
+   "hi": 95.0,
+   "typ": 90.0,
+   "hint": "chest-high box, lid opens upward",
+   "src": "8kg 波轮 约 55×57×90cm"
+  },
+  {
+   "id": "std_fridge_2door",
+   "kind": "object",
+   "zh": [
+    "双门冰箱"
+   ],
+   "en": [
+    "two-door refrigerator"
+   ],
+   "lo": 160.0,
+   "hi": 180.0,
+   "typ": 170.0,
+   "hint": "taller than an adult, two hands to open",
+   "src": "双门冰箱 约 60×65×170cm"
+  },
+  {
+   "id": "std_fridge_3door",
+   "kind": "object",
+   "zh": [
+    "三门冰箱"
+   ],
+   "en": [
+    "three-door refrigerator"
+   ],
+   "lo": 175.0,
+   "hi": 185.0,
+   "typ": 180.0,
+   "hint": "taller than an adult with a middle drawer",
+   "src": "三门冰箱 约 65×70×180cm"
+  },
+  {
+   "id": "std_fridge_sbs",
+   "kind": "object",
+   "zh": [
+    "对开门冰箱"
+   ],
+   "en": [
+    "side-by-side refrigerator"
+   ],
+   "lo": 175.0,
+   "hi": 185.0,
+   "typ": 178.0,
+   "hint": "as wide as an arm span, taller than a person",
+   "src": "对开门 约 90×70×178cm"
+  },
+  {
+   "id": "std_ac_wall_15",
+   "kind": "object",
+   "zh": [
+    "挂机空调1.5匹",
+    "壁挂空调"
+   ],
+   "en": [
+    "wall split ac indoor unit 1.5 hp"
+   ],
+   "lo": 80.0,
+   "hi": 100.0,
+   "typ": 90.0,
+   "hint": "a wide slab high on the wall",
+   "src": "1.5 匹内机 约 90×22×30cm"
+  },
+  {
+   "id": "std_ac_floor_3",
+   "kind": "object",
+   "zh": [
+    "柜机空调3匹",
+    "立式空调"
+   ],
+   "en": [
+    "floor standing ac 3 hp"
+   ],
+   "lo": 170.0,
+   "hi": 190.0,
+   "typ": 180.0,
+   "hint": "as tall as a person, corner of the room",
+   "src": "3 匹柜机 约 40×40×180cm"
+  },
+  {
+   "id": "std_water_heater_16l",
+   "kind": "object",
+   "zh": [
+    "燃气热水器16L"
+   ],
+   "en": [
+    "gas water heater 16 l"
+   ],
+   "lo": 50.0,
+   "hi": 60.0,
+   "typ": 55.0,
+   "hint": "a wall-mounted box at chest height",
+   "src": "16L 燃气热水器 约 35×15×55cm"
+  },
+  {
+   "id": "std_dishwasher_builtin",
+   "kind": "object",
+   "zh": [
+    "嵌入式洗碗机"
+   ],
+   "en": [
+    "built-in dishwasher"
+   ],
+   "lo": 78.0,
+   "hi": 88.0,
+   "typ": 82.0,
+   "hint": "under the counter, door drops forward",
+   "src": "嵌入式 60cm 宽 约 60×60×82cm"
+  },
+  {
+   "id": "std_hood_side",
+   "kind": "object",
+   "zh": [
+    "侧吸抽油烟机"
+   ],
+   "en": [
+    "side-draft range hood"
+   ],
+   "lo": 85.0,
+   "hi": 95.0,
+   "typ": 90.0,
+   "hint": "a wide slab above the hob",
+   "src": "侧吸 90cm 宽 约 90×50×60cm"
+  },
+  {
+   "id": "std_earbuds_case",
+   "kind": "object",
+   "zh": [
+    "蓝牙耳机充电盒",
+    "tws耳机盒"
+   ],
+   "en": [
+    "earbuds charging case, tws case"
+   ],
+   "lo": 5.0,
+   "hi": 8.0,
+   "typ": 6.0,
+   "hint": "fits in a coin pocket, flips open",
+   "src": "TWS 充电盒 约 6×5×2.5cm（主流 SKU 参数）"
+  },
+  {
+   "id": "std_smart_band",
+   "kind": "object",
+   "zh": [
+    "智能手环"
+   ],
+   "en": [
+    "smart band, fitness tracker"
+   ],
+   "lo": 4.0,
+   "hi": 5.0,
+   "typ": 4.5,
+   "hint": "strap width of a wrist, screen 45 mm long",
+   "src": "手环表体 约 45×20×11mm"
+  },
+  {
+   "id": "std_wireless_charger",
+   "kind": "object",
+   "zh": [
+    "无线充电器",
+    "无线充电板"
+   ],
+   "en": [
+    "wireless charger pad"
+   ],
+   "lo": 8.0,
+   "hi": 11.0,
+   "typ": 10.0,
+   "hint": "a coaster-sized disc on the desk",
+   "src": "圆形无线充 直径≈100mm、厚≈10mm"
+  },
+  {
+   "id": "std_powerbank_10k",
+   "kind": "object",
+   "zh": [
+    "1万毫安充电宝",
+    "10000mAh充电宝"
+   ],
+   "en": [
+    "10000 mah power bank"
+   ],
+   "lo": 12.0,
+   "hi": 16.0,
+   "typ": 14.0,
+   "hint": "shorter than a phone, slips into a pocket",
+   "src": "10000mAh 约 14×7×1.5cm"
+  },
+  {
+   "id": "std_keyboard_104",
+   "kind": "object",
+   "zh": [
+    "104键机械键盘",
+    "全尺寸机械键盘"
+   ],
+   "en": [
+    "104-key mechanical keyboard"
+   ],
+   "lo": 42.0,
+   "hi": 46.0,
+   "typ": 44.0,
+   "hint": "as wide as two hands side by side",
+   "src": "104 键 约 44×13.5×3.5cm"
+  },
+  {
+   "id": "std_xuan_4chi",
+   "kind": "object",
+   "zh": [
+    "宣纸四尺",
+    "四尺宣"
+   ],
+   "en": [
+    "four-chi xuan paper sheet"
+   ],
+   "lo": 130.0,
+   "hi": 145.0,
+   "typ": 138.0,
+   "hint": "as tall as an adult, held with both hands",
+   "src": "GB/T 18739 宣纸：四尺 1380×690mm"
+  },
+  {
+   "id": "std_xuan_6chi",
+   "kind": "object",
+   "zh": [
+    "宣纸六尺",
+    "六尺宣"
+   ],
+   "en": [
+    "six-chi xuan paper sheet"
+   ],
+   "lo": 175.0,
+   "hi": 185.0,
+   "typ": 180.0,
+   "hint": "taller than an adult",
+   "src": "六尺 1800×970mm"
+  },
+  {
+   "id": "std_xuan_8chi",
+   "kind": "object",
+   "zh": [
+    "宣纸八尺",
+    "八尺宣"
+   ],
+   "en": [
+    "eight-chi xuan paper sheet"
+   ],
+   "lo": 240.0,
+   "hi": 255.0,
+   "typ": 248.0,
+   "hint": "wall-sized, two people to hang",
+   "src": "八尺 2480×1290mm"
+  },
+  {
+   "id": "std_fan_9cun",
+   "kind": "object",
+   "zh": [
+    "折扇9寸",
+    "九寸折扇"
+   ],
+   "en": [
+    "nine-inch folding fan"
+   ],
+   "lo": 28.0,
+   "hi": 32.0,
+   "typ": 30.0,
+   "hint": "closed in one hand, opens to a forearm span",
+   "src": "9 寸折扇骨长 300mm（10 寸 330mm）"
+  },
+  {
+   "id": "std_fan_10cun",
+   "kind": "object",
+   "zh": [
+    "折扇10寸",
+    "十寸折扇"
+   ],
+   "en": [
+    "ten-inch folding fan"
+   ],
+   "lo": 31.0,
+   "hi": 35.0,
+   "typ": 33.0,
+   "hint": "closed in one hand, slightly longer than 9 cun",
+   "src": "10 寸折扇骨长 330mm"
+  },
+  {
+   "id": "std_round_fan",
+   "kind": "object",
+   "zh": [
+    "团扇",
+    "宫扇"
+   ],
+   "en": [
+    "round fan, palace fan"
+   ],
+   "lo": 22.0,
+   "hi": 32.0,
+   "typ": 25.0,
+   "hint": "face-sized disc on a short handle",
+   "src": "团扇直径 250~300mm"
+  },
+  {
+   "id": "std_coin",
+   "kind": "object",
+   "zh": [
+    "铜钱",
+    "制钱"
+   ],
+   "en": [
+    "copper coin, cash coin"
+   ],
+   "lo": 2.2,
+   "hi": 2.8,
+   "typ": 2.4,
+   "hint": "coin-small, thumb and index pinch it",
+   "src": "清代制钱直径 22~28mm（小平钱 24mm）"
+  },
+  {
+   "id": "std_bronze_mirror",
+   "kind": "object",
+   "zh": [
+    "铜镜"
+   ],
+   "en": [
+    "bronze mirror"
+   ],
+   "lo": 8.0,
+   "hi": 25.0,
+   "typ": 15.0,
+   "hint": "palm-sized to face-sized disc",
+   "src": "汉唐铜镜直径 80~250mm"
+  },
+  {
+   "id": "std_censer",
+   "kind": "object",
+   "zh": [
+    "香炉",
+    "三足炉"
+   ],
+   "en": [
+    "censer, incense burner"
+   ],
+   "lo": 8.0,
+   "hi": 25.0,
+   "typ": 15.0,
+   "hint": "a bowl two hands can cup",
+   "src": "三足铜炉高 100~250mm"
+  },
+  {
+   "id": "std_abacus",
+   "kind": "object",
+   "zh": [
+    "算盘"
+   ],
+   "en": [
+    "abacus"
+   ],
+   "lo": 28.0,
+   "hi": 38.0,
+   "typ": 33.0,
+   "hint": "as wide as two hands, slides on the desk",
+   "src": "13 档算盘 约 330×150mm"
+  },
+  {
+   "id": "std_steelyard",
+   "kind": "object",
+   "zh": [
+    "杆秤"
+   ],
+   "en": [
+    "steelyard balance"
+   ],
+   "lo": 50.0,
+   "hi": 110.0,
+   "typ": 80.0,
+   "hint": "as long as an arm, held one-handed",
+   "src": "传统杆秤长 600~1000mm"
+  },
+  {
+   "id": "std_brush",
+   "kind": "object",
+   "zh": [
+    "毛笔",
+    "毛笔杆"
+   ],
+   "en": [
+    "writing brush"
+   ],
+   "lo": 20.0,
+   "hi": 28.0,
+   "typ": 24.0,
+   "hint": "held like a pen, one hand",
+   "src": "笔杆长 220~260mm"
+  },
+  {
+   "id": "std_inkstone",
+   "kind": "object",
+   "zh": [
+    "砚台"
+   ],
+   "en": [
+    "inkstone"
+   ],
+   "lo": 12.0,
+   "hi": 26.0,
+   "typ": 18.0,
+   "hint": "palm-sized slab on the desk",
+   "src": "常见 150×100mm 至 250×180mm"
+  },
+  {
+   "id": "std_scroll",
+   "kind": "object",
+   "zh": [
+    "卷轴",
+    "立轴"
+   ],
+   "en": [
+    "hanging scroll, handscroll"
+   ],
+   "lo": 25.0,
+   "hi": 45.0,
+   "typ": 35.0,
+   "hint": "a rolled paper roll, one hand grips it",
+   "src": "立轴高 300~450mm（卷起直径 3~5cm）"
+  },
+  {
+   "id": "std_bamboo_slip",
+   "kind": "object",
+   "zh": [
+    "竹简"
+   ],
+   "en": [
+    "bamboo slip"
+   ],
+   "lo": 20.0,
+   "hi": 28.0,
+   "typ": 24.0,
+   "hint": "a thin strip as long as a forearm",
+   "src": "单片长 240mm、宽 10mm"
+  },
+  {
+   "id": "std_wine_jar",
+   "kind": "object",
+   "zh": [
+    "酒坛",
+    "陶坛"
+   ],
+   "en": [
+    "wine jar, clay jar"
+   ],
+   "lo": 30.0,
+   "hi": 60.0,
+   "typ": 45.0,
+   "hint": "knee-to-waist tall, two hands to lift",
+   "src": "陶坛高 400~600mm"
+  },
+  {
+   "id": "std_oil_paper_umbrella",
+   "kind": "object",
+   "zh": [
+    "油纸伞"
+   ],
+   "en": [
+    "oil-paper umbrella"
+   ],
+   "lo": 75.0,
+   "hi": 105.0,
+   "typ": 90.0,
+   "hint": "open: a canopy wider than shoulders",
+   "src": "油纸伞展开直径 800~1000mm"
+  },
+  {
+   "id": "std_bamboo_hat",
+   "kind": "object",
+   "zh": [
+    "斗笠"
+   ],
+   "en": [
+    "bamboo hat, conical straw hat"
+   ],
+   "lo": 35.0,
+   "hi": 55.0,
+   "typ": 45.0,
+   "hint": "wider than the shoulders",
+   "src": "斗笠直径 400~500mm"
+  },
+  {
+   "id": "std_cushion",
+   "kind": "object",
+   "zh": [
+    "蒲团"
+   ],
+   "en": [
+    "rush cushion, meditation cushion"
+   ],
+   "lo": 35.0,
+   "hi": 60.0,
+   "typ": 45.0,
+   "hint": "a flat round cushion under a seated person",
+   "src": "蒲团直径 400~600mm"
+  },
+  {
+   "id": "std_wooden_fish",
+   "kind": "object",
+   "zh": [
+    "木鱼"
+   ],
+   "en": [
+    "wooden fish"
+   ],
+   "lo": 12.0,
+   "hi": 26.0,
+   "typ": 18.0,
+   "hint": "a hollow block struck with a mallet",
+   "src": "木鱼直径 150~250mm"
+  },
+  {
+   "id": "std_altar_table",
+   "kind": "object",
+   "zh": [
+    "供桌",
+    "条案"
+   ],
+   "en": [
+    "altar table, long console table"
+   ],
+   "lo": 110.0,
+   "hi": 220.0,
+   "typ": 150.0,
+   "hint": "waist-high, longer than a person is wide",
+   "src": "供桌长 1200~2000mm、高 850mm"
+  },
+  {
+   "id": "std_display_shelf",
+   "kind": "object",
+   "zh": [
+    "博古架"
+   ],
+   "en": [
+    "curio shelf, display cabinet"
+   ],
+   "lo": 170.0,
+   "hi": 210.0,
+   "typ": 190.0,
+   "hint": "taller than an adult, filled with objects",
+   "src": "博古架高 1800~2000mm"
+  },
+  {
+   "id": "std_bronze_kettle",
+   "kind": "object",
+   "zh": [
+    "铜壶"
+   ],
+   "en": [
+    "bronze kettle, copper pot"
+   ],
+   "lo": 15.0,
+   "hi": 30.0,
+   "typ": 22.0,
+   "hint": "kettle-sized, one hand lifts it",
+   "src": "铜壶高 200~300mm"
+  },
+  {
+   "id": "std_brazier",
+   "kind": "object",
+   "zh": [
+    "火盆"
+   ],
+   "en": [
+    "brazier, fire basin"
+   ],
+   "lo": 35.0,
+   "hi": 65.0,
+   "typ": 45.0,
+   "hint": "knee-high basin on the floor",
+   "src": "火盆直径 400~600mm"
+  },
+  {
+   "id": "std_crosswalk_stripe",
+   "kind": "object",
+   "zh": [
+    "斑马线条纹宽",
+    "人行横道线宽"
+   ],
+   "en": [
+    "crosswalk stripe width"
+   ],
+   "lo": 30.0,
+   "hi": 50.0,
+   "typ": 45.0,
+   "hint": "a wide white bar underfoot",
+   "src": "GB 5768.3 人行横道线宽 40~45cm"
+  },
+  {
+   "id": "std_lane",
+   "kind": "object",
+   "zh": [
+    "车道宽",
+    "一条机动车道"
+   ],
+   "en": [
+    "traffic lane width"
+   ],
+   "lo": 280.0,
+   "hi": 375.0,
+   "typ": 350.0,
+   "hint": "one car wide plus a margin",
+   "src": "CJJ 37 城市道路小型车车道 3.5m"
+  },
+  {
+   "id": "std_sidewalk",
+   "kind": "object",
+   "zh": [
+    "人行道宽"
+   ],
+   "en": [
+    "sidewalk width"
+   ],
+   "lo": 150.0,
+   "hi": 400.0,
+   "typ": 300.0,
+   "hint": "two or three people abreast",
+   "src": "CJJ 37 人行道 2~3m"
+  },
+  {
+   "id": "std_streetlight",
+   "kind": "object",
+   "zh": [
+    "路灯杆高",
+    "路灯"
+   ],
+   "en": [
+    "street light pole"
+   ],
+   "lo": 600.0,
+   "hi": 1200.0,
+   "typ": 900.0,
+   "hint": "three to four storeys tall",
+   "src": "城市道路照明灯杆 8~12m"
+  },
+  {
+   "id": "std_utility_pole",
+   "kind": "object",
+   "zh": [
+    "电线杆高"
+   ],
+   "en": [
+    "utility pole, power pole"
+   ],
+   "lo": 700.0,
+   "hi": 1200.0,
+   "typ": 900.0,
+   "hint": "taller than a three-storey house",
+   "src": "混凝土电杆 8~12m（常见 10m）"
+  },
+  {
+   "id": "std_bus_sign",
+   "kind": "object",
+   "zh": [
+    "公交站牌高",
+    "站牌立杆"
+   ],
+   "en": [
+    "bus stop sign pole"
+   ],
+   "lo": 220.0,
+   "hi": 320.0,
+   "typ": 260.0,
+   "hint": "above head height, readable from the road",
+   "src": "站牌立杆 2.5~3m"
+  },
+  {
+   "id": "std_bus_shelter",
+   "kind": "object",
+   "zh": [
+    "公交候车亭长"
+   ],
+   "en": [
+    "bus shelter length"
+   ],
+   "lo": 350.0,
+   "hi": 700.0,
+   "typ": 500.0,
+   "hint": "longer than a car",
+   "src": "候车亭 4~6m 长、深 1.5m"
+  },
+  {
+   "id": "std_mailbox",
+   "kind": "object",
+   "zh": [
+    "邮筒"
+   ],
+   "en": [
+    "mailbox, post box"
+   ],
+   "lo": 100.0,
+   "hi": 160.0,
+   "typ": 130.0,
+   "hint": "chest-high pillar by the pavement",
+   "src": "立式邮筒高≈1.3m"
+  },
+  {
+   "id": "std_newsstand",
+   "kind": "object",
+   "zh": [
+    "报刊亭"
+   ],
+   "en": [
+    "newsstand kiosk"
+   ],
+   "lo": 180.0,
+   "hi": 320.0,
+   "typ": 250.0,
+   "hint": "a small kiosk the size of a van side",
+   "src": "报刊亭长 2~3m、深 1.5m"
+  },
+  {
+   "id": "std_bollard",
+   "kind": "object",
+   "zh": [
+    "石墩",
+    "挡车石"
+   ],
+   "en": [
+    "bollard, stone sphere"
+   ],
+   "lo": 25.0,
+   "hi": 45.0,
+   "typ": 35.0,
+   "hint": "knee-high stone that stops a car",
+   "src": "挡车石球直径 300~400mm"
+  },
+  {
+   "id": "std_speed_bump",
+   "kind": "object",
+   "zh": [
+    "减速带宽",
+    "减速带"
+   ],
+   "en": [
+    "speed bump, speed hump"
+   ],
+   "lo": 25.0,
+   "hi": 40.0,
+   "typ": 35.0,
+   "hint": "a low ridge across the lane",
+   "src": "橡胶减速带宽 300~350mm、高 30~50mm"
+  },
+  {
+   "id": "std_fire_lane",
+   "kind": "object",
+   "zh": [
+    "消防车道宽"
+   ],
+   "en": [
+    "fire lane width"
+   ],
+   "lo": 350.0,
+   "hi": 450.0,
+   "typ": 400.0,
+   "hint": "a fire truck plus clearance",
+   "src": "GB 50016 消防车道净宽≥4.0m"
+  },
+  {
+   "id": "std_gel_pen",
+   "kind": "object",
+   "zh": [
+    "中性笔",
+    "签字笔"
+   ],
+   "en": [
+    "gel pen, ballpoint pen"
+   ],
+   "lo": 13.0,
+   "hi": 16.0,
+   "typ": 14.5,
+   "hint": "one hand, clipped in a pocket",
+   "src": "常见笔长 145mm"
+  },
+  {
+   "id": "std_triangle_ruler",
+   "kind": "object",
+   "zh": [
+    "三角尺",
+    "三角板"
+   ],
+   "en": [
+    "set square, triangle ruler"
+   ],
+   "lo": 20.0,
+   "hi": 32.0,
+   "typ": 30.0,
+   "hint": "a flat triangle spanning a hand",
+   "src": "30cm 三角板（学生套装 20/30cm）"
+  },
+  {
+   "id": "std_protractor",
+   "kind": "object",
+   "zh": [
+    "量角器"
+   ],
+   "en": [
+    "protractor"
+   ],
+   "lo": 10.0,
+   "hi": 15.0,
+   "typ": 12.0,
+   "hint": "a half-disc the size of a palm",
+   "src": "直径 120mm"
+  },
+  {
+   "id": "std_ink_bottle",
+   "kind": "object",
+   "zh": [
+    "墨水瓶",
+    "墨汁瓶"
+   ],
+   "en": [
+    "ink bottle"
+   ],
+   "lo": 4.0,
+   "hi": 7.0,
+   "typ": 6.0,
+   "hint": "a short bottle, two fingers to lift",
+   "src": "常见墨水瓶高 60mm、容量 50~100ml"
+  },
+  {
+   "id": "dimc_dresser",
+   "kind": "object",
+   "zh": [
+    "斗柜"
+   ],
+   "en": [
+    "dresser"
+   ],
+   "lo": 113.0,
+   "hi": 167.0,
+   "typ": 128.0,
+   "hint": "waist to chest height, overall 128 cm typical (7 real products)",
+   "src": "dimensions.com 实测 7 件（113 / 116 / 119 / 128 / 152 / 161 / 167 cm）"
+  },
+  {
+   "id": "dimc_chandelier",
+   "kind": "object",
+   "zh": [
+    "吊灯"
+   ],
+   "en": [
+    "chandelier"
+   ],
+   "lo": 54.0,
+   "hi": 170.8,
+   "typ": 106.7,
+   "hint": "waist to chest height, overall 106.7 cm typical (5 real products)",
+   "src": "dimensions.com 实测 5 件（54 / 92.4 / 106.7 / 146.7 / 170.8 cm）"
+  },
+  {
+   "id": "dimc_shelf",
+   "kind": "object",
+   "zh": [
+    "搁架"
+   ],
+   "en": [
+    "shelf"
+   ],
+   "lo": 112.1,
+   "hi": 147.0,
+   "typ": 147.0,
+   "hint": "near an adult's height, overall 147 cm typical (5 real products)",
+   "src": "dimensions.com 实测 5 件（112.1 / 147 / 147 / 147 / 147 cm）"
+  },
+  {
+   "id": "dimc_vanity_a632",
+   "kind": "object",
+   "zh": [
+    "双盆梳妆台"
+   ],
+   "en": [
+    "vanity"
+   ],
+   "lo": 64.1,
+   "hi": 102.9,
+   "typ": 102.9,
+   "hint": "waist to chest height, overall 102.9 cm typical (4 real products)",
+   "src": "dimensions.com 实测 4 件（64.1 / 102.9 / 102.9 / 102.9 cm）"
+  },
+  {
+   "id": "dimc_urinal",
+   "kind": "object",
+   "zh": [
+    "小便器"
+   ],
+   "en": [
+    "urinal"
+   ],
+   "lo": 51.8,
+   "hi": 97.2,
+   "typ": 67.3,
+   "hint": "waist-high, overall 67.3 cm typical (4 real products)",
+   "src": "dimensions.com 实测 4 件（51.8 / 60.3 / 74.3 / 97.2 cm）"
+  },
+  {
+   "id": "dimc_armchair",
+   "kind": "object",
+   "zh": [
+    "扶手椅"
+   ],
+   "en": [
+    "armchair"
+   ],
+   "lo": 66.0,
+   "hi": 90.0,
+   "typ": 81.0,
+   "hint": "waist-high, overall 81 cm typical (4 real products)",
+   "src": "dimensions.com 实测 4 件（66 / 78 / 84 / 90 cm）"
+  },
+  {
+   "id": "dimc_ottoman",
+   "kind": "object",
+   "zh": [
+    "脚凳"
+   ],
+   "en": [
+    "ottoman"
+   ],
+   "lo": 59.2,
+   "hi": 66.0,
+   "typ": 60.0,
+   "hint": "waist-high, overall 60 cm typical (4 real products)",
+   "src": "dimensions.com 实测 4 件（59.2 / 60 / 60 / 66 cm）"
+  },
+  {
+   "id": "dimc_washbasin_d1f0",
+   "kind": "object",
+   "zh": [
+    "厨房洗手盆"
+   ],
+   "en": [
+    "washbasin"
+   ],
+   "lo": 44.0,
+   "hi": 56.0,
+   "typ": 54.4,
+   "hint": "knee-high, overall 54.4 cm typical (3 real products)",
+   "src": "dimensions.com 实测 3 件（44 / 54.4 / 56 cm）"
+  },
+  {
+   "id": "dimc_couch_7f69",
+   "kind": "object",
+   "zh": [
+    "户外沙发"
+   ],
+   "en": [
+    "couch"
+   ],
+   "lo": 210.0,
+   "hi": 291.8,
+   "typ": 232.0,
+   "hint": "taller or wider than a person, overall 232 cm typical (3 real products)",
+   "src": "dimensions.com 实测 3 件（210 / 232 / 291.8 cm）"
+  },
+  {
+   "id": "dimc_vanity_7139",
+   "kind": "object",
+   "zh": [
+    "单人梳妆台"
+   ],
+   "en": [
+    "vanity"
+   ],
+   "lo": 64.1,
+   "hi": 122.9,
+   "typ": 93.5,
+   "hint": "waist-high, overall 93.5 cm typical (2 real products)",
+   "src": "dimensions.com 实测 2 件（64.1 / 122.9 cm）"
+  },
+  {
+   "id": "dimc_dishwasher_ca07",
+   "kind": "object",
+   "zh": [
+    "吧台洗碗机"
+   ],
+   "en": [
+    "dishwasher"
+   ],
+   "lo": 81.4,
+   "hi": 86.5,
+   "typ": 84.0,
+   "hint": "waist-high, overall 84 cm typical (2 real products)",
+   "src": "dimensions.com 实测 2 件（81.4 / 86.5 cm）"
+  },
+  {
+   "id": "dimc_ottoman_c379",
+   "kind": "object",
+   "zh": [
+    "户外脚凳"
+   ],
+   "en": [
+    "ottoman"
+   ],
+   "lo": 59.0,
+   "hi": 77.0,
+   "typ": 68.0,
+   "hint": "waist-high, overall 68 cm typical (2 real products)",
+   "src": "dimensions.com 实测 2 件（59 / 77 cm）"
+  },
+  {
+   "id": "std_parking_space",
+   "kind": "object",
+   "zh": [
+    "停车位",
+    "小车位"
+   ],
+   "en": [
+    "parking space"
+   ],
+   "lo": 485.0,
+   "hi": 515.0,
+   "typ": 500.0,
+   "hint": "one car long, doors open on both sides",
+   "src": "小型车位 2.5×5.0m（整体最大外形取长 500cm）"
+  }
+ ]
+}

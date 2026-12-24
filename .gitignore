@@ -7,6 +7,9 @@ __pycache__/
 # 运行数据（项目资产/DB/生成产物 —— 本地私有，不入库；示例配置与风格缩略图除外）
 backend/data/*
 !backend/data/models.example.yaml
+# 实物比例锚库是"知识"不是"运行产物"：38KB 的尺寸定标表（A4/长剑/门楼各多大），
+# 换机器部署必须有它，否则道具比例与真人比例会漂
+!backend/data/scale_anchors.json
 !backend/data/style_samples/
 backend/data/style_samples/_gen.log
 backend/data/style_samples/_gen*.log
