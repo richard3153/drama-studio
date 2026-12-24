@@ -117,7 +117,13 @@ $RESUMABLE = @("full_pipeline", "rechain_from", "batch_frames", "batch_videos",
                # 【#365】合成图/空景这两类也是幂等的（只补缺的镜头/角度），P25 实测
                # 后端一崩（0xc0000005）batch_plates 就停在 interrupted，守望不认这两个
                # 类型，33 镜合成图只能人工一条条点「继续」。
-               "batch_plates", "shot_plate", "scene_angles")
+               "batch_plates", "shot_plate", "scene_angles",
+               # 【#384】角色锚点库（8 动作 / 8 表情 / 8 配饰 / 表情公式库 59 条）也是幂等的：
+               # 产物按 (角色, 槽位) 编号落盘，重跑只覆盖同名文件。本轮实测后端在
+               # `ssl.create_default_context()` 上随机 access violation 崩溃，一条 8 张的
+               # 动作任务跑到 3/8 就断，而守望不认这个类型 → 只能人工点「继续」。
+               # 注意：续跑走 redo=false，只补缺项，已经出好的不会被重画。
+               "character_library")
 
 Log "watchdog 启动（pid=$PID）"
 $script:beWait = 0

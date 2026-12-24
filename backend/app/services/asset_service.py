@@ -1528,15 +1528,17 @@ _LIB_TABLES = {
 }
 
 LIB_LABELS = {"action": "习惯动作", "expression": "常用表情", "accessory": "道具配饰",
-              "expr_lib": "公式表情"}   # #382：从表情公式库按条现出，不进 8 项表
+              "expr_lib": "表情公式库"}   # #382：从表情公式库按条现出，不进 8 项表
 _LIB_SLOT = {lib: _slots(t[0]) for lib, t in _LIB_TABLES.items()}
 # img2img 的 cfg：与单人图同源（Qwen 系在 1.0 附近最稳，靠 NAGuidance 压负向）
 QWEN_CFG_LIB = 1.0
 # 表情走 img2img 的强度：0.42 身份很稳但表情变化太弱（calm/anger 几乎一摸一样），
-# 0.5 起眉眼嘴能明显变；0.82 是实跑档（2542 全量 8 张同一人、表情可辨）。
+# 0.5 起眉眼嘴能明显变；0.82 是 #381 的实跑档（表情可辨，但 #384 复核发现三人三色）。
+# #384 改 0.58 + init 换成「立绘裁胸像」：胸像自带肤色/发际/衣领，0.58 足够让眉眼嘴动，
+# 又不会把骨相重画成另一个人。
 # 注意：这个常量必须叫 LIB_EXPR_DENOISE —— 本模块 2900 行后另有设定卡「表情格」用的
 # EXPR_DENOISE=0.82，模块级赋值后者会覆盖前者，曾让 #381 以为在跑 0.5、实际一直跑 0.82。
-LIB_EXPR_DENOISE = 0.82
+LIB_EXPR_DENOISE = 0.58
 # 动作/配饰的强度：姿势要能大改（站着→半跪、空手→握剑），所以比表情高一档；
 # 0.6 以上开始脱离立绘的服装质感，0.55 实测能改姿势又留住麻袍与乱发。
 BODY_DENOISE = 0.62
@@ -1547,6 +1549,15 @@ _LIB_NEG_BODY = ("a different character, another person's face, extra person, tw
                  # 三修加的：t2i 那批出来是"仙侠网红戏服 + 高马尾 + 黑靴"，跟本人立绘两回事
                  "different outfit, restyled hair, high ponytail, modern clothing, slim-fit costume, "
                  "sneakers, dress shoes, leather boots, ankle boots, "
+                 # #384 四修：edit 通道会顺手"美化"重画的脸 —— 眼白发光、下颌变尖、
+                 # 脖子拉长、面部小疤被抹平，跟立绘判若两人。这些只进负向
+                 # （正向写 "no X" 会被当名词画出来）。
+                 "beautified face, different facial proportions, sharpened chin, elongated neck, "
+                 "glowing eyes, white eyes, blank eyes, milky irises, one blank eye, "
+                 # 锚点图要干净棚拍底：立绘上那些法术光点/雾气被 edit 继承进来后，
+                 # 整张图发灰发雾，既像重影又不像同一个人（#384 实测背手而立）。
+                 "floating glowing orb, magic light particles, light spots, lens flare, "
+                 "ghost, semi-transparent limb, blurry silhouette, misty body, "
                  "collage, multiple views, grid, split panels, text, watermark, logo, "
                  "full body sheet, character sheet, color palette, arrows, annotations, "
                  "empty background with no figure")
@@ -1607,7 +1618,8 @@ def _costume_words(base_prompt: str) -> str:
 
 
 def _lib_prompt(slots: dict, preset: str, lib: str, anchor_en: str, era: str,
-                palette: str, i2i: bool = False, costume: str = "", edit: bool = False) -> str:
+                palette: str, i2i: bool = False, costume: str = "", edit: bool = False,
+                face_ref: bool = False) -> str:
     """锚点图提示词。三类共用"同一张脸"的锁，"景别"按类分开写死。
 
     【为什么景别必须写死在这里】景别是锚点能不能用起来的前提：动作图要能看清手在
@@ -1627,6 +1639,17 @@ def _lib_prompt(slots: dict, preset: str, lib: str, anchor_en: str, era: str,
         keep = ("keep his face, his short messy black hair, his tattered grey robe, his cloth-wrapped "
                 "shins and his worn wooden sandals identical to image 1, keep the painterly "
                 "semi-realistic illustration style of image 1")
+        if face_ref:
+            # 【#384 四修】edit 只吃 image1 时，姿势是对的、脸被重画：实测「背手而立」出来
+            # 眼白发光、下颌变尖、左颊那道细疤消失（同一角色立绘上有），因为重绘阶段
+            # 模型没有"原脸"的像素约束。补一张脸部特写当 image2 —— 它不含衣服和构图，
+            # 所以不会像"姿势参考图"那样被整段抄走，只用来钉眼睛/鼻嘴/颧骨/疤/肤色。
+            keep = ("keep his face exactly the same as the close-up in image 2: same eye shape, "
+                    "same dark brown irises with clear pupils, same nose, mouth, jawline, cheekbones, "
+                    "same pale skin tone and the same facial marks (the thin scar on his left cheek) as "
+                    "image 2; keep his short messy black hair, his tattered grey robe, his "
+                    "cloth-wrapped shins and his worn wooden sandals identical to image 1, keep the "
+                    "painterly semi-realistic illustration style of image 1")
     elif i2i:
         # img2img：init 就是本人那张脸，"同一人"改成指输入图（没有 image_1/image_2 了）
         head = f"the same person as the input image, {who}".strip()
@@ -1655,6 +1678,7 @@ def _lib_prompt(slots: dict, preset: str, lib: str, anchor_en: str, era: str,
     # 实测 denoise 0.62「负手缓行」出来还是正面站立双手垂着（衣服对了、姿势没动）。
     if lib == "expression":
         parts = [lock, head, body, anchor_en, keep, extra,
+                 (costume if i2i else ""),   # #384：肤色/发色/年纪必须进文本，光靠 init 会被 0.58 冲淡
                  "single figure, clean composition, high detail"]
     elif edit:
         # edit 的锚点句要贴着 head 走（指令式 prompt，越靠前越算数）
@@ -1664,6 +1688,50 @@ def _lib_prompt(slots: dict, preset: str, lib: str, anchor_en: str, era: str,
         parts = [lock, head, anchor_en, body, keep, extra,
                  "single figure, clean composition, high detail"]
     return ", ".join(x for x in parts if x)
+
+
+def _bust_init(front_path: str, qw: int, qh: int, prefix: str) -> str:
+    """从正面全身立绘上裁一张"胸像"当 img2img 的 init。
+
+    【#384 为什么不再拿脸锁当 init】脸锁是从立绘上抠出来的小图（只带五官），
+    放大到 832×1024 后原图信息不足，denoise 0.82 一重绘就开始"重新编一个人"：
+    8 张表情里出现三种脸型、三种肤色（偏冷白/偏黄/偏红），第 7 张直接脸变形。
+    胸像裁图本身带肤色、颈肩、衣领、发际线和原来的光影，像素底子给足，
+    denoise 才能压到 0.58 还让表情变得动。
+
+    【#384 二修·函数名踩坑】本函数原本也叫 `_bust_crop`，和文件后部出三视图
+    胸像格的老函数（`_bust_crop(im, aspect)`，吃 PIL 对象）**重名**，后定义的把
+    先定义的整个覆盖掉，实跑直接 `takes 2 positional arguments but 4 were given`，
+    3 条样本 0/3 全废。现改名为 `_bust_init`，裁切高度也不再写死"整幅 46%"，
+    而是先量主体外框（`_subject_bbox`）拿人高，按"头高 × 2.7"反推，
+    这样立绘头顶留白多少都不影响胸像取景。
+    """
+    from PIL import Image
+    with Image.open(front_path) as im0:
+        im = im0.convert("RGB")
+    W, H = im.size
+    try:
+        bx0, by0, bx1, by1 = _subject_bbox(im)
+    except Exception:
+        bx0, by0, bx1, by1 = 0, 0, W, H
+    if bx1 - bx0 < 32 or by1 - by0 < 32:
+        bx0, by0, bx1, by1 = 0, 0, W, H
+    subj_h = max(1, by1 - by0)
+    head_h = subj_h / 7.5                 # 成人约七头身：人高 / 7.5 = 头高
+    hc = int(round(head_h * 2.7))         # 头 + 颈肩 + 上胸 = 标准胸像
+    hc = max(64, min(H, hc))
+    wc = int(round(hc * qw / qh))         # 832:1024 → 宽 = 高 × 0.8125
+    if wc > W:
+        wc = W
+        hc = int(round(wc * qh / qw))
+    cx = (bx0 + bx1) // 2
+    x0 = max(0, min(W - wc, cx - wc // 2))
+    y0 = max(0, min(H - hc, by0 - int(round(hc * 0.10))))  # 头顶留一成空
+    im = im.crop((x0, y0, x0 + wc, y0 + hc)).resize((qw, qh), Image.LANCZOS)
+    out = Path(tempfile.gettempdir()) / "drama_studio_i2i" / f"{prefix.split('/')[-1]}_bust.png"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    im.save(out)
+    return str(out)
 
 
 async def _qwen_i2i(comfy, model, prompt: str, neg: str, init_path: str, denoise: float,
@@ -1856,6 +1924,7 @@ async def generate_character_library(db, task, params: dict) -> dict:
         qw, qh = 832, 1216
 
     saved = []
+    errs = []      # #384：收集每条的具体报错，全组失败时直接写进任务 error（日志会被 watchdog 覆盖）
     total = max(1, len(table))
     for i, (key, label, anchor_en) in enumerate(table):
         try:
@@ -1872,29 +1941,55 @@ async def generate_character_library(db, task, params: dict) -> dict:
         # （t2i 里参考图只是弱条件，模型每张自己编）。改成和表情同一条 i2i 路线：
         # 动作以正面全身立绘为 init（构图本来就是全立姿），配饰同样用立绘，
         # denoise 0.55 让姿势/手持物能改、但发型服装画风从像素里继承下来。
-        use_i2i = bool(face and Path(face).exists())
+        # #384：表情原来的 init 是「脸锁小图」（只带五官），放大到 832×1024 后信息不足，
+        # denoise 0.82 一重绘就换人换肤色；现在改成「立绘裁胸像」当 init，只靠立绘即可，
+        # 不再强依赖脸锁文件是否存在。
+        use_i2i = bool(face and Path(face).exists()) or \
+            (sub == "expression" and bool(front and Path(front).exists()))
         costume = _costume_words(getattr(ch, "base_prompt", "") or "")
+        # #384 四修：动作/配饰的 edit 通道额外带一张脸特写（face_ref=image2），治"姿势对了人变了"
+        face_ref = bool(mode == "edit" and sub in ("action", "accessory")
+                        and face and Path(face).exists())
         prompt = _lib_prompt(slots, preset, sub, anchor_en, era, palette,
                              i2i=(mode == "i2i" and use_i2i), costume=costume,
-                             edit=(mode == "edit"))
+                             edit=(mode == "edit"), face_ref=face_ref)
         neg = (_LIB_NEG_FACE if sub == "expression" else _LIB_NEG_BODY) + _era_neg(era)
         if mode == "edit":
             neg += (", ghost, semi-transparent figure, a second figure behind, fading duplicate, "
                     "outline of the original standing pose, afterimage, double exposure")
-        seed = int(params.get("seed") or 0) or random.randint(0, 2**31 - 1)
-        slot = _LIB_SLOT.get(lib, {}).get(key, 90 + i)
+        # 【#384】expr_lib 的槽位号原来是 `90 + i`（i 是本次任务的循环下标），
+        # 每条都撞在 90/91/92…，文件名与 seed 派生全打架。改成按库内固定序号取。
+        if lib == "expr_lib":
+            from .expression_lib import slot_of
+            slot = slot_of(key[2:] if key.startswith("x_") else key) or (90 + i)
+        else:
+            slot = _LIB_SLOT.get(lib, {}).get(key, 90 + i)
+        # #384：同角色同条目固定 seed。「每张随机」会让返修无从对比——
+        # 上一版 8 张表情里第 3/4/7 张脸不一样，重出也只能靠运气；
+        # 钉成 (cid, slot) 派生的稳定值后，同一张脸可以反复调 denoise 对比。
+        seed = int(params.get("seed") or 0) or ((cid * 100003 + slot * 7919) % (2 ** 31 - 1))
         prefix = f"drama_studio/p{pid}_charlib_{lib}_{cid}_{slot:02d}"
         try:
             if mode == "edit":
                 # 【#381 五修·正解】单图 edit：image1=正面全身立绘，指令只改姿势/手持物。
                 # 实测这是唯一同时满足"同脸同装 + 姿势真能变"的通道；img2img 到 0.62
                 # 姿势仍一动不动，喂两张时 2511 又会把第二张的衣服整段抄走。
-                p = await _qwen_edit_two(comfy, model, prompt, neg, front, None,
+                p = await _qwen_edit_two(comfy, model, prompt, neg, front,
+                                         (face if face_ref else None),
                                          qw, qh, seed, save_root, prefix)
             elif mode == "i2i" and use_i2i:
-                # 表情以脸裁图为 init（只重绘眉眼嘴）；动作/配饰以全身立绘为 init（改姿势不改人）
-                init = face if sub == "expression" else front
-                dn = LIB_EXPR_DENOISE if sub == "expression" else BODY_DENOISE
+                # 表情：立绘裁胸像当 init（只重绘眉眼嘴，肤色/发际/衣领从像素继承）；
+                # 动作/配饰：全身立绘当 init（改姿势不改人）
+                if sub == "expression":
+                    init = _bust_init(front, qw, qh, prefix)
+                    dn = LIB_EXPR_DENOISE
+                else:
+                    init = front
+                    dn = BODY_DENOISE
+                # #384：允许按调用方指定重绘幅度（做"锁人 vs 表情强度"A/B 用）
+                _dn_override = float(params.get("denoise") or 0)
+                if 0.30 <= _dn_override <= 0.95:
+                    dn = _dn_override
                 p = await _qwen_i2i(comfy, model, prompt, neg, init, dn,
                                     qw, qh, seed, save_root, prefix)
             else:
@@ -1902,6 +1997,7 @@ async def generate_character_library(db, task, params: dict) -> dict:
                                     [str(x) for x in imgs], qw, qh, seed, save_root, prefix)
         except Exception as e:
             print(f"[#381] {ch.name} {LIB_LABELS[lib]}「{label}」失败（继续下一项）：{e}", flush=True)
+            errs.append(f"{label}: {type(e).__name__} {e}")
             continue
         if not p:
             continue
@@ -1921,6 +2017,11 @@ async def generate_character_library(db, task, params: dict) -> dict:
 
     update_progress(db, task, 0.97,
                     f"{LIB_LABELS.get(lib, lib)}完成 {len(saved)}/{total}（{era}）")
+    # 【#384 三修】原来整组全失败也照样报"完成 0/3"、任务状态 done，用户以为跑完了
+    # （实际 3 条全被 `_bust_crop()` 参数不匹配打死）。0 成功必须冒泡成失败。
+    if not saved and total:
+        raise RuntimeError(f"{LIB_LABELS.get(lib, lib)} 0/{total} 全部失败："
+                           + "；".join(errs[:3]))
     try:
         await comfy.free_memory()
     except Exception:

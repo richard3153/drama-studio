@@ -133,8 +133,9 @@ def _model_options() -> dict:
             elif key in shot_service.VIDEO_WF_BY_MODEL:
                 # 没模板映射的视频档不进下拉：选了必崩（模板回退后节点/权重对不上）
                 groups["video"].append(item)
-                # 参考生视频（首尾帧/转场双帧）只列真有 end_image 约束的档：
-                # H3 turbo（24fps 音视频）与 Wan2.2 首尾帧 Q4（16fps 双模型 4 步）。
+                # 参考生视频（带参考图 / 首尾帧 / 转场双帧）只列真能锁双帧且实测过的档：
+                # #385 起 ref2va（参考图专用底模）排第一并作为默认，H3 turbo 次之，
+                # Wan2.2 首尾帧 Q4 兜底（16fps、更省显存）。
                 if key in shot_service.REF_VIDEO_MODELS:
                     groups["ref_video"].append(item)
         else:
@@ -144,6 +145,10 @@ def _model_options() -> dict:
             # 列进去等于给用户一个必崩选项（SD1.5 权重配 SDXL IPAdapter）。
             if m.get("family") == "sdxl" and _ref_image_ok(key, m):
                 groups["ref_image"].append(item)
+    # 参考生视频组的顺序跟 REF_VIDEO_MODELS 一致（models.yaml 是无序 dict，不排的话
+    # 默认档 ref2va 可能被挤到列表中间，用户看不出它是默认）
+    _order = {k: i for i, k in enumerate(shot_service.REF_VIDEO_MODELS)}
+    groups["ref_video"].sort(key=lambda it: _order.get(it["key"], 99))
     return groups
 
 
@@ -1146,6 +1151,9 @@ class LibraryIn(BaseModel):
     keys: list[str] | None = None          # 只出某几项
     mode: str | None = None                # t2i / i2i；不填=表情 i2i、动作配饰 t2i
     seed: int | None = None
+    # #384：i2i 重绘幅度（0.4–0.85）。不填用默认（表情 0.58 / 动作配饰 0.62）。
+    # 锁人靠低 denoise，但压太低表情就不动，所以留一个可调口子做 A/B。
+    denoise: float | None = None
     # #382：lib="expr_lib" 时给要出的公式条目 [{key,label,en}]（来自 /api/expression-lib）
     custom: list[dict] | None = None
 
@@ -1215,6 +1223,7 @@ async def make_library(cid: int, body: LibraryIn):
                                     "custom": custom,
                                     "redo": bool(body.redo),
                                     "mode": (body.mode or "").strip().lower(),
+                                    "denoise": float(body.denoise or 0),
                                     "seed": int(body.seed or 0)})
         db.commit()
         tid = t.id

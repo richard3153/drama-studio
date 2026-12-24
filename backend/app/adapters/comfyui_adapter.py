@@ -44,6 +44,27 @@ _LAST_PREVIEW: dict = {"path": None, "ts": 0.0, "prompt_id": ""}
 _GATES: dict[int, asyncio.Lock] = {}
 _GATE_INFO: dict = {"holder": "", "since": 0.0, "waits": 0}
 
+# 【#384】轮询用的长连客户端（懒建、按事件循环绑定）。
+# 原来 while 循环里 `async with httpx.AsyncClient(...)` **每 2 秒建一次**：
+# 每建一次都会走 `ssl.create_default_context()`（读 Windows 证书库 + OpenSSL 初始化）。
+# 本机 CPython 3.13 runtime 在这条路径上会随机 `Windows fatal exception: access violation`
+# 把整个后端打死（实测第 2–3 张锚点图时整进程消失，前端只看到"服务重启导致中断"）。
+# 复用同一个 client 后，SSL 上下文全进程只建一次，崩溃暴露面从"每 2 秒一次"降到"启动一次"，
+# 顺带省掉每轮 2 次 TLS 初始化的开销。
+_POLL_CLIENT: dict = {"client": None, "loop": None}
+
+
+def _poll_client(timeout) -> httpx.AsyncClient:
+    loop = asyncio.get_event_loop()
+    cli = _POLL_CLIENT["client"]
+    if cli is None or cli.is_closed or _POLL_CLIENT["loop"] is not loop:
+        cli = httpx.AsyncClient(timeout=timeout,
+                                limits=httpx.Limits(max_connections=4,
+                                                    max_keepalive_connections=4))
+        _POLL_CLIENT["client"] = cli
+        _POLL_CLIENT["loop"] = loop
+    return cli
+
 
 def _gate_for_loop() -> asyncio.Lock:
     loop = asyncio.get_running_loop()
@@ -581,8 +602,9 @@ class ComfyUIAdapter:
                                 f"等待 {int(idle / 60)} 分钟仍没有任何执行事件（未收到 ws 进度），"
                                 "已中断；请检查 ComfyUI 是否卡在模型加载或换页")
                     try:
-                        async with httpx.AsyncClient(timeout=poll_to) as pc:
-                            r = await pc.get(f"{self.base}/history/{prompt_id}")
+                        # 复用长连 client（见 _poll_client 注释：每 2 秒新建会随机把进程打崩）
+                        r = await _poll_client(poll_to).get(f"{self.base}/history/{prompt_id}",
+                                                            timeout=poll_to)
                         poll_fail = 0
                     except httpx.HTTPError:
                         # ComfyUI 重推理时偶发慢响应/瞬断，跳过本次轮询

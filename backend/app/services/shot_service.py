@@ -107,14 +107,25 @@ VIDEO_WF_BY_MODEL = {
     "vid_ltx23_distilled": "video_ltx23_i2v.json",
 }
 VIDEO_WF = "i2v_wan21_480p.json"
-DEFAULT_VIDEO_MODEL = "vid_wan21_480p"   # 兜底常量；实际以 settings.models.default_video 为准
+DEFAULT_VIDEO_MODEL = "vid_h3_turbo"   # 兜底常量；实际以 settings.models.default_video 为准
+# 【#385】兜底也改 turbo：settings 读不到时的老兜底是 Wan2.1 480P，画质/音画同步都差一档，
+# 而且与"其余一律 turbo"的口径不一致。
 
 # 参考生视频（转场镜 / 首尾帧双帧约束）可用档：模板里必须真有 end_image 输入。
+#   · vid_h3_ref2va    → video_h3_i2v.json（ref2va 专用底模，MiniMaxH3ImageToVideo + 24fps
+#                        音视频 latent；选它走分镜视频时还会自动挂 r2v 参考图模板）
 #   · vid_h3_turbo     → MiniMaxH3ImageToVideo（首帧 + 可选尾帧，24fps，带原生音频 latent）
 #   · vid_wan22_flf_q4 → WanFirstLastFrameToVideo（首尾帧强制双帧，16fps，High/LowNoise 双模型 4 步）
 # 单帧 i2v 模板（i2v_wan21_480p.json / video_h3_i2v.json 里尾帧是可断开的）也能双帧，但
-# 转场链路要求两端都锁帧 + 1–2s 短帧，只在这两档上做过验证，其它档不进面板。
-REF_VIDEO_MODELS = ("vid_h3_turbo", "vid_h3_turbo8", "vid_wan22_flf_q4")
+# 转场链路要求两端都锁帧 + 1–2s 短帧，只在这几档上做过验证，其它档不进面板。
+# 【#385】用户拍板：**"带参考图"这档默认就用 ref2va**（参考图专用底模，身份/场景保真度
+# 比 turbo 高），其余（普通分镜视频 / 口型 / 续写）一律 turbo。转场链路 `_h3_dims` +
+# `MiniMaxH3ImageToVideo` 节点名与 turbo 完全一致，所以 ref2va 直接可以顶上去。
+REF_VIDEO_MODELS = ("vid_h3_ref2va", "vid_h3_turbo", "vid_h3_turbo8", "vid_wan22_flf_q4")
+
+# 走 `MiniMaxH3ReferenceToVideo`（<Picture N> 多参考图，**无 first/last_frame 输入**）的档位家族。
+# 这些档只能做"纯参考图生视频"，不能做首尾帧约束；转场链路遇到它们要改派 turbo。
+_R2V_FAMILY = ("vid_h3_r2v", "vid_h3_ref2va", "vid_h3_ref2va_w6a8", "vid_h3_pika6_r2va")
 
 
 def default_video_model() -> str:
@@ -156,8 +167,12 @@ def video_sampling_overrides(wf: dict) -> dict:
 
 
 def ref_video_model() -> str:
-    """参考生视频（首尾帧/转场双帧）档位。"""
-    return (app_settings.get("models", "ref_video") or "").strip() or "vid_h3_turbo"
+    """参考生视频（带参考图 / 首尾帧 / 转场双帧）档位。
+
+    #385 用户拍板：默认 **ref2va**（参考图专用底模，身份与场景保真度更好），
+    其余链路（普通分镜视频、口型、镜内续写）一律 turbo。
+    """
+    return (app_settings.get("models", "ref_video") or "").strip() or "vid_h3_ref2va"
 
 
 def talk_video_model() -> str:
@@ -9619,6 +9634,17 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     project = db.get(Project, shot.project_id)
     model_key, model = await pick_model("video", params.get("prefer_tier"),
                                         _auto_video_model(shot, params))
+    # 【#385】"带参考图"这档定死在 ref2va：本镜被显式要求要参考图（params.video_refs / r2v）
+    # 而档位还停在默认 i2v（turbo 等）时，自动升格到 ref_video_model()（默认 vid_h3_ref2va）。
+    # 不升格的话下面 r2v 分支会退回 `video_h3_r2v.json`（fl2va 主模型硬吃参考图）——
+    # 参考图专用底模就摆在盘上没用上，等于用户白选了 ref2va 档。
+    if (params.get("video_refs") or params.get("r2v")) and model_key not in _R2V_FAMILY:
+        _rv = ref_video_model()
+        _rm = (registry().get("models") or {}).get(_rv) or {}
+        if _rv in _R2V_FAMILY and not _rm.get("broken"):
+            logger.info("[#385] s%s 要参考图：%s → %s（带参考图默认档）",
+                        getattr(shot, "idx", "?"), model_key, _rv)
+            model_key, model = _rv, _rm
     task.model_key = model_key
     task.vram_gb = model["vram_gb"]
     family = model.get("family", "wan22")
@@ -9857,8 +9883,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         # 【#374】三个触发口：显式 `params.video_refs / params.r2v`（单镜试跑），
         # 或者干脆选了 `vid_h3_r2v` 档（整批/默认档）——档位本身就代表"要参考生视频"。
         if bool(params.get("video_refs") or params.get("r2v")
-                or model_key in ("vid_h3_r2v", "vid_h3_ref2va", "vid_h3_ref2va_w6a8",
-                                 "vid_h3_pika6_r2va")):
+                or model_key in _R2V_FAMILY):
             try:
                 from . import video_refs as _vrefs
                 refs = await asyncio.to_thread(_vrefs.collect, db, shot)
@@ -10454,17 +10479,25 @@ async def generate_transition_clip(db, task, params: dict) -> dict:
     if not dst.first_frame_path or not Path(dst.first_frame_path).exists():
         raise RuntimeError(f"下镜 #{dst.idx} 缺首帧，先生成它再出转场镜")
 
-    # 参考生视频档（面板可切换，两档模板与节点名完全不同，overrides 必须按档分派）：
+    # 参考生视频档（面板可切换，模板与节点名完全不同，overrides 必须按档分派）：
     #   · vid_h3_turbo  → video_h3_turbo.json，MiniMaxH3ImageToVideo + 24fps 音视频 latent；
     #   · vid_wan22_flf_q4 → i2v_first_last.json，WanFirstLastFrameToVideo + 双 KSamplerAdvanced
     #     （High/LowNoise 各一）+ 16fps。转场是 1–2s 过渡件，两档都够快。
-    # 其余视频档（单帧 i2v 模板）没有 end_image 输入，不能用于首尾帧约束，这里兜底回 H3。
+    # 【#385】ref2va 档的模板是 MiniMaxH3ReferenceToVideo —— **没有 first_frame/last_frame
+    # 输入**（只有 <Picture N> 参考图），转场要的是"两端都锁帧"，套它等于主动丢掉双帧约束，
+    # 而且 25 步无 LoRA 比 turbo 慢 6 倍。所以转场镜遇到 ref2va/r2v 家族一律改派 turbo 模板：
+    # 转场镜本来就是纯过渡（双端已由相邻镜锁死），不需要参考图，速度优先。
     rv = ref_video_model()
     if rv not in REF_VIDEO_MODELS:
         rv = "vid_h3_turbo"
     model_key, model = await pick_model("video", None, rv)
     if model_key not in REF_VIDEO_MODELS:
         # pick_model 可能因档位不可用回退到别的视频档：回退档的模板/方言/帧数网格都不一样，整条按 H3 走。
+        model_key = "vid_h3_turbo"
+        model = (registry().get("models") or {}).get(model_key) or model
+    if model_key in _R2V_FAMILY:
+        logger.info("[#385] 转场镜 %s→%s：%s 是 ReferenceToVideo 架构（无首尾帧输入），改派 turbo 模板",
+                    src.idx, dst.idx, model_key)
         model_key = "vid_h3_turbo"
         model = (registry().get("models") or {}).get(model_key) or model
     task.model_key = model_key

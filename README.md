@@ -36,9 +36,12 @@
 ### 1. 模型档位
 ![配置-模型档位](docs/screenshots/p21/p21_settings_1_models.png)
 
-生图 `img_qwen_image`（qwen_image 13.5G/high）· 生视频 `MiniMax H3 Turbo`（20G，热态 2–4 分钟/条）·
+生图 `img_qwen_image`（qwen_image 13.5G/high）· 普通分镜视频 `MiniMax H3 Turbo`（20G，热态 2–4 分钟/条）·
+**带参考图 `MiniMax H3 ref2va`**（参考图专用底模，22G，见 [#385](#本轮3852026-12-25分镜默认档定死带参考图一律-ref2va其余一律-turbo)）·
 采样模式「标准 flow」+ 位移 8 · 参考生图写实 `img_realvisxl` / 动漫 `img_animaginexl` ·
 口型 `vid_talk_infinitetalk` · 放大「自动 ESRGAN 4x」· H3 长边 960 · LTX 长边 768 · 短镜头优先档 3s。
+两个视频档的分工：**镜头带参考图 → ref2va；不带参考图 → turbo**，转场镜一律 turbo（参考档没有首尾帧输入）。
+配图 `docs/img/ui_h3_ref2va_setting.png` 就是这两个字段当前的样子。
 
 ### 2. LoRA 与加速
 ![配置-LoRA](docs/screenshots/p21/p21_settings_2_lora.png)
@@ -359,6 +362,131 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 | `paused` | 手动暂停 | 「继续」从断点跑 |
 | `interrupted` | 服务重启/断电打断 | 「继续」直接续跑（不是失败） |
 | `failed` | 真失败，带错误 | 「重试」；同一参数重试仍失败就查 `_server.err.log` |
+
+---
+
+## 本轮（#385，2026-12-25）分镜默认档定死：带参考图一律 ref2va，其余一律 turbo
+
+一句话：**镜头要参考图就走 `ref2va`（参考图专用底模），不要参考图就走 `turbo`（4 步 LoRA），
+转场镜一律 turbo**。同时把"这档到底值不值"的实测数记进研究雷达，挂成一条待办。
+
+![配置-两个视频档](docs/img/ui_h3_ref2va_setting.png)
+
+### 一、改了哪五处
+
+| # | 位置 | 改动 |
+| --- | --- | --- |
+| 1 | `settings.DEFAULTS` + `backend/data/settings.yaml` | `models.ref_video` = `vid_h3_ref2va`；`models.default_video` 从 `vid_wan21_480p` 改 `vid_h3_turbo` |
+| 2 | `shot_service.REF_VIDEO_MODELS` | 收进 `vid_h3_ref2va` 并**放首位** —— 之前它不在白名单，配置页下拉收不到、单镜接口还会直接拦 |
+| 3 | `api._model_options()` | `ref_video` 组按白名单顺序排序，默认档 ref2va 显示在第一位 |
+| 4 | `shot_service.generate_shot_video()` | 本镜被显式要参考图（`video_refs / r2v`）而档位还停在 turbo 时，**自动升格**到 ref2va |
+| 5 | `shot_service.generate_transition_clip()` | 转场遇到 ref2va/r2v 家族**改派 turbo 模板**（这几个档没有首尾帧输入） |
+
+第 5 条是个存量坑：`VIDEO_WF_BY_MODEL["vid_h3_ref2va"]` 指向 `video_h3_i2v.json`，而那份模板的
+`UNETLoader` 是 **fl2va** 权重 —— 也就是说以前"转场选 ref2va"从来没真跑过 ref2va 底模，跑的是
+25 步 fl2va 全量，比 turbo 慢得多。现在改成明确改派 turbo，并在日志里写明。
+
+### 二、实测：慢 3.9 倍，而且不锁首帧
+
+同一镜（P25 s1）、同一 seed（1234567）、同参数（5 s / 124 帧 / 544×960），只换档位：
+
+| 档位 | task | 耗时 | 起始帧 |
+| --- | --- | --- | --- |
+| `turbo`（纯 i2v，锁首帧） | 2533 | **4 分 03 秒** | 与已审首帧一致：小人跪坐在画面下 1/3 |
+| `ref2va`（参考档） | 2534 | 15 分 38 秒 | 重画成"白衣束发·正中大特写" |
+| `r2v`（fl2va 参考档） | 2531 | 15 分 55 秒 | 同形态，另加一盏灯笼 |
+
+![同镜同 seed 三档对照](docs/img/h3_ref_vs_turbo_s1.png)
+
+原因在架构：ref2va/r2v 走的是 `MiniMaxH3ReferenceToVideo`，schema 里只有 `<Picture i>` 参考图，
+**没有 first_frame / last_frame 输入**。首帧只能当第 1 张参考图，25 步下压不住，构图和服装会被
+重新设计。所以"整集默认开参考档"会直接让开场与已审首帧对不上、硬切点跳。
+
+**当前口径**：默认档位已按你的决定定死（ref2va），但链路只在"这一镜确实要参考图"时才走它；
+按镜分派的细则（多角色同框 / 换装 / 道具锚点镜才用）留在雷达待办里跟踪。
+
+### 三、研究雷达里那条待办
+
+![研究雷达-待办](docs/img/ui_radar_todo385.png)
+
+`backend/data/research/radar.json` 新增 `todo385ref2va`（status `deferred`，适配度 88，列表第一），
+内容是这组实测数 + 三条后续：①按镜类型分派的规则；②给 ref2va 底模另搭一份 ImageToVideo 模板实测
+（ref2va 是否保留 i2v 条件通路未知）；③ref2va + turbo 4 步 LoRA 是否兼容（若兼容，938 s 可望压到约 300 s）。
+`deferred` 条目在下一轮扫描里不会被清掉，正好当"待验证清单"用。
+前端 `source` 映射补了 `todo → 自建待办`，未知 source 也不再显示空白。
+
+### 四、自检
+
+`backend/_selfcheck385.py` 12 项全绿：默认档口径（ref2va / turbo 各就各位）、ref2va 归入 r2v 家族、
+转场改派路径、模板节点（ref2va 无 `LoadImage`、turbo 有两只）、权重名（`minimax_h3_ref2va_pruned_int8_convrot`）。
+
+---
+
+## 本轮（#384，2026-12-24）表情锚点"锁人"修复：胸像 init + 0.58 去噪 + 稳定 seed；公式库改名、一键出整套 59 条
+
+用户拿 #381 的 8 格表情图投诉：**同一角色的表情图，脸型和肤色都不一样，"像换了三个人"**。本轮把这条链
+拆开重做，并顺手把公式库改名、加了一个"整套出图"按钮。
+
+### 一、为什么会"换人"：四个原因叠在一起
+
+| 原因 | 旧做法 | 后果 |
+|---|---|---|
+| init 太小 | 拿「脸锁小裁图」（只带五官，几百像素）放大到 832×1024 当 img2img 底 | 底图信息不足，模型只能自己编 |
+| 去噪太重 | `LIB_EXPR_DENOISE = 0.82` | 重绘 82%，脸型/发际/衣领全被覆盖 |
+| 提示词缺肤色 | 表情分支只拼 `identity/face/hair`，**没拼 `costume`** | 肤色、发色、年纪词没进文本，只靠像素，一重绘就飘（第 1/2 张偏冷白、3/4 偏黄、7 偏红） |
+| seed 随机 | 每张 `random.randint` | 同一张脸无法复现，返修只能靠运气 |
+
+### 二、四处改动（`backend/app/services/asset_service.py`）
+
+1. **init 换成「立绘裁胸像」**：新函数 `_bust_init()` 从正面全身立绘上按"人高 ÷ 7.5 = 头高"量出取景，
+   裁「头 + 颈肩 + 上胸」放大到 832×1024。胸像自带肤色、颈肩、衣领、发际线和原图光影，像素底子给足。
+2. **去噪 0.82 → 0.58**：只重绘眉眼嘴角，骨相和肤色从像素继承。
+3. **肤色进提示词**：表达式分支把 `costume`（含肤色/发色/年纪词）拼进正向串，像素和文本双保险。
+4. **seed 稳定派生**：`(cid × 100003 + slot × 7919) % (2³¹−1)`，同角色同条目的 seed 固定，可以钉住一张脸反复调参对比。
+
+实测（沈砚，P25 角色 64，3 条样本：愤怒瞪眼 / 温柔浅笑 / 愠怒皱眉）——三张同一张脸、同一发际、同一灰麻交领，
+不再出现旧图那种"三种脸型三种肤色"。
+
+![旧 8 格 vs 新 3 条一致性对比](docs/img/charlib_expr_consistency.png)
+
+### 三、59 条全量跑完：同一张脸，但"表情强度"是跷跷板
+
+按「🎬 全套出图」把这套图跑满：59 条全部落库（`kind='expr_lib'`，沈砚 P25 角色 64），总览见下。
+一致性达标——59 张是同一张脸、同一发际、同一灰麻交领，不再是"59 个相似的人"。
+
+![表情公式库 59 条总览](docs/img/charlib_expr_lib_59.png)
+
+但低 denoise 的代价是**表情幅度被压住**：0.58 下"暴躁怒吼""放声大哭"与"平静"差别很小，
+当成生图锚点注入时分不出情绪。做了同条目同 seed 的 A/B（只改重绘幅度）：
+
+![表情强度 A/B](docs/img/charlib_expr_denoise_ab.png)
+
+结论是**不能一刀切**：0.66 对"怒/惊"类收益明显（怒吼那张嘴真开了、眉压下去了），
+但对"大笑"这类反而跑偏（笑没收住，变成龇牙），脸也会略瘦。所以默认仍取 0.58，
+把强度做成可选档（面板上「稳（最像立绘）/ 标准 / 夸张」三档 = 0.52 / 0.58 / 0.66），
+`POST /characters/{cid}/library` 新增 `denoise` 字段，逐条觉得不够再单条调重出。
+
+### 四、四个真 bug（都是这轮跑出来才暴露的）
+
+- **同名函数互相覆盖**：新写的 `_bust_crop(front_path, qw, qh, prefix)` 与文件后部出三视图胸像格的老函数
+  `_bust_crop(im, aspect)` 重名，后定义的把先定义的整个覆盖，运行时直接
+  `takes 2 positional arguments but 4 were given`。现改名 `_bust_init`、并在注释里留档。
+- **全组失败仍报"完成"**：`generate_character_library` 把每条异常 `except` 掉后继续，最后照样
+  `update_progress("完成 0/3")`、任务状态 `done`，界面上看不出来。现在 0 成功会抛错，任务变 `failed` 并给原因。
+- **槽位号撞车**：`slot = _LIB_SLOT.get(lib, {}).get(key, 90 + i)` 里 expr_lib 不在槽位表，
+  `i` 又是**本次任务内**的循环下标，于是每条都落在 90 / 91 / 92……，文件名同为 `..._64_90_0000X_.png`，
+  按 `(cid, slot)` 派生的"固定 seed"也跟着撞。新增 `expression_lib.slot_of()`，按库内固定序号（1–59）取槽位。
+- **启动清尸误杀别的进程**：同端口起了两份后端（旧父子只杀了子进程、父进程还在跑图）时，
+  新进程一 import `main.py` 就无条件把所有 `running` 标成「服务重启导致中断」——正在跑的那条 59 张任务
+  被腰斩在 40/55。现在收尸带时间窗：`started_at` 晚于本进程启动时刻的任务不碰。
+
+### 五、改名 + 一键整套
+
+- 「公式库」→「**表情公式库**」（`LIB_LABELS` + 前端 tab / 取词器 label 一并改）。
+- 锚点弹窗新增「🎬 全套出图（59 条）」：一次把 59 条塞进同一个任务，串行跑完（GPU 本来就是串行锁）。
+  后端 `redo=false` 只补缺项——已出过的会跳过，所以文案写的是"补出未出的 N 条"，不是"全部重出"。
+
+![表情公式库面板：59 条 + 强度三档 + 全套出图](docs/img/ui_expr_lib_sheet.png)
 
 ---
 

@@ -1085,7 +1085,7 @@ function RadarPage() {
               <div style={{ fontSize: 12, opacity: .5, marginTop: 5 }}>
                 <span style={{ color: apc, opacity: .95 }}>{it.apply_cn || '未判定'}</span>
                 {' · '}{it.tier} {it.tier_cn} {it.score} ｜ {it.topic_name} ｜
-                {{ github: 'GitHub', 'hf-mirror': 'hf-mirror', arxiv: 'arXiv' }[it.source]}
+                {{ github: 'GitHub', 'hf-mirror': 'hf-mirror', arxiv: 'arXiv', todo: '自建待办' }[it.source] || it.source}
                 {it.source === 'github' && it.stars ? ` ★${it.stars}` : ''}
                 {it.updated ? ` ｜ ${it.updated.slice(0, 10)}` : ''}
               </div>
@@ -4666,7 +4666,7 @@ function LibraryModal({ character, pid, refreshTasks, onClose }) {
               onClick={() => setTab(k)}>{label}（{(groups[k] || []).length}/8）</button>
           ))}
           <button className={`small ${tab === 'expr_lib' ? 'accent' : 'ghost'}`}
-            onClick={() => setTab('expr_lib')}>📚 公式库（59 条）</button>
+            onClick={() => setTab('expr_lib')}>📚 表情公式库（59 条）</button>
         </div>
         {tab === 'expr_lib' ? (
           <ExprSheet character={character} pid={pid} refreshTasks={refreshTasks} notify={setMsg} />
@@ -4728,6 +4728,10 @@ function ExprSheet({ character, pid, refreshTasks, notify }) {
   const [q, setQ] = useState('')
   const [g, setG] = useState('')
   const [busyKey, setBusyKey] = useState('')
+  const [busyAll, setBusyAll] = useState(false)
+  // #384 表情强度 = i2i 重绘幅度。锁人和"表情动得起来"是跷跷板：
+  // 0.52 几乎只换眼神（最像立绘）、0.58 是默认、0.66 五官动作明显但脸会略瘦。
+  const [dn, setDn] = useState(0.58)
   const loadMade = () => get(`/characters/${character.id}/library?lib=expr_lib`)
     .then(r => setMade(r.items || [])).catch(() => setMade([]))
   useEffect(() => {
@@ -4742,13 +4746,35 @@ function ExprSheet({ character, pid, refreshTasks, notify }) {
     notify(`已入队：${x.cn}`)
     try {
       const r = await post(`/characters/${character.id}/library`,
-        { lib: 'expr_lib', custom: [{ key: x.key, label: x.cn, en: x.en }], redo: !!old })
+        { lib: 'expr_lib', custom: [{ key: x.key, label: x.cn, en: x.en }], redo: !!old, denoise: dn })
       if (!r.task_id) { notify(r.skipped || '已出过'); setBusyKey(''); return }
       if (refreshTasks) refreshTasks()
       notify(`已入队：${x.cn}（单条约 70 s，完成后点「🔄 刷新已出」）`)
       setTimeout(loadMade, 12000)
     } catch (e) { notify(`入队失败：${e.message}`) }
     setBusyKey('')
+  }
+  // #384 全套出图：59 条一次塞进同一个任务，串行跑完（GPU 串行锁，不用逐条点）
+  // 注意：后端 redo=false 只补缺 —— 已出过的条目会被跳过（#384 实测 59 条里去重掉 4 条，
+  // 任务只跑 55 条）。文案要说实话，否则用户以为点一次能全部重出。
+  const makeAll = async () => {
+    const all = ((lib && lib.items) || [])
+    if (!all.length) return
+    const done = all.filter(x => madeOf(x.key)).length
+    const todo = all.length - done
+    if (!todo) { notify(`59 条已全部出过图；要重出请逐条点（或先删旧图）`); return }
+    if (!window.confirm(`将补出未出的 ${todo} 条，已出的 ${done} 条会跳过。每条约 70 s、串行总计约 ${Math.round(todo * 70 / 60)} 分钟。继续？`)) return
+    setBusyAll(true)
+    try {
+      const r = await post(`/characters/${character.id}/library`,
+        { lib: 'expr_lib', custom: all.map(x => ({ key: x.key, label: x.cn, en: x.en })), denoise: dn })
+      if (!r.task_id) notify(r.skipped || '入队失败')
+      else {
+        notify(`已入队：表情公式库 ${r.todo || todo} 条（任务 ${r.task_id}，可在底部任务栏看进度）`)
+        if (refreshTasks) refreshTasks()
+      }
+    } catch (e) { notify(`入队失败：${e.message}`) }
+    setBusyAll(false)
   }
   const items = ((lib && lib.items) || []).filter(x =>
     (!g || x.group === g) &&
@@ -4766,6 +4792,13 @@ function ExprSheet({ character, pid, refreshTasks, notify }) {
           <button key={x.key} className={`small ${g === x.key ? 'accent' : 'ghost'}`}
             onClick={() => setG(x.key)}>{x.name} {x.count}</button>))}
         <button className="small ghost" style={{ marginLeft: 'auto' }} onClick={loadMade}>🔄 刷新已出（{made.length}）</button>
+        <span style={{ fontSize: 11, color: 'var(--dim)' }}>表情强度</span>
+        {[[0.52, '稳（最像立绘）'], [0.58, '标准'], [0.66, '夸张（脸会略瘦）']].map(([v, lab]) => (
+          <button key={v} className={`small ${dn === v ? 'accent' : 'ghost'}`}
+            title={`i2i 重绘幅度 ${v}：越小越像立绘、越大表情越夸张`}
+            onClick={() => setDn(v)}>{lab}</button>))}
+        <button className="small accent" disabled={busyAll} onClick={makeAll}>
+          {busyAll ? '入队中…' : '🎬 全套出图（59 条）'}</button>
       </div>
       <div style={{ maxHeight: '58vh', overflowY: 'auto' }}>
         {items.map(x => {
@@ -5526,9 +5559,13 @@ function SettingsModal({ open, onClose }) {
                   <ModelSelect value={cfg.models?.ref_image_anime} options={opts.ref_image}
                     onChange={v => set('models', 'ref_image_anime', v)} />
                 </CfgField>
-                <CfgField label="参考生视频 · 转场/首尾帧" hint="双帧约束（转场镜、向后重链）：H3 turbo 带原生音频，Wan2.2 首尾帧 Q4 双模型 4 步更省显存">
+                <CfgField label="参考生视频 · 带参考图（默认 ref2va）" hint="所有「带参考图」的镜头（分镜视频走 r2v 参考图、转场/首尾帧双帧）都吃这一档：ref2va = 参考图专用底模，身份与场景保真最好（默认）；turbo = 同底模蒸馏版更快但参考图吃得浅；Wan2.2 首尾帧 Q4 双模型 4 步更省显存">
                   <ModelSelect value={cfg.models?.ref_video} options={opts.ref_video}
                     onChange={v => set('models', 'ref_video', v)} />
+                </CfgField>
+                <CfgField label="普通分镜视频 · 无参考图" hint="不带参考图的镜头一律走 H3 turbo（默认）；换档只影响 i2v 单帧链路">
+                  <ModelSelect value={cfg.models?.default_video} options={opts.video}
+                    onChange={v => set('models', 'default_video', v)} />
                 </CfgField>
                 <CfgField label="口型模型" hint="说话镜音频驱动">
                   <ModelSelect value={cfg.models?.talk_video} options={opts.talk}

@@ -85,10 +85,20 @@ with SessionLocal() as _s:
 # 用「继续」按原 params 重新派发；真正执行报错的任务仍走 failed。
 from sqlalchemy import select as _select  # noqa: E402
 from .db import TaskRecord, now as _now  # noqa: E402
+import time as _time  # noqa: E402
+
+# 【#384】本进程"出生时刻"：只收出生前就在跑的任务。
+# 现场：同端口起了两份后端（旧父子只杀了子进程、父进程还在跑图），
+# 新进程一 import 就无条件把 DB 里所有 running 标成「服务重启导致中断」，
+# 把**另一个还活着的进程正在跑的**任务判成孤儿——59 条表情跑到 40/55 被腰斩，
+# 而 GPU 上那条任务其实还在出图。判尸必须带时间窗：任务开始时间晚于本进程
+# 启动时间的，一定不是"上个进程的残留"，不碰。
+_BOOT_TS = _time.time()
 
 with SessionLocal() as _s:
-    _stale = _s.scalars(_select(TaskRecord).where(
+    _stale = [t for t in _s.scalars(_select(TaskRecord).where(
         TaskRecord.status.in_(["running", "pending"]))).all()
+        if t.started_at is None or t.started_at.timestamp() < _BOOT_TS]
     for _t in _stale:
         _t.status = "interrupted"
         # 【#346】必须落 finished_at：前端与队列视图靠它判"这条是不是已经收尾"。

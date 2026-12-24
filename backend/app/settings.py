@@ -55,8 +55,12 @@ DEFAULTS: dict[str, Any] = {
         "default_image": "img_qwen_image",
         "ref_image_photo": "img_realvisxl",
         "ref_image_anime": "img_animaginexl",
-        "default_video": "vid_wan21_480p",
-        "ref_video": "vid_h3_turbo",
+        # 【#385】"其余一律 turbo"：普通分镜视频（i2v）/ 续写 / 批量的默认档就是 H3 turbo。
+        # 原来是 vid_wan21_480p（Wan2.1 480P），画质与音画同步都弱一档。
+        "default_video": "vid_h3_turbo",
+        # 【#385】"带参考图"档默认 ref2va（参考图专用底模）；其余链路一律 turbo。
+        # 转场/首尾帧与分镜参考生视频共用这一个设置项。
+        "ref_video": "vid_h3_ref2va",
         "talk_video": "vid_talk_infinitetalk",
         # 放大引擎（upscale 任务用）：auto=按风格族选 ESRGAN（<1GB、秒级）；
         # up_seedvr2_3b=SeedVR2 3B 扩散修复式放大（4.2GB、分钟级、细节保真更好）
@@ -236,7 +240,21 @@ def _deep_merge(base: dict, patch: dict) -> dict:
     return out
 
 
+_CACHE: dict[str, Any] = {"stamp": None, "cfg": None}
+
+
 def load() -> dict:
+    # 【#384】这份配置被高频调用：`ComfyUIAdapter._run_locked` 每出一张图都问一次
+    # 服务地址/并发，原来每次都重新读盘 + 解析 YAML。现在按 (mtime, size) 缓存，
+    # 文件一改立刻失效（「后台配置」面板保存后仍然即时生效）。
+    # 顺带把"PyYAML C 扩展把进程打崩"的暴露面压到最小（见 app/__init__.py）。
+    try:
+        _st = SETTINGS_FILE.stat()
+        stamp = (_st.st_mtime_ns, _st.st_size)
+    except OSError:
+        stamp = None
+    if _CACHE["stamp"] == stamp and _CACHE["cfg"] is not None:
+        return json.loads(json.dumps(_CACHE["cfg"]))
     cfg = json.loads(json.dumps(DEFAULTS))   # 深拷贝
     if SETTINGS_FILE.exists():
         try:
@@ -245,7 +263,9 @@ def load() -> dict:
                 cfg = _deep_merge(cfg, raw)
         except Exception:
             pass
-    return cfg
+    _CACHE["stamp"] = stamp
+    _CACHE["cfg"] = cfg
+    return json.loads(json.dumps(cfg))
 
 
 def _to_bool(v) -> bool:

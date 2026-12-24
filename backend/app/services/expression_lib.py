@@ -319,6 +319,21 @@ def catalog(q: str = "") -> dict:
     }
 
 
+def slot_of(key: str) -> int:
+    """条目在库里的序号（1 起），当作锚点图的「槽位号」。
+
+    【#384】原来是 `_LIB_SLOT.get(lib, {}).get(key, 90 + i)`——expr_lib 不在槽位表里，
+    于是每条都落到 `90 + i`，i 又是**本次任务内**的循环下标：第一批永远是 90，
+    第二批第 3 条是 92…… 结果同一角色不同表情共用同一个槽位号，
+    文件名 `..._64_90_0000X_.png` 长得一样，seed 派生也撞在一起（本该"一条一个钉住的 seed"）。
+    改成按库内固定序号取，59 条各占一个号，跨任务稳定。
+    """
+    for n, it in enumerate(ITEMS, start=1):
+        if it[0] == key:
+            return n
+    return 0
+
+
 def en_of(key: str, light: str = "") -> str:
     """取一条的英文串；`light` 给了就先摘掉原串里的光影段再换上新的。
 

@@ -1,5 +1,125 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#385 分镜默认档定死：带参考图一律 ref2va、其余一律 turbo；研究雷达挂一条 ref2va 验收待办**（2026-12-25）
+
+  **拍板**：分镜「带参考图」这一档就定在 `vid_h3_ref2va`（参考图专用底模），其余链路
+  （普通 i2v 分镜、镜内续写、批量）一律 `vid_h3_turbo`；顺带在研究雷达里挂一条待办跟踪代价。
+
+  **落地五处**：
+  1. `settings.DEFAULTS` 与运行时 `backend/data/settings.yaml`：`models.ref_video` =
+     `vid_h3_ref2va`；`models.default_video` 同时从 `vid_wan21_480p` 改 `vid_h3_turbo`
+     （"其余一律 turbo"的口径，老兜底是 Wan2.1 480P，画质与音画同步都低一档）。
+  2. `shot_service.REF_VIDEO_MODELS` 收进 `vid_h3_ref2va` 并**放到首位** —— 之前它不在这个
+     白名单里，`api.py` 的下拉分组收不到它、`POST /shots/{id}/video` 的档位校验还会直接拦掉。
+  3. `api._model_options()` 给 `ref_video` 组按 `REF_VIDEO_MODELS` 顺序排序：`models.yaml` 是无序
+     dict，不排的话默认档 ref2va 会被挤到列表中间，界面上看不出它是默认。
+  4. `generate_shot_video()` 新增**升格**：本镜被显式要求带参考图（`params.video_refs / r2v`）
+     而档位还停在 turbo 时，自动切到 `ref_video_model()`。不改的话 r2v 分支会退回
+     `video_h3_r2v.json`（fl2va 主模型硬吃参考图），专用底模摆着没用上。
+  5. `generate_transition_clip()` 遇到 ref2va/r2v 家族**改派 turbo 模板**：这几个档的模板是
+     `MiniMaxH3ReferenceToVideo`，输入只有 `<Picture N>` 参考图、**没有 first_frame / last_frame**
+     （`comfy_extras/nodes_minimax_h3.py:259-303` 的 schema 里确实没有），拿它做转场等于主动丢掉
+     "两端锁帧"，还比 turbo 慢 6 倍（25 步无 LoRA vs 4 步 LoRA）。转场是纯过渡件，速度优先。
+
+  **踩到的坑**：`VIDEO_WF_BY_MODEL["vid_h3_ref2va"]` 指的还是 `video_h3_i2v.json`（#374 为了
+  "参考图凑不出来时能退回 i2v"故意这么登记），那份模板的 `UNETLoader` 是
+  `minimax_h3_fl2va_pruned_int8_convrot` —— 也就是说**转场链路选 ref2va 从来就没跑过 ref2va 权重**，
+  而是 25 步的 fl2va 全量。档位名与实际权重不符，这次一并纠正。
+
+  **实测（同镜 P25 s1 / seed 1234567 / 5 s 124 帧 / 544×960，只有档位不同）**：
+
+  | 档位 | task | 耗时 | 起始帧构图 |
+  | --- | --- | --- | --- |
+  | `vid_h3_turbo`（i2v，锁首帧） | 2533 | **4 分 03 秒** | 与已审首帧一致：小人跪坐画面下 1/3 |
+  | `vid_h3_ref2va`（参考档） | 2534 | **15 分 38 秒** | 重画成「白衣束发·正中大特写」 |
+  | `vid_h3_r2v`（fl2va 参考档） | 2531 | 15 分 55 秒 | 同上，另加一盏灯笼 |
+
+  三档对照图 `docs/img/h3_ref_vs_turbo_s1.png`。**结论：参考档慢 3.9 倍，而且不锁首帧** ——
+  首帧只当 `<Picture 1>`，25 步下压不住，构图/服装会被重新设计。所以"整集默认开参考档"
+  会直接导致开场与已审首帧不符、硬切点跳，先按"多角色同框 / 换装 / 道具锚点镜才用 ref2va"分派。
+
+  **研究雷达待办**（`backend/data/research/radar.json`，id `todo385ref2va`，status `deferred`，
+  适配度 88，排列表第一）：记下这组实测数，挂三条后续——①按镜类型分派的规则；②给 ref2va 底模
+  另搭一份 ImageToVideo 模板实测（ref2va 是否保留 i2v 条件通路未知）；③ref2va + turbo 4 步 LoRA
+  是否兼容（若兼容，938 s 可望压到约 300 s）。`deferred` 条目在下一轮扫描里不会被清掉，
+  正好当"待验证清单"。前端 `source` 映射补了 `todo: '自建待办'`，未识别的 source 直接显示原值。
+
+  **截图**：`docs/img/ui_h3_ref2va_setting.png`（配置页两个档位字段，ref2va 已选中）、
+  `docs/img/ui_radar_todo385.png`（雷达列表第一张就是这条待办）。
+
+  **自检**：`backend/_selfcheck385.py` 12 项全绿（默认档口径、家族归属、模板节点、权重名、
+  turbo 双 LoadImage、ref2va 模板无 LoadImage）。
+
+- **#384 表情锚点"锁人"修复：胸像 init + 0.58 去噪 + 稳定 seed；公式库改名"表情公式库"、一键出整套 59 条**（2026-12-24）
+
+  **投诉**：#381 出的 8 格常用表情（`docs/img/charlib_expression_final.png`），同一角色出现三种脸型、
+  三种肤色（1/2 偏冷白、3/4 偏黄、7 偏红且脸变形），习惯动作也有同样漂移——"锁不住人物一致性"。
+
+  **四个原因**：① init 是「脸锁小裁图」（只带五官、几百像素），放大到 832×1024 后信息不足；
+  ② `LIB_EXPR_DENOISE = 0.82`，重绘 82% 把脸型/发际/衣领全覆盖；③ `_lib_prompt` 的 expression 分支
+  **没拼 `costume`**，肤色/发色/年纪词根本没进正向文本；④ seed 每张 `random.randint`，无法复现。
+
+  **改动**（`asset_service.py`）：新增 `_bust_init()` 从正面全身立绘按「人高÷7.5=头高」裁胸像
+  （头+颈肩+上胸，832×1024）；`LIB_EXPR_DENOISE` 0.82→**0.58**；表达式提示词拼 `costume`；
+  seed 改 `(cid×100003 + slot×7919) % (2³¹−1)` 稳定派生；`use_i2i` 放宽为"表情只要有正面立绘就走 i2i"。
+  实测 3 条样本（愤怒瞪眼/温柔浅笑/愠怒皱眉）同一张脸、同一发际、同一灰麻交领，对比图存
+  `docs/img/charlib_expr_consistency.png`。
+
+  **两个 bug**：① 新函数与文件后部老函数 `_bust_crop(im, aspect)` **同名互相覆盖**，首跑
+  `takes 2 positional arguments but 4 were given`，3/3 全废 → 改名 `_bust_init`；
+  ② 整组失败仍报"完成 0/3"、任务 `done`，界面看不出失败 → 0 成功改为抛错，任务标 `failed`。
+
+  **全量 59 条**：按「🎬 全套出图」跑满（含 4 条早期条目补跑、bitter_smile 按新配方重出），
+  59 条全部落库，总览图 `docs/img/charlib_expr_lib_59.png`。一致性达标（同一张脸/发际/领口），
+  但 0.58 下面部动作被压住——"暴躁怒吼""放声大哭"与平静差别小。同条目同 seed 的 A/B
+  （`docs/img/charlib_expr_denoise_ab.png`）显示：0.66 对怒/惊类收益明显，对"大笑"反而跑偏成龇牙、
+  脸略瘦。故默认仍 0.58，新增 `denoise` 入参与面板三档（0.52 / 0.58 / 0.66）。
+
+  **另两个 bug**：③ 槽位号 `slot = _LIB_SLOT.get(lib, {}).get(key, 90 + i)` 对 expr_lib 恒落 90+i，
+  文件名与 seed 派生全撞车 → 新增 `expression_lib.slot_of()` 按库内序号 1–59 取；
+  ④ `main.py` 启动清尸无条件把 running 标「服务重启导致中断」，同端口存在第二份后端时把
+  正在跑的任务判成孤儿（59 条跑到 40/55 被腰斩）→ 收尸加时间窗（`started_at` 晚于本进程启动的不碰）。
+
+  **改名与批量**：`LIB_LABELS["expr_lib"]` = 「表情公式库」，前端锚点弹窗 tab、分镜取词器 label 同步；
+  `ExprSheet` 加「🎬 全套出图（59 条）」，一次入队串行跑完。后端 `redo=false` 只补缺，
+  实测 59 条里去重掉已出的、只跑缺的——前端确认弹窗文案改成"补出未出的 N 条"，不再谎称"全部重出"。
+
+  **动作/配饰也换脸**：三修后动作走单图 edit（image1=立绘，指令改姿势），姿势和衣服都对，
+  但脸被重绘——「背手而立」出来眼白发光、下颌变尖、左颊那道疤消失。现在 edit 多喂一张
+  **脸部特写当 image2**（`face_ref`，只有动作/配饰启用），`keep` 改成"脸以 image2 为准：
+  同样的眼型、同样的深褐虹膜、同样的鼻嘴下颌颧骨、同样的浅肤与左颊细疤"，负向补
+  `beautified face / sharpened chin / elongated neck / white eyes / blank eyes / milky irises`。
+  实测 8 张里脸回到立绘那一张（疤回来了、瞳孔回来了），服装/布袜/木屐仍在。
+  **残留**：立绘自带的法术光点（右侧那几颗光球）和袖口雾化会被 edit 继承下来，
+  负向写得再硬也压不住（2511 的负向是 `ConditioningZeroOut` 接线过去的，权重很低）。
+
+- **#384b 后端被两个原生崩溃反复打死：PyYAML C 扩展 `Illegal instruction` + httpx 每 2 秒新建 client 撞 `ssl` access violation**（2026-12-24）
+
+  跑「习惯动作整套 8 张」时后端在**第 2–3 张**无声消失，前端只看到任务变 `interrupted`、
+  `error="服务重启导致中断"`；`_server.out.log` 被 watchdog 覆盖，查不到真因。用
+  `python -X faulthandler -u -m uvicorn ...` 单独起一个诊断实例（先停 watchdog，否则它会把
+  手动实例再拉起一份、互相判尸），两次崩溃都拿到了 C 栈：
+
+  1. `Fatal Python error: Illegal instruction` @ `yaml/_yaml` 的
+     `scanner.py: next_possible_simple_key`，调用链 `settings.get()` → `yaml.safe_load()`
+     ← `ComfyUIAdapter._run_locked`（每出一张图都读一次配置）。本机是自建
+     `D:\WFMJ\runtime\python313`（3.13.18）+ PyYAML 6.0.3，C 加速器在这个 runtime 上不稳定。
+     修法：`backend/app/__init__.py` 里 `sys.modules.setdefault("yaml._yaml", None)`，
+     让 `yaml/cyaml.py` 的 `from yaml._yaml import ...` 抛 ImportError、PyYAML 自动回退纯 Python。
+     配置只有几百行，纯 Python 解析毫秒级；再给 `settings.load()` 加 `(mtime, size)` 缓存，
+     实测 2000 次 `load()` 共 0.05 s（原来每次都读盘 + 解析）。
+  2. `Windows fatal exception: access violation` @ `ssl.create_default_context`
+     ← `httpx._config.create_ssl_context` ← `comfyui_adapter.py` 轮询循环里
+     `async with httpx.AsyncClient(...)`——**每 2 秒建一个新 client**，一张 4 分钟的图要建 120 次
+     TLS 上下文。修法：新增 `_poll_client()` 复用长连 `AsyncClient`（按事件循环绑定，
+     逐请求传 timeout），SSL 上下文全进程只建一次。
+  3. 顺手把 `character_library` 加进 `watchdog.ps1` 的 `$RESUMABLE`：这个类型是幂等的
+     （产物按「角色+槽位」编号覆盖写），崩了守望能自动续跑；续跑走 `redo=false` 只补缺项。
+
+  **教训**：`_server.out.log` / `_server.err.log` 是 `Start-Process -RedirectStandardOutput`
+  覆盖写的，崩溃现场一重启就没了。要查原生崩溃必须：停 watchdog → 手动带 `-X faulthandler`
+  起实例并把 stdout/stderr 指到自己命名的文件 → 复现 → 读 C 栈。
+
 - **#383 Pika Flex 6 步 × ref2va：接线成功、加速 3.1×，但抽帧判废，两个 Pika 档一并标 broken**（2026-12-24）
 
   **接线**：ComfyUI 的 `models/loras/` 里原本有两份 Pika 蒸馏 LoRA，ref2va 那只
