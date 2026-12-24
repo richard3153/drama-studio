@@ -2522,6 +2522,10 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                 <input value={motionDraft[k] || ''} placeholder={hint}
                   onChange={e => setMotionDraft(d => ({ ...d, [k]: e.target.value }))}
                   style={{ width: '100%', fontSize: 12, marginTop: 2 }} />
+                {k === 'expression' && (
+                  <ExprLibPicker label="📚 从表情公式库挑一条填进来（59 条）"
+                    onPick={x => setMotionDraft(d => ({ ...d, expression: x.en }))} />
+                )}
               </div>))}
             <div style={{ marginTop: 8, color: 'var(--dim)' }}>动作幅度（视频运动强度）</div>
             <select value={motionDraft.intensity || ''} style={{ fontSize: 12, marginTop: 2 }}
@@ -4661,7 +4665,12 @@ function LibraryModal({ character, pid, refreshTasks, onClose }) {
             <button key={k} className={`small ${tab === k ? 'accent' : 'ghost'}`}
               onClick={() => setTab(k)}>{label}（{(groups[k] || []).length}/8）</button>
           ))}
+          <button className={`small ${tab === 'expr_lib' ? 'accent' : 'ghost'}`}
+            onClick={() => setTab('expr_lib')}>📚 公式库（59 条）</button>
         </div>
+        {tab === 'expr_lib' ? (
+          <ExprSheet character={character} pid={pid} refreshTasks={refreshTasks} notify={setMsg} />
+        ) : (<>
         <div style={{ fontSize: 11, color: 'var(--dim)', marginBottom: 8 }}>{info[2]}</div>
         <div className="row" style={{ margin: '0 0 10px' }}>
           <button className="small accent" disabled={busy} onClick={() => gen(false)}>✨ 补齐 8 项</button>
@@ -4706,7 +4715,136 @@ function LibraryModal({ character, pid, refreshTasks, onClose }) {
               </span>
             </div>
           </div>}
+        </>)}
       </div>
+    </div>
+  )
+}
+
+/* ---------- #382 表情公式库：按条出图（同一张脸，只换表情） ---------- */
+function ExprSheet({ character, pid, refreshTasks, notify }) {
+  const [lib, setLib] = useState(null)
+  const [made, setMade] = useState([])
+  const [q, setQ] = useState('')
+  const [g, setG] = useState('')
+  const [busyKey, setBusyKey] = useState('')
+  const loadMade = () => get(`/characters/${character.id}/library?lib=expr_lib`)
+    .then(r => setMade(r.items || [])).catch(() => setMade([]))
+  useEffect(() => {
+    get('/expression-lib').then(setLib).catch(() => setLib({ items: [], groups: [] }))
+    loadMade()
+  }, [character.id])
+  const madeOf = (k) => made.find(m => m.key === 'x_' + k)
+  const make = async (x) => {
+    const old = madeOf(x.key)
+    if (old && !window.confirm(`「${x.cn}」已出过图，重出一次（约 70 s）？`)) return
+    setBusyKey(x.key)
+    notify(`已入队：${x.cn}`)
+    try {
+      const r = await post(`/characters/${character.id}/library`,
+        { lib: 'expr_lib', custom: [{ key: x.key, label: x.cn, en: x.en }], redo: !!old })
+      if (!r.task_id) { notify(r.skipped || '已出过'); setBusyKey(''); return }
+      if (refreshTasks) refreshTasks()
+      notify(`已入队：${x.cn}（单条约 70 s，完成后点「🔄 刷新已出」）`)
+      setTimeout(loadMade, 12000)
+    } catch (e) { notify(`入队失败：${e.message}`) }
+    setBusyKey('')
+  }
+  const items = ((lib && lib.items) || []).filter(x =>
+    (!g || x.group === g) &&
+    (!q || (x.cn + x.formula + x.en).toLowerCase().includes(q.toLowerCase())))
+  return (
+    <div>
+      <div style={{ fontSize: 11, color: 'var(--dim)', marginBottom: 8 }}>
+        从《AI 人物表情提示词公式》七类 59 条里挑一条，用这个角色的脸出成锚点图（存成独立一类，不占那 8 项）；点条目文字可把英文复制走
+      </div>
+      <div className="row" style={{ gap: 4, flexWrap: 'wrap', marginBottom: 6 }}>
+        <input value={q} onChange={e => setQ(e.target.value)} placeholder="搜中文标签 / 公式 / 英文"
+          style={{ fontSize: 11, width: 220 }} />
+        <button className={`small ${g === '' ? 'accent' : 'ghost'}`} onClick={() => setG('')}>全部 59</button>
+        {((lib && lib.groups) || []).map(x => (
+          <button key={x.key} className={`small ${g === x.key ? 'accent' : 'ghost'}`}
+            onClick={() => setG(x.key)}>{x.name} {x.count}</button>))}
+        <button className="small ghost" style={{ marginLeft: 'auto' }} onClick={loadMade}>🔄 刷新已出（{made.length}）</button>
+      </div>
+      <div style={{ maxHeight: '58vh', overflowY: 'auto' }}>
+        {items.map(x => {
+          const m = madeOf(x.key)
+          return (
+            <div key={x.key} style={{ display: 'flex', gap: 8, padding: '6px 0',
+              borderBottom: '1px solid var(--border)' }}>
+              {m
+                ? <img src={`/api/asset-file-by-path?path=${encodeURIComponent(m.path)}&p=${pid}`}
+                    onClick={() => window.open(`/api/asset-file-by-path?path=${encodeURIComponent(m.path)}&p=${pid}`)}
+                    title="双击/单击看大图；点「重出」换一版"
+                    style={{ width: 64, height: 78, objectFit: 'cover', borderRadius: 4,
+                      border: '1px solid var(--border-strong)', cursor: 'pointer', flex: 'none' }} />
+                : <div style={{ width: 64, height: 78, borderRadius: 4, flex: 'none',
+                    border: '1px dashed var(--border)', display: 'flex', alignItems: 'center',
+                    justifyContent: 'center', fontSize: 10, color: 'var(--dim)' }}>未出图</div>}
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'baseline' }}>
+                  <b style={{ fontSize: 12 }}>{x.cn}</b>
+                  <span style={{ fontSize: 10, color: 'var(--dim)' }}>{x.group_cn}</span>
+                  <button className={`small ${m ? 'ghost' : 'accent'}`} style={{ marginLeft: 'auto' }}
+                    disabled={busyKey === x.key}
+                    onClick={() => make(x)}>{m ? '🔁 重出' : '✨ 出图'}</button>
+                  <button className="small ghost"
+                    onClick={() => { navigator.clipboard?.writeText(x.en); notify(`已复制「${x.cn}」英文`) }}>📋</button>
+                </div>
+                <div style={{ fontSize: 10, color: 'var(--dim)' }}>{x.formula}</div>
+                <div style={{ fontSize: 10, color: 'var(--dim)', wordBreak: 'break-all' }}>{x.en}</div>
+              </div>
+            </div>)
+        })}
+        {!items.length && <span style={{ fontSize: 12, color: 'var(--dim)' }}>没有匹配的条目</span>}
+      </div>
+    </div>
+  )
+}
+
+/* 分镜「🎬 动作」面板里的取词器：只填英文，不请求出图 */
+function ExprLibPicker({ onPick, label }) {
+  const [open, setOpen] = useState(false)
+  const [lib, setLib] = useState(null)
+  const [q, setQ] = useState('')
+  const [g, setG] = useState('')
+  useEffect(() => {
+    if (!open || lib) return
+    get('/expression-lib').then(setLib).catch(() => setLib({ items: [], groups: [] }))
+  }, [open])
+  const items = ((lib && lib.items) || []).filter(x =>
+    (!g || x.group === g) &&
+    (!q || (x.cn + x.formula + x.en).toLowerCase().includes(q.toLowerCase())))
+  return (
+    <div style={{ marginTop: 4 }}>
+      <button type="button" className="small ghost" onClick={() => setOpen(o => !o)}>
+        {label}{open ? ' ▴' : ' ▾'}</button>
+      {open && (
+        <div className="card" style={{ marginTop: 6, padding: 8 }}>
+          {!lib ? <span style={{ fontSize: 11, color: 'var(--dim)' }}>读取中…</span> : <>
+            <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
+              <input value={q} onChange={e => setQ(e.target.value)} placeholder="搜中文 / 英文"
+                style={{ fontSize: 11, width: 180 }} />
+              <button className={`small ${g === '' ? 'accent' : 'ghost'}`} onClick={() => setG('')}>全部</button>
+              {(lib.groups || []).map(x => (
+                <button key={x.key} className={`small ${g === x.key ? 'accent' : 'ghost'}`}
+                  onClick={() => setG(x.key)}>{x.name} {x.count}</button>))}
+            </div>
+            <div style={{ maxHeight: 170, overflowY: 'auto', marginTop: 6 }}>
+              {items.map(x => (
+                <div key={x.key} style={{ padding: '4px 0', borderBottom: '1px solid var(--border)' }}>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'baseline' }}>
+                    <b style={{ fontSize: 12 }}>{x.cn}</b>
+                    <button className="small accent" style={{ marginLeft: 'auto' }}
+                      onClick={() => { onPick(x); setOpen(false) }}>用这条</button>
+                  </div>
+                  <div style={{ fontSize: 10, color: 'var(--dim)' }}>{x.en}</div>
+                </div>))}
+              {!items.length && <span style={{ fontSize: 11, color: 'var(--dim)' }}>没有匹配的条目</span>}
+            </div>
+          </>}
+        </div>)}
     </div>
   )
 }

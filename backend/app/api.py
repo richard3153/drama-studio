@@ -1030,6 +1030,17 @@ def _cover_image_id(items) -> int | None:
     return best.id if best is not None else None
 
 
+@router.get("/expression-lib")
+def expression_library(q: str = ""):
+    """表情提示词公式库（#382）：七类 59 条 + 11 条通用光影增效词。
+
+    `q` 给中文标签 / 中文公式 / 英文串任一关键词都能命中（前端搜索框直连）。
+    只读接口：库是代码里的常量，不在 DB 里（改了随代码走，不会被运行数据覆盖）。
+    """
+    from .services.expression_lib import catalog
+    return catalog(q)
+
+
 @router.get("/characters")
 def list_characters(project_id: int):
     with SessionLocal() as db:
@@ -1130,11 +1141,13 @@ async def make_wardrobe(cid: int, body: WardrobeIn):
 
 class LibraryIn(BaseModel):
     """角色锚点库：一次出一类（动作 / 表情 / 配饰）各 8 项。"""
-    lib: str = "action"                    # action / expression / accessory
+    lib: str = "action"                    # action / expression / accessory / expr_lib
     redo: bool = False                     # true=已存在的重出；false=只补缺的
     keys: list[str] | None = None          # 只出某几项
     mode: str | None = None                # t2i / i2i；不填=表情 i2i、动作配饰 t2i
     seed: int | None = None
+    # #382：lib="expr_lib" 时给要出的公式条目 [{key,label,en}]（来自 /api/expression-lib）
+    custom: list[dict] | None = None
 
 
 @router.get("/characters/{cid}/library")
@@ -1149,8 +1162,8 @@ def get_library(cid: int, lib: str | None = None):
         if not ch:
             raise HTTPException(404, "角色不存在")
         if lib:
-            if lib not in asset_service._LIB_TABLES:
-                raise HTTPException(400, f"未知类别 {lib}（只认 action/expression/accessory）")
+            if lib not in asset_service._LIB_TABLES and lib != "expr_lib":
+                raise HTTPException(400, f"未知类别 {lib}（只认 action/expression/accessory/expr_lib）")
             return {"character_id": cid, "name": ch.name,
                     "lib": lib, "items": asset_service.library_of(db, cid, lib)}
         return {"character_id": cid, "name": ch.name,
@@ -1165,27 +1178,41 @@ async def make_library(cid: int, body: LibraryIn):
     """
     from .services import asset_service
     lib = str(body.lib or "action")
-    if lib not in asset_service._LIB_TABLES:
-        raise HTTPException(400, f"未知类别 {lib}（只认 action/expression/accessory）")
+    custom = [c for c in (body.custom or []) if isinstance(c, dict)]
+    if lib == "expr_lib":
+        if not custom:
+            raise HTTPException(400, "expr_lib 需要在 custom 里给出要出的公式条目")
+    elif lib not in asset_service._LIB_TABLES:
+        raise HTTPException(400, f"未知类别 {lib}（只认 action/expression/accessory/expr_lib）")
     with SessionLocal() as db:
         ch = db.get(Character, cid)
         if not ch:
             raise HTTPException(404, "角色不存在")
         have = {x["key"] for x in asset_service.library_of(db, cid, lib)}
-        keys = body.keys or None
-        if keys:
-            todo = [k for k in keys if body.redo or k not in have]
-        elif body.redo:
-            todo = None
-        else:
-            table = asset_service._LIB_TABLES[lib][0]
-            todo = [k for k, _l, _a in table if k not in have]
+        if lib == "expr_lib":
+            # 公式表情按条出：库里已存的 key 会带 x_ 前缀（与 8 项表的短 key 区分开）
+            keys = [str(c.get("key") or "").strip() for c in custom]
+            todo = [k for k in keys if k and (body.redo or f"x_{k}" not in have)]
+            keep = set(todo)
+            custom = [c for c in custom if str(c.get("key") or "").strip() in keep]
             if not todo:
-                return {"task_id": None,
-                        "skipped": f"{asset_service.LIB_LABELS[lib]} 8 项已齐（要重出请勾「重出」）"}
+                return {"task_id": None, "skipped": "这些公式条目已出过图（要重出请勾「重出」）"}
+        else:
+            keys = body.keys or None
+            if keys:
+                todo = [k for k in keys if body.redo or k not in have]
+            elif body.redo:
+                todo = None
+            else:
+                table = asset_service._LIB_TABLES[lib][0]
+                todo = [k for k, _l, _a in table if k not in have]
+                if not todo:
+                    return {"task_id": None,
+                            "skipped": f"{asset_service.LIB_LABELS[lib]} 8 项已齐（要重出请勾「重出」）"}
         t = task_queue.create_task(db, "character_library",
                                    {"project_id": ch.project_id, "character_id": cid,
                                     "lib": lib, "keys": todo or [],
+                                    "custom": custom,
                                     "redo": bool(body.redo),
                                     "mode": (body.mode or "").strip().lower(),
                                     "seed": int(body.seed or 0)})

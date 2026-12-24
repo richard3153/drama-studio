@@ -1527,7 +1527,8 @@ _LIB_TABLES = {
     "accessory": (CHAR_ACCESSORIES_ANCIENT, CHAR_ACCESSORIES_MODERN),
 }
 
-LIB_LABELS = {"action": "习惯动作", "expression": "常用表情", "accessory": "道具配饰"}
+LIB_LABELS = {"action": "习惯动作", "expression": "常用表情", "accessory": "道具配饰",
+              "expr_lib": "公式表情"}   # #382：从表情公式库按条现出，不进 8 项表
 _LIB_SLOT = {lib: _slots(t[0]) for lib, t in _LIB_TABLES.items()}
 # img2img 的 cfg：与单人图同源（Qwen 系在 1.0 附近最稳，靠 NAGuidance 压负向）
 QWEN_CFG_LIB = 1.0
@@ -1764,8 +1765,13 @@ async def generate_character_library(db, task, params: dict) -> dict:
     pid = int(params["project_id"])
     cid = int(params["character_id"])
     lib = str(params.get("lib") or "action")
-    if lib not in _LIB_TABLES:
-        raise RuntimeError(f"未知锚点类别 {lib}（只认 action/expression/accessory）")
+    custom = params.get("custom") or []
+    # #382：lib="expr_lib" = 从表情公式库（59 条）里挑条目现出，不属于"每组固定 8 项"那三张表。
+    # 存成独立 kind（不进 action/expression/accessory），这样锚点库的 8/8/8 不会被撑成 9 项。
+    if lib not in _LIB_TABLES and not (lib == "expr_lib" and custom):
+        raise RuntimeError(f"未知锚点类别 {lib}（只认 action/expression/accessory/expr_lib）")
+    # 出图口径按"表达什么"算，不按"存哪一栏"算：公式表情与常用表情同一条通道、同一尺寸、同一负面词
+    sub = "expression" if lib == "expr_lib" else lib
     ch = db.get(Character, cid)
     if ch is None:
         raise RuntimeError(f"角色 {cid} 不存在")
@@ -1782,14 +1788,28 @@ async def generate_character_library(db, task, params: dict) -> dict:
         preset = "anime_2d"
 
     era = _era_of(db, pid, slots, ch.name)
-    ancient, modern = _LIB_TABLES[lib]
-    table = ancient if era == "ancient" else modern
+    if lib == "expr_lib":
+        # 公式库条目自带中英文，不用按时代挑表（59 条本身已是通用表演）
+        from .expression_lib import cn_of, en_of
+        table = []
+        for c in custom:
+            if not isinstance(c, dict):
+                continue
+            key = str(c.get("key") or "").strip()
+            en = str(c.get("en") or "").strip() or en_of(key)
+            label = str(c.get("label") or "").strip() or cn_of(key) or key
+            if key and en:
+                table.append((f"x_{key}", label, en))
+    else:
+        ancient, modern = _LIB_TABLES[lib]
+        table = ancient if era == "ancient" else modern
     palette = _palette_of(slots)
     only = params.get("keys") or []
     if isinstance(only, str):
         only = [x.strip() for x in only.split(",") if x.strip()]
     if only:
-        table = [t for t in table if t[0] in only]
+        table = [t for t in table
+                 if t[0] in only or (lib == "expr_lib" and t[0][2:] in only)]
     if not table:
         return {"character_id": cid, "lib": lib, "saved": [], "skipped": "没有要出的项"}
 
@@ -1816,7 +1836,7 @@ async def generate_character_library(db, task, params: dict) -> dict:
     # i2i=立绘/img 作 init 低 denoise 重绘（表情默认）；t2i=两图参考文生图。
     mode = str(params.get("mode") or "").strip().lower()
     if mode not in ("t2i", "i2i", "edit"):
-        mode = "i2i" if lib == "expression" else "edit"
+        mode = "i2i" if sub == "expression" else "edit"
     if mode == "edit":
         model_key, model = await pick_model("image_edit", "high", model_key="img_qwen_edit_2511",
                                             allowed_families=frozenset(("qwen_image_edit",)))
@@ -1830,7 +1850,7 @@ async def generate_character_library(db, task, params: dict) -> dict:
     save_root.mkdir(parents=True, exist_ok=True)
 
     # 尺寸：表情是胸像（832×1024），动作/配饰是竖图（832×1216）
-    if lib == "expression":
+    if sub == "expression":
         qw, qh = 832, 1024
     else:
         qw, qh = 832, 1216
@@ -1841,12 +1861,12 @@ async def generate_character_library(db, task, params: dict) -> dict:
         try:
             db.refresh(task)
             if str(getattr(task, "status", "") or "") in ("cancelled", "failed"):
-                print(f"[#381] {ch.name} {LIB_LABELS[lib]}任务已取消，停在 {i}/{total}", flush=True)
+                print(f"[#381] {ch.name} {LIB_LABELS.get(lib, lib)}任务已取消，停在 {i}/{total}", flush=True)
                 return {"character_id": cid, "lib": lib, "saved": saved, "cancelled": True}
         except Exception:
             pass
         update_progress(db, task, i / (total + 0.6),
-                        f"{LIB_LABELS[lib]} {i + 1}/{total}：{label}")
+                        f"{LIB_LABELS.get(lib, lib)} {i + 1}/{total}：{label}")
         # 【#381 三修】动作/配饰原来走 t2i（脸 + 立绘两张参考），实测整组换人换装：
         # 8 张全是"高马尾 + 干净仙侠戏服 + 黑靴"，跟沈砚的乱发灰麻袍草履完全不是一个角色
         # （t2i 里参考图只是弱条件，模型每张自己编）。改成和表情同一条 i2i 路线：
@@ -1854,15 +1874,15 @@ async def generate_character_library(db, task, params: dict) -> dict:
         # denoise 0.55 让姿势/手持物能改、但发型服装画风从像素里继承下来。
         use_i2i = bool(face and Path(face).exists())
         costume = _costume_words(getattr(ch, "base_prompt", "") or "")
-        prompt = _lib_prompt(slots, preset, lib, anchor_en, era, palette,
+        prompt = _lib_prompt(slots, preset, sub, anchor_en, era, palette,
                              i2i=(mode == "i2i" and use_i2i), costume=costume,
                              edit=(mode == "edit"))
-        neg = (_LIB_NEG_FACE if lib == "expression" else _LIB_NEG_BODY) + _era_neg(era)
+        neg = (_LIB_NEG_FACE if sub == "expression" else _LIB_NEG_BODY) + _era_neg(era)
         if mode == "edit":
             neg += (", ghost, semi-transparent figure, a second figure behind, fading duplicate, "
                     "outline of the original standing pose, afterimage, double exposure")
         seed = int(params.get("seed") or 0) or random.randint(0, 2**31 - 1)
-        slot = _LIB_SLOT[lib].get(key, i + 1)
+        slot = _LIB_SLOT.get(lib, {}).get(key, 90 + i)
         prefix = f"drama_studio/p{pid}_charlib_{lib}_{cid}_{slot:02d}"
         try:
             if mode == "edit":
@@ -1873,8 +1893,8 @@ async def generate_character_library(db, task, params: dict) -> dict:
                                          qw, qh, seed, save_root, prefix)
             elif mode == "i2i" and use_i2i:
                 # 表情以脸裁图为 init（只重绘眉眼嘴）；动作/配饰以全身立绘为 init（改姿势不改人）
-                init = face if lib == "expression" else front
-                dn = LIB_EXPR_DENOISE if lib == "expression" else BODY_DENOISE
+                init = face if sub == "expression" else front
+                dn = LIB_EXPR_DENOISE if sub == "expression" else BODY_DENOISE
                 p = await _qwen_i2i(comfy, model, prompt, neg, init, dn,
                                     qw, qh, seed, save_root, prefix)
             else:
@@ -1899,12 +1919,13 @@ async def generate_character_library(db, task, params: dict) -> dict:
         saved.append({"asset_id": img.id, "path": str(p), "key": key,
                       "label": label, "anchor_en": anchor_en})
 
-    update_progress(db, task, 0.97, f"{LIB_LABELS[lib]}完成 {len(saved)}/{total}（{era}）")
+    update_progress(db, task, 0.97,
+                    f"{LIB_LABELS.get(lib, lib)}完成 {len(saved)}/{total}（{era}）")
     try:
         await comfy.free_memory()
     except Exception:
         pass
-    print(f"[#381] {ch.name} {LIB_LABELS[lib]}：{len(saved)}/{total} 项"
+    print(f"[#381] {ch.name} {LIB_LABELS.get(lib, lib)}：{len(saved)}/{total} 项"
           f"（{era}，参考 {len(imgs)} 张）", flush=True)
     return {"character_id": cid, "name": ch.name, "lib": lib, "era": era,
             "items": saved, "total": total}
@@ -1913,7 +1934,7 @@ async def generate_character_library(db, task, params: dict) -> dict:
 def library_of(db, cid: int, lib: str) -> list[dict]:
     """某角色某一类锚点图（按 item_key 去重，保留最新一版）。"""
     from sqlalchemy import select as _sel
-    if lib not in _LIB_TABLES:
+    if lib not in _LIB_TABLES and lib != "expr_lib":
         return []
     rows = db.scalars(_sel(AssetImage).where(
         AssetImage.character_id == cid, AssetImage.kind == lib)
@@ -1932,7 +1953,7 @@ def library_of(db, cid: int, lib: str) -> list[dict]:
                     "label": str(meta.get("label") or key),
                     "anchor_en": str(meta.get("anchor_en") or ""),
                     "era": meta.get("era") or ""})
-    order = _LIB_SLOT[lib]
+    order = _LIB_SLOT.get(lib, {})
     out.sort(key=lambda x: order.get(x["key"], 99))
     return out
 

@@ -1,5 +1,41 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#382 表情提示词公式库：59 条中文公式 + 英文肌肉串，进库 / 可取词 / 可按条出图**（2026-12-24）
+
+  新增 `backend/app/services/expression_lib.py`：`ITEMS` 59 条（key 全英文短键 + 中文标签 + 中文公式原文 +
+  英文提示词）、`GROUPS` 七类、`LIGHT_STYLES` 11 条通用光影词；函数 `groups() / item_dict() / catalog(q) /
+  en_of(key, light) / cn_of() / formula_of()`。计数：愉悦 18 / 悲伤 8 / 愤怒鄙夷 8 / 惊讶茫然 5 /
+  冷淡疲惫 8 / 坚定决绝 3 / 复杂细腻 9 = 59。
+
+  **为什么不并进 `MICRO_EXPRESSION`**：那套是自动注入的 10 档微表情，每档压到 22 词（打斗还有 9 词短版），
+  预算放不下"苹果肌饱满 + 露 6–8 颗牙齿 + 眼尾弯成月牙"这种细度；公式库是手动点名的第三套，只在用户主动挑时才进提示词。
+  第三条路（`asset_service.CHAR_EXPRESSIONS` 8 项）保留不动，8 项仍是"每镜都能塞"的粗档。
+
+  **英文写法**：只写可观测肌肉与光影、正向不出现 no/not（"没有笑意" → `warmth absent from the eyes`）、
+  头颈手位移单独成句。三条都是 #381 与更早几轮踩出来的，照抄进文件头注释。
+
+  **接入**：① `GET /api/expression-lib?q=`（中文标签/中文公式/英文串都能搜）；② 分镜「🎬 动作」面板表情字段下的
+  `ExprLibPicker`，选中即写入 `motionDraft.expression`（实测断言：点「大笑」后 input 值变成该条英文）；
+  ③ 资产页「🎭 锚点」→「📚 公式库（59 条）」的 `ExprSheet`，每条可「✨ 出图 / 🔁 重出 / 📋 复制」，
+  出图走 `POST /api/characters/{cid}/library` 的 `lib="expr_lib" + custom=[{key,label,en}]`。
+
+  **`expr_lib` 是独立一类，不挤占 8 项**：`AssetImage.kind="expr_lib"`、`meta.item_key` 带 `x_` 前缀、
+  文件名槽位落 90+ 号段（`_LIB_SLOT.get(lib, {}).get(key, 90+i)`），`library_of` 白名单放行 `expr_lib`。
+  出图口径按"表达什么"算不按"存哪栏"算：`sub = "expression" if lib=="expr_lib" else lib`，尺寸 832×1024、
+  负面词 `_LIB_NEG_FACE`、通道 img2img + `LIB_EXPR_DENOISE=0.82` 全部沿用表情档。
+
+  **这条路上修的三个 bug**：
+  1. 队列 `_target_key` 对 `expr_lib` 只看 `lib`，两批不同条目会被判"同一目标重复"直接 cancelled →
+     把 custom 的条目 key 排序拼进键；
+  2. `_LIB_SLOT[lib]` 对 `expr_lib` 是 KeyError（该表只有三类）→ 全模块改成 `.get(lib, {})`，
+     并在 `generate_character_library` 里加 90+ 兜底槽位；
+  3. `ExprLibPicker` 初版做成 `position:absolute` 浮层，被 `.modal` 的 `overflow:auto` 裁掉半截（截图可见）→
+     改回行内推入 + 列表 `maxHeight:170px`。
+
+  **实跑**：沈砚（角色 64，P25 玄幻）跑「苦笑」一条，task 2559，约 100 s，产出
+  `p25_charlib_expr_lib_64_90_00001_.png`。身份/画风/服装全稳（灰麻交领、乱发），表情落在"嘴角下撇 + 眉间收紧 +
+  眼神无措"——"扯出僵硬弧度"没读出来，偏"无奈/委屈"。其余 58 条未逐条出图，英文串是按肌肉写法改的、未调过。
+
 - **#381 角色锚点库：动作 / 表情 / 随身配饰各 8 项，生图时当锚点互相搭配**（2026-12-24）
 
   仿「角色衣橱」（#362，8 套服装）的形态挂在角色资产上：三组各 8 项、固定槽位号（文件名不跟循环下标走，

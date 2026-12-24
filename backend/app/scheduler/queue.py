@@ -180,6 +180,15 @@ def _target_key(t: TaskRecord) -> tuple[str, int] | None:
     # 同一个 character_id。不把 lib 拼进键，连派三类会被判成"同一目标重复"，
     # 后两条直接 cancelled —— 实测 2543/2544 就是这么被吞的。
     sub = str(p.get("lib") or "").strip()
+    # 【#382】公式表情（lib=expr_lib）同类不同批：一条任务出 1–N 条公式，两批 custom 不同
+    # 却共用 lib，只按 lib 去重会把第二批当重复吞掉。把条目 key 一起拼进键。
+    if sub == "expr_lib":
+        try:
+            _cs = p.get("custom") or []
+            sub += ":" + ",".join(sorted(str(c.get("key") or "") for c in _cs
+                                         if isinstance(c, dict)))
+        except Exception:
+            pass
     for k in _DEDUP_KEYS:
         if p.get(k):
             try:
