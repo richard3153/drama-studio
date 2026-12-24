@@ -2955,6 +2955,12 @@ async def generate_outline(db, task, params: dict) -> dict:
         update_progress(db, task, 1.0, f"大纲完成 {len(created)} 集{note}")
     else:
         update_progress(db, task, 1.0, f"大纲完成 {len(created)}/{n} 集")
+    # 【#369】大纲重出后集数变了：片尾卡的「未完待续/全剧终」要跟着重判。
+    try:
+        from . import episode_cards as _cards
+        _cards.ensure_project(db, params["project_id"], force=False)
+    except Exception as e:
+        print(f"[#369] 大纲后刷新集数卡失败（不影响大纲）：{type(e).__name__} {e}", flush=True)
     return {"high_concept": high_concept,
             "characters_brief": chars_brief,
             "episodes": created}
@@ -3055,6 +3061,12 @@ async def continue_outline(db, task, params: dict) -> dict:
     update_progress(db, task, 1.0,
                     f"续写完成：新增 {len(new_eps)} 集（第 {start_idx}-{start_idx + len(new_eps) - 1} 集），"
                     f"剧本 {len(created)}/{len(new_eps)} 集" + ("，失败集可单独点「AI 写本集剧本」重试" if failed else ""))
+    # 【#369】续写之后"上一集"不再是最后一集：把原「全剧终」卡改回「未完待续」。
+    try:
+        from . import episode_cards as _cards
+        _cards.ensure_project(db, pid, force=False)
+    except Exception as e:
+        print(f"[#369] 续写后刷新片尾卡失败（不影响续写）：{type(e).__name__} {e}", flush=True)
     return {"added_episodes": len(new_eps), "start_idx": start_idx,
             "scripts_done": len(created), "scripts_failed": failed,
             "episodes": created}
@@ -8225,6 +8237,17 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
     except Exception as e:
         print(f"[#345] 账本写入/校验失败（不影响出图）：{type(e).__name__} {e}", flush=True)
 
+    # 【#369】集数卡：拆完立刻补「片头集数卡 + 片尾未完待续/全剧终卡」两条分镜。
+    # 放在账本之后：账本按 LLM 出的镜头建（卡不是 LLM 产的镜，不该进依赖图）。
+    try:
+        from . import episode_cards as _cards
+        _made = _cards.ensure(db, episode_id)
+        if _made:
+            print(f"[#369] 集数卡已补：{_made.get('open', {}).get('big', '')} / "
+                  f"{_made.get('end', {}).get('big', '')}", flush=True)
+    except Exception as e:
+        print(f"[#369] 集数卡补齐失败（不影响拆解）：{type(e).__name__} {e}", flush=True)
+
 
 # ---------- 6. 就地重组装提示词（不重跑 LLM，改模板/改运镜后秒级生效） ----------
 
@@ -8254,6 +8277,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
 
     rows = db.scalars(select(Shot).where(Shot.episode_id == episode_id)
                       .order_by(Shot.idx)).all()
+    # 【#369】集数卡不参与提示词重算：它们没有角色/场景/运镜，重算只会把
+    # "程序绘制卡面：剧名/第 N 集"这句说明覆盖成一串无意义的风味词。
+    rows = [r for r in rows if not (getattr(r, "card_kind", "") or "").strip()]
     if not rows:
         return 0
     # 【#356】道具名归一：镜头卡里写「收录机」、道具库叫「双卡收录机」，名字对不上，

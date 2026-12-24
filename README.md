@@ -10,7 +10,7 @@
 
 ---
 
-## 界面一览（当前版本实拍，2026-12-23 · P25 玄幻仙侠）
+## 界面一览（当前版本实拍，2026-12-24 · P25 玄幻仙侠）
 
 十个阶段一屏一岗，左侧竖排导航即流水线顺序，点哪步改哪步，任何一步都可重跑。
 
@@ -19,7 +19,7 @@
 | 🎬 项目 | ![项目中心](docs/screenshots/p25/p25_01_projects.png) | 建项目、选风格，项目卡带题材与一句话描述 |
 | 📝 剧本 | ![剧本工作台](docs/screenshots/p25/p25_02_script.png) | 全局风格锁 / 题材词库 / 画幅 / 光影与颜值层；大纲→分集→剧本→结构化拆解，每步可改可重跑 |
 | 🎭 资产 | ![资产库](docs/screenshots/p25/p25_03_assets.png) | 角色走「三视图+胸像」21:9 长条设计图；场景/道具走设计板。改提示词、换档位、重新渲染都在这 |
-| 🎞️ 分镜 | ![分镜](docs/screenshots/p25/p25_04_storyboard.png) | 镜头卡＝视频的"运动说明书"：首帧/尾帧/视频/质检/超分/转场/重链逐镜可动 |
+| 🎞️ 分镜 | ![分镜](docs/screenshots/p25/p25_04_storyboard.png) | 镜头卡＝视频的"运动说明书"：首帧/尾帧/视频/质检/超分/转场/重链逐镜可动；顶栏「🎬 集数卡」管片头「第 N 集」与片尾「未完待续/全剧终」（程序画卡面，可一键重画） |
 | 🖼️ 画布 | ![无限画布](docs/screenshots/p25/p25_05_canvas.png) | 节点式工作台：拖素材、连线即关系、改参考图不必回分镜页 |
 | 🎙️ 配音 | ![配音](docs/screenshots/p25/p25_06_voice.png) | 按角色锁音色、逐句配 TTS，时间轴按镜显示有没有视频 |
 | 📤 成片 | ![成片](docs/screenshots/p25/p25_08_export.png) | 拼接 + 混音 + 字幕烧录 + BGM 闪避；一键出 mp4 与 SRT |
@@ -145,7 +145,7 @@ edge-tts 在线（零显存零费用），**1262 个 · 11 组**（普通话男�
 | 1 | 项目 | 建项目、锁风格与题材 | `POST /api/projects`、`PUT /api/projects/{pid}` |
 | 2 | 剧本 | 大纲 → 分集 → 剧本 → 拆解 | `POST /api/projects/{pid}/outline`、`POST /api/episodes/{eid}/breakdown` |
 | 3 | 资产 | 候选确认 → 实体入库 → 设计图 | `POST /api/projects/{pid}/confirm-candidates`、`POST /api/regenerate` |
-| 4 | 分镜 | 首帧 / 尾帧 / 视频 / 质检 | `POST /api/episodes/{eid}/batch-frames`、`POST /api/shots/{sid}/frame` |
+| 4 | 分镜 | 首帧 / 尾帧 / 视频 / 质检 + 集数卡 | `POST /api/episodes/{eid}/batch-frames`、`POST /api/shots/{sid}/frame`、`POST /api/episodes/{eid}/cards` |
 | 5 | 配音 | 锁音色 → 逐句 TTS → SRT | `POST /api/episodes/{eid}/tts` |
 | 6 | 成片 | 拼接 + 混音 + 烧字幕 | `POST /api/episodes/{eid}/export-final` |
 | 7 | 剪辑 | 时间线 / 特效层 / 分轨 / 成片 | `POST /api/episodes/{eid}/edl/render`、`POST /api/episodes/{eid}/tracks/export` |
@@ -189,6 +189,11 @@ edge-tts 在线（零显存零费用），**1262 个 · 11 组**（普通话男�
 **质检（QC）。** 视觉模型（`qwen3-vl:2b`）按镜头卡逐项打分：人数 / 景别 / 道具 / 伪字与载体 / 多余物 / 动作 /
 道具比例 / 身份 / 画风 / 姿势解剖 / 分格 / 手部关键点。失败项翻成**定点修复动作**（`prop_boost` / `neg_boost` /
 `frames_boost` / `reseed` …），而不是一律换种子重掷。
+
+**集数卡（片头 / 片尾）。** 每集自动带两条**真分镜**：`idx=0` 的「剧名 / 第 N 集 / 集名 / 共 M 集」，以及 `idx=max+1` 的
+「未完待续 + 下集提示」或「全剧终」。卡面用 PIL 画（不经过扩散模型——模型写中文必糊成伪字），文案改完点分镜页顶栏
+「重画卡面」即换新；因为是分镜而不是贴片特效，时间轴、字幕、混音天然对齐。非末集/末集按"本集 idx 是否为项目内最大 idx"
+自动判定，补新集后旧卡会自动从「全剧终」改回「未完待续」。
 
 **视频。** H3 Turbo（20G，带原生音频）/ WAN2.1 480P / WAN2.2 首尾帧 Q4 / LTX-2.3 distilled / 无限时长口型；
 镜头间"向后重链"用上一镜尾帧接下一镜首帧；H3 Fun-ControlNet 可用 Previz 深度序列做相机控制。

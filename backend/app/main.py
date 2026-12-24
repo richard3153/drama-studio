@@ -156,6 +156,18 @@ async def _capture_main_loop():
     _q.spawn_bg(_radar.auto_loop())
     if _had_stale:
         _q.spawn_bg(_purge_comfy_orphans())
+    # 【#369】集数卡补齐：老项目（这版之前拆解的集）没有片头/片尾卡，
+    # 启动时静默补一遍（纯 PIL 绘制、单集 <0.2s、不动任何已生成产物）。
+    def _seed_episode_cards():
+        try:
+            from .services import episode_cards
+            with SessionLocal() as _db:
+                n = episode_cards.ensure_all(_db)
+            if n:
+                print(f"[#369] 启动补卡：{n} 集已补片头/片尾集数卡", flush=True)
+        except Exception as e:
+            print(f"[#369] 启动补卡失败（不影响启动）：{type(e).__name__} {e}", flush=True)
+    _q.spawn_bg(asyncio.to_thread(_seed_episode_cards))
 
 
 @app.on_event("shutdown")

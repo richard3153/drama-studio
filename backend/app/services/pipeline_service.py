@@ -20,8 +20,12 @@ from . import shot_service, voice_service
 
 
 def _collect(db, eid: int):
-    return db.scalars(select(Shot).where(Shot.episode_id == eid)
+    """本集"待生成"的镜头（按 idx）。**排除集数卡**（#369）：片头/片尾卡是程序画的
+    印刷体卡面，不参与首帧/视频/转场/重链——把它们混进来会让"第 1 镜的上一镜"
+    变成一张片头卡，接力链直接从卡片开始重绘，等于拿字幕去当画面锚点。"""
+    rows = db.scalars(select(Shot).where(Shot.episode_id == eid)
                       .order_by(Shot.idx)).all()
+    return [s for s in rows if not (getattr(s, "card_kind", "") or "").strip()]
 
 
 def _ok(p: str | None, pid: int | None = None) -> bool:
@@ -122,14 +126,16 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
     params: episode_id, ipa_weight?, chain?=True"""
     eid = params["episode_id"]
     shots = _collect(db, eid)
+    # _collect 已剔除集数卡（#369），这里的 body 只是给下面统计口径一个明确名字
+    body = shots
     use_chain = params.get("chain", True)
     # redo=True：不跳过已有首帧（换新管线/换模型后整集重出时用）
     redo = bool(params.get("redo"))
     n_cand = int(params.get("candidates") or 1)
-    todo = [s for s in shots if redo or not _ok(s.first_frame_path, s.project_id)]
-    update_progress(db, t, 0.02, f"批量首帧：待生成 {len(todo)}/{len(shots)} 镜")
+    todo = [s for s in body if redo or not _ok(s.first_frame_path, s.project_id)]
+    update_progress(db, t, 0.02, f"批量首帧：待生成 {len(todo)}/{len(body)} 镜")
     failed, chained, standalone = [], 0, 0
-    prev_by_idx = {s.idx: s for s in shots}
+    prev_by_idx = {s.idx: s for s in body}
     for i, sh in enumerate(todo):
         prev = prev_by_idx.get(sh.idx - 1)
         coro = None
@@ -176,9 +182,9 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
                     + (f"；补检 {qc_stat.get('total', 0)} 镜"
                        f"（过 {qc_stat.get('pass', 0)}/不合格 {qc_stat.get('fail', 0)}）"
                        if qc_stat else ""))
-    return {"total": len(shots), "generated": len(todo) - len(failed),
+    return {"total": len(body), "generated": len(todo) - len(failed),
             "chained": chained, "standalone": standalone,
-            "skipped": len(shots) - len(todo), "failed": failed, "qc": qc_stat}
+            "skipped": len(body) - len(todo), "failed": failed, "qc": qc_stat}
 
 
 async def batch_videos(db, t: TaskRecord, params: dict) -> dict:
@@ -208,6 +214,9 @@ async def batch_videos(db, t: TaskRecord, params: dict) -> dict:
     todo = []
     end_todo = []
     for s in shots:
+        # 【#369】_collect 已剔除集数卡；这里再挡一次，防止将来有人改 _collect
+        if (getattr(s, "card_kind", "") or "").strip():
+            continue
         if _ok(s.video_path, s.project_id) or not _ok(s.first_frame_path, s.project_id):
             continue
         if with_end and s.needs_end_frame and not _ok(s.end_frame_path, s.project_id):

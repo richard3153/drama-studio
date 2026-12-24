@@ -151,7 +151,7 @@ def _segment_filters(w: int, h: int, fps: float, speed: float, key: str,
 
 def _conform_video(clip: dict, w: int, h: int, fps: float, out: Path, *,
                    cfg: dict | None = None, look: str = "day",
-                   enter: str = "") -> float:
+                   enter: str = "", card: bool = False) -> float:
     """把一段裁到 [in,out) 并变速，输出统一参数中间件。返回成片时长。"""
     speed = float(clip.get("speed") or 1.0)
     cin, cout = float(clip["in"]), float(clip["out"])
@@ -163,7 +163,7 @@ def _conform_video(clip: dict, w: int, h: int, fps: float, out: Path, *,
     from . import edit_motion
     mot = cfg.get("motion") or {}
     still_motion = ""
-    if clip.get("kind") == "still" and mot.get("on", True):
+    if clip.get("kind") == "still" and mot.get("on", True) and not card:
         still_motion = edit_motion.still_filter(
             w, h, fps, dur, zoom=float(mot.get("zoom") or 0.10),
             pan=float(mot.get("pan") or 0.4),
@@ -736,6 +736,12 @@ def render(db, t: TaskRecord, params: dict) -> dict:
     shots = {s.idx: s for s in db.scalars(select(Shot).where(Shot.episode_id == eid)).all()}
 
     # 片头卡先行：它决定整条时间轴的后移量
+    # 【#369】集数卡已经落成分镜（片头卡 idx=0、片尾卡 idx=max+1），它们本身就在
+    # clips 里；这里必须先关掉特效层那张旧卡，否则一集会出现两张"第 N 集"。
+    if any(getattr(s, "card_kind", "") for s in shots.values()):
+        if (cfg.get("cards") or {}).get("on"):
+            print("[#369] 本集已含分镜级片头/片尾卡，跳过特效层卡片（避免重复）", flush=True)
+        cfg = {**cfg, "cards": {**(cfg.get("cards") or {}), "on": False}}
     head_card, tail_card = edit_fx.build_cards(cfg, project, episode, work, w, h, fps)
     offset = _dur(head_card) if head_card else 0.0
     if offset:
@@ -762,6 +768,11 @@ def render(db, t: TaskRecord, params: dict) -> dict:
         if scene_key not in look_cache:
             look_cache[scene_key] = edit_fx.look_of(scene_key, text)
         look = look_cache[scene_key]
+        # 【#369】卡镜不参与调色：卡面是程序画的近黑底 + 单一奶白字，
+        # 套「夜雨青蓝」这类 LUT 会让"第 3 集"泛蓝、奶白变灰，等于把字洗掉。
+        is_card = bool(getattr(sh, "card_kind", "") or c.get("card"))
+        if is_card:
+            look = "day"
         prev = clips[i - 1] if i else None
         style = "over"
         if (cfg.get("transition") or {}).get("on"):
@@ -786,7 +797,8 @@ def render(db, t: TaskRecord, params: dict) -> dict:
                     _cfg_seg["color_lut"] = _lut
             except Exception as _e:
                 print(f"[#364] 段间色差校正失败 s{c.get('shot_idx')}：{_e}", flush=True)
-        _conform_video(c, w, h, fps, seg, cfg=_cfg_seg, look=look, enter=enter)
+        _conform_video(c, w, h, fps, seg, cfg=_cfg_seg, look=look, enter=enter,
+                       card=is_card)
         segs.append(seg)
         if _conform_audio(c, aud):
             auds.append(aud)

@@ -104,6 +104,9 @@ def check(db, episode_id: int, shots=None, strict: bool | None = None) -> dict:
         shots = db.scalars(select(Shot).where(Shot.episode_id == episode_id)
                            .order_by(Shot.idx)).all()
     shots = sorted(list(shots or []), key=lambda s: s.idx)
+    # 【#369】片头/片尾集数卡不是剧作镜头（没有依赖/景别/承接语义），
+    # 混进校验会稳定报出"片尾卡没写 entry_state"这种假缺陷。
+    shots = [s for s in shots if not (getattr(s, "card_kind", "") or "").strip()]
     ledger = L.load(db, episode_id)
     if strict is None:
         strict = bool(ledger)

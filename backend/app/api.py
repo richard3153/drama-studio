@@ -3285,7 +3285,45 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "camera_rig": json.loads(getattr(s, "camera_rig_json", "") or "{}"),
         "camera_rig_video": (getattr(s, "camera_rig_video", "") or "")
                             if Path(getattr(s, "camera_rig_video", "") or "").is_file() else "",
+        # 【#369】集数卡：'' = 正常镜头；open/end/finale = 程序绘制的片头/片尾卡
+        "card_kind": getattr(s, "card_kind", "") or "",
     }
+
+
+class CardsIn(BaseModel):
+    force: bool = True      # True = 卡面重画（改了剧名/集名/集数之后用）；False = 只补缺的
+
+
+@router.post("/episodes/{eid}/cards")
+def build_episode_cards(eid: int, body: CardsIn | None = None):
+    """【#369】重建本集「片头集数卡 + 片尾未完待续/全剧终卡」（分镜级，纯 CPU 绘制）。
+
+    卡面用 PIL 画：剧名 / 第 N 集 / 集名 / 共 M 集，片尾按"是否最后一集"自动选
+    未完待续（带下集提示）或全剧终。不走模型、不占显存，0.1 秒一张。
+    """
+    from .services import episode_cards
+    force = True if body is None else bool(body.force)
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        res = episode_cards.ensure(db, eid, force=force)
+    if not res:
+        raise HTTPException(400, "本集还没有分镜，先拆解再建卡")
+    return {"episode_id": eid, **res}
+
+
+@router.post("/projects/{pid}/cards")
+def build_project_cards(pid: int, body: CardsIn | None = None):
+    """【#369】整个项目每集各补两张集数卡（幂等；老项目一次补齐用）。"""
+    from .services import episode_cards
+    force = True if body is None else bool(body.force)
+    with SessionLocal() as db:
+        p = db.get(Project, pid)
+        if not p:
+            raise HTTPException(404, "项目不存在")
+        res = episode_cards.ensure_project(db, pid, force=force)
+    return {"project_id": pid, "episodes": res, "count": len(res)}
 
 
 @router.get("/episodes/{eid}/shots")

@@ -7807,6 +7807,8 @@ async def compose_shot_plate(db, task, shot: Shot, project: Project, params: dic
                              ) -> Path:
     """出一张本镜的合成图并落库（`shots.composite_path`）。"""
     params = params or {}
+    if (getattr(shot, "card_kind", "") or "").strip():
+        raise RuntimeError("这是片头/片尾集数卡：卡面由程序绘制，不需要合成图")
     refs, used = _plate_refs(db, shot)
     if not refs:
         raise RuntimeError(f"镜头 #{shot.idx} 没有任何可用资产参考图（角色/场景/道具）")
@@ -7889,6 +7891,8 @@ async def batch_shot_plates(db, task, params: dict) -> dict:
     redo = bool(params.get("redo", False))
     shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
                        .order_by(Shot.idx)).all()
+    # 【#369】片头/片尾集数卡不吃合成图（卡面是程序画的印刷体，没有资产可合）
+    shots = [s for s in shots if not (getattr(s, "card_kind", "") or "").strip()]
     todo = [s for s in shots if redo or not (s.composite_path or "").strip()
             or not Path(s.composite_path).is_file()]
     # 【#361】双人镜跳过：它们在 `_gen_frame` 里走 `_qwen_multi_compose`（先出单人再合成），
@@ -7990,6 +7994,8 @@ async def qc_episode_frames(db, task, params: dict) -> dict:
     rows = db.scalars(select(Shot).where(Shot.episode_id == eid).order_by(Shot.idx)).all()
     todo = [s for s in rows if (s.first_frame_path or "").strip()
             and Path(s.first_frame_path).is_file()
+            # 【#369】集数卡是程序画的印刷体，没有生成误差，送 VL 只会被挑刺
+            and not (getattr(s, "card_kind", "") or "").strip()
             # 【#247】道具定格镜（程序画的道具静态图）不送 VL：没有生成误差，
             # 送检只会让模型在纸面上"看出"一个人/一堆字，把好帧标红。
             and not _still_prop_spec(s)
@@ -8256,6 +8262,9 @@ def preflight_episode(db, episode_id: int) -> dict:
         chars = db.scalars(select(Character).where(Character.project_id == project_id)).all()
         by_name = {c.name: c for c in chars}
     for s in shots:
+        # 【#369】集数卡不是剧作镜头：没有角色/场景/道具，也不该拦整集
+        if (getattr(s, "card_kind", "") or "").strip():
+            continue
         try:
             names = json.loads(s.characters_json or "[]") \
                 if isinstance(s.characters_json, str) else (s.characters_json or [])
@@ -8302,6 +8311,10 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
     shot = db.get(Shot, params["shot_id"])
     if not shot:
         raise RuntimeError("镜头不存在")
+    # 【#369】集数卡：卡面由程序绘制（PIL，印刷级中文），禁止任何模型重出——
+    # 扩散模型的"顺手重出首帧"会把「第 3 集」糊成一堆伪汉字。
+    if (getattr(shot, "card_kind", "") or "").strip():
+        raise RuntimeError("这是片头/片尾集数卡：卡面由程序绘制（分镜页「🎬 片头/片尾卡」可重建），不走模型出图")
     project = db.get(Project, shot.project_id)
     frame_type = params.get("frame_type", "first")
     # 【#359f】出图前先按当前资产库刷一遍外观锚：角色槽位改过版（P23 墨瞳从白衣魅魔
@@ -9547,6 +9560,10 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     shot = db.get(Shot, params["shot_id"])
     if not shot:
         raise RuntimeError("镜头不存在")
+    # 【#369】集数卡（片头/片尾）不做 i2v：卡面是程序绘制的印刷体中文，
+    # 任何视频模型都会把它重新"画"一遍并糊成伪汉字；成片里按静帧段处理即可。
+    if (getattr(shot, "card_kind", "") or "").strip():
+        raise RuntimeError("这是片头/片尾集数卡：卡面由程序绘制，不做视频生成（成片里按静帧段处理）")
     if not shot.first_frame_path or not Path(shot.first_frame_path).exists():
         raise RuntimeError("先出首帧再生成视频")
 

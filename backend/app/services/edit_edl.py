@@ -78,6 +78,9 @@ def _clip_from_shot(pid: int, eid: int, shot) -> dict | None:
         "shot_idx": shot.idx,
         "shot_id": shot.id,
         "kind": clip_kind,
+        # 【#369】集数卡（open/end/finale）：成片里按静帧段处理，且不加推拉——
+        # 对着一行"第 3 集"做缓推，字边会先糊掉。
+        "card": (getattr(shot, "card_kind", "") or ""),
         "src": src,
         "src_ver": Path(src).name,
         "in": 0.0,
@@ -169,9 +172,17 @@ def normalize(doc: dict, db=None, pid: int | None = None) -> dict:
         src_dur = max(src_dur, cout)
         clips_out.append({
             "id": str(c.get("id") or f"c{i + 1}"),
-            "shot_idx": int(c.get("shot_idx") or i + 1),
+            # 【#369 真 bug】这里原来是 `int(c.get("shot_idx") or i+1)`——片头卡 idx=0 被
+            # 当成"没给"，回落成 1，于是卡镜顶着第 1 镜的镜号：渲染端 shots.get(1) 拿到
+            # 的是真第 1 镜（没有 card_kind），卡就不再被识别成卡，缓推照样加上去。
+            # 0 是合法镜号，必须用"是不是 None"判，不能用真假值判。
+            "shot_idx": (int(c["shot_idx"]) if c.get("shot_idx") not in (None, "") else i + 1),
             "shot_id": c.get("shot_id"),
             "kind": kind,
+            # 【#369】卡镜标记必须原样穿过 normalize：渲染端靠它决定"这张图不要缓推"。
+            # 漏掉一层的后果是卡镜被当成普通静帧镜头，对着一行"第 3 集"做缩放，
+            # 字先糊再抖——查了半天以为是字体问题。
+            "card": str(c.get("card") or ""),
             "src": str(c.get("src") or ""),
             "src_ver": str(c.get("src_ver") or Path(str(c.get("src") or "")).name),
             "in": round(cin, 3),

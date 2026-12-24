@@ -222,6 +222,55 @@ const TRANS_LABEL = {
 const CAMERA_SPEEDS = [['slow', '慢'], ['normal', '正常'], ['fast', '快'], ['whip', '甩镜']]
 
 /* 批量生成操作条（M4/M5）：批量首帧 / 批量视频 / 一键全流程，幂等可重跑 */
+/* #369 集数卡条：片头「剧名 / 第 N 集 / 集名」和片尾「未完待续 / 全剧终」是程序用 PIL
+   画出来的**真分镜**（idx=0 与 max+1，card_kind 标记），不是渲染时贴的特效层——
+   所以它们天然进时间轴、字幕、混音，不用靠 offset 对位。
+   这里只回答两件事：卡在不在、改了剧名/集名之后怎么重画。 */
+function EpisodeCardsBar({ episodeId, onDone }) {
+  const [st, setSt] = useState({ open: null, end: null })
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const load = async () => {
+    try {
+      const sh = await get(`/episodes/${episodeId}/shots`)
+      const list = Array.isArray(sh) ? sh : []
+      setSt({ open: list.find(s => s.card_kind === 'open') || null,
+              end: list.find(s => s.card_kind === 'end' || s.card_kind === 'finale') || null })
+    } catch { /* 老后端没有 card_kind：保持"缺"，不阻塞页面 */ }
+  }
+  useEffect(() => { load() }, [episodeId])
+  const rebuild = async () => {
+    setBusy(true); setMsg('重画卡面…')
+    try {
+      const r = await post(`/episodes/${episodeId}/cards`, { force: true })
+      setMsg(`已重画：片头「${(r && r.open && r.open.big) || '—'}」/ 片尾「${(r && r.end && r.end.big) || '—'}」`)
+      await load()
+      onDone && onDone()
+    } catch (err) { setMsg('重画失败：' + err.message) }
+    setBusy(false)
+  }
+  const one = (s) => (s
+    ? `#${s.idx} ${s.card_kind === 'finale' ? '全剧终' : s.card_kind === 'end' ? '未完待续' : '集数卡'} · ${Number(s.duration) || 3}s`
+    : '缺')
+  if (!st.open && !st.end) return null
+  return (
+    <div className="row" style={{ alignItems: 'center', gap: 10, fontSize: 12,
+      background: 'var(--panel, #17181c)', border: '1px solid var(--line, #2a2c33)',
+      borderRadius: 10, padding: '8px 12px', margin: '0 0 10px' }}>
+      <span style={{ fontWeight: 600 }}>🎬 集数卡</span>
+      <span style={{ color: 'var(--dim)' }} title="片头卡：剧名 / 第 N 集 / 集名 / 共 M 集（M>1 才显示）">
+        片头 {one(st.open)}
+      </span>
+      <span style={{ color: 'var(--dim)' }} title="片尾卡：非末集=未完待续（带下集提示），末集=全剧终">
+        片尾 {one(st.end)}
+      </span>
+      <button className="small ghost" disabled={busy} onClick={rebuild}
+        title="改了剧名 / 集名 / 集数后重画卡面。纯 CPU 绘制，约 0.2 秒，不占显存">重画卡面</button>
+      {msg && <span style={{ color: 'var(--dim)' }}>{msg}</span>}
+    </div>
+  )
+}
+
 function BatchBar({ episodeId, onDone }) {
   const [busy, setBusy] = useState('')
   const [msg, setMsg] = useState('')
@@ -424,6 +473,7 @@ function StoryboardPage({ project, setStage, wizardStage = 'storyboard' }) {
         </div>}
       {selId && !hasShots &&
         <div className="page-sub">该集还没有镜头数据 —— 先去「剧本」页完成结构化拆解，再回到这里。</div>}
+      {selId && hasShots && <EpisodeCardsBar episodeId={selId} onDone={() => setHasShots(h => h)} />}
       {selId && hasShots && <BatchBar episodeId={selId} onDone={() => setHasShots(h => h)} />}
       {selId && <ShotsBoard key={selId} episodeId={selId} projectId={project.id} styleLock={project.style_preset} />}
       <WizardBar stage={wizardStage} setStage={setStage} />
@@ -1921,6 +1971,12 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
           {/* 卡片头 */}
           <div className="shot-head">
             <span className={`shot-idx ${st}`}>#{s.idx}</span>
+            {s.card_kind
+              ? <span className="badge done" style={{ marginRight: 6 }}
+                  title="程序绘制的中文卡面（PIL），不走扩散模型——模型写中文必糊成伪字。作真分镜进时间轴，所以字幕/配音自动对位">
+                  🎬 {s.card_kind === 'open' ? '片头集数卡' : s.card_kind === 'end' ? '片尾·未完待续' : '片尾·全剧终'}
+                </span>
+              : null}
             <span className="shot-spec">{Number(s.duration) || 5}s · {s.shot_size}
               {s.framing_end && s.framing_end !== s.shot_size ? ` → ${s.framing_end}` : ''} · {s.camera_move || '固定'}/{s.camera_speed || 'normal'}
               {s.camera_rig && Object.keys(s.camera_rig).length ? <span style={{ color: 'var(--accent-strong)' }} title="线控运镜：本镜机位有数值化轨迹（导演台 🎛 里改）"> · 🎛 线控</span> : null}
@@ -1946,12 +2002,12 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
             <span className={`badge ${st === 'done' ? 'done' : st === 'half' ? 'paused' : 'pending'}`}
               style={{ marginLeft: s.qc_status ? 6 : 'auto' }}
               title={`内部状态 ${s.status || 'planned'}`}>
-              {st === 'done' ? '已出片' : st === 'half' ? '仅首帧' : '待生成'}
+              {s.card_kind ? '卡镜' : st === 'done' ? '已出片' : st === 'half' ? '仅首帧' : '待生成'}
             </span>
           </div>
           {/* #323 承接条：把"前后关联"摊在卡片上——上一镜是什么、怎么接进来、下一镜要接什么。
               分镜原来是 18 张互不相干的卡，只看单卡永远看不出连贯性。 */}
-          <div className="shot-bridge" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center',
+          {!s.card_kind && <div className="shot-bridge" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center',
             gap: 6, fontSize: 11, color: 'var(--dim)', margin: '4px 0 2px', lineHeight: '16px' }}>
             <span title="上一镜（景别/主体/动作）">
               ↑ {prev ? `#${prev.idx} ${prev.shot_size} · ${(prev.characters || []).length ? (prev.characters || []).join('/') : '空镜'} — ${(prev.subject_action || '').slice(0, 16)}`
@@ -1967,7 +2023,13 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
               {next ? `#${next.idx} ${next.shot_size} · ${(next.characters || []).length ? (next.characters || []).join('/') : '空镜'}`
                 : '收场镜（片尾）'}
             </span>
-          </div>
+          </div>}
+          {s.card_kind
+            ? <div style={{ fontSize: 11, color: 'var(--dim)', margin: '4px 0 2px', lineHeight: '16px' }}
+                title="卡镜是纯图形，没有表演层面的前后承接：不进接力链，也不参与 shot_guard 体检">
+                卡镜说明：程序按剧名/集名/集数绘制的转场卡，时长 {Number(s.duration) || 3}s，不经过模型生成与质检
+              </div>
+            : null}
           {/* #329 切入/转出：把上一镜结尾的可见状态摊开，卡片单看也能知道"从哪接上" */}
           {(s.entry_state_cn || s.exit_state_cn) &&
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: 11,
@@ -1992,9 +2054,10 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
               {/* 有视频时不再单独显示首帧缩略图：视频第一帧即首帧，避免重复占位 */}
               {!s.video_path &&
                 <div className="shot-thumb-wrap">
-                  <div>首帧{s.first_frame_path ? '' : '（未生成）'}</div>
+                  <div>{s.card_kind ? '卡面（程序绘制）' : `首帧${s.first_frame_path ? '' : '（未生成）'}`}</div>
                   {s.first_frame_path
                     ? <img src={`/api/shots/${s.id}/frame-file?which=first&t=${Date.now()}`} className="shot-thumb"
+                        style={s.card_kind ? { width: 200, height: 'auto', borderRadius: 6 } : undefined}
                         onClick={() => window.open(`/api/shots/${s.id}/frame-file?which=first`)} />
                     : <div className="shot-empty" style={{ width: 128, height: 72 }}>待生成</div>}
                 </div>}
@@ -2005,7 +2068,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     className="shot-thumb" style={{ width: 128, height: 72, objectFit: 'cover', borderColor: 'rgba(122,211,160,.45)' }}
                     onClick={() => window.open(`/api/asset-file-by-path?path=${encodeURIComponent(s.composite_path)}&p=${projectId}`)} />
                 </div>}
-              <div className="shot-thumb-wrap">
+              <div className="shot-thumb-wrap" style={s.card_kind ? { display: 'none' } : undefined}>
                 <div>尾帧{s.end_frame_path ? '' : (s.needs_end_frame ? '（未生成）' : '（固定镜·无需）')}</div>
                 {s.end_frame_path
                   ? <img src={`/api/shots/${s.id}/frame-file?which=end&t=${Date.now()}`} className="shot-thumb"
@@ -2057,7 +2120,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                 </div>) : null}
             </div>
 
-            <div className="shot-thumb-wrap">
+            <div className="shot-thumb-wrap" style={s.card_kind ? { display: 'none' } : undefined}>
               <div>视频{s.video_path ? '' : '（未生成）'}</div>
               {s.video_path
                 ? <video controls preload="metadata"
@@ -2068,7 +2131,9 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     {s.first_frame_path ? '有首帧，可生成视频' : '需先生成首帧'}</div>}
             </div>
 
-            <div className="shot-ops">
+            {/* #369 卡镜不给生成按钮：后端这三条通道对 card_kind 直接抛「卡面由程序绘制」，
+                留着按钮只会让用户点出一串必报错的假入口。改文案/换卡面走顶栏「重画卡面」。 */}
+            <div className="shot-ops" style={s.card_kind ? { display: 'none' } : undefined}>
               <div className="ops-row">
                 <span className="ops-label" title="九宫格拼版的 IPAdapter 锁脸强度（首帧已走 Qwen，不经 IPA）">九宫格锁脸
                   <select value={ipaW} onChange={e => setIpaW(Number(e.target.value))} style={{ marginLeft: 4, width: 'auto', fontSize: 11, padding: '2px 16px 2px 4px', backgroundPosition: 'right 2px center' }}>

@@ -260,6 +260,10 @@ class Shot(Base):
     # 同一镜出 N 个候选，逐张质检，AI 按分数排序、人再一眼挑定。存的是
     # [{"path","seed","score","verdict","note","selected"}]，选中那张同时写进 first_frame_path。
     candidates_json: Mapped[str] = mapped_column(Text, default="[]")
+    # 【#369】集数卡：'' = 正常镜头；'open' = 片头集数卡；'end' = 片尾「未完待续」；
+    # 'finale' = 片尾「全剧终」（本剧最后一集）。卡面由程序用 PIL 画（中文不糊），
+    # 首帧即卡面，随 EDL 进成片；这类镜头禁止走模型出图/出视频/质检。
+    card_kind: Mapped[str] = mapped_column(String(12), default="")
     status: Mapped[str] = mapped_column(String(24), default="planned")   # planned/first_ready/end_ready/video_ready
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
@@ -462,6 +466,8 @@ def _migrate():
         ("camera_rig_video", "TEXT DEFAULT ''"),
         # 【#361】合成图（资产→图生图→首帧→视频 里的第二步产物）
         ("composite_path", "TEXT DEFAULT ''"),
+        # 【#369】集数卡标记（open/end/finale），空=正常镜头
+        ("card_kind", "VARCHAR(12) DEFAULT ''"),
         ],
     }
     with engine.connect() as conn:
