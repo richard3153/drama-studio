@@ -1,5 +1,36 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#387 拆解阶段直接写 `char_looks`，不再靠 preflight 回填（2026-12-25）**
+
+  **根因**：P26 现场查库发现 `result.candidates.characters` 三条记录**只有 `name` + `description`**，
+  schema 要求的 identity / appearance / face / hair / clothing 全空 —— 拆解 LLM 根本没填。
+  于是装配提示词时 `_flatten_slots()` 返回空串，`_char_short()` 只剩兜底肤色：
+  s1「light warm skin tone」、s3 双人镜「warm skin, warm skin」，26 镜的 `char_looks_json`
+  实质等于没有外观锚。人物长相/肤色跨镜漂移、只能靠 IPAdapter 猜，然后是 preflight
+  把这 26 镜"回填"一次（`looks_filled: 26`）——每次开跑都要靠入口体检救一次。
+
+  **修法（两处）**：
+  1. 新增 `prefill_new_characters()`，在拆解尾段（`_finalize_scenes` 之后、
+     `_assemble_shot_prompts` 之前）对槽位为空的候选角色调一次 `prefill_candidates_batch()`
+     —— 与「确认候选」完全同一套补设计（同一套时代硬约束、配饰证据清洗、面部/发型/服装三件套复检），
+     分批 6 个 / 90 s（CPU 模式 3 个 / 240 s），超时或失败静默降级，不阻断拆解。
+     补完写回 `new_chars` 的 dict，本次装配算出的 `char_looks` 直接随镜头落库。
+  2. 拆解 prompt 增加硬要求：`new_characters` 的 identity / appearance / face / hair / clothing
+     五项不许留空，只给 name + description 的角色下游会变成「没有长相的人」。
+
+  **实测（P26 三个真实角色，只喂 name + description）**：3/3 补齐，1 批约 1 分钟。
+  - 顾长风 → `male, black wool trench coat over white dress shirt, light warm skin tone,
+    short cropped black hair with visible graying at temples, silver pocket watch on left wrist`
+  - 阿七 → `male, grey raincoat over white shirt, small mole on left cheek, light warm skin tone,
+    messy black hair tied back loosely, thin silver chain necklace`
+  - 陆远山 → `male, dark brown double-breasted suit, small scar under left eye, light warm skin tone,
+    greying hair receding at temples, gold signet ring on right hand`
+
+  服装 + 痣/疤 + 肤色 + 发型 + 标志配饰五项齐活，这才是能跨镜锁人的锚点。
+  副作用：`breakdown` 返回的候选已带满槽位，`confirm-candidates` 不再需要补设计，
+  第 ③ 条「同步补 17 个槽位 >60 s」的超时问题也一并消失。
+  脚本 `backend/_test387.py`（`_` 前缀不入库）。
+
 - **#386 17 张界面全部重截（换 Playwright），并新开 P26 民国悬疑冒烟（2026-12-25）**
 
   **截图为什么要重做**：README 顶部十页是 2026-12-24 的 P25 图，配置七页还是 12-21 的 P21 图；

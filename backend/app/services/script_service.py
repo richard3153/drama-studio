@@ -4200,6 +4200,11 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "输出 JSON，结构严格遵守：\n" + schema +
         "\n要求：\n"
         "- characters/scene/props 只能引用资产清单中的名字；清单没有的新实体放入 new_*（同样格式）\n"
+        # 【#387】P26 现场：拆解只回 name + description，下游 `_char_short` 拼不出外观，
+        # 26 镜的 char_looks 实质为空，人物的脸和肤色跨镜漂移。槽位必须当场写满。
+        "- **new_characters 的槽位必填**：identity / appearance / face / hair / clothing 五项一个都不能留空"
+        "（英文短语，如 `male, mid thirties, detective, 178cm` / `oval face, sharp brows, mole under left eye`），"
+        "accessories / expression / pose / palette 按需填；只给 name + description 的角色下游会变成「没有长相的人」\n"
         "- new_props 只列核心叙事道具（推动剧情的信物/武器）与角色连接道具（与人物强绑定的随身物），"
         "并给 category=core/bond；货架、门窗等环境陈设一律不列（它们属于场景槽位 elements）\n"
         "- **带字的纸一律列进 props（硬性要求，2026-12-09 用户口径）**：名单 / 名册 / 车票 / 票据 / "
@@ -6804,6 +6809,18 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     # 没有任何镜头引用的场景候选 → 丢弃，不为它白跑一次场景板
     _finalize_scenes(all_shots, assets, new_scenes, prop_notes)
 
+    # 【#387】候选角色外观槽位补全：必须赶在 `_assemble_shot_prompts` 之前，
+    # 否则 char_looks 又是空的，26 镜的外观锚照样要靠 preflight 回填。
+    # 这里是拆解流程里唯一一次"补设计"的调用点（与 confirm-candidates 同一套 prefill）。
+    update_progress(db, task, 0.938, "角色外观补全：给拆解新发现的角色补齐身份/脸/发型/服装槽位")
+    _pf_n = await prefill_new_characters(
+        db, ep.project_id, preset, getattr(project, "genre", "") or "",
+        new_chars, ep_label=f"（ep{ep.id}）")
+    if _pf_n:
+        prop_notes.setdefault("prefilled_characters", []).extend(
+            [f"{_s(c.get('name')).strip()}(外观已补全)" for c in new_chars
+             if not cand_slots_weak(c)])
+
     update_progress(db, task, 0.94, "镜头语法体检：尺度阶梯 / 转场配额 / 补镜清单")
     from . import shot_grammar
     grammar = shot_grammar.apply(all_shots)   # 就地重标 transition_in，产出体检与补镜建议
@@ -7442,6 +7459,83 @@ def _umbrella_guard(prompt: str, cn_text: str) -> str:
         return out
     return (f"{out}, the umbrella is held open overhead, its canopy spread above the character, "
             "the shaft gripped in one raised hand")
+
+
+_CAND_LOOK_KEYS = ("identity", "appearance", "face", "hair", "clothing")
+
+
+def cand_slots_weak(c: dict) -> bool:
+    """候选角色的外观槽位是否"等于没有"。
+
+    只判"能不能拼出外观锚"，不判设计好坏：identity/appearance/face/hair/clothing
+    全空时 `_flatten_slots` 返回空串，`_char_short` 只剩一个肤色词，
+    这种镜头提示词等于没写人长什么样。
+    """
+    return not any(_clean((c or {}).get(k)) for k in _CAND_LOOK_KEYS)
+
+
+async def prefill_new_characters(db, project_id: int, preset: str, genre: str,
+                                 new_chars: list[dict], ep_label: str = "") -> int:
+    """【#387】拆解尾段：把只有名字+描述的候选角色补成可渲染的外观设计，返回补全个数。
+
+    现场（P26 民国悬疑，2026-12-25）：拆解 LLM 返回的 `new_characters` 只有
+    `name` + `description`，identity/appearance/face/hair/clothing 全空 →
+    `_char_short` 只能拼出「light warm skin tone」，26 镜的 `char_looks_json`
+    实质为空（多人镜连肤色都只剩「warm skin」），人物一致性完全交给 IPAdapter 猜，
+    肤色一镜深一镜浅、长相跨镜漂移；入口体检再把这 26 镜"回填"一次，等于
+    每次开跑都要靠 preflight 救。
+
+    修法：拆解装配提示词**之前**，对槽位为空的角色调一次与「确认候选」同一套
+    `prefill_candidates_batch`（同一套时代硬约束、同一套配饰证据清洗），
+    补完写回 `new_chars` 的 dict；随后 `_assemble_shot_prompts` 算出的
+    `char_looks` 就是真正的外观锚，直接随镜头落库，preflight 不再需要兜底。
+
+    失败/超时只影响外观词粗细，不阻断拆解（任何异常都吞掉）。
+    """
+    weak = [c for c in (new_chars or [])
+            if _s(c.get("name")).strip() and cand_slots_weak(c)]
+    if not weak:
+        return 0
+    items = [{"entity_type": "character",
+              "name": _s(c.get("name")).strip(),
+              "description": c.get("description") or ""} for c in weak]
+    try:
+        from .. import settings as _settings
+        _cpu = str(_settings.get("server", "ollama_num_gpu", "") or "").strip() == "0"
+    except Exception:
+        _cpu = False
+    bs, to = (3, 240) if _cpu else (6, 90)
+    got: dict = {}
+    for i in range(0, len(items), bs):
+        try:
+            part = await asyncio.wait_for(
+                prefill_candidates_batch(db, project_id, items[i:i + bs],
+                                         genre=genre, style_hint=preset), timeout=to)
+        except asyncio.TimeoutError:
+            print(f"[#387] 角色槽位补全超时（{to}s，第 {i // bs + 1} 批）{ep_label}", flush=True)
+            part = {}
+        except Exception as e:
+            print(f"[#387] 角色槽位补全失败（第 {i // bs + 1} 批）："
+                  f"{type(e).__name__}: {e}{ep_label}", flush=True)
+            part = {}
+        if part:
+            got.update(part)
+    hit = 0
+    for c in weak:
+        slots = got.get(("character", _s(c.get("name")).strip())) or {}
+        if not isinstance(slots, dict) or not slots:
+            continue
+        for k, v in slots.items():
+            if v and not _clean(c.get(k)):
+                c[k] = v
+        if not cand_slots_weak(c):
+            hit += 1
+    if hit:
+        print(f"[#387] 拆解阶段补齐 {hit}/{len(weak)} 个候选角色的外观槽位"
+              f"（char_looks 随本次拆解落库）{ep_label}", flush=True)
+    elif weak:
+        print(f"[#387] 角色槽位补全未生效：{len(weak)} 个候选仍只有名字{ep_label}", flush=True)
+    return hit
 
 
 async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],
