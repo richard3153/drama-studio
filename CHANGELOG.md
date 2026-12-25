@@ -15,13 +15,18 @@
 
   **冒烟（P26 民国悬疑，纯 API 路径）**：建项目 + 大纲 48 秒（3 角色）；剧本 2 分 00 秒；
   拆解 34 分（6 场景 / 26 实镜 / 97 秒）；集数卡自动补 idx 0「第 1 集」+ idx 27「全剧终」；
-  确认候选 3 角色 6 场景 8 道具 = 17 张资产图入队（2593–2609）。
+  确认候选 3 角色 6 场景 8 道具 = 17 张资产图（10:00 入队 → 11:11 全部落地，串行队列约 1 小时）；
+  preflight ok → `full-pipeline` 任务 2610 起跑（70 步：合成图 → 首帧 → 视频 → TTS → 成片）。
 
-  **四个真发现**：
+  **五个真发现**：
   ① 道具抽取无时代/整体性判定 —— 民国剧抽出「手机（出现 7 次）」，还把「枪口」与「枪」并列成两个道具；
-  ② `POST /projects` 不带风格就落到默认 `anime_2d`，API 建的项目全按 2D 动漫走（UI 建项目时是先选风格）；
+     资产图里道具第一位就是翻盖手机（`docs/img/p26_assets_smoke.png`）；
+  ② `POST /projects` 不带风格就落到默认 `anime_2d`，API 建的项目全按 2D 动漫走（民国探长被画成现代西装）；
   ③ `confirm-candidates` 同步补 17 个槽位耗时 >60 s，客户端超时会误判失败，服务端其实已把任务排完；
-  ④ `GET /episodes/{eid}/breakdown` 返回的是任务记录，候选在 `result.candidates`，按 `bd["characters"]` 取恒为空。
+  ④ `GET /episodes/{eid}/breakdown` 返回的是任务记录，候选在 `result.candidates`，按 `bd["characters"]` 取恒为空；
+  ⑤ 拆解漏填 `char_looks`，靠 preflight 回填 26 镜（`looks_filled: 26`）—— 一致性没崩，但这步本该在拆解里做完。
+
+  **文档校准**：README 的「路由 206 / service 66」已过时，实测 **234 条路由、86 个 service 文件**。
 
 - **#385c ref2va 架 4 步蒸馏 LoRA：兼容成立，但只对有尾帧的镜划算（2026-12-25）**
 
