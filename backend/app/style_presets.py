@@ -68,8 +68,11 @@ STYLE_PRESETS = {
         "style_lock": ("3D chinese animation style, oriental stylized characters, smooth stylized skin, "
                        "flowing cloth simulation, glowing vfx, cinematic bloom, "
                        # 【#320】P17 s1 出成真人剧照：风格锁只写"3D 动画"在 init=场景图的高 denoise
-                       # 出图里压不住写实倾向，明写"非实拍"这一句把材质与皮肤往渲染推。
-                       "clearly a stylized 3D render, not a photograph, no real skin pores"),
+                       # 出图里压不住写实倾向。原先是写 "not a photograph, no real skin pores"——
+                       # 正向里写否定句会稀释正向权重（也违反"正向禁写 no X"的口径，见 #388-R）：
+                       # 现在正向只留"渲染/雕塑化"的正面描述，照片与毛孔一律搬到 negative。
+                       "hand-authored CG surfacing, sculpted stylized facial planes, "
+                       "matte painted highlights"),
         "motion_hint": "衣袂飘飞、法术光效、发丝物理飘动",
     },
     # ---------- 国风 / 东方 ----------
@@ -182,8 +185,13 @@ STYLE_PRESETS = {
     },
     "game_cg": {
         "category": "插画数字", "label": "游戏CG",
-        "style_lock": ("game CG style, unreal engine 5 render, photorealistic materials, "
-                       "cinematic lighting, ray tracing"),
+        # 【#388-R】用户拍板：与 cinematic_film 区分度太低（P28 出图观感就是写实电影）。
+        # 加"非照片的媒材锚"：只写正向的引擎渲染特征（物理着色、次表面缺席的雕塑面、
+        # 屏幕空间光效、镜面锐利），照片/胶片/毛孔搬进 negative（见 STYLE_NEG_EXTRA）。
+        "style_lock": ("AAA game engine cinematic, real-time engine render look, physically "
+                       "based shaders, sculpted matte surfaces with crisp specular breakup, "
+                       "screen-space reflections and bloom, stylized hero-asset modelling, "
+                       "clearly engine-rendered CG rather than live-action footage"),
         "motion_hint": "剧烈环境互动、爆炸烟尘、动态模糊",
     },
     "fantasy_art": {
@@ -528,6 +536,23 @@ CHAR_VIEW_NEG = ("headshot, portrait crop, bust shot, close-up, upper body only,
 # 单人立绘
 CHAR_SINGLE_SPEC = ("single character, full body, front facing, plain background, "
                     "no other characters, no text")
+
+# 【#388-R】风格级的"照片味"负向：正向提示词一律不写 no X（会稀释正向权重），
+# 该被压掉的东西只走 negative。原来 guofeng_3d 把 "not a photograph, no real skin pores"
+# 写在 style_lock 里，等于拿正向预算去说一句否定；game_cg 反过来缺这条，
+# 出图跟 cinematic_film 几乎分不出来（用户拍板要加媒材锚）。
+STYLE_NEG_EXTRA = {
+    "guofeng_3d": ("photograph, photographic realism, film still, DSLR photo, "
+                   "real skin pores, skin blemishes, live-action footage"),
+    "pixar_3d": ("photograph, film still, DSLR photo, real skin pores"),
+    "game_cg": ("live-action photograph, film still, DSLR photo, real skin pores, "
+                "cinematic grade from a real camera, documentary footage"),
+}
+
+
+def style_neg_extra(preset_key: str) -> str:
+    """风格级"照片味"负向词块（#388-R）。没配就回空串。"""
+    return STYLE_NEG_EXTRA.get(str(preset_key or ""), "")
 # 角色板（参考图提炼：主立绘+三视图+面部/妆造/饰品/服饰细节+表情集+Q版形象+配色卡）
 CHAR_BOARD_SPEC = ("professional character design board layout: one large full-body main "
                    "illustration on the left, three views (front, side, back) top right, "
@@ -1558,23 +1583,140 @@ _SHOULDER_EN = ("pauldron", "spaulder", "shoulder pad", "shoulder guard",
                 "shoulder cape", "epaulette")
 
 
-def char_view_neg_extra(slots: dict) -> str:
+_BARE_BODY_MARK = ("bare ", "bare-", "bare chest", "shirtless", "topless",
+                   "scaled body", "covered in scales", "scales covering",
+                   "fur covering", "exposed torso", "裸露", "赤膊", "鳞甲", "兽身")
+_ARMOUR_MARK = ("pauldron", "armour", "armor", "shoulder guard", "vambrace", "gauntlet",
+                "cuirass", "cybernetic", "mechanical arm", "prosthetic", "甲", "护肩", "义肢")
+
+
+def is_bare_body(slots: dict) -> bool:
+    """槽位明确写"裸身/鳞甲/毛皮覆盖" → 不是穿布料的角色（#388-Y）。"""
+    low = _slot_blob(slots).lower()
+    return any(t in low for t in _BARE_BODY_MARK)
+
+
+def char_view_neg_extra(slots: dict, preset_key: str = "") -> str:
     """四视角负面补充：压掉槽位里没有的肩部装甲（#388-P）。无补充返回空串。"""
     blob = _slot_blob(slots)
     low = blob.lower()
-    if any(t in blob for t in _SHOULDER_ZH) or any(t in low for t in _SHOULDER_EN):
+    out = []
+    if not (any(t in blob for t in _SHOULDER_ZH) or any(t in low for t in _SHOULDER_EN)):
+        out.append("shoulder pauldron, spaulder, shoulder armour plate, shoulder guard, "
+                   "asymmetrical armour, armour on both arms")
+        # 【#388-Y】裸身兽人：肩甲压掉还不够，实测会长出一块机械肩甲（正/背各偏一边）。
+        # 槽位里根本没写护具/义肢时，把机械件一并压死。
+        if is_bare_body(slots) and not any(t in low for t in _ARMOUR_MARK):
+            out.append("mechanical shoulder joint, cybernetic implant, metal harness, "
+                       "robot parts, bolted armour plate, power armour")
+    # 【#388-T P29 现场】草鞋出成现代皮质凉鞋：鞋是"时代感"最容易漏的一处，
+    # 正向写死编织稻草/麻绳的具体做法，现代鞋只走负向。
+    if _is_straw_shoe(slots, preset_key):
+        out.append("modern leather sandals, rubber flip-flops, sneakers, dress shoes, "
+                   "branded sports shoes, plastic straps")
+    return ", ".join(out)
+
+
+_STRAW_SHOE_ZH = ("草鞋", "稻草鞋", "麻鞋", "芒鞋", "布鞋", "草履")
+_STRAW_SHOE_EN = ("straw sandal", "straw shoe", "woven sandal", "hemp sandal",
+                  "cloth shoe", "espadrille")
+# 古装/仙侠题材里「sandals」「凉鞋」这种笼统写法，默认就是草鞋（P29 孩童A 槽位写
+# "flat sandals"，出成皮质凉鞋）。但这套话术只在古装/仙侠的风格档里成立：现代剧写
+# sandals 就是真的凉鞋，不能给它套草鞋。
+_PREINDUSTRIAL_PRESETS = {"guofeng_3d", "guofeng_ink", "gongbi", "xianxia", "guochao",
+                          "guoman", "ukiyoe"}
+_GENERIC_SANDAL = ("sandal", "sandals", "凉鞋", "slip-on shoe", "slipper")
+_MODERN_SHOE_MARK = ("sneaker", "running shoe", "running sandal", "trail sandal",
+                     "sport", "athletic", "high heel",
+                     "soccer", "football boot")
+
+
+def _is_straw_shoe(slots: dict, preset_key: str = "") -> bool:
+    blob = _slot_blob(slots)
+    low = blob.lower()
+    if any(t in blob for t in _STRAW_SHOE_ZH) or any(t in low for t in _STRAW_SHOE_EN):
+        return True
+    if str(preset_key or "") in _PREINDUSTRIAL_PRESETS:
+        if any(t in low for t in _GENERIC_SANDAL) and not any(t in low for t in _MODERN_SHOE_MARK):
+            return True
+    return False
+
+
+def footwear_clause(slots: dict, preset_key: str = "") -> str:
+    """前工业/古装剧的鞋（#388-T）。命中草鞋/布鞋时给具体做法，否则空串。"""
+    if not _is_straw_shoe(slots, preset_key):
         return ""
-    return ("shoulder pauldron, spaulder, shoulder armour plate, shoulder guard, "
-            "asymmetrical armour, armour on both arms")
+    return ("footwear is hand-braided woven straw sandals: flat plaited straw sole, "
+            "hemp cord toe straps tied in a knot, natural straw colour with slight "
+            "uneven braiding, worn dark at the toe edge")
+
+
+# 【#388-S 用户拍板】兽形角色统一走「人形兽人」：三视图是站姿三格版式，
+# 四足体型表达不出来（P28 黑煞槽位写 four-legged，出图永远人形直立、还多一条腿）。
+# 约定：槽位先经 humanize_beast_slots() 改写成"直立兽人"，再看肢体数。
+# 想恢复四足，把 _QUAD_AS_BIPED 设成 False 并单独做四足侧视版式。
+_QUAD_AS_BIPED = True
+
+_QUAD_REPL = (
+    ("four-legged beast body", "anthropomorphic bipedal beast body standing upright"),
+    ("four legged beast body", "anthropomorphic bipedal beast body standing upright"),
+    ("quadruped form", "anthropomorphic bipedal form"),
+    ("massive quadruped", "massive anthropomorphic biped"),
+    ("four-legged", "bipedal"),
+    ("four legged", "bipedal"),
+    ("quadrupedal", "bipedal"),
+    ("quadruped", "anthropomorphic biped"),
+    # 【#388-S 复测】只改 identity 不够：P28 黑煞的 appearance 里另写了 "four legs"，
+    # 于是提示词同时出现"直立兽人"和"四条腿"，底模照样多画一条腿。
+    ("four legs", "two legs"),
+    ("four arms", "two arms"),
+    ("4 legs", "two legs"),
+    ("四条腿", "两条腿"),
+    ("六条腿", "两条腿"),
+    ("多足", "两足"),
+    ("on all fours", "standing upright on two digitigrade legs"),
+    ("四足兽形", "人形直立兽人"),
+    ("四足", "人形直立"),
+    ("兽形", "兽人形态"),
+    ("四脚着地", "双脚着地"),
+    ("四脚", "两脚"),
+    ("爬行", "直立行走"),
+)
+
+
+def humanize_beast_slots(slots: dict) -> dict:
+    """把"四足兽形"类槽位改写成"人形直立兽人"（#388-S）。
+
+    P28 黑煞：槽位 `four-legged beast body, massive quadruped form`，三视图却永远是
+    人形站立（站姿三格版式不表达四足），还多次多出一条腿。槽位与画面互相打架时，
+    观众看到的是"设定写猛兽、画面是人"，而且每次重渲都在两种形态之间跳。
+    这里在**出图入口**把槽位统一成人形兽人，设定、资产、分镜从此同一套。
+    """
+    if not _QUAD_AS_BIPED or not isinstance(slots, dict) or not slots:
+        return slots
+    out = dict(slots)
+    changed = False
+    for k in ("identity", "appearance", "body", "build", "face"):
+        v = out.get(k)
+        if not isinstance(v, str) or not v:
+            continue
+        nv = v
+        for a, b in _QUAD_REPL:
+            if a in nv:
+                nv = nv.replace(a, b)
+        if nv != v:
+            out[k] = nv
+            changed = True
+    if changed:
+        out["_quad_to_biped"] = True
+    return out
 
 
 def creature_limb_clause(slots: dict) -> str:
     """非人角色的肢体计数锁定（#388-H）。命中返回约束句，否则空串。
 
-    分两档，不能一律"两臂两腿"：兽形四足（"four-legged / quadruped / 四足 / 兽形"）
-    的角色若被写成两腿，等于把猛兽改成人形；人形兽人则相反。
-    P28 黑煞的槽位写的是 `four-legged beast body, massive quadruped form`，
-    而三视图出成人形站立、正视图还多出一条腿——两种错都来自"肢体数没说清"。
+    默认按「人形兽人」写（#388-S）：两臂两腿一尾、反关节腿四视角同一组。
+    只有把 _QUAD_AS_BIPED 关掉、且槽位仍是四足时，才走四足分支。
     """
     blob = _slot_blob(slots)
     if not blob:
@@ -1582,7 +1724,8 @@ def creature_limb_clause(slots: dict) -> str:
     low = blob.lower()
     _QUAD = ("four-legged", "four legged", "quadruped", "on all fours", "四足", "兽形",
              "四脚", "爬行")
-    if any(w in low for w in _QUAD) or any(w in blob for w in ("四足", "兽形", "四脚")):
+    if (not _QUAD_AS_BIPED) and (any(w in low for w in _QUAD)
+                                 or any(w in blob for w in ("四足", "兽形", "四脚"))):
         return ("non-human quadruped anatomy with a fixed limb count: exactly four legs "
                 "planted on the ground and one tail, four-legged stance in front, side and "
                 "back views alike, the same four legs visible in every view, no human arms, "
@@ -1590,10 +1733,10 @@ def creature_limb_clause(slots: dict) -> str:
     if not (any(t in blob for t in _NONHUMAN_ZH)
             or any(t in low for t in ("beast", "were", "anthro", "fur", "claw", "tail"))):
         return ""
-    return ("non-human anatomy with a fixed limb count: exactly two arms, two legs and one "
-            "tail, hind legs keep the same digitigrade shape in front, side and back views, "
-            "same number of limbs as the front view, tail attached at the base of the spine, "
-            "no third leg")
+    return ("non-human anthropomorphic anatomy standing upright on two digitigrade legs, "
+            "fixed limb count: exactly two arms, two legs and one tail, the same two "
+            "digitigrade hind legs in front, side and back views, same number of limbs in "
+            "every view, tail attached at the base of the spine, no third leg")
 
 
 def stylized_register_clause(preset_key: str) -> str:
@@ -1648,7 +1791,7 @@ def character_view_prompt(slots: dict, preset_key: str, view: str,
         parts.append(_minor)
     # 【#388】四视角拼板前先锁两件容易翻车的事实：单侧配饰的同侧性、非人角色肢体数
     for _extra in (single_side_clause(slots), creature_limb_clause(slots),
-                   stylized_register_clause(preset_key)):
+                   stylized_register_clause(preset_key), footwear_clause(slots, preset_key)):
         if _extra:
             parts.append(_extra)
     parts.append(quality_suffix(preset_key, human=True))
@@ -1792,8 +1935,13 @@ def assemble_character_design_prompt(slots: dict, preset_key: str,
         if v:
             parts.append((label + v).strip())
     # 材质尾：原先硬编码"古代中国农夫装"只适配林越一个角色，
-    # 其他角色/现代题材会被强行染成古装，改成通用布料质感
-    parts.append("coarse cloth texture, fabric folds visible")
+    # 其他角色/现代题材会被强行染成古装，改成通用布料质感。
+    # 【#388-Y P28 复测】但"裸身/鳞甲/毛皮"的兽人不该吃这句：黑煞槽位是
+    # `bare scaled body, iridescent dark scales covering chest, arms and tail`，
+    # 尾部却挂着 `coarse cloth texture, fabric folds visible` —— 模型顺着布料词
+    # 给一只裸身兽人加了肩甲/护具（正背面还各偏一边）。
+    if not is_bare_body(slots):
+        parts.append("coarse cloth texture, fabric folds visible")
     return ", ".join(p for p in parts if p)
 
 
@@ -2008,36 +2156,121 @@ def paperize_prop_slots(name: str, slots: dict) -> dict:
     return out
 
 
+# 【#388-U 用户拍板】古装一律不许出现"金属冲压件"：薄铁皮桶、白铁皮箱、冲压成型
+# 的铁皮盒在古装剧里一眼就是现代工业货（P29 铁皮油桶就是这条的样本）。
+# 铁在古装里当然可以有——但必须是**锻打/铸造**的形态，不是冲压折边、不是铆钉拼接。
+_STAMPED_METAL = ("stamped steel", "stamped metal", "stamped sheet", "sheet metal",
+                  "sheet-metal", "galvanized", "galvanised", "tin can", "tin box",
+                  "tinplate", "enamel basin machine-pressed", "riveted sheet",
+                  "rivet seams", "folded seam", "rolled seam", "press-formed",
+                  "冲压", "白铁", "铁皮", "镀锌", "马口铁", "铆钉", "卷边")
+
+
+def _ancient_era(era: str) -> bool:
+    e = str(era or "").lower()
+    return ("ancient" in e) or ("古" in e) or ("仙" in e) or ("朝" in e)
+
+
 def eraize_prop_slots(name: str, slots: dict, era: str) -> dict:
-    """古代/仙侠剧里把"现代工业容器"的槽位改成前工业器物（#388-O P29）。
+    """古代/仙侠剧里把"现代工业器物"的槽位改成前工业器物（#388-O / #388-U）。
 
     P29（仙侠）的「油桶」槽位：era 写 "fictional ancient dynasty"，但 subject 是
     "large rectangular iron oil drum with ... metal latch mechanism"——一块现代铁皮油桶
     就这样被画进 3D 国风仙侠的道具板（黑色方桶 + X 形加强筋，一眼是加油站货）。
     时代闸（`_guard_prop_era`）只按**名字**拦道具，槽位里的现代词它管不到。
+
+    #388-U 起口径收紧：古装剧里凡是"薄铁皮 + 冲压/卷边/铆钉"的写法一律改成
+    锻铁/木/陶/铜的手作形态；民国（republic）只拦现代容器那一档（旧物仍有铁皮制品）。
     """
     if not isinstance(slots, dict) or not slots:
         return slots
-    if str(era or "").lower() not in ("ancient", "republic"):
+    _e = str(era or "").lower()
+    _is_anc = _ancient_era(era)
+    # #388-U 复测：民国（republic）原来也走"整件改陶罐"，把民国该有的铁皮油桶/白铁箱
+    # 一起改掉了 —— 用户口径只限"古装一律不许金属冲压件"。民国只拦塑料/不锈钢这类
+    # 明确晚于时代的材质，金属冲压件在这个年代是合理的。
+    if not (_is_anc or _e == "republic"):
         return slots
     blob = " ".join(str(slots.get(k) or "") for k in
                     ("subject", "material", "details", "appearance")).lower()
     _MODERN_CAN = ("jerry can", "iron drum", "oil drum", "steel drum", "metal drum",
                    "fuel can", "canister", "galvanized", "sheet metal", "stamped steel",
                    "metal latch mechanism", "plastic container")
-    if not any(w in blob for w in _MODERN_CAN):
+    if _is_anc:
+        hit_can = any(w in blob for w in _MODERN_CAN)
+        hit_stamp = any(w in blob for w in _STAMPED_METAL)
+    else:
+        hit_can = any(w in blob for w in ("plastic container", "stainless steel",
+                                          "jerry can", "fuel can", "canister"))
+        hit_stamp = False
+    if not (hit_can or hit_stamp):
         return slots
     out = dict(slots)
-    out["subject"] = ("a hand-built large glazed ceramic oil jar with a fitted wooden lid, "
-                      "bound with two forged iron hoops")
-    out["material"] = ("coarse glazed stoneware, matte wood lid, blackened forged iron hoops")
+    # #388-U 复测：整件改成陶罐只适用于**桶/罐/壶**这类容器；「铁皮箱」「铁皮盒」被整件
+    # 换成油罐等于把剧情里的方箱删了（箱里要藏东西），只换工艺不换器物。
+    _blob_all = (str(name or "") + " " + str(slots.get("subject") or "")).lower()
+    _drum = any(w in _blob_all for w in ("桶", "罐", "壶", "can", "drum", "barrel", "jerry"))
+    if hit_can and _drum:
+        out["subject"] = ("a hand-built large glazed ceramic oil jar with a fitted wooden lid, "
+                          "bound with two forged iron hoops")
+        out["material"] = ("coarse glazed stoneware, matte wood lid, blackened forged iron hoops")
+        det = str(slots.get("details") or "")
+        for w in ("rusted", "dented", "industrial", "sheet metal", "latch mechanism"):
+            det = det.replace(w, "")
+        det = det.strip(" ,;，；")
+        out["details"] = (det + ", pre-industrial handcraft, uneven hand-thrown surface"
+                          if det else "pre-industrial handcraft, uneven hand-thrown surface")
+        out["_era_can_fixed"] = True
+        return out
+    # 只有"冲压件"命中：保留器物本体，只把工业成型工艺换成锻打/木作，
+    # 否则「铁皮箱」会被整件改成陶罐，剧情里的方箱就不见了。
+    _sub = str(slots.get("subject") or "")
+    for a, b in (("stamped steel", "hand-forged iron"), ("stamped metal", "hand-forged iron"),
+                 ("stamped sheet", "hand-forged iron plate"),
+                 ("sheet metal", "hand-forged iron plate"),
+                 ("sheet-metal", "hand-forged iron plate"),
+                 ("galvanized", "blackened"), ("galvanised", "blackened"),
+                 ("tinplate", "blackened iron"), ("tin box", "wooden chest banded with iron"),
+                 ("tin can", "clay jar"), ("riveted sheet", "iron plates joined with forged nails"),
+                 ("rivet seams", "forged nail seams"), ("folded seam", "hammered edge"),
+                 ("rolled seam", "hammered edge"), ("press-formed", "hand-beaten"),
+                 ("冲压", "锻打"), ("白铁", "锻铁"), ("铁皮", "锻铁板"),
+                 ("镀锌", "发黑锻铁"), ("马口铁", "锻铁"), ("铆钉", "锻钉"),
+                 ("卷边", "锤打边")):
+        _sub = _sub.replace(a, b)
+    out["subject"] = _sub
+    _mat = str(slots.get("material") or "")
+    for a, b in (("stamped steel", "hand-forged iron"), ("galvanized steel", "blackened iron"),
+                 ("sheet metal", "hand-forged iron plate"), ("tin", "blackened iron"),
+                 ("铁皮", "锻铁"), ("镀锌", "发黑锻铁")):
+        _mat = _mat.replace(a, b)
+    out["material"] = _mat
     det = str(slots.get("details") or "")
-    for w in ("rusted", "dented", "industrial", "sheet metal", "latch mechanism"):
-        det = det.replace(w, "")
+    for a in ("folded seam", "rolled seam", "rivet seams", "冲压", "卷边", "铆钉缝"):
+        det = det.replace(a, "")
     det = det.strip(" ,;，；")
-    out["details"] = (det + ", pre-industrial handcraft, uneven hand-thrown surface"
-                      if det else "pre-industrial handcraft, uneven hand-thrown surface")
+    out["details"] = (det + ", hand-forged pre-industrial metalwork, hammer marks visible"
+                      if det else "hand-forged pre-industrial metalwork, hammer marks visible")
+    out["_era_stamp_fixed"] = True
     return out
+
+
+# 【#388-V P27 现场】警徽出成"通用别针"：槽位只写 "a gold shield-shaped badge"，
+# 底模给了一枚光面铜片 + 安全别针扣。徽章是"工艺感"极强的物件，不给工艺就没有可信度。
+_BADGE_ZH = ("警徽", "徽章", "肩章", "胸章", "臂章", "证章", "帽徽", "奖章", "勋章")
+_BADGE_EN = ("badge", "insignia", "shield pin", "chest pin", "emblem patch")
+
+
+def badge_spec_text(name: str, slots: dict) -> str:
+    """徽章/警徽的工艺与佩戴锚（#388-V）。不是徽章返回空串。"""
+    blob = f"{name} {slots.get('subject') or ''} {slots.get('details') or ''}".lower()
+    if not (any(t in f"{name} {slots.get('subject') or ''}{slots.get('details') or ''}"
+                for t in _BADGE_ZH) or any(t in blob for t in _BADGE_EN)):
+        return ""
+    return ("die-struck brass badge with crisp raised relief edges, hard-fired enamel "
+            "inlay in deep blue and red, slightly worn gold plating on the high points, "
+            "flat pin back with a straight hinged pin and a rolled catch, "
+            "mounted flat against the uniform chest")
 
 
 def assemble_prop_prompt(slots: dict, preset_key: str, lifelike: bool = True,
@@ -2123,6 +2356,10 @@ def assemble_prop_prompt(slots: dict, preset_key: str, lifelike: bool = True,
     material = _take(slots, "material")
     if material:
         parts.append(f"material & color: {material}")
+    # 【#388-V】徽章类补工艺锚：不给工艺，底模只会给一枚光面铜片 + 安全别针
+    _badge = badge_spec_text(fallback_subject or "", slots)
+    if _badge:
+        parts.append(_badge)
     if category == "bond":
         interaction = _take(slots, "interaction")
         parts.append(f"interaction: {interaction or 'held and used by its owner'}")

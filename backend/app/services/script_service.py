@@ -5338,6 +5338,11 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
         if _is_ambient_substance(name):
             prop_notes.setdefault("ambient_substance", []).append(f"{name}({cnt})")
             continue
+        # 【#388-W】家具/陈设件（桌/椅/柜/沙发）属于场景置景，不是道具；被拿起来砸人
+        # 的那种（抄起凳子）由 _held_in_action 放行。
+        if _is_ambient_furniture(name) and not _furniture_in_action(all_shots, name):
+            prop_notes.setdefault("ambient_furniture", []).append(f"{name}({cnt})")
+            continue
         # 【#327】手持镜里被攥/举/托的道具，只出现一次也是叙事道具（断玉只被掏出来一次，
         # 按"出现≥2次"的旧口径会连人带玉一起丢掉，镜头里就剩空手做动作）。
         if cnt >= 2 or _is_text_paper_prop(name) or _held_in_action(all_shots, name):
@@ -5458,6 +5463,50 @@ def _is_ambient_substance(name: str) -> bool:
     nl = n.lower()
     return (any(w in n for w in _AMBIENT_SUBSTANCE_WORDS)
             or any(w in nl for w in _AMBIENT_SUBSTANCE_EN))
+
+
+# 【#388-W P27 现场】家具/陈设件不是道具。拆解 LLM 把"审讯室的桌子"写进 props，
+# 全片出现 ≥2 次 → 直接晋升成 core 道具，资产库白出一张桌子设计板，首帧还会
+# 把这张桌子当参考图贴进每一镜（桌子开始"跟着人走"）。
+# 判据：家具是场景置景的一部分，属于场景槽位；只有当镜头里把它拿/举/砸（_held_in_action
+# 命中）时才算道具——"抄起凳子砸人"那根凳子确实是叙事道具。
+# 只收明确的家具体，不收"案"这类会和案件/档案撞的字。
+_FURNITURE_WORDS = ("桌子", "书桌", "餐桌", "办公桌", "课桌", "案几", "条案", "供桌",
+                    "椅子", "凳子", "长凳", "沙发", "茶几", "架子床", "罗汉床", "行军床",
+                    "柜子", "书柜", "衣柜", "鞋柜", "文件柜", "橱柜", "书架", "博古架",
+                    "屏风", "梳妆台",
+                    # 单字兜底：「审讯桌」「靠背椅」这类带定语的名字也要命中
+                    "桌", "椅", "凳", "柜")
+_FURNITURE_EN = ("table", "chair", "stool", "sofa", "couch", "cabinet", "bookshelf", "wardrobe")
+
+
+def _is_ambient_furniture(name: str) -> bool:
+    n = (name or "").strip()
+    if not n:
+        return False
+    if any(w in n for w in _FURNITURE_WORDS):
+        return True
+    nl = n.lower()
+    return any(w in nl for w in _FURNITURE_EN)
+
+
+# 家具只有当被"抄起来当武器/搬动"时才算叙事道具；"手按在桌上""坐在椅子上"都不算。
+# 用 `_HOLD_VERBS` 里宽泛的"按在"会误放行整屋家具，所以家具另用一套硬动词。
+_FURNITURE_ACTION_VERBS = ("抄起", "举起", "抡", "砸", "掀翻", "掀开", "摔", "推倒", "扛", "搬")
+
+
+def _furniture_in_action(all_shots: list[dict], name: str) -> bool:
+    n = (name or "").strip()
+    if not n:
+        return False
+    for sh in all_shots or []:
+        blob = json.dumps(sh, ensure_ascii=False)
+        if n not in blob:
+            continue
+        for seg in blob.split("。"):
+            if n in seg and any(v in seg for v in _FURNITURE_ACTION_VERBS):
+                return True
+    return False
 
 
 # 手持动词：道具在这句里被"拿/托/举"，哪怕全片只出现一次也是叙事道具，不能当陈设丢掉
@@ -6831,6 +6880,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 [f"{scene['name']}#b{x}" for x in (data.get("_uncovered") or [])])
             prop_notes.setdefault("beat_gaps", []).extend(
                 [f"{scene['name']}#b{x}" for x in (data.get("_beat_gaps") or [])])
+        # 【#388-X】软覆盖账：这些动作行没独立成镜，但已并进既有镜头的 extra_action
+        if data.get("_soft_cover"):
+            prop_notes.setdefault("soft_covered_beats", []).extend(
+                [f"{scene['name']}#b{x}(并入)" for x in data["_soft_cover"]])
         _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
         problems = _validate_scene_result(data, assets)
         # 【#193】原来是"有任何 problem 就整场重跑一次"。分段拆镜后整场 = 8 次 LLM 调用，

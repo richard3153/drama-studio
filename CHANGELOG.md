@@ -61,6 +61,90 @@
   另新增 `char_view_neg_extra(slots)`：槽位没写肩甲时压掉 `shoulder pauldron / spaulder / shoulder armour plate`
   ——P28 赵铁柱槽位只有"左小臂铁护手"，底模自己加了一块肩甲，且正/背各在一边。
 
+- **#388-R…X 遗留七条按拍板口径落地（2026-12-25）**
+
+  上一轮列出的"没修完 / 等你拍板"逐条拍板后一次做完。编号接在 #388-Q 之后。
+
+  **R · `game_cg` 与写实电影区分度低 → 加"非照片的媒材锚"**
+  - 新增 `STYLE_NEG_EXTRA = {guofeng_3d, pixar_3d, game_cg}` + `style_neg_extra(preset_key)`：
+    `guofeng_3d` 压 `photograph / film still / DSLR photo / real skin pores / live-action footage`，
+    `game_cg` 压 `live-action photograph / cinematic grade from a real camera / documentary footage`。
+  - 正向同时改媒材词：`guofeng_3d` 的 style_lock 去掉 "not a photograph, no real skin pores"，
+    改 `hand-authored CG surfacing, sculpted stylized facial planes, matte painted highlights`；
+    `game_cg` 改 `AAA game engine cinematic, real-time engine render look, physically based shaders,
+    ... clearly engine-rendered CG rather than live-action footage`。
+  - 三个调用点：角色板 `BASE_NEG`（`generate_portrait_board`）、场景板（`generate_scene_board`
+    两处 `_board_part_negative`）、道具板（`generate_prop_board`）。此前 `STYLE_NEG_EXTRA`
+    只有常量、零调用点 —— 又是一次"写了但没接"。
+
+  **S · 兽形角色 → 人形兽人（与三视图/分镜一致）**
+  - `_QUAD_AS_BIPED = True` + `_QUAD_REPL` + `humanize_beast_slots()`：把 `four-legged / quadruped /
+    on all fours / 四足 / 爬行` 等改写成 `anthropomorphic bipedal ... standing upright`，写 `_quad_to_biped` 标记。
+  - **第一次只改 `identity` 不够**：黑煞 `appearance` 另写 `four legs`，提示词同时出现"直立"与"四条腿"，
+    底模照样多画一条腿。`_QUAD_REPL` 现已覆盖 identity / appearance / body / build / face 五个槽位，
+    并补 `four legs → two legs`、`四条腿 → 两条腿`。
+  - 三个入口：确认候选 `_slots_for()._fin()`（入库即人形）、`api.regenerate`（清洗之后、组装之前）、
+    `generate_portrait_board`（兜底并回写 `Character.prompt_json`）。
+    **不能只改出图函数**：那样图是对的，`base_prompt` 与前端提示词框仍是 `four-legged beast body`。
+  - `creature_limb_clause()` 默认走"两臂两腿一尾、直立"，只有关掉 `_QUAD_AS_BIPED` 才回四足分支。
+
+  **T · 孩童 A 草鞋出成现代皮质凉鞋**
+  - `_STRAW_SHOE_ZH/_EN` + `_is_straw_shoe(slots, preset_key)` + `footwear_clause(slots, preset_key)`：
+    命中即写死 `hand-braided woven straw sandals: flat plaited straw sole, hemp cord toe straps tied in a knot...`。
+  - 判定分两档：明确草鞋词（草鞋/麻鞋/straw sandal/cloth shoe…）任何风格都算；
+    笼统的 `sandal(s) / 凉鞋` 只在 `_PREINDUSTRIAL_PRESETS`（guofeng_3d / xianxia / guobao 等）下按草鞋处理，
+    且槽位出现 `sneaker / running sandal / high heel` 时不触发 —— 现代剧写 sandals 就是真凉鞋。
+  - `char_view_neg_extra` 在同一条件下追加现代鞋负向（`modern leather sandals, rubber flip-flops, sneakers...`）。
+    接进 `character_view_prompt`、`_board_turnaround_prompt`、`generate_portrait_composed`。
+
+  **U · 古装一律不许出现金属冲压件（口径收紧）**
+  - `_STAMPED_METAL`（stamped steel / sheet metal / galvanized / tinplate / rolled seam / 冲压 / 白铁 /
+    铁皮 / 镀锌 / 马口铁 / 铆钉 / 卷边）+ `_ancient_era()`；`eraize_prop_slots` 分两支：
+    整件是**桶/罐/壶**且命中现代容器 → 换成陶罐+木盖+锻铁箍；只是**工艺**命中 → 保留器物本体，
+    只把冲压/卷边/铆钉换成 `hand-forged iron / hammered edge / forged nails`（否则「铁皮箱」会被整件改成油罐，
+    剧情里的方箱就没了）。
+  - 民国档收紧：只拦 `plastic container / stainless steel / jerry can`，不再误改民国该有的铁皮箱、白铁桶。
+  - 删除 `eraize_prop_slots` 的重复定义（前一份被后一份覆盖，`_ancient_era` 被挤成另一个函数的函数体）。
+
+  **V · 警徽质感偏通用别针**
+  - `badge_spec_text(name, slots)`：`die-struck brass badge, crisp raised relief edges, hard-fired enamel
+    inlay, worn gold plating on high points, flat pin back with hinged pin + roller catch`；
+    非徽章类返回空串。`assemble_prop_prompt` 与 `prop_part_prompt`（hero/ortho 两格）接入。
+
+  **W · 排班表人名全空 / 「桌子」被当核心道具 / `uncovered_beats` 只记账**
+  - 名单纸面：`paper_content_spec(name, slots, cast)` / `ensure_paper_slots(name, slots, cast)` 收
+    "本项目角色名"，按 6 行排（序号/姓名/班次/备注），并把行文拼进 `text_content` 供分镜提示词读；
+    `generate_prop_board` 与两个 API 入口都传 `cast`。
+    另加一层：仓库里那份"表头齐、人名全 —"的旧 `paper_spec` 会被识别并**整份替换**（否则只改
+    `text_content` 不动 spec，拼版照样是空表）。实测 P27 排班表三位演员名上板。
+  - 家具/陈设：`_FURNITURE_WORDS`（桌/椅/凳/柜/沙发/茶几/屏风/书架…，含单字兜底）+ `_is_ambient_furniture()`，
+    `_finalize_props` 里不再晋升为道具；只有 `_furniture_in_action()` 命中"抄起/举起/抡/砸/掀翻"才放行
+    （"抄起凳子砸人"那根凳子仍是叙事道具），不再用宽泛的 `_HOLD_VERBS`（"手按在桌上"会误放行整屋家具）。
+  - 漏拍账第三道闸：`shot_pipeline._soft_cover()` —— 前两闸（模型补镜 + 代码硬补镜）跑完仍未成镜的动作行，
+    不再加镜，而是并入**同场位置最近**镜头的 `extra_action`，并补 `covers`；分镜组装时把
+    `extra_action` 拼进 `subject_action`，层 3 才看得见。账目落 `prop_notes["soft_covered_beats"]`。
+
+  **复跑验证（本轮实跑）**
+  - 黑煞（P28 char75）：任务 2664/2668/2669，四视图统一为直立人形兽、两臂两腿一尾、无第三腿。
+    2668 仍有一块机械肩甲 → 见 #388-Y；2669 去掉了布料尾词。
+  - 排班表（P27 prop51）：任务 2667，米白哑光纸 + 表头 + 沈砚/程小雨/未知调度员三行 + 正背面不同。
+  - 孩童 A（P29 char79）：任务 2665 → 2670，`flat sandals` 在 `guofeng_3d` 按草鞋处理，出草编草鞋。
+
+  **#388-Y 裸身兽人不吃布料尾 + 机械件入负向（复跑中新增）**
+  - 症状：黑煞（任务 2668）肩甲压掉了，却长出一块**机械肩甲**，正面在画面右、背面也在画面右（手性还反了）。
+  - 根因不是负向不够，而是**正向里有错误指令**：`assemble_character_design_prompt` 尾部无条件追加
+    `coarse cloth texture, fabric folds visible`（当年为替换写死的"古代农夫装"）。一个槽位写着
+    `bare scaled body, iridescent dark scales covering chest, arms and tail` 的裸身兽人收到"布料褶皱"，
+    模型就顺手补一件护具。
+  - 修法：`_BARE_BODY_MARK` + `is_bare_body(slots)`（`bare` / `bare chest` / `scaled body` /
+    `covered in scales` / `fur covering` / `暴裸` / `赤膊` / `鳞甲` / `兽身`）；裸身则跳过布料尾。
+    `char_view_neg_extra` 里再加一层：裸身且槽位无护具/义肢（`_ARMOUR_MARK` 未命中）时，把
+    `mechanical shoulder joint / cybernetic implant / metal harness / robot parts / bolted armour plate /
+    power armour` 一并写进负向。
+  - 实测：裸身兽人 `char_view_neg_extra` 多出 6 组机械件负向、`assemble_character_design_prompt`
+    不再含 `coarse cloth`；普通人形角色（灰呢大衣侦探）布料尾照旧保留。重渲任务 2669：
+    `base_prompt` 已无布料尾，四视图裸身鳞甲、无布料褶皱。
+
 - **#387 拆解阶段直接写 `char_looks`，不再靠 preflight 回填（2026-12-25）**
 
   **根因**：P26 现场查库发现 `result.candidates.characters` 三条记录**只有 `name` + `description`**，

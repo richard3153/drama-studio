@@ -395,6 +395,50 @@ def _fallback_shots(gaps: list[dict], sizes: list[str]) -> list[dict]:
     return out
 
 
+def _soft_cover(blocks: list[dict], bindex: dict, plan_shots: list[dict]) -> list[dict]:
+    """【#388-X 三道闸：软覆盖】补镜两闸跑完仍有动作行没成镜时，把它并进最近的既有镜头。
+
+    前两闸一道靠模型"补这几条"，一道靠代码硬补镜头，都建立在一个前提上：这一场还放得下
+    新镜头。实际不总成立 —— 场景时长预算已经顶到上限、或者模型第二次仍旧漏写，于是
+    `uncovered_beats` 就成了一份"知道了但没修"的清单（P27 12 条 / P28 10 条 / P29 4 条）。
+    软覆盖不再加镜：把这条动作行的原文并到**同场位置最近**的镜头里，写成 `extra_action`，
+    由层 3 / 提示词一起看见 —— 至少这一刀画面上有这件事，而不是账上记着缺。
+
+    返回被软覆盖的 [{"n","shot","text"}]。
+    """
+    covered: set[int] = set()
+    for sh in plan_shots:
+        covered.update(_covers_of(sh))
+    todo = []
+    for b in blocks:
+        if (b.get("type") or "") != "action":
+            continue
+        n = bindex.get(id(b)) or 0
+        if n and n not in covered:
+            todo.append({"n": n, "text": str(b.get("text") or "").strip()})
+    if not todo or not plan_shots:
+        return []
+    # 候选镜：排除强制补镜（它们已经为别的动作行而来），优先时长>=3s 的镜头
+    cand = [sh for sh in plan_shots if not sh.get("_forced")] or list(plan_shots)
+    done = []
+    for g in todo:
+        # 位置最近：按 covers 最小号距离，没有 covers 的镜头挂在末尾（距离按最大）
+        best, best_d = None, None
+        for sh in cand:
+            c = _covers_of(sh)
+            d = abs((c[0] if c else 10 ** 6) - g["n"])
+            if best_d is None or d < best_d:
+                best, best_d = sh, d
+        if best is None:
+            continue
+        extra = str(best.get("extra_action") or "")
+        if g["text"] and g["text"] not in extra:
+            best["extra_action"] = f"{extra}；{g['text']}" if extra else g["text"]
+        best["covers"] = sorted(set(_covers_of(best)) | {g["n"]})
+        done.append({"n": g["n"], "shot": best.get("no"), "text": g["text"][:24]})
+    return done
+
+
 async def _plan_chunk(scene: dict, assets: dict, project_name: str, model: str,
                       blocks: list[dict], head: str, num_predict: int,
                       constitution: str = "", bindex: dict | None = None) -> dict:
@@ -630,6 +674,15 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
         print(f"[#359] 内容对账补镜 {len(forced)} 镜（"
               f"{'；'.join(g['text'][:16] for g in bgaps[:4])}）", flush=True)
 
+    # ---------- 【#388-X】三道闸：软覆盖 ----------
+    # 前两闸之后仍没成镜的动作行，不再加镜，直接并进最近的既有镜头（写 extra_action）。
+    # 不加镜的原因：场景时长预算已满时再加镜会被后面的裁剪吃掉，账上还是缺口。
+    _soft = _soft_cover(blocks, bindex, plan_shots)
+    if _soft:
+        plan_shots = _sort_by_cover(plan_shots)
+        print(f"[#388-X] 软覆盖 {len(_soft)} 条动作行并入既有镜头（未新增分镜）："
+              + "；".join(f"#{d['n']}→s{d['shot']}" for d in _soft[:6]), flush=True)
+
     # 新实体：镜头表里出现、资产库没有的 → 一次调用补成完整槽位
     known_c = {c["name"] for c in assets.get("characters") or []}
     known_p = {p["name"] for p in assets.get("props") or []}
@@ -704,6 +757,10 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
         act = _clean_action(_as_text(detail.get("subject_action"), 120), brief)
         if not act:
             act = brief
+        # 【#388-X】软覆盖进来的动作行必须进画面：并到这一镜的动作句尾，层 3 才看得见。
+        _extra_act = _as_text(plan.get("extra_action"), 120)
+        if _extra_act and _extra_act not in act:
+            act = f"{act}；{_extra_act}" if act else _extra_act
         # 【#359】层 3 偶尔把"构图"当"动作"交上来：P23 s14 的 subject_action 是
         # 「镇魔司少将上半身占据画面右侧三分之二」——一个姿势都没有，视频只能定格。
         # 只写位置/占比、没有任何身体动作的，退回镜头表的 brief（它至少写清了谁在做什么）。
@@ -798,4 +855,6 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
         "_uncovered": _cover_gaps(blocks, bindex, plan_shots),
         # 内容对账后仍未落到画面的动作行（理论上为空，非空说明强制补镜也没写进动作）
         "_beat_gaps": [g["n"] for g in _beat_gap_detail(blocks, bindex, plan_shots, _names)],
+        # 【#388-X】软覆盖账：这些动作行没有独立成镜，但已并入既有镜头的 extra_action
+        "_soft_cover": [d["n"] for d in _soft],
     }

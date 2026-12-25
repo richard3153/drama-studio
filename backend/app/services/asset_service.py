@@ -14,7 +14,8 @@ from ..scheduler.vram import pick_model, registry
 from ..style_presets import (ANTI_OVER_RENDER_NEG, CHAR_SHEET_NEG, CHAR_VIEW_NEG,
                              QUALITY_SUFFIX, QUALITY_SUFFIX_ENV, character_view_prompt,
                              char_view_neg_extra,
-                             anti_over_render_neg, quality_suffix, style_family)
+                             anti_over_render_neg, quality_suffix, style_family,
+                             style_neg_extra)
 
 # 角色/场景/道具的“中性”正向尾巴（不再堆砌 masterpiece/8k，规避过度渲染）
 # 【2026-11-28】场景/道具改为「设计图」版式后，这里的尾巴不能再写
@@ -971,7 +972,7 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
     save_root = ASSETS_ROOT / str(params["project_id"]) / "assets"
     files: list[Path] = []
     # 【#388-P】槽位没写肩甲时，把"凭空长出来的肩部装甲"压掉（正/背会各长一边）
-    _neg_extra = char_view_neg_extra(slots)
+    _neg_extra = char_view_neg_extra(slots, preset)
     _view_neg = f"{NEGATIVE}, {CHAR_VIEW_NEG}" + (f", {_neg_extra}" if _neg_extra else "")
 
     for i, view in enumerate(("front", "side", "back")):
@@ -2589,11 +2590,13 @@ def _board_turnaround_prompt(slots: dict, preset: str, beauty: str = "") -> str:
     # 单视角通道），这里根本没生效——所以重渲结果靠的是运气，不是约束。
     # 现在补进来；未成年角色另把写死的 "adult person / adult body proportions"
     # 换成未成年比例，否则「12 岁」会被成人模板盖掉。
-    from ..style_presets import (creature_limb_clause, minor_clause,
-                                 single_side_clause, stylized_register_clause)
+    from ..style_presets import (creature_limb_clause, footwear_clause, minor_clause,
+                                 single_side_clause, style_neg_extra,
+                                 stylized_register_clause)
     _minor = minor_clause(slots)
     _extras = [x for x in (single_side_clause(slots), creature_limb_clause(slots),
-                           stylized_register_clause(preset), _minor) if x]
+                           stylized_register_clause(preset), footwear_clause(slots, preset),
+                           _minor) if x]
     _who = "person" if _minor else "adult person"
     _prop_line = ("youthful body proportions, smaller frame, " if _minor
                   else "adult body proportions, normal head-to-body ratio, ")
@@ -3222,8 +3225,27 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     from ..scheduler.queue import update_progress
     from ..style_presets import ETHNICITY_PRESETS, get_style
 
+    eid = params.get("entity_id")
     # 【#355】服装槽位为空不许放羊：先补年代/年龄适配的日常装，青少年再挂上衣齿负向。
     slots = _ensure_costume(params.get("slots") or {})
+    # 【#388-S 用户拍板】兽形角色统一改写成「人形兽人」：三视图是站姿三格版式，
+    # 四足体型根本表达不出来（P28 黑煞槽位写 four-legged，出图永远直立 + 多一条腿）。
+    try:
+        from ..style_presets import humanize_beast_slots
+        _hb = humanize_beast_slots(slots)
+        if _hb != slots:
+            slots = _hb
+            params = {**params, "slots": slots}
+            if eid and db is not None:
+                from ..db import Character
+                _ent = db.get(Character, eid)
+                if _ent is not None:
+                    _persist = {k: v for k, v in slots.items() if k != "_quad_to_biped"}
+                    _ent.prompt_json = json.dumps(_persist, ensure_ascii=False)
+                    db.commit()
+                    print(f"[#388-S] 兽形槽位改人形兽人：char{eid}", flush=True)
+    except Exception as _e:
+        print(f"[#388-S] 兽形槽位改写跳过：{_e}", flush=True)
     preset = params.get("style_preset") or "anime_2d"
     lifelike = params.get("lifelike", True)
     full = params.get("lifelike_full", False)
@@ -3264,9 +3286,13 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
         from ..beauty import neg_clean
         BASE_NEG = neg_clean(beauty, BASE_NEG)
     # 【#388-P】槽位没写肩甲 → 三视图整图通道也压掉凭空长出的肩部装甲
-    _sv = char_view_neg_extra(slots)
+    _sv = char_view_neg_extra(slots, preset)
     if _sv:
         BASE_NEG = f"{BASE_NEG}, {_sv}"
+    # 【#388-R】风格级"照片味"负向：game_cg / guofeng_3d 不许出成实拍剧照
+    _sne = style_neg_extra(preset)
+    if _sne:
+        BASE_NEG = f"{BASE_NEG}, {_sne}"
     got: dict[str, Path] = {}
     for i, (key, prompt, pw, ph, neg_extra) in enumerate(jobs):
         update_progress(db, task, 0.04 + i * 0.11, f"设计板 {i + 1}/{len(jobs)}：{key}")
@@ -3621,7 +3647,8 @@ async def generate_scene_board(db, task, params: dict) -> dict:
     # 【#363 P24】场景否向词：室内禁露天/断顶、现代禁砖石废墟。走 negative_text，
     # 不写进正向（正向上写 "no X" 会被底模当名词画出来，画室就是这么长出砖柱的）。
     from ..style_presets import scene_negative_extra as _sne
-    _sneg = _sne(slots)
+    from ..style_presets import style_neg_extra as _sne2
+    _sneg = ", ".join(x for x in (_sne(slots), _sne2(preset)) if x)
     jobs = [(k, p, w, h, _board_part_negative("scene", preset,
                                               ", ".join(x for x in (n, _sneg) if x), k))
             for k, p, w, h, n in jobs]
@@ -3755,7 +3782,10 @@ async def generate_scene_angles(db, task, params: dict) -> dict:
         base = f"{base}, {canon}"
     # 同一组场景共用同一个 seed，三张空景之间才不会各画一套家具
     from ..style_presets import scene_negative_extra as _sne
-    neg = _board_part_negative("scene", preset, _sne(slots), "main")
+    from ..style_presets import style_neg_extra as _sne2
+    neg = _board_part_negative("scene", preset,
+                               ", ".join(x for x in (_sne(slots), _sne2(preset)) if x),
+                               "main")
     asp = _project_aspect(db, pid)
     w, h = asset_dims(asp)
 
@@ -3847,6 +3877,23 @@ async def generate_prop_board(db, task, params: dict) -> dict:
                 _pz = _pz2
     except Exception as _e:
         print(f"[#388-O] 时代判定跳过：{_e}", flush=True)
+    # 【#388-W】名单类纸面（排班表/名单）必须有人名：传本项目角色名给排版层。
+    _cast: list[str] = []
+    try:
+        from ..db import Character, Project as _P
+        if db is not None:
+            _p0 = db.get(_P, pid)
+            if _p0 is not None:
+                _cast = [c.name for c in (db.query(Character)
+                                          .filter(Character.project_id == pid)
+                                          .order_by(Character.id).all()) if c.name]
+    except Exception as _e:
+        print(f"[#388-W] 名单角色名读取跳过：{_e}", flush=True)
+    try:
+        from .design_board import ensure_paper_slots
+        _pz = ensure_paper_slots(name, _pz, _cast)
+    except Exception as _e:
+        print(f"[#388-W] 纸面内容补全跳过：{_e}", flush=True)
     if _pz != slots:
         slots = _pz
         params = {**params, "slots": slots}
@@ -3904,7 +3951,9 @@ async def generate_prop_board(db, task, params: dict) -> dict:
             ("ortho", prop_part_prompt(slots, preset, "ortho", **kw), 1216, 832, ""),
             ("detail", prop_part_prompt(slots, preset, "detail", **kw), 1216, 512, ""),
         ]
-        jobs = [(k, p, w, h, _board_part_negative("prop", preset, n, k, flat=flat))
+        _pne = style_neg_extra(preset)      # 【#388-R】风格级照片味负向
+        jobs = [(k, p, w, h, _board_part_negative(
+                    "prop", preset, ", ".join(x for x in (n, _pne) if x), k, flat=flat))
                 for k, p, w, h, n in jobs]
     got = await _run_board_parts(comfy, model, family, template_name, jobs,
                                  save_root / "_parts",

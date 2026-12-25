@@ -553,6 +553,12 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
         _scale = _obj_clause(f"{subject} {details}", name)
     except Exception:
         _scale = ""
+    # 【#388-V】徽章/警徽的工艺锚：不给工艺，底模只给一枚光面铜片 + 安全别针
+    try:
+        from ..style_presets import badge_spec_text as _badge_text
+        _badge = _badge_text(name, slots)
+    except Exception:
+        _badge = ""
     # 【#196 用户口径】"文字既然可以通过模型直接生成，之前的程序生成可以删除"。
     # 原来这里要求表面完全无字、由程序贴，结果是模型只能画伪字、程序再抹掉重贴，
     # 且贴出来的字不跟道具角度（用户否决过两轮）。现在改成把原文交给模型自己写：
@@ -694,7 +700,7 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
             _surface = blank_surface
         return ", ".join(x for x in (
             f"three-quarter view of the single {subject}, centered and dominant",
-            material, details, _surface, era, (_scale if part == "hero" else ""),
+            material, details, _badge, _surface, era, (_scale if part == "hero" else ""),
             "warm beige parchment background, studio product lighting, soft contact shadow",
             lock, tail) if x)
     if part == "ortho":
@@ -709,7 +715,7 @@ def prop_part_prompt(slots: dict, preset: str, part: str, *, flat: bool = False,
             "identical shape, identical material and color in all three",
             (f'where the cover is visible it shows the same Chinese characters "{_tc}"'
              if _tc else ""),
-            material, _scale, "thin grey outline, plain warm beige background", lock) if x)
+            material, _badge, _scale, "thin grey outline, plain warm beige background", lock) if x)
     return ", ".join(x for x in (
         f"extreme close-up of the surface of the {subject}",
         "the surface fills the entire frame", details, material, blank_surface,
@@ -1165,9 +1171,14 @@ _PAPER_KIND_KEYS = (
 )
 
 
-def paper_content_spec(name: str, slots: dict) -> dict:
-    """按道具类型给一份中文纸面内容（名单 / 车票 / 报告）。外层包装，见下。"""
-    return _apply_back_content(_paper_content_spec_raw(name, slots), slots)
+def paper_content_spec(name: str, slots: dict, cast: list[str] | None = None) -> dict:
+    """按道具类型给一份中文纸面内容（名单 / 车票 / 报告）。外层包装，见下。
+
+    `cast`：本项目的角色名（真实存在于剧本里的名字）。名单类纸面在拆解层没给
+    text_content 时，用它排版面 —— 以前只能排一列「—」，用户看到的就是"一张没人名的
+    排班表"（P27）。用项目角色名不算编造，剧本里本来就有人。
+    """
+    return _apply_back_content(_paper_content_spec_raw(name, slots, cast), slots)
 
 
 def _apply_back_content(spec: dict, slots: dict) -> dict:
@@ -1219,7 +1230,7 @@ def _kv_rows(raw: str):
     return out[:7]
 
 
-def _paper_content_spec_raw(name: str, slots: dict) -> dict:
+def _paper_content_spec_raw(name: str, slots: dict, cast: list[str] | None = None) -> dict:
     """按道具类型给一份中文纸面内容（名单 / 车票 / 报告）。
 
     【为什么不能直接用 `slots.text_content`】实测项目 6：`system_list` 根本没有这个槽，
@@ -1257,13 +1268,33 @@ def _paper_content_spec_raw(name: str, slots: dict) -> dict:
     if kind == "manifest":
         # 【#356】拆解层没给 text_content 时，这里原来填的是**别的剧集**的样例名单
         # （陈默/林月/周启明…，来自 P9 末班公交）。名字会被模型照抄进画面，等于把
-        # 另一部片的人物表印到本项目道具上。没文本就只保留表单结构、内容留空。
+        # 另一部片的人物表印到本项目道具上。
+        # 【#388-W P27 现场】改成"一列 —"之后，用户看到的是一张**没人名的排班表**：
+        # 表头齐、格子空，等于没做。名单类纸面必须有人名 —— 优先用拆解层给的行，
+        # 其次用本项目角色名（剧本里的人，不算编造），都没有才留空。
+        _names = [n.strip() for n in (cast or []) if str(n or "").strip()][:6]
+        _rows: list[tuple[str, str, str, str]] = []
+        _given = [x.strip() for x in str(slots.get("text_content") or "").splitlines() if x.strip()]
+        _given = [x for x in _given if _is_cjk(x) and x != (name or "").strip()]
+        for i, ln in enumerate(_given[:6], 1):
+            parts = [p for p in re.split(r"[\s、,，/|]+", ln) if p]
+            if not parts:
+                continue
+            _rows.append((f"{i:02d}", parts[0][:8],
+                          (parts[1][:10] if len(parts) > 1 else "—"), "—"))
+        if not _rows and _names:
+            _shifts = ("夜班", "早班", "中班", "备勤", "轮休", "替班")
+            for i, nm in enumerate(_names, 1):
+                _rows.append((f"{i:02d}", nm[:8], _shifts[(i - 1) % len(_shifts)], "—"))
+        if not _rows:
+            _rows = [(f"{i:02d}", "—", "—", "—") for i in range(1, 7)]
         spec = {"kind": kind, "title": _title_src or name or "名单",
-                "header": ("序号", "姓名", "座位", "备注"),
-                "rows": [(f"{i:02d}", "—", "—", "—") for i in range(1, 7)],
+                "header": ("序号", "姓名", "班次", "备注"),
+                "rows": _rows,
                 "mark_row": -1,
-                "blank": not _title_src,
-                "note": "拆解层未给名单文本：只保留表单骨架，内容留空，不编造人名",
+                "blank": not (_title_src or _rows and _rows[0][1] != "—"),
+                "note": ("名单按本项目角色与拆解文本排版" if _rows and _rows[0][1] != "—"
+                         else "拆解层未给名单文本：只保留表单骨架，内容留空，不编造人名"),
                 # 背面：不重复正面内容，只留一栏批注 + 公章（2026-12-09 用户规则：
                 # 「背面的文字与正面的文字不应该相同」）
                 "back": {"title": "背面批注",
@@ -1368,7 +1399,7 @@ def paper_face(spec: dict, face: str = "front"):
 # ---------------------------------------------------------------------------
 # 纸面内容规格（给提示词与信息栏用，不再往图上贴字）
 # ---------------------------------------------------------------------------
-def ensure_paper_slots(name: str, slots: dict) -> dict:
+def ensure_paper_slots(name: str, slots: dict, cast: list[str] | None = None) -> dict:
     """拆解层兜底：纸类道具必须带"纸上印什么"（中文），并落一份可复用的 `paper_spec`。
 
     【2026-12-09 用户口径】「乘客名单不应该是一张空白的纸，纸上应该有乘客名单」。
@@ -1399,13 +1430,35 @@ def ensure_paper_slots(name: str, slots: dict) -> dict:
                                      "book", "ledger", "notebook", "register", "journal"))
     if not is_flat_prop(_sub, _det, name) and not _book:
         return slots
-    spec = paper_content_spec(name, slots)
+    spec = paper_content_spec(name, slots, cast)
     out = dict(slots)
-    if not isinstance(out.get("paper_spec"), dict):
+    _rows_n = [r for r in (spec.get("rows") or []) if isinstance(r, (list, tuple)) and len(r) >= 2]
+    _real_n = [r for r in _rows_n if str(r[1]).strip() and str(r[1]).strip() != "—"]
+    _old = out.get("paper_spec") if isinstance(out.get("paper_spec"), dict) else None
+    # 【#388-W 复测】老资产里存的 paper_spec 是"表头齐、人名全 —"的空壳（P27 排班表就这么
+    # 画的），只补 text_content 不动 paper_spec，拼版照样是一张没人名的空表。
+    # 判定：仓库里的 spec 是 manifest 且一条真名都没有，而现在算出了真名 → 整份换掉。
+    _old_dead = False
+    if _old and _old.get("kind") == "manifest" and _real_n:
+        _old_rows = [r for r in (_old.get("rows") or []) if isinstance(r, (list, tuple)) and len(r) >= 2]
+        _old_real = [r for r in _old_rows if str(r[1]).strip() and str(r[1]).strip() != "—"]
+        _old_dead = not _old_real
+    if not _old or _old_dead:
         out["paper_spec"] = spec
     cur = str(out.get("text_content") or "").strip()
-    if not cur or not _is_cjk(cur):
-        out["text_content"] = str(spec.get("title") or "")
+    # 名单类的 text_content 若只是道具名本身（"排班表"），等于没有名单，一起换成真实行。
+    _need_tc = (not cur) or (not _is_cjk(cur)) or (
+        spec.get("kind") == "manifest" and _real_n and cur in (name, str(spec.get("title") or "")))
+    if _need_tc:
+        # 【#388-W】名单类纸面：text_content 直接按 spec 的行拼出来，下游
+        # `_paper_text_seg()` 会把这段原文写进分镜提示词，纸上才有真的人名。
+        _real = [(r[1], r[2] if len(r) > 2 else "") for r in _rows_n
+                 if str(r[1]).strip() and str(r[1]).strip() != "—"]
+        if spec.get("kind") == "manifest" and _real:
+            out["text_content"] = "\n".join(
+                f"{nm} {sh}".strip() if sh and sh != "—" else nm for nm, sh in _real)
+        else:
+            out["text_content"] = str(spec.get("title") or "")
     return out
 
 

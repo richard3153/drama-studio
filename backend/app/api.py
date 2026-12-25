@@ -1998,6 +1998,13 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 # 否则补全模型每个分景当独立地点写，出图变成"室外工地/别处房间"。
                 if etype == "scene":
                     script_service.link_sub_scenes([(c.name, v)], _scene_names)
+                # 【#388-S 用户拍板】兽形角色入库就写成人形兽人（三视图是站姿三格版式）
+                if etype == "character":
+                    try:
+                        from .style_presets import humanize_beast_slots
+                        v = humanize_beast_slots(v)
+                    except Exception:
+                        pass
                 return v
 
             if not _slots_weak(c.slots):
@@ -2173,6 +2180,15 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
                 db.commit()
                 db.refresh(row)
             created["scene_ids"].append(row.id)
+        # 【#388-W】名单类纸面（排班表/名单）要有人名：本项目角色名优先（剧本里的人，
+        # 不算编造），再退到库里已有的角色。以前这里传不出名单，纸上只有一列「—」。
+        _cast_names: list[str] = [c.name for c in body.characters if getattr(c, "name", "")]
+        try:
+            _cast_names += [c.name for c in db.query(Character)
+                            .filter(Character.project_id == pid).all() if c.name]
+        except Exception:
+            pass
+        _cast_names = list(dict.fromkeys([n for n in _cast_names if n]))
         for p in body.props:
             # 先按原（英文）名取槽位：`_slots_for` 的补全结果按 (类型, 名字) 索引，
             # 名字改掉之后再去取会取不到，把刚补全的设计丢掉。
@@ -2193,7 +2209,7 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             # 纸类道具：入库前就把"纸上印什么"定死（中文），别再让下游看到空白纸
             try:
                 from .services.design_board import ensure_paper_slots
-                slots = ensure_paper_slots(p.name, slots)
+                slots = ensure_paper_slots(p.name, slots, _cast_names)
             except Exception:
                 pass
             row = _dup_row(Prop, p.name)
@@ -3289,7 +3305,14 @@ async def regenerate(body: RegenerateIn):
             # 老资产（#163 之前入库的）槽位里没有 paper_spec：重渲染时补上并落库，
             # 否则拼版只能每次现算，分镜侧也拿不到统一的纸面内容。
             from .services.design_board import ensure_paper_slots
-            fixed = ensure_paper_slots(getattr(entity, "name", "") or "", slots)
+            _cast_names: list[str] = []
+            try:
+                _cast_names = [c.name for c in db.query(Character)
+                               .filter(Character.project_id == body.project_id)
+                               .order_by(Character.id).all() if c.name]
+            except Exception:
+                pass
+            fixed = ensure_paper_slots(getattr(entity, "name", "") or "", slots, _cast_names)
             if fixed != slots:
                 slots = fixed
                 entity.prompt_json = json.dumps(slots, ensure_ascii=False)
@@ -3309,6 +3332,18 @@ async def regenerate(body: RegenerateIn):
                 except Exception:
                     _ev = getattr(entity, "description", "") or ""
                 slots = _ss.sanitize_asset_slots("character", slots, evidence=_ev)
+                # 【#388-S】兽形 → 人形兽人：必须在这里改（改在出图函数里太晚，
+                # base_prompt / 前端提示词框仍是 "four-legged beast body" 的旧词，
+                # 库、资产、画面三处各说一套）。
+                try:
+                    from .style_presets import humanize_beast_slots
+                    _hb = humanize_beast_slots(slots)
+                    if _hb != slots:
+                        slots = _hb
+                        print(f"[#388-S] 重渲前兽形槽位改人形兽人：char{body.entity_id}",
+                              flush=True)
+                except Exception as _e:
+                    print(f"[#388-S] 人形化跳过：{_e}", flush=True)
                 entity.prompt_json = json.dumps(slots, ensure_ascii=False)
                 db.commit()
             elif body.entity_type == "scene":
