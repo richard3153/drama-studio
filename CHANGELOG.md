@@ -31,6 +31,17 @@
   第 ③ 条「同步补 17 个槽位 >60 s」的超时问题也一并消失。
   脚本 `backend/_test387.py`（`_` 前缀不入库）。
 
+  **顺带修 P26 历史数据**：对 ep14 跑 `POST /api/episodes/14/rebuild-prompts`（零 LLM，26 镜，秒级；
+  `card_kind` 的片头/片尾卡自动跳过不动）。修前 `char_looks` 是 preflight 用角色圣经回填的长串，
+  缺身份与表情；修后按装配层口径重算，身份 + 服装 + 肤色 + 发型 + 表情齐全：
+  - s1 阿七：`man, 170cm, slight build, oval face…`（缺身份）→ `male, late teens, street helper,
+    170cm, slight build, youthful look, short black hair, slightly messy, white short-sleeved shirt,
+    dark trousers, leather shoes, calm neutral expression, relaxed brows, steady gaze`
+  - s9 三人镜 陆远山：`man, 172cm, hunched posture, grey hair…` → `male, late forties, pawnshop owner,
+    172cm, hunched posture, middle-aged look, grey hair, receding hairline, dark brown suit jacket,
+    white shirt, black shoes, faint smug smile`
+  集数卡提示词原样保留（`程序绘制卡面：冒烟P26-民国悬疑 / 第 1 集 …`），资产图与已出首帧都没动。
+
 - **#386 17 张界面全部重截（换 Playwright），并新开 P26 民国悬疑冒烟（2026-12-25）**
 
   **截图为什么要重做**：README 顶部十页是 2026-12-24 的 P25 图，配置七页还是 12-21 的 P21 图；
