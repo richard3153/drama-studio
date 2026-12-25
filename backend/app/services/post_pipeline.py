@@ -145,12 +145,45 @@ def _strip_camera_clauses(act: str) -> str:
     return cleaned or act
 
 
+# 自由文本运镜 → 枚举：判"这句描述说的是哪种运动"，用于和 camera_move 对账。
+# 顺序有讲究：先判"摇/跟/升降/环绕"这类强特征，再判推拉（"推近"里没有摇字）。
+_TEXT_MOVE_HINTS = [
+    ("环绕", ("环绕", "绕拍", "转圈")),
+    ("手持", ("手持", "肩扛")),
+    ("升降", ("升", "降", "俯冲", "吊臂", "摇臂")),
+    ("跟", ("跟", "随人", "追着")),
+    ("横摇", ("横摇", "摇镜", "摇向", "摇至", "甩镜", "甩")),
+    ("竖摇", ("竖摇", "上摇", "下摇", "俯仰")),
+    ("移", ("移动", "平移", "滑轨", "横移", "推轨")),
+    ("推", ("推",)),
+    ("拉", ("拉",)),
+]
+
+_MOVE_TEXT = {"固定": "固定", "推": "缓推", "拉": "缓拉", "跟": "跟拍",
+              "横摇": "横摇", "竖摇": "竖摇", "移": "移镜",
+              "升降": "升降", "环绕": "环绕", "手持": "手持"}
+
+
+def implied_move(text: str) -> str:
+    """从自由文本运镜里认出枚举值；认不出返回空串。"""
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    if t in ("固定", "定镜", "静止"):
+        return "固定"
+    for mv, kws in _TEXT_MOVE_HINTS:
+        if any(k in t for k in kws):
+            return mv
+    return ""
+
+
 def finalize(shots: list[dict]) -> dict:
     """运镜终审 + 景别单一权威 + 开场景别闸。在所有"改字段"的层之后、组装提示词之前调用一次。"""
     # 先做开场镜放开：它改的是 shot_size，必须在下方"framing_start 由 shot_size 派生"之前跑，
     # 否则派生出来的还是旧景别。
     opened = open_first_size(shots)
     cam_stripped, frame_fixed, end_cleared = 0, 0, 0
+    slot_synced, cam_text_synced = 0, 0
     for s in shots:
         mv = str(s.get("camera_move") or "固定").strip()
         act = str(s.get("subject_action") or s.get("action") or "")
@@ -174,8 +207,28 @@ def finalize(shots: list[dict]) -> dict:
         elif size and not fs:
             s["framing_start"] = size
             frame_fixed += 1
+        # ④ 运镜两套账：`camera`（自由文本，前端展示）与 `camera_move`（枚举，出片依据）
+        #    P27 实测 25 镜里 20 镜口径相反（camera=推 / camera_move=固定）：
+        #    程序把无由头运镜降成固定、把固定镜补成推，都只改枚举不回写文本，
+        #    于是分镜卡上写着"推"，实际渲染是固定。这里以枚举为准回写文本。
+        cam_txt = str(s.get("camera") or "").strip()
+        if mv and implied_move(cam_txt) != mv:
+            s["camera"] = _MOVE_TEXT.get(mv, mv)
+            cam_text_synced += 1
+        # ⑤ 槽位快照回写：`image_slots` 是拆解早期拍下的快照，上面 ③ 改景别、
+        #    清落幅之后它还留着旧值（P27 s1/s10 槽位写特写、正文写近景），
+        #    而提示词与落库读的都是槽位——不同步就等于执法结果没生效。
+        slots = s.get("image_slots")
+        if isinstance(slots, dict) and slots:
+            before = (slots.get("shot_size"), slots.get("framing_end"))
+            if size:
+                slots["shot_size"] = size
+            slots["framing_end"] = s.get("framing_end") or ""
+            if (slots.get("shot_size"), slots.get("framing_end")) != before:
+                slot_synced += 1
     return {"cam_clause_stripped": cam_stripped, "frame_aligned": frame_fixed,
-            "end_cleared": end_cleared, "size_opened": opened}
+            "end_cleared": end_cleared, "size_opened": opened,
+            "slot_synced": slot_synced, "cam_text_synced": cam_text_synced}
 
 
 def report(r: dict) -> str:
@@ -190,4 +243,8 @@ def report(r: dict) -> str:
         bits.append(f"景别回写 shot_size {r['frame_aligned']} 镜")
     if r.get("end_cleared"):
         bits.append(f"固定镜清空落幅 {r['end_cleared']} 镜")
+    if r.get("cam_text_synced"):
+        bits.append(f"运镜文本回写 {r['cam_text_synced']} 镜")
+    if r.get("slot_synced"):
+        bits.append(f"槽位同步 {r['slot_synced']} 镜")
     return "后处理仲裁：" + " / ".join(bits) if bits else ""

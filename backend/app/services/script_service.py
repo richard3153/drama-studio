@@ -3280,12 +3280,20 @@ async def write_episode_script(db, task, params: dict) -> dict:
             print(f"[#359] 剧本补写失败，沿用短版：{type(e).__name__}: {e}", flush=True)
     text, degenerate_cut = _trim_degenerate_tail(text)
     text, age_fixed = _age_repair(text, _m.group(1) if _m else "")
+    # 【#388-J】落库前就把题头规范化：前端显示干净，拆解不再因畸形题头 0 场
+    _ep_idx = 0
+    try:
+        _ep_idx = int(ep.idx or 0)
+    except Exception:
+        _ep_idx = 0
+    text, hdr_fixed = normalize_scene_headings(text, _ep_idx)
     ep.script_text = text
     ep.status = "script"
     db.commit()
     return {"episode_id": ep.id, "script_length": len(text),
             "degenerate_cut_lines": degenerate_cut,
             "age_fixed": age_fixed,
+            "headings_normalized": hdr_fixed,
             "scenes_found": len(parse_script(text))}
 
 
@@ -3372,6 +3380,62 @@ _SCENE_RE_LOOSE = re.compile(
     r"(.+?)\s*[·\-—/｜|]?\s*(内|外)\s*[·\-—/｜|]\s*(日|夜|晨|黄昏|傍晚|凌晨)\s*$")
 # 场次题头行（只认"场号 空格"，用于剧本退化检测切块）
 _SCENE_HDR_RE = re.compile(r"^\s*\d+\s*[-－]\s*\d+[\s、.．]")
+# 【#388-J P29】小模型把题头写成 `场号 -1-镇口广场 [外][日]`（编号只有一段数字、
+# 前后各一个连字符），标准正则与宽松正则都要求 `\d+-\d+`，于是 parse_script 返回 0 场、
+# 拆解在第 5% 直接抛「未解析到任何场景题头」，整集卡死。
+# 修法不再堆正则：先做一遍**题头规范化**（把任意形态的场次行改写成 `E-S 场景[内][夜]`），
+# 再交给 parse_script。规范化同时回写剧本正文，前端看到的也是干净题头。
+_HEAD_ANY_RE = re.compile(
+    r"^\s*(?:场号|场次|场景|第|SCENE|INT|EXT)?[\s:：.、]*"
+    r"(?P<a>\d+)?\s*[-－—–.]?\s*(?P<b>\d+)?\s*[-－—–.]?\s*"
+    r"(?P<name>[^\[\]【】（）()※△【】]{1,40}?)\s*"
+    r"(?:[\[【（(]\s*(?P<ie>内|外|室内|室外|INT|EXT)\s*[\]】）)])?\s*"
+    r"(?:[\[【（(]\s*(?P<tod>日|夜|晨|黄昏|傍晚|凌晨|白天|夜晚|DAY|NIGHT)\s*[\]】）)])?\s*$",
+    re.I,
+)
+_IE_NORM = {"室内": "内", "INT": "内", "室外": "外", "EXT": "外"}
+_TOD_NORM = {"白天": "日", "夜晚": "夜", "DAY": "日", "NIGHT": "夜"}
+
+
+def normalize_scene_headings(text: str, ep_idx: int = 0) -> tuple[str, int]:
+    """把各种畸形场次题头改写成 `E-S 场景[内][夜]`。返回 (新文本, 改写条数)。
+
+    只处理"同时带内外景与日夜标记"的行，动作/台词/音效行一律不碰（防误伤）。
+    """
+    if not text:
+        return text, 0
+    out: list[str] = []
+    fixed = 0
+    seq = 0
+    for raw in text.splitlines():
+        s = raw.strip()
+        if (not s or s[0] in "△【※" or "：" in s or ":" in s.replace("::", "")
+                or s.startswith("#")):
+            out.append(raw)
+            continue
+        m = _HEAD_ANY_RE.match(s)
+        if not m or not m.group("ie") or not m.group("tod"):
+            out.append(raw)
+            continue
+        name = re.sub(r"^[\s\-－—–.、:：]+|[\s\-－—–.、]+$", "", m.group("name") or "")
+        if not name or len(name) < 2:
+            out.append(raw)
+            continue
+        seq += 1
+        a, b = m.group("a"), m.group("b")
+        if a and b:                     # 已是 `1-1`
+            no = f"{a}-{b}"
+        elif a and not b:               # `1-镇口广场`：a 当集号
+            no = f"{a}-{seq}"
+        else:                           # `-1-镇口广场`：只有场次序号
+            no = f"{ep_idx or 1}-{b or seq}"
+        ie = _IE_NORM.get(m.group("ie").upper(), _IE_NORM.get(m.group("ie"), m.group("ie")))
+        tod = _TOD_NORM.get(m.group("tod").upper(), _TOD_NORM.get(m.group("tod"), m.group("tod")))
+        canon = f"{no} {name}[{ie}][{tod}]"
+        if canon != s:
+            fixed += 1
+        out.append(canon)
+    return "\n".join(out), fixed
 _SFX_RE = re.compile(r"^【音效】\s*(.+)$")
 _SUB_RE = re.compile(r"^【字幕】\s*(.+)$")
 _ACTION_RE = re.compile(r"^△\s*(.+)$")
@@ -3382,6 +3446,10 @@ _DIALOG_RE = re.compile(
 
 def parse_script(text: str) -> list[dict]:
     """标准格式剧本 → 结构化场景块（规则解析，不依赖 LLM）。"""
+    # 【#388-J】先规范化题头，畸形写法（`场号 -1-镇口广场[外][日]`）不再导致 0 场
+    text, _hdr_fixed = normalize_scene_headings(text)
+    if _hdr_fixed:
+        print(f"[#388-J] 剧本题头规范化：改写 {_hdr_fixed} 条", flush=True)
     scenes: list[dict] = []
     cur: dict | None = None
     for raw in text.splitlines():
@@ -4521,6 +4589,52 @@ def _hook_end(start_size: str, move: str) -> str:
     return ""
 
 
+# 【#388】切镜理由兜底用的景别序（与 post_pipeline / director_pass 同一套）
+_SIZE_RANK = {"远景": 0, "全景": 1, "中景": 2, "近景": 3, "特写": 4}
+
+
+def _backfill_why(shots: list[dict]) -> int:
+    """切镜理由兜底：小模型会把 why 整列省掉（P23、P27 都是 25/25 全空）。
+
+    审计（#335/#332）拿 no_why 当"这刀只是好看"的判据，整列空掉之后报告就失去
+    分辨力——分不清"导演没想清楚"和"模型忘了填"。这里用镜头表里**已经成立的事实**
+    （开场 / 换景 / 景别收紧或放宽 / 拍点）写一条结构性理由，字数与格式跟 LLM 一致；
+    真正的创作理由仍由 LLM 给，这里只保证空位不再污染审计。
+
+    返回补了几镜，调用点写进 prop_notes 便于复核。
+    """
+    prev = None
+    n = 0
+    for s in shots:
+        why = str(s.get("why") or s.get("cut_reason") or "").strip()
+        if why:
+            s["why"] = why
+            prev = s
+            continue
+        beat = str(s.get("beat") or "")
+        if prev is None:
+            why = "开场交代空间"
+        elif str(prev.get("scene_no") or "") != str(s.get("scene_no") or ""):
+            why = "换景交代新空间"
+        elif beat in ("turn", "peak"):
+            why = "情绪转折加压"
+        else:
+            a = _SIZE_RANK.get(str(prev.get("shot_size") or "").strip(), 2)
+            b = _SIZE_RANK.get(str(s.get("shot_size") or "").strip(), 2)
+            if b > a:
+                why = "同景贴近细节"
+            elif b < a:
+                why = "同景拉开留白"
+            elif str(s.get("task") or "") == "reaction":
+                why = "接反应镜头"
+            else:
+                why = "承接上一动作"
+        s["why"] = why
+        prev = s
+        n += 1
+    return n
+
+
 def _validate_scene_result(data: dict, assets: dict) -> list[str]:
     """内容级校验：只检查提示词槽位完整性；未知实体由 _promote_unknown 自动晋升。"""
     problems = []
@@ -5030,6 +5144,132 @@ async def _localize_prop_names(all_shots: list[dict], new_props: list[dict],
     ref_counts.update(merged)
     print(f"[breakdown] 道具名中文化 {len(mp)} 条：{mp}")
     return mp
+
+
+# ---------- 【#388】道具时代闸 + 部件合并 ----------
+# P26 现场（民国二十三年）：8 个道具里抽出「手机（全片出现 7 次）」，资产图里就这样画出
+# 一台翻盖手机；「枪口」还被当成独立道具与「枪」并列，等于让模型造一支只有枪口的枪。
+# 抽取只按词频排序，没有任何时代/整体性判定 —— 这不是模型的问题，是缺一道闸。
+
+_ERA_ANCIENT_KW = ("仙侠", "玄幻", "古装", "武侠", "宫廷", "修真", "修仙", "古代", "三国",
+                   "江湖", "神话", "山海", "聊斋", "先秦", "唐宋", "大明", "大清", "王朝")
+_ERA_REPUBLIC_KW = ("民国", "年代", "抗战", "旧上海", "租界", "军阀", "知青")
+# 古代/仙侠：电器、现代工业品、现代服装配饰一律不许当道具
+_ERA_BLOCK_ANCIENT = (
+    "手机", "智能手机", "电话", "平板", "电脑", "笔记本", "电视", "耳机", "充电", "数据线",
+    "U盘", "存储卡", "自拍杆", "无人机", "相机", "照相", "摄像", "监控", "对讲机",
+    "空调", "冰箱", "洗衣机", "微波炉", "电灯", "路灯", "电梯", "手电", "打火机",
+    "汽车", "摩托", "自行车", "火车", "飞机", "塑料", "矿泉水", "易拉罐",
+    "圆珠笔", "钢笔", "铅笔", "手表", "眼镜", "西装", "领带", "衬衫", "牛仔裤", "运动鞋",
+    "二维码", "银行卡", "身份证", "发票",
+)
+# 民国/年代：可以有电话、相机、汽车，但不能有数字化/当代电子品
+_ERA_BLOCK_REPUBLIC = (
+    "手机", "智能手机", "平板", "电脑", "笔记本", "电视", "耳机", "充电", "数据线",
+    "U盘", "存储卡", "自拍杆", "无人机", "二维码", "银行卡", "身份证",
+    "空调", "微波炉", "矿泉水", "易拉罐", "圆珠笔",
+)
+# 部件后缀：命中且去掉后缀正好是已有道具名时，判为"某道具的一部分"，并回并
+_PROP_PART_SUFFIX = ("口", "尖", "柄", "刃", "盖", "顶部", "底部", "边缘", "末端", "侧面")
+
+
+def _era_of(project, ep) -> str:
+    """判定本剧时代档：ancient / republic / modern（判不出就当 modern，不乱删）。"""
+    g = str(getattr(project, "genre", "") or "")
+    d = str(getattr(project, "description", "") or "")
+    head = (getattr(ep, "script_text", "") or "")[:800]
+    gd = g + " " + d
+    if any(k in gd for k in _ERA_ANCIENT_KW):
+        return "ancient"
+    if any(k in gd for k in _ERA_REPUBLIC_KW):
+        return "republic"
+    # 题材没写时代时，只在剧本前 800 字里找强信号（避免一句回忆杀就误判全剧）
+    if any(k in head for k in ("仙侠", "修仙", "剑气", "灵根", "宗门", "道长", "御剑")):
+        return "ancient"
+    if any(k in head for k in ("民国", "法租界", "巡捕", "军阀")):
+        return "republic"
+    return "modern"
+
+
+def _prop_name_of(x) -> str:
+    if isinstance(x, dict):
+        return str(x.get("name") or "").strip()
+    return str(getattr(x, "name", "") or x or "").strip()
+
+
+def _set_shot_props(sh, names: list[str]) -> None:
+    """把镜头的 props 写回（保留 dict 形态的条目结构）。"""
+    old = sh.get("props") or []
+    keep = [p for p in old if _prop_name_of(p) in names]
+    sh["props"] = keep
+    if isinstance(sh.get("props_json"), str):
+        sh["props_json"] = json.dumps([_prop_name_of(p) for p in keep], ensure_ascii=False)
+
+
+def _guard_prop_era(project, ep, assets, new_props: list[dict],
+                    all_shots: list[dict], prop_notes: dict) -> list[str]:
+    """道具时代闸：剔除与时代不符的道具，并把"部件"归并到本体。
+
+    返回值是给人看的处置清单（`手机`、`枪口→枪` 这种），写进 prop_notes 供前端提示。
+    """
+    era = _era_of(project, ep)
+    blocked = () if era == "modern" else (
+        _ERA_BLOCK_REPUBLIC if era == "republic" else _ERA_BLOCK_ANCIENT)
+    acted: list[str] = []
+    keep: list[dict] = []
+    for p in (new_props or []):
+        nm = _prop_name_of(p)
+        if not nm:
+            continue
+        hit = next((b for b in blocked if b and b in nm), "")
+        if hit:
+            acted.append(nm)
+            continue
+        keep.append(p)
+    if blocked:
+        for sh in all_shots:
+            for p in (sh.get("props") or []):
+                nm = _prop_name_of(p)
+                if nm and any(b and b in nm for b in blocked):
+                    _set_shot_props(sh, [_prop_name_of(x) for x in (sh.get("props") or [])
+                                         if _prop_name_of(x) != nm])
+    # 部件合并：`枪口` → 已有 `枪`
+    base = {_prop_name_of(p) for p in (assets.get("props") or [])}
+    base |= {_prop_name_of(p) for p in keep}
+    base.discard("")
+    final: list[dict] = []
+    for p in keep:
+        nm = _prop_name_of(p)
+        merged = ""
+        for suf in _PROP_PART_SUFFIX:
+            if nm.endswith(suf) and len(nm) > len(suf) and nm[:-len(suf)] in base:
+                merged = nm[:-len(suf)]
+                break
+        if not merged:
+            final.append(p)
+            continue
+        acted.append(f"{nm}→{merged}")
+        # 注意：这里要**就地改名**再写回，不能先算名字集合再按集合过滤——
+        # `_set_shot_props` 按名字白名单过滤，而旧条目还叫「枪口」，会被整条滤掉，
+        # 结果"把部件并回本体"变成"把本体也删了"（单测里 s.props 直接少了「枪」）。
+        for sh in all_shots:
+            items = []
+            changed = False
+            for x in (sh.get("props") or []):
+                if _prop_name_of(x) == nm:
+                    items.append(merged if isinstance(x, str) else dict(x, name=merged))
+                    changed = True
+                else:
+                    items.append(x)
+            if changed:
+                sh["props"] = items
+                if isinstance(sh.get("props_json"), str):
+                    sh["props_json"] = json.dumps([_prop_name_of(p) for p in items],
+                                                  ensure_ascii=False)
+    if acted:
+        new_props[:] = final
+        prop_notes.setdefault("era_guard", []).extend(acted)
+    return acted
 
 
 def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
@@ -6386,6 +6626,27 @@ async def _merge_character_aliases_llm(all_shots: list[dict], new_chars: list[di
             n = alias[n]
         return n
 
+    # 【#388-L P29】LLM 仍会把同框的两个人并成一个：P29 把主角「沈拾」并进了「少年」
+    # （两人在同一场对峙、轮流说台词），结果主角没建资产、25 镜全指向反派，
+    # candidates 里只剩「少年 / 孩童 A」两个人，整集没有主角。
+    # 提示词里已经写了"同镜出现就是两个人"，4B 仍不遵守 → 这里加确定性否决：
+    # 只要两个称谓在任意一镜的「同镜人物」里同时出现过，就不许合并。
+    cooc: set[tuple[str, str]] = set()
+    for sh in all_shots:
+        cast = {_s(x).strip() for x in (sh.get("characters") or []) if _s(x).strip()}
+        for x in cast:
+            for y in cast:
+                if x != y:
+                    cooc.add((x, y))
+    if cooc:
+        for a, b in list(alias.items()):
+            ca, cb = _canon(a), _canon(b)
+            if (a, b) in cooc or (a, cb) in cooc or (ca, cb) in cooc:
+                print(f"[#388-L] 否决角色合并「{a}→{b}」：两者曾同镜出现", flush=True)
+                alias.pop(a, None)
+        if not alias:
+            return []
+
     for sh in all_shots:
         if not sh.get("characters"):
             continue
@@ -6701,6 +6962,14 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     await _localize_prop_names(all_shots, new_props, prop_refs, assets,
                                db=db, project_id=ep.project_id)
 
+    # 【#388】道具时代闸 + 部件合并：必须排在 `_finalize_props` 之前——
+    # 收尾阶段会按全片引用计数决定"晋升还是丢弃"，先剔除时代错的道具，计数才是干净的。
+    _era_acted = _guard_prop_era(project, ep, assets, new_props, all_shots, prop_notes)
+    if _era_acted:
+        update_progress(db, task, 0.928,
+                        f"道具时代闸：处置 {len(_era_acted)} 项"
+                        f"（{'、'.join(_era_acted[:4])}）")
+
     update_progress(db, task, 0.93, "道具口径收尾：全片引用计数 → 晋升核心道具 / 剔除幽灵道具")
     _finalize_props(all_shots, assets, new_props, prop_refs, prop_notes)
 
@@ -6809,17 +7078,17 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     # 没有任何镜头引用的场景候选 → 丢弃，不为它白跑一次场景板
     _finalize_scenes(all_shots, assets, new_scenes, prop_notes)
 
-    # 【#387】候选角色外观槽位补全：必须赶在 `_assemble_shot_prompts` 之前，
-    # 否则 char_looks 又是空的，26 镜的外观锚照样要靠 preflight 回填。
+    # 【#387/#388】候选实体槽位补全：必须赶在 `_assemble_shot_prompts` 之前，
+    # 否则 char_looks 是空的、道具/场景也没有外观词，镜头提示词等于没写这些东西。
     # 这里是拆解流程里唯一一次"补设计"的调用点（与 confirm-candidates 同一套 prefill）。
-    update_progress(db, task, 0.938, "角色外观补全：给拆解新发现的角色补齐身份/脸/发型/服装槽位")
-    _pf_n = await prefill_new_characters(
+    update_progress(db, task, 0.938, "候选槽位补全：角色外观 / 场景空间 / 道具本体（本地 LLM）")
+    _pf = await prefill_new_entities(
         db, ep.project_id, preset, getattr(project, "genre", "") or "",
-        new_chars, ep_label=f"（ep{ep.id}）")
-    if _pf_n:
-        prop_notes.setdefault("prefilled_characters", []).extend(
-            [f"{_s(c.get('name')).strip()}(外观已补全)" for c in new_chars
-             if not cand_slots_weak(c)])
+        new_chars=new_chars, new_scenes=new_scenes, new_props=new_props,
+        ep_label=f"（ep{ep.id}）")
+    if any(_pf.values()):
+        prop_notes.setdefault("prefilled_entities", []).extend(
+            f"{k}×{v}" for k, v in _pf.items() if v)
 
     update_progress(db, task, 0.94, "镜头语法体检：尺度阶梯 / 转场配额 / 补镜清单")
     from . import shot_grammar
@@ -6830,6 +7099,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     # 放在组装提示词之前，否则提示词读到的是没收口的旧值。
     from . import post_pipeline
     _ppr = post_pipeline.finalize(all_shots)
+    # 【#388】切镜理由兜底：必须在审计之前，否则 no_why 仍是 25/25 的无效报告
+    _why_n = _backfill_why(all_shots)
+    if _why_n:
+        prop_notes.setdefault("why_backfilled", []).append(f"{_why_n}镜")
     _pp_msg = post_pipeline.report(_ppr)
     if _pp_msg:
         update_progress(db, task, 0.947, _pp_msg)
@@ -7474,68 +7747,99 @@ def cand_slots_weak(c: dict) -> bool:
     return not any(_clean((c or {}).get(k)) for k in _CAND_LOOK_KEYS)
 
 
-async def prefill_new_characters(db, project_id: int, preset: str, genre: str,
-                                 new_chars: list[dict], ep_label: str = "") -> int:
-    """【#387】拆解尾段：把只有名字+描述的候选角色补成可渲染的外观设计，返回补全个数。
+# 【#388 P28 现场】道具候选永远带着 `category: "core"`（拆解层必填），
+# 而 category 不是"外观槽"——把它算进判据，`_cand_weak` 永远返回 False，
+# 道具就永远不进补全队列：B 轮两个道具（机械臂 / 操纵杆）到最后仍是
+# 只有 name + description，镜头提示词里的道具等于没写外观。
+_WEAK_SKIP_FIELDS = {"prop": ("category",)}
 
-    现场（P26 民国悬疑，2026-12-25）：拆解 LLM 返回的 `new_characters` 只有
-    `name` + `description`，identity/appearance/face/hair/clothing 全空 →
-    `_char_short` 只能拼出「light warm skin tone」，26 镜的 `char_looks_json`
-    实质为空（多人镜连肤色都只剩「warm skin」），人物一致性完全交给 IPAdapter 猜，
-    肤色一镜深一镜浅、长相跨镜漂移；入口体检再把这 26 镜"回填"一次，等于
-    每次开跑都要靠 preflight 救。
 
-    修法：拆解装配提示词**之前**，对槽位为空的角色调一次与「确认候选」同一套
-    `prefill_candidates_batch`（同一套时代硬约束、同一套配饰证据清洗），
-    补完写回 `new_chars` 的 dict；随后 `_assemble_shot_prompts` 算出的
-    `char_looks` 就是真正的外观锚，直接随镜头落库，preflight 不再需要兜底。
+def _cand_weak(etype: str, c: dict) -> bool:
+    """候选实体是否"只有名字+描述"（该类型的槽位一个都没填）。"""
+    if etype == "character":
+        return cand_slots_weak(c)
+    fields = tuple(f for f in (SLOT_FIELDS.get(etype) or ())
+                   if f not in _WEAK_SKIP_FIELDS.get(etype, ()))
+    return not any(_clean((c or {}).get(k)) for k in fields)
 
-    失败/超时只影响外观词粗细，不阻断拆解（任何异常都吞掉）。
+
+async def prefill_new_entities(db, project_id: int, preset: str, genre: str,
+                               new_chars: list[dict] | None = None,
+                               new_scenes: list[dict] | None = None,
+                               new_props: list[dict] | None = None,
+                               ep_label: str = "") -> dict:
+    """【#387/#388】拆解尾段：把只有名字+描述的候选实体补成可渲染的设计。
+
+    #387 只补了角色（char_looks 必须有外观锚）。#388 扩到场景与道具，原因在 P27 现场：
+    拆解返回的 7 个道具全是 `{name, description, category}`、3 个场景只有 name + description，
+    `subject` / `space` / `light` 全空 →
+      · 装配镜头提示词时 `_prop_tokens_for` / `_scene_concept_for` 拿不到任何外观词，
+        首帧提示词里的道具与场景等于没描述（模型自由发挥）；
+      · 「确认候选」阶段再同步补这 10 个实体，实测 >60 s，客户端必超时（README #386 第 ③ 条）。
+
+    现在在拆解尾段一次性补完，装配提示词时就有词，确认候选也不必再补。
+    失败/超时只影响词粗细，不阻断拆解。
+    return: {"character": n, "scene": n, "prop": n}
     """
-    weak = [c for c in (new_chars or [])
-            if _s(c.get("name")).strip() and cand_slots_weak(c)]
-    if not weak:
-        return 0
-    items = [{"entity_type": "character",
-              "name": _s(c.get("name")).strip(),
-              "description": c.get("description") or ""} for c in weak]
+    buckets: list[dict] = []
+    for etype, lst in (("character", new_chars), ("scene", new_scenes), ("prop", new_props)):
+        for c in (lst or []):
+            nm = _s((c or {}).get("name")).strip()
+            if nm and _cand_weak(etype, c):
+                buckets.append({"entity_type": etype, "name": nm,
+                                "description": c.get("description") or "",
+                                "_ref": c})
+    out = {"character": 0, "scene": 0, "prop": 0}
+    if not buckets:
+        return out
     try:
         from .. import settings as _settings
         _cpu = str(_settings.get("server", "ollama_num_gpu", "") or "").strip() == "0"
     except Exception:
         _cpu = False
-    bs, to = (3, 240) if _cpu else (6, 90)
+    bs, to = (3, 300) if _cpu else (6, 120)
     got: dict = {}
-    for i in range(0, len(items), bs):
+    for i in range(0, len(buckets), bs):
+        chunk = buckets[i:i + bs]
+        payload = [{"entity_type": b["entity_type"], "name": b["name"],
+                    "description": b["description"]} for b in chunk]
         try:
             part = await asyncio.wait_for(
-                prefill_candidates_batch(db, project_id, items[i:i + bs],
+                prefill_candidates_batch(db, project_id, payload,
                                          genre=genre, style_hint=preset), timeout=to)
         except asyncio.TimeoutError:
-            print(f"[#387] 角色槽位补全超时（{to}s，第 {i // bs + 1} 批）{ep_label}", flush=True)
+            print(f"[#388] 槽位补全超时（{to}s，第 {i // bs + 1} 批）{ep_label}", flush=True)
             part = {}
         except Exception as e:
-            print(f"[#387] 角色槽位补全失败（第 {i // bs + 1} 批）："
+            print(f"[#388] 槽位补全失败（第 {i // bs + 1} 批）："
                   f"{type(e).__name__}: {e}{ep_label}", flush=True)
             part = {}
         if part:
             got.update(part)
-    hit = 0
-    for c in weak:
-        slots = got.get(("character", _s(c.get("name")).strip())) or {}
+    for b in buckets:
+        slots = got.get((b["entity_type"], b["name"])) or {}
         if not isinstance(slots, dict) or not slots:
             continue
+        ref = b["_ref"]
         for k, v in slots.items():
-            if v and not _clean(c.get(k)):
-                c[k] = v
-        if not cand_slots_weak(c):
-            hit += 1
-    if hit:
-        print(f"[#387] 拆解阶段补齐 {hit}/{len(weak)} 个候选角色的外观槽位"
-              f"（char_looks 随本次拆解落库）{ep_label}", flush=True)
-    elif weak:
-        print(f"[#387] 角色槽位补全未生效：{len(weak)} 个候选仍只有名字{ep_label}", flush=True)
-    return hit
+            if v and not _clean(ref.get(k)):
+                ref[k] = v
+        if not _cand_weak(b["entity_type"], ref):
+            out[b["entity_type"]] += 1
+    if any(out.values()):
+        print(f"[#388] 拆解阶段补齐槽位：角色 {out['character']} / 场景 {out['scene']} / "
+              f"道具 {out['prop']}（候选 {len(buckets)} 个）{ep_label}", flush=True)
+    else:
+        print(f"[#388] 槽位补全未生效：{len(buckets)} 个候选仍只有名字{ep_label}", flush=True)
+    return out
+
+
+async def prefill_new_characters(db, project_id: int, preset: str, genre: str,
+                                 new_chars: list[dict], ep_label: str = "") -> int:
+    """兼容旧签名：只补角色（#387 起用 `prefill_new_entities` 一次补三类）。"""
+    r = await prefill_new_entities(db, project_id, preset, genre,
+                                   new_chars=new_chars, ep_label=ep_label)
+    return int(r.get("character") or 0)
 
 
 async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[dict],

@@ -546,6 +546,11 @@ class ProjectIn(BaseModel):
     name: str
     description: str = ""
     aspect_ratio: str = "9:16"   # 全局画幅：16:9/21:9/4:3/1:1/3:4/9:16
+    # 【#388】API 建项目必须能带风格锁与题材。
+    # P26 现场：`POST /projects` 不收 style_preset，静默落到默认 `anime_2d`，
+    # 民国探案被整片画成 2D 动漫、角色穿现代西装；genre 留空还会让题材词库整体不生效。
+    style_preset: str = ""
+    genre: str = ""
 
 
 @router.post("/projects")
@@ -562,9 +567,14 @@ def create_project(body: ProjectIn):
         if dup is not None:
             raise HTTPException(409, f"已有同名项目「{clean_name}」（id={dup}）。"
                                      "请换个名字，或先删掉旧项目再新建。")
+        _style = (body.style_preset or "").strip()
+        if _style and _style not in STYLE_PRESETS:
+            raise HTTPException(400, f"未知风格锁「{_style}」，可用 /api/style-presets 查全部 key")
         p = Project(id=alloc_project_id(db), name=clean_name,
                     description=body.description,
                     aspect_ratio=normalize_aspect(body.aspect_ratio),
+                    style_preset=_style or "anime_2d",
+                    genre=(body.genre or "").strip(),
                     # 新建项目就把旁白音色锁成默认值：配音页不用先报"旁白未锁音色"，
                     # 角色自动分配音色时也早已把默认旁白音色排除在外（见 taken_voices）。
                     narrator_voice=voice_service.NARRATOR_DEFAULT)
@@ -572,7 +582,8 @@ def create_project(body: ProjectIn):
         db.commit()
         db.refresh(p)
         return {"id": p.id, "name": p.name, "description": p.description,
-                "aspect_ratio": p.aspect_ratio}
+                "aspect_ratio": p.aspect_ratio,
+                "style_preset": p.style_preset, "genre": p.genre}
 
 
 @router.get("/style-presets")
@@ -3260,6 +3271,21 @@ async def regenerate(body: RegenerateIn):
                     entity.prompt_json = json.dumps(slots, ensure_ascii=False)
                     db.commit()
         if body.entity_type == "prop" and slots:
+            # 【#388】纸面道具去塑料化：槽位里 "glossy laminated plastic board" 之类会把
+            # 一张排班表画成黑亮硬板（P27 现场）。重组装之前先改词，写回库。
+            from .style_presets import paperize_prop_slots, eraize_prop_slots
+            _pz = paperize_prop_slots(getattr(entity, "name", "") or "", slots)
+            # 【#388-O】古代剧里被写成现代工业容器的道具，重渲前先改成前工业器物
+            try:
+                from .services.script_service import _era_of as _eraof
+                _pz = eraize_prop_slots(getattr(entity, "name", "") or "", _pz,
+                                        _eraof(project, None))
+            except Exception as _e:
+                print(f"[#388-O] 时代判定跳过：{_e}", flush=True)
+            if _pz != slots:
+                slots = _pz
+                entity.prompt_json = json.dumps(slots, ensure_ascii=False)
+                db.commit()
             # 老资产（#163 之前入库的）槽位里没有 paper_spec：重渲染时补上并落库，
             # 否则拼版只能每次现算，分镜侧也拿不到统一的纸面内容。
             from .services.design_board import ensure_paper_slots

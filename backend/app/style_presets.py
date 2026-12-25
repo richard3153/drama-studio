@@ -519,6 +519,8 @@ VIEW_SPEC = {
 CHAR_VIEW_NEG = ("headshot, portrait crop, bust shot, close-up, upper body only, "
                  "cropped legs, cropped feet, two people, multiple characters, text, watermark, "
                  "clothing cutout collage, flat lay, moodboard, "
+                 "mirrored prosthesis, prosthesis on both arms, asymmetric gear duplicated on "
+                 "the wrong side, three legs, extra limb, tail counted as a leg, "
                  "model sheet, character sheet, turnaround, multiple views, split panels, "
                  "split screen, collage, grid layout, inset closeup, contact sheet, "
                  "convenience store interior, shop shelves, street, room interior, "
@@ -589,6 +591,30 @@ PROP_FLAT_DESIGN_SPEC_SHORT = ("flat paper item design sheet, one top-down front
                                "blank sheet with faint unreadable marks and one red stamp, "
                                "no letters, paper edge and fibre inset panel, width and height "
                                "dimension lines, blank labels, parchment board, no sculptural volume")
+
+# 【#388】有文字内容时的纸面版式：P27「排班表」的现场是——槽位给了 text_content，
+# 但版式模板仍写着 "left mostly blank ... no letters or numbers anywhere"，
+# 两句话直接对冲，模型只画了一块带表头的黑亮空板，剧情要读的名字一个都没有。
+# 用户口径是"纸面文字直接让模型写"（#196），所以有原文时用这一版版式。
+PROP_FLAT_DESIGN_SPEC_TEXT = ("prop design sheet for a flat printed paper item, one large "
+                              "top-down front view of the single sheet lying flat and centered, "
+                              "the sheet is matte uncoated paper, printed with sharp correctly "
+                              "spelled Chinese text in aligned rows with wide clean margins, "
+                              "a smaller inset showing the paper edge thickness and fibre "
+                              "texture at a shallow angle, thin dimension lines marking only "
+                              "the sheet width and height, blank label panels beside the view, "
+                              "a short row of paper colour swatches at the bottom, warm beige "
+                              "parchment concept-board background, identical paper stock, same "
+                              "wear in every panel, flat printed artwork, no three-dimensional "
+                              "body, no sculptural volume, no plastic, no glossy laminate, "
+                              "no tablet, no screen")
+
+# 纸面道具的"材质冲突词"：槽位里带这些说明模型被引到塑料/金属/屏幕的语义上。
+# 排班表槽位原话是 "laminated plastic roster board mounted on a wall, glossy black surface"，
+# 于是整块纸被画成黑亮亚克力板——判定成纸了，词还在往反方向拉。
+_PAPER_CONFLICT = ("plastic", "laminated", "laminate", "acrylic", "glossy black",
+                   "screen", "tablet", "metal", "aluminium", "aluminum",
+                   "no readable letters", "no letters", "unreadable letters")
 
 # 扁平道具判定词：命中即认为"这张图上该看到的是一张平面的纸/卡/票/照片"，
 # 而不是一只有体积的器物。刻意不收 bottle/bag/box 这类本身有立体的形状词之外的东西。
@@ -667,6 +693,11 @@ def _cjk_paper_name(name: str):
     n = (name or "").strip()
     if not n or not any("\u4e00" <= c <= "\u9fa5" for c in n):
         return None
+    # 【#388】"表"这类字既是纸（排班表/值班表）也是硬物（手表/电表）。
+    # 先排硬物，再判纸——否则 P27 的「排班表」被判成非纸，出成一块黑亮塑料板
+    # （道具板标题写着"排班表"，画面却是一片不可读的黑面，剧情完全读不到）。
+    if any(t in n for t in NONPAPER_NAME_ZH):
+        return False
     if any(t in n for t in PAPER_NAME_ZH):
         return True
     if n.endswith("卡"):
@@ -683,7 +714,16 @@ PAPER_NAME_ZH = (
     "状纸", "稿纸", "手稿", "协议", "契约", "合同", "函", "卷宗", "卷", "笔录", "菜单",
     "乐谱", "曲谱", "字据", "借条", "收据", "回执", "便签", "便条", "贴纸", "标签",
     "说明书", "手册", "竹简", "帛书", "绢帛", "婚书", "证书", "书信", "手书", "遗书", "血书",
+    # 【#388】表格类：P27 的「排班表」不在表里，被判成非纸 → 出成黑亮塑料板。
+    "表", "表格", "报表", "表单", "台账", "名册", "花名册", "记录", "签到", "考勤",
+    "档", "档案", "值班", "排班", "日程", "工单", "报价", "病历", "处方", "工资条",
+    # 【#388】纸片类：P27 的「画片」（撕破的画心残片）判成非纸，纸面文字没注入 → 出成空白纸。
+    "画片", "纸片", "残页", "残片", "画纸", "卡片", "相纸", "底片",
 )
+
+# 名字里带"表/单/牌"但本体是硬件的，必须先排除（否则手表、电表会被当成纸）
+NONPAPER_NAME_ZH = ("手表", "怀表", "秒表", "电表", "水表", "气表", "仪表", "钟表",
+                    "表壳", "表带", "表盘", "表链", "温度计", "血压计")
 
 
 def is_flat_prop(subject: str = "", details: str = "", name: str = "") -> bool:
@@ -1362,11 +1402,31 @@ ETHNICITY_PRESETS = {
 
 
 def ethnicity_token(slots: dict) -> str:
-    """槽位 ethnicity → 画面词块：预设值展开成完整外貌描述，自由文本原样用。"""
+    """槽位 ethnicity → 画面词块：预设值展开成完整外貌描述，自由文本原样用。
+
+    【#388-K P28】槽位漏填 ethnicity 时原来直接返回空串，底模就按自己的默认脸出图：
+    同一部「中国科幻」里的阿岩/赵铁柱（ethnicity=chinese）是中国面孔，林婉（漏填）
+    却出成银发欧美面孔——同一集里两套人种，观众第一眼就出戏。
+    补一条兜底：人类体型角色未标族裔时默认中国人；写了洋人/别国族裔的照旧，
+    兽形/机械这类非人脸角色不注入（避免把"虎妖"画成人脸）。
+    """
     v = (slots.get("ethnicity") or "").strip()
-    if not v:
+    if v:
+        return ETHNICITY_PRESETS.get(v.lower(), (v, v))[1]
+    blob = _slot_blob(slots) if "_slot_blob" in globals() else ""
+    low = blob.lower()
+    _FOREIGN = ("american", "european", "caucasian", "white skin", "african", "black skin",
+                "russian", "slavic", "korean", "japanese", "indian", "latin", "hispanic",
+                "arab", "middle eastern", "欧美", "白人", "黑人", "俄罗斯", "韩国", "日本")
+    if any(w in low for w in _FOREIGN):
         return ""
-    return ETHNICITY_PRESETS.get(v.lower(), (v, v))[1]
+    _CREATURE = ("quadruped", "four-legged", "beast", "dragon", "robot", "android", "mecha",
+                 "四足", "兽形", "龙", "机器人", "机甲")
+    if any(w in low for w in _CREATURE):
+        return ""
+    if any(w in low for w in ("male", "female", "man", "woman", "girl", "boy", "男", "女")):
+        return ETHNICITY_PRESETS["chinese"][1]
+    return ""
 
 
 def _carrier_safe(text: str, preset_key: str) -> str:
@@ -1428,6 +1488,134 @@ def _minor_clause(slots: dict) -> str:
             "roughly six heads tall, not an adult, no adult physique")
 
 
+def minor_clause(slots: dict) -> str:
+    """`_minor_clause` 的公开别名（#388-Q：三视图整图通道也要用它）。"""
+    return _minor_clause(slots)
+
+
+# 【#388-G P28 实测】单侧配饰在四视角里翻边：
+# 赵铁柱「左小臂机械义肢」，正面图义肢在画面右侧（=人物左手）没问题，
+# 背面图义肢又画在画面右侧（=人物右手）——四视角拼板后同一件义肢换了一只手。
+# 底模对"换到背面后左右镜像"这条几何关系没概念，必须显式写出。
+_SIDE_ITEM_ZH = ("义肢", "假肢", "机械臂", "机械手", "金属臂", "机械腿", "护肩", "肩甲",
+                 "单肩", "眼罩", "刀疤", "伤疤", "疤痕", "绷带", "石膏", "单耳",
+                 "臂环", "袖箍", "肩章", "面纱", "单边", "左臂", "右臂", "左腿", "右腿")
+_LEFT_ZH = ("左", "left")
+_RIGHT_ZH = ("右", "right")
+
+# 【#388-H】非人角色（兽人/半兽/妖）四视角肢体数目对不上：黑煞正视图是
+# 人类双腿，侧/背视图是反关节兽腿，背视图还多出一条从尾根伸出的"第三条腿"。
+_NONHUMAN_ZH = ("兽人", "半兽", "妖", "虎", "狼", "狐", "豹", "狮", "熊", "龙",
+                "爪", "尾巴", "尾", "翅膀", "羽翼", "鳞", "獠牙", "触手")
+
+
+def _slot_blob(slots: dict) -> str:
+    return " ".join(str((slots or {}).get(k) or "") for k in
+                    ("identity", "appearance", "face", "body", "build",
+                     "clothing", "accessories", "makeup", "description"))
+
+
+def single_side_clause(slots: dict) -> str:
+    """单侧配饰/义肢的同侧锁定（#388-G）。命中返回一句强约束，否则空串。"""
+    blob = _slot_blob(slots)
+    if not blob:
+        return ""
+    low = blob.lower()
+    hit = next((t for t in _SIDE_ITEM_ZH if t in blob), None)
+    if not hit and not any(t in low for t in ("prosthe", "bionic", "cyber arm", "shoulder pad",
+                                              "eye patch", "scar", "gauntlet", "vambrace",
+                                              "arm guard", "bracer")):
+        return ""
+    has_l = any(t in blob for t in _LEFT_ZH) or "left" in low
+    has_r = any(t in blob for t in _RIGHT_ZH) or "right" in low
+    if has_l and not has_r:
+        side = "left"
+        detail = ("the single-sided gear (prosthesis / shoulder guard / scar) sits on the "
+                  "character's LEFT side only, bare on the right side; in the front view it "
+                  "appears on the right of the frame and in the back view on the left of the "
+                  "frame, same anatomical limb in every view")
+    elif has_r and not has_l:
+        side = "right"
+        detail = ("the single-sided gear (prosthesis / shoulder guard / scar) sits on the "
+                  "character's RIGHT side only, bare on the left side; in the front view it "
+                  "appears on the left of the frame and in the back view on the right of the "
+                  "frame, same anatomical limb in every view")
+    else:
+        side = "one"
+        detail = ("one-sided gear (prosthesis / shoulder guard / scar) stays on the same "
+                  "anatomical side in every view, correctly mirrored when seen from behind, "
+                  "the opposite limb stays bare")
+    return detail
+
+
+# 【#388-P P28 实测】槽位没写肩甲，底模自己给人物加了一块金属肩甲，而且正/背
+# 视角各在一边（正面在画面左=人物右肩，背面在画面左=人物左肩）——凭空多出的
+# 装甲还会翻边。正向提示词已按"禁写 no X"的口径不带否定，只能走 negative：
+# 槽位里没提到肩甲/护肩/肩章时，把"未描述的肩部装甲"整类压掉。
+_SHOULDER_ZH = ("肩甲", "护肩", "肩章", "肩部装甲", "单肩", "肩铠")
+_SHOULDER_EN = ("pauldron", "spaulder", "shoulder pad", "shoulder guard",
+                "shoulder armour", "shoulder armor", "shoulder plate",
+                "shoulder cape", "epaulette")
+
+
+def char_view_neg_extra(slots: dict) -> str:
+    """四视角负面补充：压掉槽位里没有的肩部装甲（#388-P）。无补充返回空串。"""
+    blob = _slot_blob(slots)
+    low = blob.lower()
+    if any(t in blob for t in _SHOULDER_ZH) or any(t in low for t in _SHOULDER_EN):
+        return ""
+    return ("shoulder pauldron, spaulder, shoulder armour plate, shoulder guard, "
+            "asymmetrical armour, armour on both arms")
+
+
+def creature_limb_clause(slots: dict) -> str:
+    """非人角色的肢体计数锁定（#388-H）。命中返回约束句，否则空串。
+
+    分两档，不能一律"两臂两腿"：兽形四足（"four-legged / quadruped / 四足 / 兽形"）
+    的角色若被写成两腿，等于把猛兽改成人形；人形兽人则相反。
+    P28 黑煞的槽位写的是 `four-legged beast body, massive quadruped form`，
+    而三视图出成人形站立、正视图还多出一条腿——两种错都来自"肢体数没说清"。
+    """
+    blob = _slot_blob(slots)
+    if not blob:
+        return ""
+    low = blob.lower()
+    _QUAD = ("four-legged", "four legged", "quadruped", "on all fours", "四足", "兽形",
+             "四脚", "爬行")
+    if any(w in low for w in _QUAD) or any(w in blob for w in ("四足", "兽形", "四脚")):
+        return ("non-human quadruped anatomy with a fixed limb count: exactly four legs "
+                "planted on the ground and one tail, four-legged stance in front, side and "
+                "back views alike, the same four legs visible in every view, no human arms, "
+                "no upright bipedal stance, no third pair of legs")
+    if not (any(t in blob for t in _NONHUMAN_ZH)
+            or any(t in low for t in ("beast", "were", "anthro", "fur", "claw", "tail"))):
+        return ""
+    return ("non-human anatomy with a fixed limb count: exactly two arms, two legs and one "
+            "tail, hind legs keep the same digitigrade shape in front, side and back views, "
+            "same number of limbs as the front view, tail attached at the base of the spine, "
+            "no third leg")
+
+
+def stylized_register_clause(preset_key: str) -> str:
+    """3D 族的"同片同一造型寄存器"约束（#388-M P29）。
+
+    P29 同一部 3D 国风片里，『少年』出成 CG 卡通脸，『沈拾』却出成真人剧照脸
+    （槽位里 gaunt / sunken eyes / pale skin 这类写实词把底模拽回照片）。
+    观众看到的是"两个角色来自两部片子"，比单张不精致更伤。
+    这里给 3D 族补一句正向造型锚：把写实词解释成**造型化的**写法，而不是照片毛孔。
+    """
+    if style_family(preset_key) != "3d":
+        return ""
+    # game_cg / mecha_hard 的设计取向本来就是"影院级写实 CG"，加卡通化锚会改掉它们
+    # 的既定观感（P28 的取舍留给你拍板），这里只对"动画片"取向的 3D 生效。
+    if preset_key in ("game_cg", "mecha_hard", "sci_fi_real"):
+        return ""
+    return ("unified 3D animation feature register shared by every character of the film: "
+            "simplified geometric facial planes, matte stylized skin shading, gaunt or aged "
+            "features expressed with sculpted simplified forms, the same stylization level "
+            "as an animated feature cast")
+
+
 def character_view_prompt(slots: dict, preset_key: str, view: str,
                           lifelike: bool = True, full_identity: bool = False) -> str:
     """方案 A 用：单视角（front/side/back）定妆图提示词。视角/构图规格放最前（权重最高）。"""
@@ -1458,6 +1646,11 @@ def character_view_prompt(slots: dict, preset_key: str, view: str,
     _minor = _minor_clause(slots)
     if _minor:
         parts.append(_minor)
+    # 【#388】四视角拼板前先锁两件容易翻车的事实：单侧配饰的同侧性、非人角色肢体数
+    for _extra in (single_side_clause(slots), creature_limb_clause(slots),
+                   stylized_register_clause(preset_key)):
+        if _extra:
+            parts.append(_extra)
     parts.append(quality_suffix(preset_key, human=True))
     return ", ".join(p for p in parts if p)
 
@@ -1685,6 +1878,17 @@ def scene_negative_extra(slots: dict) -> str:
                    "broken concrete, construction debris, wet pavement puddle, "
                    "abandoned site, antique oil lamp, kerosene lamp, carved wooden ceiling "
                    "beams, chinese antique furniture, lace tablecloth, period drama set")
+    # 【#388-I P28】场景 35「废弃轨道炮台」槽位写的是"生锈金属屋顶 + 装甲台"，
+    # 出图却整面墙糊上高亮蓝瓷砖（观感像泳池/公共浴室）。工业类室内默认排除釉面瓷砖；
+    # 浴室/厨房/泳池/地铁等确有瓷砖的场景不排除。
+    _IND = ("industrial", "factory", "plant", "hangar", "bunker", "battery", "silo",
+            "machine", "mechanical", "armory", "depot", "工业", "厂房", "机库", "基地",
+            "炮台", "仓库", "车间", "机械")
+    _TILE_OK = ("bathroom", "kitchen", "pool", "swimming", "shower", "subway", "metro",
+                "浴", "厨", "泳", "淋浴", "地铁", "瓷砖")
+    if any(w in blob for w in _IND) and not any(w in blob for w in _TILE_OK):
+        neg.append("glossy blue ceramic wall tiles, tiled swimming pool wall, bathroom tiles, "
+                   "glazed tile cladding, clean white tiled corridor")
     return ", ".join(neg)
 
 
@@ -1769,8 +1973,76 @@ def assemble_scene_prompt(slots: dict, preset_key: str, lifelike: bool = True,
     return ", ".join(p for p in parts if p)
 
 
+def paperize_prop_slots(name: str, slots: dict) -> dict:
+    """把"纸面道具"的槽位从塑料/金属/屏幕语义里拉回纸。
+
+    【#388 P27 现场】排班表的拆解槽位写的是 "laminated plastic roster board mounted on
+    a wall, glossy black surface" + "no readable letters"。判定层（is_flat_prop）已经
+    认定它是纸，但槽位词还在往反方向拉：纸面设计图的版式是"俯视一张纸"，主体词却是
+    一块黑亮塑料板，模型照词出图——标题写着"排班表"，画面上是一块读不出一个字的黑板。
+    这里在**槽位层**统一改词，让 assemble_prop_prompt 与道具板的分格提示词
+    （prop_part_prompt 直接读 subject/material）看到同一份干净槽位。
+    """
+    if not isinstance(slots, dict) or not slots:
+        return slots
+    subject = str(slots.get("subject") or "")
+    details = str(slots.get("details") or "")
+    material = str(slots.get("material") or "")
+    if not is_flat_prop(subject, details, name):
+        return slots
+    blob = f"{subject} {details} {material}".lower()
+    if not any(w in blob for w in _PAPER_CONFLICT):
+        return slots
+    out = dict(slots)
+    out["subject"] = ("a single matte printed paper sheet, the printed rows are laid out "
+                      "the way a real form is laid out")
+    out["material"] = ("matte uncoated printed paper, ink slightly sunk into the fibres")
+    for w in ("no readable letters", "unreadable letters", "no letters",
+              "no lettering", "no printed words"):
+        details = details.replace(w, "")
+    d = details.strip(" ,;，；")
+    if d:
+        out["details"] = d
+    else:
+        out.pop("details", None)
+    return out
+
+
+def eraize_prop_slots(name: str, slots: dict, era: str) -> dict:
+    """古代/仙侠剧里把"现代工业容器"的槽位改成前工业器物（#388-O P29）。
+
+    P29（仙侠）的「油桶」槽位：era 写 "fictional ancient dynasty"，但 subject 是
+    "large rectangular iron oil drum with ... metal latch mechanism"——一块现代铁皮油桶
+    就这样被画进 3D 国风仙侠的道具板（黑色方桶 + X 形加强筋，一眼是加油站货）。
+    时代闸（`_guard_prop_era`）只按**名字**拦道具，槽位里的现代词它管不到。
+    """
+    if not isinstance(slots, dict) or not slots:
+        return slots
+    if str(era or "").lower() not in ("ancient", "republic"):
+        return slots
+    blob = " ".join(str(slots.get(k) or "") for k in
+                    ("subject", "material", "details", "appearance")).lower()
+    _MODERN_CAN = ("jerry can", "iron drum", "oil drum", "steel drum", "metal drum",
+                   "fuel can", "canister", "galvanized", "sheet metal", "stamped steel",
+                   "metal latch mechanism", "plastic container")
+    if not any(w in blob for w in _MODERN_CAN):
+        return slots
+    out = dict(slots)
+    out["subject"] = ("a hand-built large glazed ceramic oil jar with a fitted wooden lid, "
+                      "bound with two forged iron hoops")
+    out["material"] = ("coarse glazed stoneware, matte wood lid, blackened forged iron hoops")
+    det = str(slots.get("details") or "")
+    for w in ("rusted", "dented", "industrial", "sheet metal", "latch mechanism"):
+        det = det.replace(w, "")
+    det = det.strip(" ,;，；")
+    out["details"] = (det + ", pre-industrial handcraft, uneven hand-thrown surface"
+                      if det else "pre-industrial handcraft, uneven hand-thrown surface")
+    return out
+
+
 def assemble_prop_prompt(slots: dict, preset_key: str, lifelike: bool = True,
-                         fallback_subject: str = "", design_sheet: bool = True) -> str:
+                         fallback_subject: str = "", design_sheet: bool = True,
+                         era: str = "") -> str:
     """道具提示词组装（第二章道具三分类理论）。
 
     2026-11-28 版式改版：道具资产从"白底单品图"改为 **道具设计图**
@@ -1784,6 +2056,11 @@ def assemble_prop_prompt(slots: dict, preset_key: str, lifelike: bool = True,
     """
     s = get_style(preset_key)
     category = _take(slots, "category") or "core"
+    # 【#388】纸面道具槽位先过一遍"去塑料化"，否则下面的版式与主体词互相打架
+    slots = paperize_prop_slots(fallback_subject, slots or {})
+    # 【#388-O】古代剧里槽位写成现代工业容器的，先改成前工业器物
+    if era:
+        slots = eraize_prop_slots(fallback_subject, slots, era)
     subject = _take(slots, "subject") or (fallback_subject or "").strip()
     # 物品主体词前置（同场景：主体弱 → 风格锁/质感动词把人形拽进画面）
     head = [subject] if subject else []
@@ -1792,7 +2069,38 @@ def assemble_prop_prompt(slots: dict, preset_key: str, lifelike: bool = True,
         # 扁平纸面道具（名单/车票/照片/信）不能套用"立体器物设计板"——
         # 那套 three-quarter view + carving 会把纸画成雕花器皿（实测「乘客名单」→ 古董花瓶）
         flat = is_flat_prop(subject, str(_take(slots, "details") or ""), fallback_subject)
-        parts.append(PROP_FLAT_DESIGN_SPEC if flat else PROP_DESIGN_SPEC)
+        if flat:
+            # 【#388】纸面道具的词面清洗：
+            # ① subject 里带塑料/亚克力/屏幕/挂墙板 → 换成一张印刷纸，否则"判定是纸、
+            #    但词说塑料"，模型出的是黑亮硬板（P27 排班表）；
+            # ② details 里 "no readable letters" 与"文字要写出来"直接冲突，剔除；
+            # ③ material 同理，纸面统一写"matte printed paper"。
+            _conf = [w for w in _PAPER_CONFLICT
+                     if w in f"{subject} {_take(slots, 'details')} {_take(slots, 'material')}".lower()]
+            if _conf:
+                subject = ("a single matte printed paper sheet, the printed rows are laid out "
+                           "the way a real form is laid out")
+                parts = [subject]
+                slots = dict(slots or {})
+                slots["material"] = ("matte uncoated printed paper, ink slightly sunk into "
+                                     "the fibres")
+                _d = str(_take(slots, "details") or "")
+                for w in ("no readable letters", "unreadable letters", "no letters"):
+                    _d = _d.replace(w, "")
+                slots["details"] = _d.strip(" ,;")
+        _has_text = bool((_take(slots, "text_content") or _take(slots, "text") or "").strip())
+        if _has_text and flat:
+            # 【#388】纸面道具的"正文"不能是道具名本身：`looks_textual()` 会把
+            # 「画片」「排班表」这类名字自动补成 text_content，于是纸面印着"画片"两个大字。
+            # paper_spec.blank=true（本来就该是空白/残迹的那类纸）时，名字不当正文用。
+            _tc0 = (_take(slots, "text_content") or "").strip()
+            _ps0 = slots.get("paper_spec") if isinstance(slots.get("paper_spec"), dict) else {}
+            if _ps0.get("blank") and _tc0 and _tc0 == (fallback_subject or "").strip():
+                slots = dict(slots or {})
+                slots["text_content"] = ""
+                _has_text = False
+        parts.append((PROP_FLAT_DESIGN_SPEC_TEXT if _has_text else PROP_FLAT_DESIGN_SPEC)
+                     if flat else PROP_DESIGN_SPEC)
     parts.append(style_lock_for("prop", preset_key))
     purpose = _take(slots, "purpose")
     if purpose:

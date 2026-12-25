@@ -13,6 +13,7 @@ from ..db import AssetImage, Project, Scene
 from ..scheduler.vram import pick_model, registry
 from ..style_presets import (ANTI_OVER_RENDER_NEG, CHAR_SHEET_NEG, CHAR_VIEW_NEG,
                              QUALITY_SUFFIX, QUALITY_SUFFIX_ENV, character_view_prompt,
+                             char_view_neg_extra,
                              anti_over_render_neg, quality_suffix, style_family)
 
 # 角色/场景/道具的“中性”正向尾巴（不再堆砌 masterpiece/8k，规避过度渲染）
@@ -969,13 +970,16 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
     comfy = ComfyUIAdapter()
     save_root = ASSETS_ROOT / str(params["project_id"]) / "assets"
     files: list[Path] = []
+    # 【#388-P】槽位没写肩甲时，把"凭空长出来的肩部装甲"压掉（正/背会各长一边）
+    _neg_extra = char_view_neg_extra(slots)
+    _view_neg = f"{NEGATIVE}, {CHAR_VIEW_NEG}" + (f", {_neg_extra}" if _neg_extra else "")
 
     for i, view in enumerate(("front", "side", "back")):
         update_progress(db, task, 0.05 + i * 0.25, f"生成 {view} 视角（{i + 1}/3）")
         prompt = character_view_prompt(slots, preset, view, lifelike, full)
         overrides = {
             "positive_text": prompt,
-            "negative_text": f"{NEGATIVE}, {CHAR_VIEW_NEG}",
+            "negative_text": _view_neg,
             "EmptyLatentImage.width": w,
             "EmptyLatentImage.height": h,
             "KSampler.seed": seed,
@@ -1002,7 +1006,7 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
             front_name = await comfy.upload_image(str(files[0]))
             overrides = {
                 "positive_text": prompt,
-                "negative_text": f"{NEGATIVE}, {CHAR_VIEW_NEG}",
+                "negative_text": _view_neg,
                 "LoadImage.image": front_name,
                 "ImageScale.width": w,
                 "ImageScale.height": h,
@@ -2580,14 +2584,28 @@ def _board_turnaround_prompt(slots: dict, preset: str, beauty: str = "") -> str:
     # 旧版第一个词是 `character turnaround sheet`（版式词），人物的"美"完全交给底模先验，
     # 叠上 photo 族的减分链（细斑 + 妆不匀 + 无轮廓光）就成了"雨里淋了三天的难民"。
     _bt = _beauty_block(beauty, slots)
+    # 【#388-Q P28/P29 实测】真正的三视图是这条"一张画布三个人"的通道，
+    # 而 #388-G/H/M 的三条约束当初只挂进了旧的 character_view_prompt（640×960
+    # 单视角通道），这里根本没生效——所以重渲结果靠的是运气，不是约束。
+    # 现在补进来；未成年角色另把写死的 "adult person / adult body proportions"
+    # 换成未成年比例，否则「12 岁」会被成人模板盖掉。
+    from ..style_presets import (creature_limb_clause, minor_clause,
+                                 single_side_clause, stylized_register_clause)
+    _minor = minor_clause(slots)
+    _extras = [x for x in (single_side_clause(slots), creature_limb_clause(slots),
+                           stylized_register_clause(preset), _minor) if x]
+    _who = "person" if _minor else "adult person"
+    _prop_line = ("youthful body proportions, smaller frame, " if _minor
+                  else "adult body proportions, normal head-to-body ratio, ")
     return (f"{_bt}, " if _bt else "") + (
-        f"character turnaround sheet, three full body views of the SAME adult person standing "
+        f"character turnaround sheet, three full body views of the SAME {_who} standing "
         f"side by side in a row, evenly spaced: leftmost front view facing the camera, "
         f"middle side profile view facing left, rightmost back view seen from behind; "
         f"{clip('identity', 8)}, {clip('face', 14)}, {clip('hair', 10)}, {eth}, "
         f"{clip('clothing', 14)}, "
-        f"adult body proportions, normal head-to-body ratio, "
+        f"{_prop_line}"
         f"arms relaxed at sides, empty hands, standing straight, "
+        f"{', '.join(_extras)}, "
         f"plain light gray background, no text, {s['style_lock']}")
 
 
@@ -3245,6 +3263,10 @@ async def generate_portrait_board(db, task, params: dict) -> dict:
     if beauty:
         from ..beauty import neg_clean
         BASE_NEG = neg_clean(beauty, BASE_NEG)
+    # 【#388-P】槽位没写肩甲 → 三视图整图通道也压掉凭空长出的肩部装甲
+    _sv = char_view_neg_extra(slots)
+    if _sv:
+        BASE_NEG = f"{BASE_NEG}, {_sv}"
     got: dict[str, Path] = {}
     for i, (key, prompt, pw, ph, neg_extra) in enumerate(jobs):
         update_progress(db, task, 0.04 + i * 0.11, f"设计板 {i + 1}/{len(jobs)}：{key}")
@@ -3583,10 +3605,15 @@ async def generate_scene_board(db, task, params: dict) -> dict:
     _asp = _project_aspect(db, pid)
     _aw, _ah = asset_dims(_asp)
     if _ah > _aw:
+        # 【#388-N P29】竖版主视角虽然按 9:16 出了，但内容跑掉：画面 2/3 是蓝天，
+        # 广场本体被压到最下面一条——这种图当首帧锚图，分镜一裁就只剩天空。
+        # 补构图约束：主体压满画面、地平线压低、禁大面积空天。
         jobs.append(("main_v",
                      scene_part_prompt(slots, preset, "main", lifelike) +
                      ", vertical portrait composition, tall framing, the set fills the "
-                     "full height of a 9:16 frame, no letterbox",
+                     "full height of a 9:16 frame, no letterbox, "
+                     "the architecture and key set pieces fill at least two thirds of the "
+                     "frame, horizon line low in the frame, no large empty sky",
                      _aw, _ah, ""))
     # 外观锚追加到三个"画面"格（平面草图是线稿工具图，不吃材质/涂装词）
     if canon:
@@ -3801,6 +3828,39 @@ async def generate_prop_board(db, task, params: dict) -> dict:
     name = params.get("entity_name") or ""
     surface = (params.get("surface_text") or "").strip()
     flat = is_flat_prop(str(slots.get("subject") or ""), str(slots.get("details") or ""), name)
+    # 【#388】纸面道具去塑料化：拆解槽位会把"排班表"写成 "glossy laminated plastic
+    # roster board"，判定层认它是纸、分格提示词却照槽位画成一块黑亮塑料板。
+    # 在**出图入口**统一改词，改完写回实体，后续 re-render / 分镜提示词都用同一份。
+    from ..style_presets import paperize_prop_slots, eraize_prop_slots
+    _pz = paperize_prop_slots(name, slots)
+    # 【#388-O】古代/仙侠剧里"现代铁皮油桶"这类槽位改成前工业器物；
+    # era 由项目题材/简介判定（同 _guard_prop_era 的口径），判不出就不动。
+    try:
+        from .script_service import _era_of
+        from ..db import Project
+        _proj = db.get(Project, pid) if db is not None else None
+        if _proj is not None:
+            _era = _era_of(_proj, None)
+            _pz2 = eraize_prop_slots(name, _pz, _era)
+            if _pz2 != _pz:
+                print(f"[#388-O] 道具时代化：prop{eid} {name}（{_era}）", flush=True)
+                _pz = _pz2
+    except Exception as _e:
+        print(f"[#388-O] 时代判定跳过：{_e}", flush=True)
+    if _pz != slots:
+        slots = _pz
+        params = {**params, "slots": slots}
+        if eid and db is not None:
+            try:
+                from ..db import Prop
+                _ent = db.get(Prop, eid)
+                if _ent is not None:
+                    _ent.prompt_json = json.dumps(slots, ensure_ascii=False)
+                    db.commit()
+                    print(f"[#388] 纸面道具槽位去塑料化：prop{eid} {name}", flush=True)
+            except Exception as _e:
+                db.rollback()
+                print(f"[#388] 槽位回写失败（不影响出图）：{_e}", flush=True)
     # 【#285】工牌/证件/银行卡：平的但不是纸，走卡片版式（见 prop_part_prompt 的 card 分支）
     card = is_card_prop(name, str(slots.get("subject") or ""), str(slots.get("details") or ""))
     # 【#316】服装/服饰：角色板上的服装格挪到道具域后走服饰版式（平铺 + 正背 + 面料）。

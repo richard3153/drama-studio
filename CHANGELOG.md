@@ -1,5 +1,66 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#388 三种风格各跑一轮冒烟（电影写实 / 游戏CG / 3D国风），14 处修复（2026-12-25）**
+
+  按「换一种风格 → 建项目 → 大纲 → 剧本 → 拆解 → 确认候选 → 资产出图 → 肉眼核对 → 改代码 → 复跑」
+  走三轮：P27 `cinematic_film`（现代都市刑侦，13 张资产）、P28 `game_cg`（科幻末世，8 张）、
+  P29 `guofeng_3d`（仙侠，7 张）。每轮都至少发现一处**只有换风格才会暴露**的问题，逐条修。
+
+  **A 轮 · 电影写实 P27（5 处）**
+  - **#388-A 运镜两套账**：`camera`（自由文本）与 `camera_move`（枚举）口径相反，tail 卡写着"缓推"
+    而枚举是 `static`。`post_pipeline.implied_move()` 按文本反推枚举，finalize 以枚举为准回写
+    `camera`，计数 `cam_text_synced`。
+  - **#388-B 槽位快照不回写**：`image_slots.shot_size` / `framing_end` 与最终景别不一致。
+    finalize 同步，计数 `slot_synced`。
+  - **#388-C 切镜理由全空**：25 镜 `why` 全空。`script_service._backfill_why()` 按已成立的结构事实
+    （景别跳变 / 场景切换 / 主体进出）补 ≤12 字理由，落 `prop_notes["why_backfilled"]`。
+  - **#388-D/E 纸类道具塑料化**：排班表出成黑亮塑料板。`PAPER_NAME_ZH` 扩「表/表格/台账/画片…」，
+    新增 `NONPAPER_NAME_ZH` + `_PAPER_CONFLICT` + `PROP_FLAT_DESIGN_SPEC_TEXT` + `paperize_prop_slots()`，
+    在 `assemble_prop_prompt` / `generate_prop_board` / `api.regenerate` 三处调用。第 3 版出成
+    米白哑光纸、有表头、正背面不同。
+
+  **B 轮 · 游戏CG P28（5 处）**
+  - **#388-F 道具槽位永不补**：候选 `category` 恒为 `"core"` 且属槽位字段 → `_cand_weak()` 永 False。
+    新增 `_WEAK_SKIP_FIELDS = {"prop": ("category",)}`，候选开始返回 `filled_slots`（`prop:机械臂`、`prop:操纵杆`）。
+  - **#388-G 单侧义肢四视角翻边**：赵铁柱「左小臂机械义肢」正面在画面右（=左手）、背面又在画面右
+    （=右手）。新增 `_SIDE_ITEM_ZH` / `_LEFT_ZH` / `_RIGHT_ZH` / `single_side_clause()`，明写"正面在画面右、
+    背面在画面左、同一根肢体"；`CHAR_VIEW_NEG` 增 `mirrored prosthesis / prosthetic on both arms / three legs`。
+    英文命中词补 `gauntlet / vambrace / arm guard / bracer`（首版漏词，判定不触发）。
+  - **#388-H 兽人肢体数**：黑煞正视图人类双腿、侧/背反关节腿、背视图多一条"第三腿"。
+    `creature_limb_clause()` 分两档（四足 / 两臂两腿一尾）。重渲后四条腿数目一致、第三腿消失。
+  - **#388-K 同片两套人种**：林婉槽位漏 `ethnicity`，出成银发欧美脸。`ethnicity_token()` 增兜底：
+    未填族裔的人形角色默认 `East Asian Chinese ethnicity`，`_FOREIGN` / `_CREATURE` 命中则不注入。
+    重渲后是东亚脸。
+  - **#388-I 工业场景糊瓷砖**：废弃炮台整墙高亮蓝瓷砖（像公共浴室）。`scene_negative_extra()` 增
+    工业场景瓷砖负向，`_TILE_OK`（浴室/厨房/泳池/地铁）不排除。
+
+  **C 轮 · 3D国风 P29（4 处）**
+  - **#388-J 场景题头解析失败**：剧本写出 `场号 -1-镇口广场 [外][日]`，`_SCENE_RE` 要求 `\d+-\d+`
+    → 0 场 → 拆解 5% 抛「未解析到任何场景题头」。新增 `_HEAD_ANY_RE` / `normalize_scene_headings()`，
+    只处理"同时带内外景 + 日夜标记"的行（动作/台词/音效不碰），`a-b` 保留、单段数字按集号补全；
+    `parse_script` 开头与 write-script 落库前各调一次。
+  - **#388-L 主角被并进配角**：`prop_notes.merged_characters=["沈拾→少年"]`，25 镜全指向少年。
+    `_merge_same_characters` 增**同镜共现否决**：两称谓在任一镜 `characters` 里同时出现就不合并。
+    重跑拆解得 3 个角色（沈拾/孩童A/少年），`merged_characters=None`。
+  - **#388-M 造型寄存器不一致**：同一部 3D 片里少年/孩童A 是 CG 卡通脸，沈拾却是真人剧照脸
+    （槽位 `pale skin, sunken eyes` 把底模拽回照片）。新增 `stylized_register_clause()`：3D 族且非
+    `game_cg/mecha_hard/sci_fi_real` 时注入"全片统一 3D 动画造型寄存器"。
+  - **#388-N 竖版场景锚图跑空**：9:16 主视角 2/3 是蓝天、广场压到最下缘。`generate_scene_board()` 的
+    `main_v` 补"建筑与置景占满至少三分之二、地平线压低"。重渲后铺地/摊位/石阶占下三分之二。
+  - **#388-O 古装剧里的现代容器**：道具 58「油桶」`era="fictional ancient dynasty"` 但槽位写
+    `rectangular iron oil drum ... metal latch mechanism`，画成加油站铁皮桶。新增
+    `eraize_prop_slots(name, slots, era)`：古代/民国命中铁皮桶词表即改写为"手作上釉陶油罐 + 木盖 + 锻铁箍"，
+    材质/细节同步；`assemble_prop_prompt` 增 `era` 参数，`generate_prop_board` 与 `api.regenerate` 接入。
+
+  **#388-P / #388-Q：本轮最关键的一条自查**
+  三视图实际走的是 `generate_character_board()` 里"一张画布三个人"的 `_board_turnaround_prompt`
+  通道，而 #388-G/H/M 三条约束当初只挂进了旧的 `character_view_prompt`（640×960 单视角通道）——
+  **约束根本没进生产提示词**，重渲"看起来修好了"是抽样运气。现已把三条约束 + `minor_clause`
+  并入整图通道，并把写死的 `adult person / adult body proportions` 在未成年角色改成
+  `person / youthful body proportions`（此前「12 岁」会被成人模板盖掉）。
+  另新增 `char_view_neg_extra(slots)`：槽位没写肩甲时压掉 `shoulder pauldron / spaulder / shoulder armour plate`
+  ——P28 赵铁柱槽位只有"左小臂铁护手"，底模自己加了一块肩甲，且正/背各在一边。
+
 - **#387 拆解阶段直接写 `char_looks`，不再靠 preflight 回填（2026-12-25）**
 
   **根因**：P26 现场查库发现 `result.candidates.characters` 三条记录**只有 `name` + `description`**，
