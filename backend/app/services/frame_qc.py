@@ -560,6 +560,39 @@ _PAPER_HIT_RE = re.compile(r"纸|纸张|文件|信件|信|单据|清单|名单|�
                             r"|证件|簿|册|本子|书|卷宗|台账|名录")
 
 
+# 【#388-AC 口径】大件固定陈设不算"逐镜道具"。
+# P27 ep15 的「染缸」：拆解把它写进每镜 props（它是这场戏的场地主体），于是 QC 每镜都
+# 要求画面里"辨出一口染缸"。中景/近景里染缸只露一段缸沿或干脆在画外，2b 级 VL 从来报不出
+# 它 → s7/s9/s20/s22 连判「道具没入画」，重出一次还是同一个判词。这和 #388-W 的家具是
+# 一类东西：**属于场景板（置景），不是随人走的道具**。
+# 口径（本条生效后全片统一）：
+#   1. 陈设类大件（缸/槽/池/罐/炉/管道/传送带/机床…）只在"本镜动作直接操作它"时硬判；
+#      其余情况记进 issues 供人看，不判 fail、不扣分。
+#   2. "直接操作"必须是同一句里既点名了它、又有接触类动词（伸进/塞进/捞出/舀/倒进…）。
+#      只写"旁边""背景是"不算——那正是把置景当道具的老毛病。
+_SET_DRESSING_RE = re.compile(r"缸|槽|池|罐|炉|锅炉|管道|管线|传送带|机床|车床|熔炉|反应釜")
+_SET_DRESSING_VERBS = ("伸进", "探进", "摸进", "塞进", "塞入", "倒进", "灌进", "舀", "捞",
+                       "拖进", "翻进", "爬上", "踢翻", "掀开", "砸", "靠在", "伏在", "趴在")
+
+
+def _is_set_dressing(name: str) -> bool:
+    """陈设类大件（场景置景）——按 #388-AC 口径不作为逐镜道具硬判。"""
+    return bool(_SET_DRESSING_RE.search(name or ""))
+
+
+def _set_dressing_in_action(shot, name: str) -> bool:
+    """本镜动作是否**直接操作**这件陈设（伸手进缸、把尸体塞进缸里）。"""
+    n = (name or "").strip()
+    if not n:
+        return False
+    blob = " ".join(str(getattr(shot, k, "") or "") for k in
+                    ("subject_action", "blocking", "state", "beat"))
+    for seg in re.split(r"[。；;]", blob):
+        if n in seg and any(v in seg for v in _SET_DRESSING_VERBS):
+            return True
+    return False
+
+
 def _char_names(shot) -> list[str]:
     try:
         raw = json.loads(shot.characters_json or "[]")
@@ -1155,6 +1188,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             seen_props = list(seen_props) + [_car or "纸张"]
     if expect_props:
         missing = [p for p in expect_props if not _prop_hit(p, seen_props)]
+        # 【#388-AC】陈设类大件（染缸/水槽/管道…）不在本镜被直接操作时，缺了也不判 fail：
+        # 它是场景板里的置景，中近景本来就只露一角或整块在画外。
+        _dress = [p for p in missing if _is_set_dressing(p)
+                  and not _set_dressing_in_action(shot, p)]
+        if _dress:
+            missing = [p for p in missing if p not in _dress]
+            issues.append(f"陈设未单独辨出：{('、'.join(_dress))}（场景置景，不判 fail）")
         ok = not missing
         # 【#320】全景/远景里的道具是"背景陈设"（灯市两侧挂的纱灯、远处灯架上的青铜灯），
         # 2b 视觉模型在 560 分辨率下基本认不出小物件，P17 s1 实测就判「缺 青铜灯、纱灯」
