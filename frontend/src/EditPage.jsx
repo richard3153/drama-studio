@@ -89,6 +89,22 @@ export default function EditPage({ project }) {
   const [asrBusy, setAsrBusy] = useState(false)
   const [asrOffset, setAsrOffset] = useState(0)
   const [asrTick, setAsrTick] = useState(0)
+  /* #390 动效工具（HyperFrames：贴纸卡片 / 等轴流程 / 标题冲出） */
+  const [moTpls, setMoTpls] = useState([])
+  const [moSt, setMoSt] = useState(null)
+  const [moTpl, setMoTpl] = useState('sticker_card')
+  const [moSize, setMoSize] = useState('portrait')
+  const [moBody, setMoBody] = useState({})
+  const [moJobs, setMoJobs] = useState([])
+  const [moBusy, setMoBusy] = useState('')
+  const [moTick, setMoTick] = useState(0)
+
+  useEffect(() => {
+    get('/motion/templates').then(r => {
+      setMoTpls(r?.templates || [])
+      setMoSt(r?.status || null)
+    }).catch(() => { })
+  }, [])
 
   useEffect(() => {
     get('/sfx?track=bgm&size=60&dur=long').then(r => setBgmList(r?.items || []))
@@ -322,6 +338,52 @@ export default function EditPage({ project }) {
       setBgmTick(x => x + 1); setTkTick(x => x + 1)
       setMsg(`已按剧情选曲：${r.picked?.name}（${Math.round(r.picked?.duration || 0)}s）· ${r.picked?.why}`)
     } catch (e) { setMsg('选曲失败：' + e.message) } finally { setTkBusy(false) }
+  }
+
+  /* ---- #390 动效工具：模板表单里的值，没填就用模板默认值 ---- */
+  const moMeta = moTpls.find(t => t.id === moTpl) || null
+  const moVal = (k) => (moBody[k] !== undefined ? moBody[k] : moMeta?.defaults?.[k])
+  const moSet = (k, v) => setMoBody(b => ({ ...b, [k]: v }))
+  const moPickTpl = (id) => {
+    const m = moTpls.find(t => t.id === id)
+    setMoTpl(id); setMoBody({}); setMoSize(m?.sizes?.[0] || 'portrait')
+  }
+
+  useEffect(() => {
+    if (!pid) return
+    get(`/projects/${pid}/motion`).then(r => setMoJobs(r?.jobs || [])).catch(() => { })
+  }, [pid, moTick])
+
+  useEffect(() => { setMoBody({}) }, [moTpl])
+
+  const moRender = async () => {
+    setMoBusy('render'); setMsg('')
+    const body = {}
+    ;(moMeta?.fields || []).forEach(f => { body[f.k] = moVal(f.k) })
+    try {
+      const r = await post(`/projects/${pid}/motion`,
+        { template: moTpl, size: moSize, body })
+      setMsg(`已排入动效渲染：${r.job_id}（${r.duration}s · ${r.size}）`)
+      for (let i = 0; i < 240; i++) {
+        await new Promise(ok => setTimeout(ok, 2000))
+        const t = await get(`/tasks/${r.task_id}`)
+        if (FINAL.includes(t?.status)) {
+          if (t.status !== 'done') throw new Error(t.error || t.status)
+          setMoTick(x => x + 1)
+          setMsg(`动效渲染完成：${r.job_id} · ${r.duration}s（改文案再渲一遍只动这几秒）`)
+          return
+        }
+        if (t?.message || t?.stage) setMsg(t.message || t.stage)
+      }
+      throw new Error('超时（8 分钟）')
+    } catch (e) { setMsg('动效渲染失败：' + e.message) } finally { setMoBusy('') }
+  }
+
+  const moDel = async (jid) => {
+    try {
+      await req(`/projects/${pid}/motion/${jid}`, { method: 'DELETE' })
+      setMoTick(x => x + 1)
+    } catch (e) { setMsg('删除失败：' + e.message) }
   }
 
   if (!epLoaded) return <div className="page-sub">正在读取剧集…</div>
@@ -902,6 +964,117 @@ export default function EditPage({ project }) {
               ))}
             </div>
           )}
+        {/* #390 动效工具：HyperFrames 逐帧渲的包装动效，透明版可直接叠在镜头上 */}
+          <div className="section-head" style={{ marginTop: 18 }}>
+            <h3>动效工具<em>（贴纸卡片出场 / 等轴 3D 流程 / 标题冲出）</em></h3>
+            <span className="section-hint">
+              合成写成网页（HTML + GSAP + CSS 3D），渲染是逐帧 seek 再截图 —— 同输入同输出，
+              改一个字重渲不会整段飘；改文案再渲一遍只花十几秒
+            </span>
+          </div>
+
+          <div className="edit-bgm">
+            {!moSt?.ok && (
+              <div className="edit-field">
+                <span className="edit-hint" style={{ color: '#ffb44d' }}>
+                  动效引擎缺件：{(moSt?.missing || []).join('、') || '探测中…'}
+                </span>
+              </div>
+            )}
+
+            <div className="edit-field">
+              <span className="edit-label">模板</span>
+              {moTpls.map(t => (
+                <button key={t.id} className={`small ${moTpl === t.id ? 'accent' : ''}`}
+                  onClick={() => moPickTpl(t.id)} title={t.desc}>{t.name}</button>
+              ))}
+              <span className="edit-label">尺寸</span>
+              <select value={moSize} style={{ maxWidth: 260 }} onChange={e => setMoSize(e.target.value)}
+                title="竖版 1080×1920（抖音/快手）、横版 1920×1080、方形 1080×1080">
+                {(moMeta?.sizes || ['portrait']).map(s => (
+                  <option key={s} value={s}>
+                    {s === 'portrait' ? '竖版 1080×1920' : s === 'landscape' ? '横版 1920×1080' : '方形 1080×1080'}
+                  </option>
+                ))}
+              </select>
+              <button className="small accent" disabled={!!moBusy || !moSt?.ok} onClick={moRender}
+                title="起一个后台任务：写合成 → 起 Chrome 逐帧截图 → ffmpeg 编码 → 抽封面。1080×1920 三到四秒的片子约 11–15 秒渲完。">
+                {moBusy === 'render' ? '渲染中…' : '✨ 生成动效'}
+              </button>
+            </div>
+
+            {!!moMeta && (
+              <>
+                <div className="edit-field">
+                  <span className="edit-hint">{moMeta.desc}</span>
+                </div>
+                {(moMeta.fields || []).map(f => (
+                  <div className="edit-field" key={f.k}>
+                    <span className="edit-label">{f.label}</span>
+                    {f.type === 'text' && (
+                      <input value={moVal(f.k) || ''} placeholder={f.hint || ''}
+                        onChange={e => moSet(f.k, e.target.value)} style={{ minWidth: 280, maxWidth: 420 }} />
+                    )}
+                    {f.type === 'textarea' && (
+                      <textarea rows={2} value={moVal(f.k) || ''} placeholder={f.hint || ''}
+                        onChange={e => moSet(f.k, e.target.value)} style={{ minWidth: 380, maxWidth: 620 }} />
+                    )}
+                    {f.type === 'lines' && (
+                      <textarea rows={3} style={{ minWidth: 380, maxWidth: 620 }}
+                        placeholder={f.hint || '每行一条'}
+                        value={(moVal(f.k) || []).join('\n')}
+                        onChange={e => moSet(f.k, e.target.value.split('\n').filter(x => x.trim()))} />
+                    )}
+                    {f.type === 'nodes' && (
+                      <textarea rows={4} style={{ minWidth: 380, maxWidth: 620 }}
+                        placeholder="每行一个节点：主名|副标|角标（如 投料|石灰与靛蓝|壹）"
+                        value={(moVal(f.k) || []).map(n => [n.label, n.sub, n.badge].filter(Boolean).join('|')).join('\n')}
+                        onChange={e => moSet(f.k, e.target.value.split('\n').filter(x => x.trim()).map(line => {
+                          const [label, sub, badge] = line.split('|').map(s => (s || '').trim())
+                          return { label, sub, badge }
+                        }))} />
+                    )}
+                    {!!f.hint && f.type !== 'nodes' && (
+                      <span className="edit-hint">{f.hint}</span>
+                    )}
+                  </div>
+                ))}
+              </>
+            )}
+
+            {!!moJobs.length && (
+              <>
+                <div className="edit-field">
+                  <span className="edit-label">已渲 {moJobs.length} 条</span>
+                  <span className="edit-hint">
+                    封面就是停住那一帧；<b>看片</b>走浏览器直放，<b>mov</b> 是 ProRes 4444 带 alpha（要叠镜头时用）
+                  </span>
+                </div>
+                <div className="edit-motion-grid">
+                  {moJobs.map(j => (
+                    <div className="edit-motion-card" key={j.job_id}>
+                      <div className="cv">
+                        {!!j.cover && (
+                          <img src={`/api/motion/${pid}/${j.job_id}/cover?t=${moTick}`} alt="" />
+                        )}
+                      </div>
+                      <div className="mt">
+                        <b>{moTpls.find(t => t.id === j.template)?.name || j.template}</b>
+                        <span>{j.spec?.w}×{j.spec?.h} · {j.spec?.duration}s · {(j.bytes / 1024 / 1024).toFixed(2)}MB</span>
+                        <span>{j.job_id}</span>
+                      </div>
+                      <div className="ops">
+                        <a href={`/api/motion/${pid}/${j.job_id}/file?t=${moTick}`}
+                          target="_blank" rel="noreferrer">▶ 看片</a>
+                        <button className="small" onClick={() => moDel(j.job_id)}
+                          title="删掉这条动效的整个目录（合成、成片、封面、日志一起走）">删</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
         </>
       )}
     </div>

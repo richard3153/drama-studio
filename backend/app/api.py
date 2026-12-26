@@ -1,6 +1,7 @@
 """API 路由（M1：系统状态 / 项目 / 角色+定妆照 / 任务与 SSE）。"""
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -25,6 +26,7 @@ from .services.asset_service import (generate_asset, generate_portrait,
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service, cutout_cpu, asr_service, face_restore_service
 from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx, video_retake
 from .services import craft_rules
+from .services import motion_graphics
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
                             assemble_character_prompt,
@@ -986,6 +988,7 @@ async def _run_task(task_id: int):
             "tts": lambda: voice_service.tts_episode(db, t, params),
             "stitch": lambda: asyncio.to_thread(voice_service.export_final, db, t, params),
             "edit_render": lambda: asyncio.to_thread(edit_render.render, db, t, params),
+            "motion_graphics": lambda: asyncio.to_thread(motion_graphics.render, db, t, params),
             "edit_upscale_film": lambda: asyncio.to_thread(edit_render.upscale_film, db, t, params),
             "batch_frames": lambda: pipeline_service.batch_frames(db, t, params),
             "batch_transitions": lambda: pipeline_service.batch_transitions(db, t, params),
@@ -7072,6 +7075,81 @@ async def scale_anchor_export(fmt: str = "json"):
                     "en": "/".join(it.get("en") or [])})
     return PlainTextResponse(buf.getvalue(), media_type="text/csv; charset=utf-8",
                              headers={"Content-Disposition": 'attachment; filename="scale_anchors.csv"'})
+
+
+# ================================================================ 动效（#390）
+# HyperFrames 把 HTML+GSAP 合成渲成片段。这里只做四件事：报模板/能力、建任务、
+# 列产物、回文件。真正的渲染在 services/motion_graphics.py，跑在线程里。
+
+@router.get("/motion/templates")
+async def motion_templates():
+    """模板元数据 + 尺寸档 + 引擎能力探测（缺 node/ffmpeg/Chrome 会列在 missing 里）。"""
+    return {"templates": motion_graphics.TEMPLATES, "sizes": motion_graphics.SIZES,
+            "status": motion_graphics.status()}
+
+
+@router.get("/projects/{pid}/motion")
+async def motion_list(pid: int):
+    return {"jobs": motion_graphics.list_jobs(pid), "status": motion_graphics.status()}
+
+
+@router.post("/projects/{pid}/motion")
+async def motion_create(pid: int, body: dict | None = None):
+    """建一条动效任务。body: {template, size, body:{字段…}, duration?, fps?, format?}"""
+    body = body or {}
+    tpl = body.get("template") or "sticker_card"
+    try:
+        spec = motion_graphics.spec_for(tpl, body)          # 参数错在这里就 400
+    except Exception as e:                                   # noqa: BLE001
+        raise HTTPException(400, str(e))
+    if not motion_graphics.status()["ok"]:
+        raise HTTPException(400, "动效引擎缺件：" + "、".join(motion_graphics.status()["missing"]))
+    job_id = body.get("job_id") or motion_graphics._slug(tpl)
+    fmt = (body.get("format") or "mp4").lower()
+    with SessionLocal() as db:
+        t = task_queue.create_task(db, "motion_graphics",
+                                   {"project_id": pid, "template": tpl, "spec": spec,
+                                    "job_id": job_id, "format": fmt,
+                                    "fps": int(body.get("fps") or 30)})
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "task_type": "motion_graphics", "job_id": job_id,
+            "duration": spec["duration"], "size": spec.get("size")}
+
+
+def _motion_file(pid: int, job_id: str, name: str) -> Path:
+    """job_id 只许字母数字下划线短横，别让 URL 走出项目目录。"""
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+", job_id or ""):
+        raise HTTPException(400, "非法的动效作业名")
+    p = Path(motion_graphics.ASSETS_ROOT) / str(pid) / "motion" / job_id / name
+    if not p.is_file():
+        raise HTTPException(404, "文件不存在")
+    return p
+
+
+@router.get("/motion/{pid}/{job_id}/cover")
+def motion_cover(pid: int, job_id: str):
+    return FileResponse(_motion_file(pid, job_id, "cover.png"),
+                        media_type="image/png", headers=_NO_STORE)
+
+
+@router.get("/motion/{pid}/{job_id}/file")
+def motion_file(pid: int, job_id: str):
+    """直接回渲染结果（mp4 预览用；mov 就是带 alpha 的 ProRes）。"""
+    d = Path(motion_graphics.ASSETS_ROOT) / str(pid) / "motion" / job_id
+    for name, mt in (("out.mp4", "video/mp4"), ("out.mov", "video/quicktime"),
+                     ("out.webm", "video/webm")):
+        p = d / name
+        if p.is_file():
+            return FileResponse(p, media_type=mt, headers=_NO_STORE)
+    raise HTTPException(404, "还没渲染完")
+
+
+@router.delete("/projects/{pid}/motion/{job_id}")
+async def motion_delete(pid: int, job_id: str):
+    ok = motion_graphics.delete_job(pid, job_id)
+    if not ok:
+        raise HTTPException(404, "动效作业不存在")
+    return {"deleted": job_id}
 
 
 # 允许 uvicorn 启动时建表

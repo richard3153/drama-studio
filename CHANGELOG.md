@@ -1,5 +1,51 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#390 动效工具：HyperFrames 渲三套包装模板（贴纸卡片 / 等轴 3D 流程 / 标题冲出），进剪辑页（2026-12-26）**
+
+  用户原话「增加动效工具，HyperFrames动效，贴纸卡片出场，等轴3D流程动画」。落地：**合成写成网页
+  （HTML + GSAP + CSS 3D），HyperFrames 逐帧渲成 mp4/mov**，模板与字段在剪辑页里选、填、点。
+
+  **为什么不是 ffmpeg 画**：包装动效本质是排版 + 缓动，`drawtext`/`overlay` 手写只能写出 2010 年电视包装。
+  HyperFrames（HeyGen 开源，Apache 2.0，本机 0.10.75）渲染是**逐帧 seek 暂停时间线 → headless Chrome
+  截图 → ffmpeg 编码**，白拿三件事：帧确定性（同输入同输出，改一个字重渲不飘）、透明通道
+  （`--format mov` = ProRes 4444 + alpha，`webm` = 透明 VP9）、本机 Chrome 里的中文字体
+  （Source Han Serif / 楷体 / 宋体全在，不用塞字库）。
+
+  **实测墙钟**（1080×1920 / 3.7s 片长 / `--workers 4`）：11–15 s；1920×1080 / 3.5s：12 s。
+  三套合计不到 40 s，这个量级才撑得起"改文案就重渲"。
+
+  **装通的四个坑**（都记进服务层注释了）：
+  1. ffmpeg/ffprobe 不在 PATH 时必须走 `HYPERFRAMES_FFMPEG_PATH` / `HYPERFRAMES_FFPROBE_PATH`，
+     且它**拒绝**用项目目录里的 ffmpeg（"never runs a program from there by name"）；
+  2. 默认源下载 `chrome-headless-shell` 在本机不通，用 `HYPERFRAMES_BROWSER_PATH` 指本机 Chrome 走
+     screenshot capture 路径；
+  3. 被 kill 的渲染会留 `.chrome.install.lock`，之后所有进程卡在 "Waiting for another hyperframes process…"；
+  4. `PUPPETEER_SKIP_DOWNLOAD=1` 装包，别顺带拉 Chromium。
+
+  **画面四类缺陷（全部已修，验收标准是"第一眼像不像"）**：
+  - 遮罩露半行 → `clip-path: inset(0 0 105% 0) → inset(0 0 -5% 0)`，换行也不露；
+  - 字号自适应量错 → 块级元素换行后 `scrollWidth` 恒等于容器宽，必须先临时 `white-space:nowrap`
+    再量（标题卡原来把「试剑台血祭」折成「试剑台血/祭」），并留 4% 余量；
+  - 等轴节点字被压扁 → 父层已 `rotateX(55deg)` 压平，字再做 `rotateX(-55deg)` 只会纵向挤扁；
+    改成屏幕空间"广告牌"（编号/主名/副标竖排三层，不做反向旋转）；
+  - 连线像多出的一根电线 → 菱形尖角正对连线方向，按"板宽×常数"取半径会算出**反向线段**；
+    改按"中心距/2 − 常数"取半径，线段定长且两端塞进板下（`.iso` 在 `.links` 之上自动盖住）。
+
+  **新增/改动文件**：`backend/app/motion/templates.py`（三套模板生成器 + ESC/PIN/FIT 公共 JS + CSS）、
+  `backend/app/motion/assets/gsap.min.js`（73,357 B，vendor 入库）、
+  `backend/app/services/motion_graphics.py`（TEMPLATES/SIZES/status/spec_for/_write_project/_run_render/
+  _cover/render/list_jobs/delete_job）、`backend/app/api.py`（`motion_graphics` 分发表一项 + 6 个端点：
+  `GET /api/motion/templates`、`GET|POST /api/projects/{pid}/motion`、
+  `GET /api/motion/{pid}/{job}/cover|file`、`DELETE /api/projects/{pid}/motion/{job}`）、
+  `frontend/src/EditPage.jsx`（动效面板：模板按钮 + 自动表单 + 生成 + 作业卡片墙）、`frontend/src/index.css`。
+
+  **端到端自检（走任务队列，不是直调）**：`sticker_card` 15.1 s / 1.11 MB / 1080×1920 / 3.72 s；
+  `iso_flow` 12.1 s / 0.60 MB / 1920×1080 / 3.51 s；`title_card` 12.1 s / 0.46 MB / 1080×1920 / 2.73 s；
+  进度从 5% → 18% → 65% → 100% 正常回传。
+
+  **遗留**：`--format mov`（带 alpha）CLI 支持、服务留了口子但未实跑；动效还没能作为覆盖轨自动进 EDL
+  （`edit_edl` 目前只串主轨）。
+
 - **#389 剪辑接 OpenFilm：同 9 段重拼帧级一致，但体积翻 5.5 倍；真正能补的是"人能接手的时间线"（2026-12-26）**
 
   用户原话「剪辑试试看能不能集成」。结论：**能拼，但不该拿它当拼接器**。

@@ -1337,3 +1337,17 @@ button.small.accent {
 /* #302：分轨导出的逐镜表 7 列（镜/起点/时长/台词/音效/环境/BGM），与 5 列的全长轨表分开 */
 .edit-shots .edit-track-row { grid-template-columns: 56px 96px 72px 76px 76px 76px 76px; }
 .edit-shots { border: 1px solid rgba(255,255,255,.06); border-radius: 8px; padding: 4px; margin-top: 8px; }
+
+/* #390 动效作业卡片：封面当缩略图，一行看规格，点看片直放 */
+.edit-motion-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px;margin:10px 0 4px}
+.edit-motion-card{background:#11161d;border:1px solid #232b36;border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
+.edit-motion-card .cv{height:170px;background:#080b0f;display:flex;align-items:center;justify-content:center}
+.edit-motion-card .cv img{max-width:100%;max-height:170px;object-fit:contain;display:block}
+.edit-motion-card .mt{padding:8px 10px 4px;display:flex;flex-direction:column;gap:3px;font-size:12px;color:#93a0b0;line-height:1.45}
+.edit-motion-card .mt b{color:#e6edf6;font-size:12.5px}
+.edit-motion-card .mt span:last-child{color:#5f6c7c;font-size:11px;word-break:break-all}
+.edit-motion-card .ops{display:flex;align-items:center;gap:10px;padding:2px 10px 10px;font-size:12px}
+.edit-motion-card .ops a{color:#7fb2ff;text-decoration:none}
+.edit-motion-card .ops a:hover{text-decoration:underline}
+.edit-motion-card .ops button{background:#232b36;color:#dbe4ef;border:1px solid #313d4c;border-radius:6px;padding:2px 10px;font-size:12px;cursor:pointer}
+.edit-motion-card .ops button:hover{background:#2c3644}
