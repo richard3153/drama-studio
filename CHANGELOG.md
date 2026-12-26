@@ -1,5 +1,43 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#389 剪辑接 OpenFilm：同 9 段重拼帧级一致，但体积翻 5.5 倍；真正能补的是"人能接手的时间线"（2026-12-26）**
+
+  用户原话「剪辑试试看能不能集成」。结论：**能拼，但不该拿它当拼接器**。
+  OpenFilm（MIT，`openfilm@0.5.8`）= 一个 `film.html`（`<section>` 是轨道，`<video>`/`<img>`/`<audio>`
+  用 `at=` 排时间，画幅写在 `<meta name="viewport">`）+ CLI + 本机 4747 端口的 Studio 图形编辑器；
+  `film render` 起 headless Chromium 逐帧截图后走 h264_nvenc 编码。
+
+  **真素材 A/B（P25 ep13 的 9 段，544×960 / 24fps / 3–5.167s）**：
+  - 我们现有链路（ffmpeg concat 流拷贝）：34.166s / 820 帧 / **4.27 MB** / 1.0 Mbps / 原分辨率不升；
+  - OpenFilm（`cut add` 9 段 → `film render --fps 24`）：34.167s / 820 帧 / **23.49 MB** / 5.5 Mbps /
+    1080×1920 / **16 s 墙钟** / "676 of 820 frames read straight from the footage"。
+  - **帧级一致**：6s、24s 处平均像素差 2.7（0–255），是重编码 + Lanczos 的噪声；12s 那格 5.1 略大，
+    但拿前后一帧比仍是 4.7 / 4.66，说明不是帧偏移，只是那一镜在缓推、布料细节密。
+  - 一句话：**它把我们 4.27 MB 的成片升到 1080p 重编码成 23.49 MB，多花 16 s，画面没有任何增益**。
+
+  **它真正多出来的东西**（我们现有链路没有）：同一条 `film.html` 里挂 2 条音轨（环境床 + 一段配音），
+  `film render --loudness=-14` 混成 1 条 AAC 并做响度归一：-17.6 LUFS / -4.5 dBTP → **-14.1 LUFS / -1.9 dBTP**；
+  字幕按"视频旁边同名 `.vtt`"自动成一条 caption 轨（此前 3 段样片已验证中文字幕烧在安全区内）；
+  转场用 `overrides='[{"fade":[0.5,2]}]'`；`film look <若干时刻>` 出抽帧表并自证"同 t 同画面"。
+
+  **四条装通过的坑（本机环境）**：
+  1. `ffmpeg` 不在 PATH —— 从 `backend\.venv\...\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe`
+     复制到 `_of\bin\ffmpeg.exe`；
+  2. `cut add` 报 `its length could not be read` —— **不能拿 ffmpeg 二进制冒充 ffprobe**，
+     必须装 `ffprobe-static` 取真 `ffprobe.exe`（4.0.2 够用）；
+  3. Chromium 默认从 `storage.googleapis.com` 拉，本机 30s 超时 —— 改
+     `PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright` 再
+     `node node_modules/playwright-core/cli.js install chromium-headless-shell`；
+  4. `openfilm open .`（相对点路径）会让 node 进程崩（exit -1073740791），**必须传绝对路径**；
+     不想弹浏览器就 `OPENFILM_NO_BROWSER=1`。
+
+  **两处明确不通**：FCPXML「Editing project」导出只在 Studio 图形界面（CLI 的 action 表里没有）；
+  `openfilm davinci-resolve` 需要 Resolve Studio + 外部脚本设为 Local，免费版走不了。
+
+  **落地判断**：不进默认成片链路（默认仍是流拷贝拼接）；只在三种情况下起它——要逐句字幕烧入、
+  要多轨混音 + 响度归一、或要把时间线交给人手剪。第三种目前只能人工开 4747 那页点导出。
+  雷达记一条 `todo389openfilm`（status `deferred`，附上面全部实测数字）。
+
 - **#388-AH s24「屏幕特写」：卡片点名屏幕，props 却是空的（2026-12-26）**
 
   用户贴 s24 问"这是什么"。画面：一只没有前臂、皮肤皲裂的老手悬在缸口上方，背景是染缸间。

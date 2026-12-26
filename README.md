@@ -370,6 +370,72 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 
 ---
 
+## 本轮（#389，2026-12-26）剪辑能不能接 OpenFilm：能拼、帧级一致，但不该拿它当拼接器
+
+拿 P25 ep13 的 9 段真成片（544×960 / 24fps / 各 3–5.167s / 总 34.167s）走两条链路重拼同一集，
+比时长、比帧、比体积、比墙钟，也比它到底能补什么。
+
+![ep13 拼接 A/B](docs/img/p25_openfilm_ab.png)
+
+### 一、它是什么
+
+OpenFilm 的项目就是**一个 `film.html`**：`<section>` 是一条轨道，里面 `<video>` / `<img>` / `<audio>`
+用 `at="秒"` 排位置，画幅写在 `<meta name="viewport" content="width=1080, height=1920">`。
+CLI 只有 `open` / `cut add` / `film render` / `film look` / `media get` / `canvas` 六组动作；
+`film render` 起 headless Chromium 逐帧截图，再用 h264_nvenc 编码并自己调度多 worker。
+另外带一个本机 4747 端口的 **Studio** 图形编辑器，人和程序看的是同一份 `film.html`。
+
+### 二、实测：同 9 段、同时间线
+
+| | 我们现有（ffmpeg concat 流拷贝） | OpenFilm `film render` |
+|---|---|---|
+| 时长 / 帧数 | 34.166s / 820 帧 | 34.167s / 820 帧 |
+| 分辨率 | 544×960（不升） | 1080×1920（重绘升采样） |
+| 体积 / 码率 | **4.27 MB** / 1.0 Mbps | **23.49 MB** / 5.5 Mbps |
+| 墙钟 | 秒级（拷贝为主） | **16 s**（2 workers） |
+| 画面 | — | 6s / 24s 处平均像素差 2.7，帧级一致 |
+
+12s 那格差 5.1 略大，但拿它前/后一帧比也还是 4.7 / 4.66，说明不是帧偏移 —— 只是那一镜在缓推、
+布料细节密，缩放噪声被放大。日志也直说 820 帧里 "676 of them read straight from the footage"。
+
+**所以：它把我们 4.27 MB 的成片升到 1080p 重编码成 23.49 MB，多花 16 s，画面没有任何增益。**
+默认成片链路继续用流拷贝拼接，这一条不进流程。
+
+### 三、它确实多出来的三样
+
+1. **多轨混音 + 响度归一**：同一条 `film.html` 里挂环境床 + 一段配音两层音轨，
+   `film render --loudness=-14` 混成 1 条 AAC：-17.6 LUFS / -4.5 dBTP → **-14.1 LUFS / -1.9 dBTP**，
+   达到平台交付口径。我们现在的拼接只在末尾挂一条混合好的 bed，没有逐层管理与归一。
+2. **字幕按同名 `.vtt` 自动成轨**：视频旁边放 `x.mp4` + `x.vtt`，Studio 就加一条 caption 轨，
+   `--subtitles` 直接烧进画面（此前用 3 段样片验证过中文字幕落在安全区内）。逐句时间轴不用再手写 SRT 拼接。
+3. **人能接手的时间线**：Studio 打开就是可拖的画面轨道，`film look 2 6 12` 还能出抽帧表并自证
+   "同 t 同画面，两次随机顺序重绘一致"——这条可以当交付前的客观校验用。
+
+### 四、两处明确不通
+
+- **FCPXML「Editing project」导出只在 Studio 图形界面里**，CLI 的 action 表里没有对应动作。
+  也就是说"程序自动导一份给 Premiere / Resolve 的剪辑工程"这条路，目前得人工开 4747 那页点导出。
+- `openfilm davinci-resolve` 插件要求 **Resolve Studio**（免费版没有外部脚本）+ Preferences 里
+  External scripting 设 Local。
+
+### 五、装通过程踩的四个坑（本机）
+
+1. `ffmpeg` 不在 PATH → 从 venv 里 `imageio_ffmpeg` 的 `ffmpeg-win-x86_64-v9.0.2.exe` 复制过来；
+2. `cut add` 报 `its length could not be read` → **不能拿 ffmpeg 二进制冒充 ffprobe**，要装真
+   `ffprobe-static`；3. Chromium 从 `storage.googleapis.com` 拉会 30s 超时 → 用
+   `PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright` 走镜像；
+4. `openfilm open .`（相对点路径）会把 node 进程搞崩（exit -1073740791），**必须传绝对路径**；
+   不想弹浏览器就 `OPENFILM_NO_BROWSER=1`。
+
+### 六、现在的定位
+
+**不当拼接器，当"需要字幕/混音/人手接手时才启用的第二个渲染器"。**
+下一步如果要真接进流程，最省事的一条是：成片阶段仍走流拷贝出母版，需要带字幕和多轨混音的版本时，
+生成一份 `film.html`（9 段 + 音轨 + 同名 `.vtt`）再 `film render --subtitles --loudness=-14` 出交付版。
+雷达记一条 `todo389openfilm`，把上面的数字都挂上了。
+
+---
+
 ## 本轮（#388，2026-12-25）三种风格各跑一轮冒烟：14 处修复，其中一条是"改了但根本没生效"
 
 三种风格各建一个项目、从大纲一路跑到资产出图（P27 电影写实 13 张 / P28 游戏CG 8 张 / P29 3D国风 7 张），
