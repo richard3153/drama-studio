@@ -5340,12 +5340,18 @@ def _finalize_props(all_shots: list[dict], assets: dict, new_props: list[dict],
             continue
         # 【#388-W】家具/陈设件（桌/椅/柜/沙发）属于场景置景，不是道具；被拿起来砸人
         # 的那种（抄起凳子）由 _held_in_action 放行。
-        if _is_ambient_furniture(name) and not _furniture_in_action(all_shots, name):
+        _furn = _is_ambient_furniture(name)
+        _furn_act = _furn and _furniture_in_action(all_shots, name)
+        if _furn and not _furn_act:
             prop_notes.setdefault("ambient_furniture", []).append(f"{name}({cnt})")
             continue
-        # 【#327】手持镜里被攥/举/托的道具，只出现一次也是叙事道具（断玉只被掏出来一次，
+        # 【#388-W】手持镜里被攥/举/托的道具，只出现一次也是叙事道具（断玉只被掏出来一次，
         # 按"出现≥2次"的旧口径会连人带玉一起丢掉，镜头里就剩空手做动作）。
-        if cnt >= 2 or _is_text_paper_prop(name) or _held_in_action(all_shots, name):
+        # 家具另算一档：`_furniture_in_action` 放行的家具（抄起凳子砸人）用的动词是
+        # "抄起/抡/砸/掀翻"，压根不在 `_HOLD_VERBS` 里 —— 上一步刚放行，这一步又因为
+        # cnt<2 被丢掉（#388-W 实数据实测：凳子进了 skipped，镜头里只剩空手挥动）。
+        if (cnt >= 2 or _is_text_paper_prop(name)
+                or _held_in_action(all_shots, name) or _furn_act):
             # 【#355 冒烟实测（P22 港风歌曲）】原来 description 只有"全片出现 N 次"
             # 这句元数据，**一个外观字都没有**。后果：同一台「双卡收录机」在 s3 是银白
             # 卧式机、s11 变成绿黄机、s13 干脆画成电子秤形状的白盒；「卡带」「吉他背带」
@@ -6839,6 +6845,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         _mode = mode or _pipe.breakdown_mode()
 
         async def _run_scene():
+            # 【#388-Z】`_nm` 只是 `_onchunk` / `_onpipe` 的默认参数，不在本函数作用域里；
+            # 原来 6865/6867/6869 直接引用 → 一旦落进 except 分支就 NameError，
+            # 把"LLM 连不上"变成"流水线失败"，真正的错因被盖掉（任务 2671 实测）。
+            _nm = scene["name"]
             if _mode == "pipeline":
                 def _onpipe(phase, done, total, _b=_base, _s=_span, _nm=scene["name"], _si=si):
                     label = {"plan": "镜头表", "candidates": "新实体补全",
@@ -6884,6 +6894,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         if data.get("_soft_cover"):
             prop_notes.setdefault("soft_covered_beats", []).extend(
                 [f"{scene['name']}#b{x}(并入)" for x in data["_soft_cover"]])
+        # 【#388-AA】不可演行（音效/镜头说明/物件自显）不计入漏拍，单独记账
+        if data.get("_soft_skip"):
+            prop_notes.setdefault("soft_skipped_beats", []).extend(
+                [f"{scene['name']}#b{x}(非动作行)" for x in data["_soft_skip"]])
         _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
         problems = _validate_scene_result(data, assets)
         # 【#193】原来是"有任何 problem 就整场重跑一次"。分段拆镜后整场 = 8 次 LLM 调用，

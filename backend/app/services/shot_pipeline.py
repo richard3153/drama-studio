@@ -418,24 +418,76 @@ def _soft_cover(blocks: list[dict], bindex: dict, plan_shots: list[dict]) -> lis
             todo.append({"n": n, "text": str(b.get("text") or "").strip()})
     if not todo or not plan_shots:
         return []
+    # 【#388-AA】层 3 实跑（P27 ep15 任务 2672）暴露两件事：
+    #   ① pipeline 通道的 plan_shots **不带 covers**，`abs(10**6 - n)` 对每镜都相等 →
+    #      8 条动作行全压到最后那一镜，s25 的动作句变成 5 个分句拼起来的长串，
+    #      3 秒的镜头根本演不了；
+    #   ② 剧本里被误判成 action 的音效/旁白/镜头说明行（"电话那头传来一个沙哑的声音"、
+    #      "镜头急速拉近在沈砚震惊而痛苦的表情上"）也被并进了动作句。
+    # 修法：不可演的跳过并单独记账；其余按动作行顺序等比铺到候选镜头（下面是主循环）。
+    _NOT_STAGEABLE = ("传来", "电话那头", "背景是", "旁白", "画外音", "音乐响起",
+                      "镜头", "字幕", "字卡", "推近", "拉远", "跟拍", "摇镜", "叠化")
+    # 动作行必须"有人在做"：名字要出现在句首那一小句里，或者句子里有实打实的身体动词。
+    # 反例（P27 ep15 实跑漏进来的）："地图中央，一个红色的标记点正疯狂闪烁，那是沈砚的公寓坐标。"
+    # —— 提到了沈砚，但那是"谁的公寓"，不是"谁在动"，并进动作句会把地图描述塞给演员。
+    _who = {str(n) for sh in plan_shots for n in _as_list(sh.get("characters")) if n}
+    _PRONOUN = ("他", "她", "两人", "二人", "三人", "众人", "所有人")
+    _BODY_VERB = ("蹲下", "蹲着", "站起", "站着", "站定", "跪下", "跪着", "坐着", "坐下",
+                  "躺在", "躺下", "走进", "跑", "冲上", "冲进", "后退", "退后", "抬起",
+                  "抬头", "落下", "低头", "转身", "转过", "抓", "推向", "推开", "按住",
+                  "按下", "举起", "举着", "握住", "握着", "伸出", "探出", "收回", "捂住",
+                  "扣住", "拽住", "拖着", "扯", "撕开", "扔掉", "抛", "踢", "扑上", "爬",
+                  "扶住", "摸着", "擦", "摇头", "点头")
+    # 一律用双字词：单字"坐"会被"公寓坐标"命中、"点"会被"标记点"命中（都实测踩过）。
+    _ok, _skipped = [], []
+    for g in todo:
+        t = g["text"]
+        if not t:
+            continue
+        if any(w in t for w in _NOT_STAGEABLE):
+            _skipped.append(g)
+            continue
+        if _who:
+            _head = t.split("，")[0]
+            _named = any(n in _head for n in _who) or any(p in _head for p in _PRONOUN)
+            _acting = any(n in t for n in _who) and any(v in t for v in _BODY_VERB)
+            if not (_named or _acting):
+                _skipped.append(g)
+                continue
+        _ok.append(g)
+    todo = _ok
+    if not todo:
+        return [dict(g, skip=True) for g in _skipped]
     # 候选镜：排除强制补镜（它们已经为别的动作行而来），优先时长>=3s 的镜头
     cand = [sh for sh in plan_shots if not sh.get("_forced")] or list(plan_shots)
+    cand.sort(key=lambda sh: (_covers_of(sh)[0] if _covers_of(sh) else 10 ** 6,
+                              int(sh.get("no") or 0)))
     done = []
-    for g in todo:
-        # 位置最近：按 covers 最小号距离，没有 covers 的镜头挂在末尾（距离按最大）
-        best, best_d = None, None
-        for sh in cand:
-            c = _covers_of(sh)
-            d = abs((c[0] if c else 10 ** 6) - g["n"])
-            if best_d is None or d < best_d:
-                best, best_d = sh, d
+    _has_cov = any(_covers_of(sh) for sh in cand)
+    _cap = max(1, -(-len(todo) // max(len(cand), 1)))       # 每条镜头最多收几条
+    _load: dict = {}
+    for _i, g in enumerate(todo):
+        # 【#388-AA】按"动作行顺序 → 镜头顺序"等比铺开，而不是"离我最近就都给我"。
+        # 旧的纯最近逻辑有两个坑：① 部分镜有 covers、其余没有时，没有 covers 的镜头距离
+        # 恒为 10**6，全部动作行都倒给同一个有 covers 的镜（P27 ep15 s25 收到 8 条）；
+        # ② 只按距离挑会把后段的动作行塞进更靠前的镜头，时间顺序反了。
+        # 现在第 k 条动作行落到第 floor(k*镜数/条数) 个镜头（镜头按 covers/序号排好），
+        # 既保住顺序，也天然均摊。
+        _ranked = sorted(cand, key=lambda sh: (
+            (_covers_of(sh)[0] if _covers_of(sh) else 10 ** 6),
+            int(sh.get("no") or 0)))
+        best = _ranked[min(len(_ranked) - 1, _i * len(_ranked) // len(todo))]
         if best is None:
             continue
         extra = str(best.get("extra_action") or "")
         if g["text"] and g["text"] not in extra:
             best["extra_action"] = f"{extra}；{g['text']}" if extra else g["text"]
         best["covers"] = sorted(set(_covers_of(best)) | {g["n"]})
+        _load[id(best)] = _load.get(id(best), 0) + 1
         done.append({"n": g["n"], "shot": best.get("no"), "text": g["text"][:24]})
+    # 不可演的（音效/镜头说明/纯环境）单独回报，调用方据此把它们从"漏拍"账里摘出去，
+    # 免得第三道闸明明生效了、账上还留一条 uncovered。
+    done.extend(dict(g, skip=True) for g in _skipped)
     return done
 
 
@@ -677,11 +729,16 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
     # ---------- 【#388-X】三道闸：软覆盖 ----------
     # 前两闸之后仍没成镜的动作行，不再加镜，直接并进最近的既有镜头（写 extra_action）。
     # 不加镜的原因：场景时长预算已满时再加镜会被后面的裁剪吃掉，账上还是缺口。
-    _soft = _soft_cover(blocks, bindex, plan_shots)
+    _soft_all = _soft_cover(blocks, bindex, plan_shots)
+    _soft = [d for d in _soft_all if not d.get("skip")]
+    _soft_skip = {d["n"] for d in _soft_all if d.get("skip")}
     if _soft:
         plan_shots = _sort_by_cover(plan_shots)
         print(f"[#388-X] 软覆盖 {len(_soft)} 条动作行并入既有镜头（未新增分镜）："
               + "；".join(f"#{d['n']}→s{d['shot']}" for d in _soft[:6]), flush=True)
+    if len(_soft_all) > len(_soft):
+        print(f"[#388-AA] 跳过 {len(_soft_all) - len(_soft)} 条不可演行（音效/镜头说明/无人称）："
+              + "、".join(f"#{d['n']}" for d in _soft_all if d.get("skip")), flush=True)
 
     # 新实体：镜头表里出现、资产库没有的 → 一次调用补成完整槽位
     known_c = {c["name"] for c in assets.get("characters") or []}
@@ -852,9 +909,13 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
         "new_props": cand.get("new_props") or [],
         "_detail_failed": failed,
         # 【#359】漏拍账：补镜后仍未成镜的动作行编号（空 = 全覆盖）
-        "_uncovered": _cover_gaps(blocks, bindex, plan_shots),
+        # 不可演的行（音效/镜头说明/无人在场）已被软覆盖剔除，不算漏拍
+        "_uncovered": [n for n in _cover_gaps(blocks, bindex, plan_shots)
+                       if n not in _soft_skip],
         # 内容对账后仍未落到画面的动作行（理论上为空，非空说明强制补镜也没写进动作）
         "_beat_gaps": [g["n"] for g in _beat_gap_detail(blocks, bindex, plan_shots, _names)],
         # 【#388-X】软覆盖账：这些动作行没有独立成镜，但已并入既有镜头的 extra_action
         "_soft_cover": [d["n"] for d in _soft],
+        # 【#388-AA】不可演行：整行不是"人在做什么"（音效/镜头说明/物件自显）
+        "_soft_skip": sorted(_soft_skip),
     }
