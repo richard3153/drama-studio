@@ -594,6 +594,14 @@ def _set_dressing_in_action(shot, name: str) -> bool:
 
 
 def _char_names(shot) -> list[str]:
+    # 【#388-AF】纯物件/屏幕特写（提示词里带着"画面里只有这块屏/这件物"）在画面上
+    # **不该有人**：名单里挂着的角色只是叙事关联，不是画内主体。这里返回空表，
+    # 质检的"期望 1 人"才会变成"期望 0 人"，否则一张正确的屏幕特写会被判"缺人"，
+    # 反过来一张"人举着手机"的中景反而算达标（s25 就是这么一路 84 分挂着的）。
+    _pr = str(getattr(shot, "image_prompt", "") or "").lower()
+    if ("the only subject in this frame" in _pr or "no person in frame" in _pr
+            or "macro crop inside the bezel" in _pr):
+        return []
     try:
         raw = json.loads(shot.characters_json or "[]")
     except Exception:

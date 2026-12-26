@@ -547,6 +547,35 @@ _NONHUMAN_RE = re.compile(
     r"monster|creature|faceless|no face|no facial|undead|corpse|claw|bony|"
     r"pale skin|灰色皮肤|怪物|灰人|无脸|无五官|骨爪|无皮|非人", re.I)
 
+# 【#388-AE】非人爪约束的两道闸（见 `_nonhuman_clause`）
+_NONHUMAN_CLAUSE_MARK = "the claws and hands are bare bone"
+_HUMAN_LOOK_RE = re.compile(
+    r"uniform|shirt|suit|jacket|coat|dress|jacket|blazer|tie|badge|raincoat|trench|"
+    r"trousers|jeans|skirt|boots|shoes|vest|sweater|hoodie"
+    r"|制服|衬衫|西装|外套|大衣|警服|雨衣|夹克|皮鞋", re.I)
+
+# 【#388-AF】"这帧根本没有人"的标记串（物件/屏幕特写专用）。
+# `_NONHUMAN_RE` 里有 `no face`，物件特写写一句"不出现脸"就会被当成非人镜，
+# 末尾追加骨爪约束 —— s25 的骨爪人就是这么来的。凡命中本串，非人分支整段跳过。
+_NO_PERSON_FRAME_RE = re.compile(
+    r"no person in frame|object only|the only subject in (this|the) frame|"
+    r"macro product shot", re.I)
+
+# 【#388-AF】纯物件镜里的"人体守卫"逐个摘掉（含旧串存量的清理）
+_PERSON_GUARD_RE = re.compile(
+    r"(?:,\s*)?(?:anatomically correct hands|five fingers on each hand|"
+    r"hands consistent with body pose|no extra limbs|catchlight in eyes|"
+    r"seven-and-a-half-head-tall adult figure)\b[^,，]*", re.I)
+
+
+def _strip_person_guards(p: str) -> str:
+    """物件/屏幕特写：把人体守卫从句整段摘掉（它们是"该画一个人"的信号）。"""
+    if not p:
+        return p
+    out = _PERSON_GUARD_RE.sub("", p)
+    out = re.sub(r"\s*,\s*,+", ", ", out).strip(" ,")
+    return out
+
 
 _HUMAN_ONLY_SLOT = {
     "male", "female", "man", "woman", "boy", "girl",
@@ -779,6 +808,19 @@ def _nonhuman_clause(look: str, slots: dict) -> str:
     txt = " ".join(str(v) for v in (slots or {}).values())
     if not look or not _NONHUMAN_RE.search(txt):
         return look
+    # 【#388-AE P27 ep15 s14 现场】这条兜底会自我投毒：
+    # `_nonhuman_clause(x, {"_self": x})` 拿外观串本身当判据，而它的输出里就写着
+    # `bare bone / grey skin / claw` —— 写回 char_looks_json 后，下一轮再读这条串，
+    # 正则命中自己，于是又追加一遍，同时 `_strip_human_words` 把
+    # "gaunt features / grey button-down shirt" 这类人类词一点点吃掉。
+    # 调度员（人类、灰衬衫）就这样长出了一双"骨爪"，还带着 no metal / no cybernetic parts，
+    # 三镜特写全被这套非人约束带偏。两条闸：
+    #   ① 幂等：串里已经有这句话就不再追加；
+    #   ② 人类闸：串里有明确的服装/职业/年龄词 → 这是人，不是兽人。
+    if _NONHUMAN_CLAUSE_MARK in look:
+        return look
+    if _HUMAN_LOOK_RE.search(look):
+        return look
     look = _strip_human_words(look) or look
     return (f"{look}, the claws and hands are bare bone and living grey skin, organic growth, "
             "no metal, no mechanical joints, no robotic arm, no cybernetic parts, "
@@ -901,6 +943,43 @@ def _is_head_shot(framing: str) -> bool:
     f = (framing or "").lower()
     return any(k in f for k in ("特写", "近景", "close-up", "close up", "closeup",
                                 "medium close", "extreme close"))
+
+
+def _is_extreme_close(framing: str) -> bool:
+    """只有「特写 / 大特写」才走 #388-AD 的外观收窄（近景仍可能是半身，服装有用）。"""
+    f = (framing or "").lower()
+    return any(k in f for k in ("特写", "大特写", "extreme close"))
+
+
+# 【#388-AD】特写里还有视觉意义的外观词：脸/五官/皮肤/头发/年龄/性别。
+# 其余（身高、体型、制服形制、徽章证件、鞋）在特写里画不下，只会把构图往中景拽。
+_FACE_KEEP_RE = re.compile(
+    r"脸|面|眼|眉|鼻|唇|嘴|肤|皮|发|发型|胡|鬓|痣|疤|皱纹|年龄|岁|男|女|少年|中年|老"
+    r"|male|female|skin|hair|eye|face|brow|lip|beard|scar|mole|aged|young|old", re.I)
+
+
+def _closeup_face_only(text: str, action: str = "") -> str:
+    """特写/部位特写：外观串只留头面部锚，去掉服装、配饰、身高、鞋（#388-AD）。
+
+    P27 ep15 现场（s11/s14/s25，三镜都是特写却出成中景）：
+      - s25 动作是"手机屏幕倒计时跳 0"，props 只有手机，却被 `_PART_FACE_ZH` 里的
+        单字 **眼**（"刺眼的红光"）拦下，没走物件特写 → 全套 bible 外观（肤色/发型/
+        制服/badge）进了提示词，模型看到"穿什么戴什么"就按半身构图给；
+      - s14 是"嘴角 + 手指在屏幕边缘"，同样带着身高/体型/灰衬衫，
+        出图是半身人 + 手机在角上。
+    口径：特写里画不下衣服和鞋，写上去只有一个效果——把景别往外推。
+    """
+    t = (text or "").strip()
+    if not t:
+        return t
+    body = (action or "")
+    if not (_PART_FACE_ZH.search(body) or _PART_ANATOMY_ZH.search(body)
+            or _SCREEN_PROP_RE.search(body)):
+        return t          # 全身姿态类的"特写"（少见）不擅自改
+    segs = [s.strip() for s in re.split(r"\s+-\s+|\s*,\s*", t) if s.strip()]
+    keep = [s for s in segs if _FACE_KEEP_RE.search(s)]
+    # 全部被摘空说明这条外观串里本来就没脸（纯服装串），保留原串更安全
+    return ", ".join(keep) if keep else t
 
 
 def _soften_looks(level: str, looks: list) -> list:
@@ -1710,9 +1789,12 @@ def _solo_action(blocking: str | None, action: str | None = "",
 _PART_NOUN_ZH = re.compile(r"手|指|掌|腕|拳|脚|踝")
 _PART_ANATOMY_ZH = re.compile(r"指节|指尖|手指|食指|拇指|中指|无名指|小指|掌心|手掌|手腕|"
                              r"拳头|指甲|手背|虎口|脚|踝|双手|只手")
-_PART_FACE_ZH = re.compile(r"脸|面部|眼|目光|眼神|表情|嘴|嘴角|眉|五官|泪|脸颊|下巴|头发")
+_PART_FACE_ZH = re.compile(r"脸|面部|眼睛|眼眶|眼角|眼底|目光|眼神|视线|双眼|表情|嘴|嘴角|"
+                           r"眉|五官|泪|脸颊|下巴|头发")
 # 物件/别处为主的近景：喉结、手机屏、屏幕这些虽然带"手"字，画面主体不是手
 _PART_OFF_ZH = re.compile(r"喉|脖|颈|手机|屏幕|键盘")
+# 【#388-AD】屏幕类道具：特写要"屏幕填满画面"，不写人
+_SCREEN_PROP_RE = re.compile(r"手机|屏幕|平板|显示器|监视器|电视|电脑|笔记本|显示屏|导航仪")
 # 【#355 P22 s7 现场】「吉他背带勒进瘦削的肩膀、指腹在皮革上磨出红痕」——动作里
 # **一个角色名都没有**，却是拍人的局部，`_prop_closeup_vars` 只看"有没有点名角色"
 # 就判成纯物件特写，追加 `object only, no person in frame`，出图是一条背带平铺在
@@ -1983,8 +2065,30 @@ def _prop_closeup_vars(zh_action: str, shot_size: str, props, char_names) -> dic
         return None
     if _PART_FACE_ZH.search(z) or _PART_ANATOMY_ZH.search(z) or _BODY_CONTACT_ZH.search(z):
         return None
+    # 【#388-AD P27 ep15 s25 现场】屏幕类道具特写：动作是"手机屏幕上的倒计时从 00:59
+    # 跳到 00:00"，道具只有手机，结果判据被"刺眼的红光"里的**眼**字拦了下来（当成
+    # 拍脸），于是特写里塞进了程小雨全套外观锚（bible 长串：肤色/发型/制服/badge），
+    # 模型看到"穿什么、戴什么"就按中景给构图——要特写，画面却是半身。
+    # 单字判据的老坑（同 #388-AA 的"坐标"撞"坐"）。这里给屏幕类单独一条更硬的表述：
+    # 画面被屏幕/屏幕内容填满，不出现脸与服装。
+    _screen = any(_SCREEN_PROP_RE.search(str(p or "")) for p in props)
+    # 【#388-AF】屏幕特写的后缀一度写成 `no face, no clothing, no hands crossing the screen`
+    # —— 两句都踩坑：
+    #   ① 正向里的否定从句 Qwen 基本无视（用户口径早就定了：否定只走 negative）；
+    #   ② 更要命的是它命中了 `_NONHUMAN_RE`（正则里有 `no face`），于是这条"纯屏幕镜"
+    #      在组装末尾被当成非人镜，追加 `the claws and hands are bare bone ...`。
+    #      s25 因此画出一双骨爪 + 一个穿制服的人（钳在屏幕前），要特写出成中景。
+    # 改成纯肯定式，并且不再出现任何"人"的否定/肯定词。
+    # 【#388-AF 二修】后缀里必须保留 `object only, no person in frame` 这条**老标记**：
+    # `_obj_only_shot`（决定要不要喂脸锁/立绘参考图）、`_char_names`（质检期望人数）
+    # 全都认它。只留"只有屏幕"的自然语言，参考图会照旧喂进去 —— 脸锁一进编辑通道，
+    # 就等于下单"画这个人"，提示词再写"画面里只有屏"也压不住（s25 又出成她举着手机）。
     return {"char_short": "",
-            "suffix": "object only, no person in frame, macro product shot"}
+            "suffix": ("the phone screen fills the frame edge to edge, the display surface is "
+                       "the only subject in this frame, a tight macro crop inside the bezel, "
+                       "screen content in sharp focus, object only, no person in frame"
+                       if _screen else
+                       "object only, no person in frame, macro product shot")}
 
 
 def _best_action(beat: str, full: str) -> str:
@@ -8009,6 +8113,11 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         char_looks = [x for x in char_looks if x]
         # 【#342】兜底再过一道非人爪约束：char_looks 可能是库里旧串，_look_of 改不到它
         char_looks = [_nonhuman_clause(x, {"_self": x}) for x in char_looks]
+        # 【#388-AD】特写/大特写：外观串只留头面部锚，服装配饰身高一概不写
+        if _is_extreme_close(shot.get("shot_size") or ""):
+            char_looks = [_closeup_face_only(x,
+                                             str(shot.get("action") or shot.get("subject_action") or ""))
+                          for x in char_looks]
         # 【#325 P18 现场】"这一镜有没有人"必须看 characters，不能看 char_looks。
         # 拆解刚跑完时资产行还没确认（`confirm-candidates` 在后），char_looks 全空，
         # 20 个有人物的镜头被整段当成**空镜**：
@@ -8066,6 +8175,11 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                          or shot.get("framing_start", "")
                          or shot.get("shot_size", "")):
             _cs = [_head_shot_clothes(x) for x in _cs]
+        # 【#388-AD】特写/大特写：短版外观串也只留头面部锚（模板引用的是这一串）
+        _act_zh = str(shot.get("action") or shot.get("subject_action") or "")
+        if _is_extreme_close(slots_en.get("shot_size", "") or shot.get("shot_size")
+                             or slots_en.get("framing_start", "") or shot.get("framing_start", "")):
+            _cs = [_closeup_face_only(x, _act_zh) for x in _cs]
         # 角色名 → 外观短句（供同一循环里渲染"单人版"提示词）
         # 预算放 30 词：22 词会把 age/职业先挤掉（s3 的 solo 只剩
         # "male, short black hair, ..."），而单人图正是合成时唯一的同脸依据。
@@ -8934,6 +9048,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         char_looks = [x for x in char_looks if x]
         # 【#342】兜底再过一道非人爪约束
         char_looks = [_nonhuman_clause(x, {"_self": x}) for x in char_looks]
+        # 【#388-AD】重组装路径同一口径：特写/大特写只留头面部锚
+        if _is_extreme_close(r.shot_size or ""):
+            char_looks = [_closeup_face_only(x, str(d.get("action") or "")) for x in char_looks]
         _has_cast = bool(d["characters"])   # #325 有人与否看 characters，不看外观槽
         _lf, _q = _dedupe_pair(
             lifelike_tokens(preset, human=_has_cast, pose=False,
@@ -8967,6 +9084,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         # 【#307】特写/近景摘下半身词（否则"close-up"与"白裙+白鞋"打架，出一颗巨头）
         if _is_head_shot(r.framing_start or r.shot_size or ""):
             _cs = [_head_shot_clothes(x) for x in _cs]
+        # 【#388-AD】特写/大特写：短版外观串只留头面部锚
+        if _is_extreme_close(r.shot_size or r.framing_start or ""):
+            _cs = [_closeup_face_only(x, str(d.get("action") or "")) for x in _cs]
         _char_short_join = ", ".join(_cs)
         _cs_map = {n: _char_short(chars.get(n, {}), 30) for n in d["characters"]}
 
@@ -9189,9 +9309,17 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             # 躺/跪/坐镜里残留的"双脚落地"要就地改写，否则段认领会让守卫跳过它
             r.image_prompt = _po.fix_grounded_stance(r.image_prompt or "")
         _blade = any(re.search(r"剑|刀|sword|blade", str(x), re.I) for x in (d.get("props") or []))
-        _g = _po.ensure_shot_guards(r.image_prompt or "", r.shot_size or "",
-                                    len(d.get("characters") or []), _blade, premodern=_pm,
-                                    grounded=_gnd)
+        # 【#388-AF】纯物件/屏幕特写不加人体守卫：`ensure_shot_guards` 会补
+        # `anatomically correct hands, five fingers on each hand` —— 这句话落在
+        # "画面只有一块手机屏"的镜里，等于点名要画一双手（s25 因此出成"人举着手机"）。
+        _g = "" if _NO_PERSON_FRAME_RE.search(r.image_prompt or "") else \
+            _po.ensure_shot_guards(r.image_prompt or "", r.shot_size or "",
+                                   len(d.get("characters") or []), _blade, premodern=_pm,
+                                   grounded=_gnd)
+        if _NO_PERSON_FRAME_RE.search(r.image_prompt or ""):
+            # 库里已有的旧串还带着人体守卫（上一轮 rebuild 追加的），这里就地摘掉，
+            # 否则"不加新的"也救不了存量提示词。
+            r.image_prompt = _strip_person_guards(r.image_prompt or "")
         if _g:
             r.image_prompt = f"{r.image_prompt}, {_g}"
         # 【#340】前现代题材的鞋型串帮词（`a foot in a shoe` → 布靴）：enforce 只在
@@ -9209,7 +9337,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         # 【#347】非人镜无条件先摘人体锚。**不能放在"还没钉爪"的条件里**：
         # s17 上一版已经带 `no robotic arm`，于是整段被跳过，七头身成人留在提示词里
         # （rebuild 三次长度一字不变就是这个原因）。
-        if _NONHUMAN_RE.search(r.image_prompt or ""):
+        if _NONHUMAN_RE.search(r.image_prompt or "") \
+                and not _NO_PERSON_FRAME_RE.search(r.image_prompt or ""):
             r.image_prompt = _nonhuman_anchor_fix(r.image_prompt or "")
             if "no robotic arm" not in (r.image_prompt or ""):
                 r.image_prompt = (f"{r.image_prompt}, the claws and hands are bare bone and "

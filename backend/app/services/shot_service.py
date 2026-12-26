@@ -1463,6 +1463,12 @@ def _obj_only_shot(shot: Shot, text: str) -> bool:
     # 于是仍然拿「周城定妆正脸」当 init，出图是一张大脸、芯片不在画内。
     if "object only, no person in frame" in low:
         return True
+    # 【#388-AF】屏幕类道具特写（`_prop_closeup_vars` 的屏幕后缀）：口吻改成了肯定式
+    # "the display surface is the only subject in this frame"，上面那条字面量匹配不到，
+    # 于是 s25 又把程小雨的[脸锁+立绘]当参考图喂进去 → 出成"她举着手机"的中景。
+    # 参考图一进来，提示词写"只有屏幕"也没用：脸锁在编辑通道里等于直接下单画这个人。
+    if "the only subject in this frame" in low or "macro crop inside the bezel" in low:
+        return True
     return any(w in low for w in _OBJ_ONLY_HINT) and not any(w in low for w in _FACE_HINT_EN)
 
 
@@ -3296,7 +3302,8 @@ def _neg_add_kind(neg: str, shot, prompt: str = "") -> str:
         except Exception:
             _n = 1
         kind = ""
-        if _n <= 1 and ("no person in frame" in low or "object only" in low):
+        if _n <= 1 and ("no person in frame" in low or "object only" in low
+                        or "the only subject in this frame" in low):
             kind = "object"
         elif _n == 1 and (_PART_ANATOMY_RE.search(prompt or "") or any(
                 k in low for k in ("close-up of a hand", "hands in frame", "fingers"))):
@@ -3307,6 +3314,12 @@ def _neg_add_kind(neg: str, shot, prompt: str = "") -> str:
         elif any(k in sz for k in ("特写", "近景", "close", "detail")):
             kind = "face"
         add = KIND.get(kind, "")
+        # 【#388-AF】特写/大特写的景别锁：`face` 那组词只压"证件照化"，
+        # 不压"拉成中景"，于是模型照样给半身。这里按景别单独补一条。
+        if any(k in sz for k in ("特写", "close-up", "extreme close")) and kind != "object":
+            _cls = KIND.get("closeup", "")
+            if _cls:
+                add = (add + ", " + _cls) if add else _cls
         # 【#356】单人镜再补一层"不许凭空多出人/胳膊/腿"。
         # P22 现场：s7 肩部特写里出现一只陌生女性的手搭在肩上、s13 右下角多出一条
         # 别人的牛仔裤大腿 —— 单人镜里的第三人，`solo` 这组词就是治它的。

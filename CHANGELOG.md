@@ -1,5 +1,51 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#388-AF 纯物件/屏幕特写：加人像参考图、加人体守卫、加爪约束，三路都在"下单画一个人"（2026-12-26）**
+
+  接着 #388-AD（特写不注入服装配饰句）往下查 s25，提示词已经只剩"一块手机屏 + 红色 00:00"，
+  出图仍是"程小雨举着手机的中景"。逐层挖出三处互相叠加的注入：
+
+  1. **`no face` 触发非人分支**：屏幕后缀原文写着 `no face, no clothing, no hands crossing the screen`，
+     而 `_NONHUMAN_RE` 里有 `no face` → 组装末尾把它当非人镜，追加
+     `the claws and hands are bare bone and living grey skin … no cybernetic parts`。
+     一张纯屏幕特写因此画出一双骨爪。修：后缀改纯肯定式（`the display surface is the only subject
+     in this frame, a tight macro crop inside the bezel`），并新增 `_NO_PERSON_FRAME_RE`
+     （`no person in frame|object only|the only subject in this frame|macro product shot`），
+     命中即整段跳过非人锚与爪约束。
+  2. **人体守卫被追加到空镜**：`ensure_shot_guards` 会给每镜补
+     `anatomically correct hands, five fingers on each hand, hands consistent with body pose`，
+     这句话落在"画面只有一块玻璃"的镜里等于点名要画手。修：物件帧跳过守卫，并用
+     `_strip_person_guards()` 把库里存量串里的旧守卫一并摘掉（只加新的不清旧的＝没修）。
+  3. **参考图照旧喂脸锁/立绘**：`_obj_only_shot` 只认老字面量 `object only, no person in frame`，
+     后缀换成自然语言后判据失配，程小雨的脸锁与立绘重新进了编辑通道——脸锁一进来，
+     提示词写"只有屏幕"也压不住。修：屏幕后缀保留老标记（追加 `object only, no person in frame`），
+     `_obj_only_shot` / `_neg_add_kind` 同时认屏幕标记；`frame_qc._char_names` 对这类帧返回空表，
+     质检期望人数从 1 变 0（否则一张正确的屏幕特写会被判"缺人"）。
+
+  另加景别负向锁：`negative_lib.KIND["closeup"] = medium shot, waist-up framing, half body,
+  full body, wide shot, establishing view, environmental portrait…`，`_neg_add_kind` 在
+  特写/大特写镜挂上。正向里的景别最容易被服装与环境词稀释，只靠负向钉得住。
+
+  实测（任务 2693–2702，每镜 2–3 候选）：s25 从 84（中景）→ 90 → **100 分全过**
+  （整帧一块手机玻璃 + 红色 00:00）；s14 从指缝粘连 ring-pinky 到指序正常，
+  画面到胸上，仍判「特写偏成中景」；s6「排班表没入画」经肉眼核对是 VL 漏读（纸在画内）。
+
+- **#388-AE 非人爪约束的人类闸（2026-12-26）**
+
+  `_nonhuman_clause(x, {"_self": x})` 拿外观串本身当判据，而它的输出里写着
+  `bare bone / grey skin / claw`；写回 `char_looks_json` 后下一轮再读，正则命中自己 →
+  再追加一遍，同时 `_strip_human_words` 把 `gaunt features / grey button-down shirt` 一点点吃掉。
+  受害镜 s14：人类调度员（灰衬衫）长出一双骨爪，还带着 `no metal / no cybernetic parts`。
+  两道闸：`_NONHUMAN_CLAUSE_MARK` 幂等 + `_HUMAN_LOOK_RE`（uniform|shirt|suit|coat|badge|制服|衬衫…）命中即视为人类。
+
+- **#388-AD 特写不注入角色服装与配饰（2026-12-26）**
+
+  用户口径：屏幕、道具特写只保留动作与屏幕内容，不写角色服装配饰。
+  `_is_extreme_close`（只认特写/大特写）+ `_closeup_face_only`（按 `_FACE_KEEP_RE` 逐 token 只留头面部锚），
+  四个落点同改：拆解路径 `_assemble_shot_prompts` 的 `char_looks` 与短串 `_cs`、重组装路径
+  `reassemble_episode_prompts` 的同两处（模板真正引用的是 `char_short`，只改 `char_looks` 无效）。
+  `_PART_FACE_ZH` 去掉裸单字 `眼`：s25 动作句「刺眼的红光」曾被判成拍脸，全套 bible 外观因此进了提示词。
+
 - **#388-AC 「染缸」口径：大件固定陈设不进逐镜道具判据（2026-12-26）**
 
   P27 ep15 的染缸既是这场戏的场地主体（场景板里有），又被拆解写进每一镜 `props`，

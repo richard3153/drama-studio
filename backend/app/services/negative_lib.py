@@ -53,6 +53,13 @@ KIND = {
     "solo": ("second person, another person, additional figure, unrelated person, "
              "disembodied arm, somebody else's hand, hand from off-screen, "
              "third leg, extra leg, extra torso at the frame edge, stranger in the shot"),
+    # 【#388-AF】景别锁：特写/大特写镜必须压住"模型自作主张拉成中景"。
+    # P27 ep15 s14/s25 连续两轮被判"要 特写，画面接近 中景"：正向里已经写了
+    # `the subject fills the frame edge to edge` 与 `close-up`，Qwen 仍按半身给，
+    # 因为正向里"景别"是最容易被服装/环境词稀释的一项。景别只能靠负向钉。
+    "closeup": ("medium shot, waist-up framing, half body, full body, wide shot, "
+                "establishing view, distant subject, small subject in frame, "
+                "environmental portrait, surroundings in focus"),
     # 夜戏：压"白天灰调"与"霓虹紫跑偏"（P14 s2 灰调、s7 整片霓虹紫）
     "night": ("daylight, bright sun, blue sky, overcast grey haze, neon purple glow, "
               "magenta neon light, pink neon haze, cyberpunk neon signage"),
