@@ -133,6 +133,13 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
     redo = bool(params.get("redo"))
     n_cand = int(params.get("candidates") or 1)
     todo = [s for s in body if redo or not _ok(s.first_frame_path, s.project_id)]
+    # 【#388-AB】redo 是"换提示词/换管线整集重出"，旧图的质检结论对不上新图：
+    # 不清空的话分镜页继续标上一轮的绿/红，批次末尾 only_missing 补检也会把
+    # 这些镜当成"已检过"全部跳过（2676 报 qc total 0 / skipped 27 就是这么来的）。
+    if redo:
+        for s in todo:
+            s.qc_status, s.qc_note, s.qc_json = "", "", ""
+        db.commit()
     update_progress(db, t, 0.02, f"批量首帧：待生成 {len(todo)}/{len(body)} 镜")
     failed, chained, standalone = [], 0, 0
     prev_by_idx = {s.idx: s for s in body}

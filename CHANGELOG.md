@@ -1,5 +1,20 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#388-AB redo 之后质检结论还挂着上一轮的（2026-12-26）**
+
+  P27 ep15 用新提示词整集重出 25 镜首帧（2676 → 2677），收尾时 `qc` 报 `total 0 / skipped 27`：
+  一张新图都没送检。原因是 `batch_frames` 在 `redo=True` 时只换图、不清 `qc_status`，
+  批次末尾的 `only_missing` 补检把这些镜当成"已检过"整批跳过——分镜页于是继续标上一轮的红绿，
+  人看图觉得"怎么还是老毛病"，其实结论属于旧图。
+
+  修法（`pipeline_service.batch_frames`）：`redo` 时先把 `todo` 里每镜的
+  `qc_status / qc_note / qc_json` 清空再开跑，批次末尾补检自然会把新图逐张过一遍 VL。
+  本轮先手动用 `POST /api/episodes/15/qc {only_missing:false}` 补了 25 镜质检（任务 2678）。
+
+  顺带记录 2676 的 3 镜失败：`s2 轮询连续失败（约 60 次），疑似 ComfyUI 无响应`、
+  `s3/s4 All connection attempts failed`——都是本机 ComfyUI/LLM 瞬时断连，跟提示词无关；
+  幂等重提（不带 `redo`，只补缺帧）后 3/3 成功，25 镜首帧齐。
+
 - **#388 三种风格各跑一轮冒烟（电影写实 / 游戏CG / 3D国风），14 处修复（2026-12-25）**
 
   按「换一种风格 → 建项目 → 大纲 → 剧本 → 拆解 → 确认候选 → 资产出图 → 肉眼核对 → 改代码 → 复跑」
