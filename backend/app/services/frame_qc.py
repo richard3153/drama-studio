@@ -442,7 +442,13 @@ Q7 = (
     '画面里没有清晰的人物填 -1,'
     ' "body_h": 同一个人从下巴到脚底的高度占画面高度的几分之几，0到1的小数；'
     '**人很小、只占画面一小块也要照实给**（例如坐在远处、只占画高四成就填 0.4），'
-    '只有"脚或腿被画面边缘切掉、看不到全身"才填 -1}'
+    '只有"脚或腿被画面边缘切掉、看不到全身"才填 -1,'
+    # 【#388-AG P27 ep15 s10 现场】画面里她只手正常大小，前景却横着一只三倍大的手，
+    # 指节还断开（没有前臂），看起来像"巨人把手伸进画面"。手掌检测器只抓到她的那只
+    # （前景手被裁到边缘、红光下 0 命中），任何基于关键点的判据都够不到 —— 只能问 VL。
+    ' "hand_scale": {"mismatch": 画面里是否有**与人身比例明显不符的手**（比画面里的人手大'
+    '两倍以上、或只有一只手没有前臂接进画面、或两只手的尺寸差得离谱），true/false,'
+    ' "why": 一句话说明是哪只手、差多少，没有就填空字符串}'
 )
 
 
@@ -1847,6 +1853,26 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             issues.append(f"手部畸形：{hands.get('why') or '指骨比例异常'}——"
                           f"这种帧一出特写就露馅，必须重出")
 
+    # ⑭ 【#388-AG】手部尺度（VL 取证）：关键点判据够不到"根本没检出来的那只手"。
+    # P27 ep15 s10 现场：程小雨自己的手 0.12 画宽（正常），画面右下却横着一只约三倍大的手、
+    # 没有前臂接进来（红光下 palm 检测 0 命中，hands 判据只看到 1 只手、判"手型正常"，
+    # 整镜 82 分过）。这项只认"手与人身比例明显不符"这一个量级，不做细节推断。
+    _hs = (q7 or {}).get("hand_scale") if isinstance(q7, dict) else None
+    if isinstance(_hs, dict) and _hs.get("mismatch") is not None:
+        _bad = _hs.get("mismatch")
+        if isinstance(_bad, str):
+            _bad = _bad.strip().lower() in ("true", "yes", "1", "是")
+        _why_hs = str(_hs.get("why") or "").strip()
+        items.append({"k": "hand_scale", "ok": not _bad,
+                      "why": (f"手与人不成比例：{_why_hs}" if _bad else "手部尺度正常")})
+        if _bad:
+            issues.append(f"手部尺度失真：{_why_hs or '画面里有与人身比例明显不符的手'}"
+                          f"——剪影上读作'巨人伸手'，出片必露")
+    else:
+        items.append({"k": "hand_scale", "ok": True, "st": "unknown",
+                      "why": "质检模型没答手部尺度，这项未取证，需人工看这一帧"})
+        _unverified.append("hand_scale")
+
     fails = [it for it in items if not it["ok"]]
     # 【#347】"没查到"不是"查过了没问题"。未取证的判据照样记 0 扣分项，
     # 单列一份 unknown 清单：不影响 verdict（不判死、不触发重出），但
@@ -1858,7 +1884,8 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # 评分：fail 项按严重度扣（人数/道具/比例扣满，其它扣 10 分）
     score = 100 - sum(18 if it["k"] in ("people", "props", "extra", "prop_scale",
                                         "identity", "content", "anatomy",
-                                        "style", "pose", "panel", "hands") else 10
+                                        "style", "pose", "panel", "hands",
+                                        "hand_scale") else 10
                       for it in fails) - 6 * len(set(_unknown))
     score = max(30, min(100, score))
     # 【#241】"先分类、再定点修"（DramaAgent 的做法）：把失败项翻成**修复动作**，
@@ -1879,6 +1906,9 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
             # 【#315】手部畸形：多出/长出一节手指基本是这一个种子的偶发，换种子最省；
             # 巨手那种（手占满画面）还得同时改构图句，所以跟 anatomy 一样带上 framing_boost。
             "hands": "reseed",
+            # 【#388-AG】手与人不成比例（巨手/断手）：构图句与负向都要动，
+            # 换种子只会再掷一只大手出来。
+            "hand_scale": "framing_boost",
             # 【#352】占高量测超限：提示词那条杠杆已经饱和（36% 见底），换种子重掷
             # 才是唯一还能动的一档——同一套提示词实测 36%~50% 都掷得出来。
             "size_occ": "reseed"}
