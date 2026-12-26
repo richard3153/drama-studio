@@ -1,5 +1,37 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#390b/#390c 屏幕读数镜：不压空白、不注入场景（P27 ep15 s24「黑玻璃 + 00:00」定稿）（2026-12-27）**
+
+  用户拍板 s24 走 **B（纯屏幕特写）**：不画人、不画手，只留"屏已暗下去、读数停在 00:00"的静默，
+  和 s25「屏幕亮起被红光吞没」形成"归零 → 亮起"的递进。三版实跑才定稿，两个病灶都在链路里、
+  不在提示词里：
+
+  **一版**（`p27_s24_first_00012_`）：屏内是整间染厂，`00:00` 被画成机身顶端的一块红色 LED 读数。
+  原因两层叠加——①`_soft_closeup_skip` 只在**画面零角色**时跳过场景弱锚，这一镜还挂着
+  `未知调度员`（`_nchar_all = 1`），于是场景板照旧当 init（0.93），构图整张照搬；②场景空间词
+  `Abandoned dye vat area: massive concrete tanks…` 在装配末尾无条件追加，模型把它当成**屏幕内容**。
+
+  **二版**（`_00014`）：把 `characters_json` 清空、读数写成"占画面三分之一宽、正中"（只改卡面
+  不重算提示词），`_soft_closeup_skip` 才生效，读数稳了；但屏内仍见大缸、红灯、陶盆。
+
+  **三版**（`_00016`，定稿）：唯一变量是**物件特写不再注入场景空间词**，屏内彻底黑下去。
+
+  代码三条（`shot_service.py`）：
+  - `_READOUT_RE`（`\b\d{1,2}[:：]\d{2}\b`）判"读数镜"，命中时通用负向摘掉 `numbers`、
+    屏幕分支改成正向"黑玻璃 + 正中一行七段红色数码"，`_screen_show_blank` 不再执行；
+  - `_SCREEN_NEG_READOUT` 加 `reflection of the room / machinery behind the glass / factory
+    visible in the screen / photo on screen / split screen` —— 不压这几条，Qwen 的默认先验就是
+    "手机上放了张照片"；
+  - `_scene_env_tokens` 对 `_obj_only_shot` 的镜头置空（#390c），只保留光位尾句。
+
+  **两个反直觉结论**（都写进注释了）：①清空 `characters_json` 后**绝不能重算提示词**——闸门会按
+  `axis_left/axis_right` 把人补回来，并塞进 `Shen Yan`、`clear skin` 与古装环境句；②屏幕类道具镜
+  的正向里，`object only, no person in frame` 这条老标记必须留，`_obj_only_shot` / `_char_names`
+  都认它。
+
+  实测：一版→三版三张均 2 候选约 4 min/张；三版 QC 机械判据全 pass（空镜无人 / 特写 / 道具齐），
+  审美验收 = 第一眼"就是一块黑下去的屏 + 一行读数"。对照图 `docs/img/p27_s24_readout_3ver.jpg`。
+
 - **#390 动效工具：HyperFrames 渲三套包装模板（贴纸卡片 / 等轴 3D 流程 / 标题冲出），进剪辑页（2026-12-26）**
 
   用户原话「增加动效工具，HyperFrames动效，贴纸卡片出场，等轴3D流程动画」。落地：**合成写成网页

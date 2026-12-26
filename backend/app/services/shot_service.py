@@ -4041,8 +4041,18 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 【2026-12-07】画面内零伪字：陈默手里永远有"平板"，模型一定会往屏幕上糊字
     # （`p6_s2_first_00009`：屏幕上是成片绿色伪英文）。用户对伪字是零容忍，
     # 这里统一在负面里压掉"文字类"内容——屏幕只允许有柔光/色块。
-    neg = (neg + ", text, letters, words, numbers, subtitles, ui labels, watermark, "
-                  "gibberish writing, logo") if neg else neg
+    # 【#390b】先判这一镜是不是"屏幕读数镜"：是的话，"numbers/words"这些通用负向词
+    # 会直接把 00:00 也一起压掉（模型被禁止画数字，只能画一块红牌或干脆空白），
+    # 所以读数镜改用不含 numbers 的那套。
+    _readout_src = " ".join(str(getattr(shot, k, "") or "") for k in
+                            ("subject_action", "state", "exit_state", "exit_state_cn",
+                             "image_prompt", "key_frame_prompt", "video_prompt"))
+    _is_readout = bool(_READOUT_RE.search(_readout_src))
+    neg = (neg + (", subtitles, ui labels, watermark, gibberish writing, logo, "
+                  "gibberish characters, printed words"
+                  if _is_readout else
+                  ", text, letters, words, numbers, subtitles, ui labels, watermark, "
+                  "gibberish writing, logo")) if neg else neg
     # 【2026-12-08 二修】上面那套词压的是"字幕/UI"，压不住**道具材质上的印刷体**：
     # s16 的黄报告整页被画满乱码汉字。对纸面/屏幕类道具做两层治理——正向把纸面写成
     # "空白干净无字"，负向补"纸面印刷体/手写笔画/填满的表格线"。正向比负向更管用，
@@ -4063,13 +4073,22 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # 否则模型画的是发光设备，纸上写字这条链路就无从下手。
         prompt = _paper_not_screen(prompt)
         if _DEVICE_SCREEN_RE.search(_ptxt):
-            # 屏幕类仍然要"不显示内容"：屏幕上的字属于后期字幕层，不归底模画。
-            _blank = _paper_blank(_ptxt)
-            if _blank and _ptxt in prompt:
-                prompt = prompt.replace(_ptxt, _blank)
-            elif _blank:
-                prompt = (prompt.rstrip(" ,.") + ", " + _blank)
-            neg = (neg + ", " + _SCREEN_NEG) if neg else _SCREEN_NEG
+            # 【#390b】读数镜例外（见 `_READOUT_RE` 注释）：不压空白，改成"黑玻璃 + 一行
+            # 七段红色数码"，且负向不压数码。
+            if _is_readout:
+                prompt = (prompt.rstrip(" ,.") +
+                          ", the panel carries one line of seven-segment red numerals "
+                          "at its centre, evenly spaced and legible, the glass around "
+                          "them is black and unlit")
+                neg = (neg + ", " + _SCREEN_NEG_READOUT) if neg else _SCREEN_NEG_READOUT
+            else:
+                # 屏幕类仍然要"不显示内容"：屏幕上的字属于后期字幕层，不归底模画。
+                _blank = _paper_blank(_ptxt)
+                if _blank and _ptxt in prompt:
+                    prompt = prompt.replace(_ptxt, _blank)
+                elif _blank:
+                    prompt = (prompt.rstrip(" ,.") + ", " + _blank)
+                neg = (neg + ", " + _SCREEN_NEG) if neg else _SCREEN_NEG
         else:
             # 【#196 用户口径】"文字既然可以通过模型直接生成，之前的程序生成可以删除"。
             # 纸类不再抹成空白纸：把正文原文（正面/背面按镜头朝向选）连同"字要正确、
@@ -4108,7 +4127,10 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # numbers counting down` —— 模型忠实执行了这句话，屏幕上就是一串绿色乱码数字。
     # 只有把"屏幕显示 XX"这一动作改写成"屏幕泛光、不显示内容"，伪字才可能归零；
     # 真正的倒计时数字属于后期合成层（字幕/贴图），不归底模画。
-    prompt = _screen_show_blank(prompt)
+    # 【#390b】读数镜跳过这一步：它会把"屏幕显示 XX"整句改写成"面板空白无字符"，
+    # 反而把刚写进去的七段数码否掉；读数镜的伪字由上面那套（不含 numbers 的）负向压。
+    if not _is_readout:
+        prompt = _screen_show_blank(prompt)
     # 【#278e】手持道具的比例/解剖守卫。P13 实测：props 修对之后手机确实是手机了，
     # 但 s7/s9 出的是"一只巨大的手托着一块悬浮的手机贴在画面上"——因为动作句写
     # "turns phone screen toward camera"，模型就把道具当近景贴纸单独画一遍。
@@ -5469,6 +5491,19 @@ _PAPER_FAKE_NEG = ("gibberish characters, garbled text, mangled letters, "
 
 _SCREEN_NEG = ("screen text, digital numbers on screen, led digits, glowing characters, "
                "ui overlay, menu text, app icons, subtitle bar, battery icon")
+# 【#390b P27 ep15 s24】屏幕上要读的**纯数码读数**（00:00 这类）例外：
+# 这一镜的信息点就是"数字归零"，把屏幕压成空白等于把戏删掉。实测压空白的后果是
+# 模型把 00:00 画成墙上的一块红色 LED 牌（版本 B 原样）：手机不见了，读数还在。
+# 所以读数镜走"黑玻璃 + 一行七段数码"，负向只压 UI/图标/伪字，不压数码本身。
+_READOUT_RE = re.compile(r"\b\d{1,2}\s*[:：]\s*\d{2}\b")
+_SCREEN_NEG_READOUT = ("ui overlay, menu text, app icons, subtitle bar, battery icon, "
+                       "gibberish characters, gibberish writing, printed words, logo, "
+                       "clock on the wall, wall-mounted display, "
+                       # 读数镜的"屏幕里是什么"才是主战场：不压的话模型会把整间厂房当成
+                       # 屏幕内容画进玻璃（s24 一版：屏内是一座染厂，00:00 缩在顶端）。
+                       "reflection of the room, machinery behind the glass, factory visible "
+                       "in the screen, background seen through the display, photo on screen, "
+                       "wallpaper on screen, split screen")
 # 屏幕"显示内容"的动作句：`screen displays/shows/reads ... numbers/digits/code ...`
 _SCREEN_SHOW_RE = re.compile(
     r"(?:the )?(?:small |tiny |lit |glowing )?(screen|display|panel|lcd)\s+"
@@ -6446,6 +6481,11 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     # 运行时兜底：场景英文环境词（场景只有设计图、场景 IPA 槽空着时，
     # 靠提示词里的中文场景名 "ICU 病房" 底模读不懂 → 补英文环境短语）
     etok = _scene_env_tokens(db, shot)
+    # 【#390c】物件特写**不注入场景空间词**：这句话是给"人在场景里"用的，
+    # 落到"手机屏占满画面"的镜头上，模型会直接把整间厂房当成屏幕内容画进玻璃
+    # （s24 二版仍能看见大缸与红灯在屏内）。物件镜只留光位尾句，光方向还要。
+    if _objnow:
+        etok = ""
     if etok and etok[:16].lower() not in prompt.lower():
         # 优先插回"场景槽"（空间词在原句里的位置），而不是句尾追加。
         _txt, _tail = _scene_env_split(db, shot)
