@@ -2057,9 +2057,30 @@ def _prop_closeup_vars(zh_action: str, shot_size: str, props, char_names) -> dic
     芯片不在画内。判据要求「动作零角色名 + 有道具 + 特写/近景」，人一旦被点名就不动。
     """
     z = (zh_action or "").strip()
-    if not z or not props:
+    if not z:
         return None
     if not any(k in (shot_size or "") for k in ("特写", "近景", "close")):
+        return None
+    # 【#388-AH P27 ep15 s24 现场】「未知调度员手指悬在屏幕上方两毫米」——卡片点名了屏幕，
+    # 但 props 是空的（拆解没登记手机），于是这条既进不了下面的物件分支（`not props`
+    # 直接退货），也不在部位特写里（_PART_OFF_ZH 的"屏幕"先拦），最后只剩
+    # `_closeup_face_only` 把服装剥成"male, 40 years old, messy black hair"——
+    # 一个跟画面无关的头部锚，屏幕从头到尾没进提示词。出图就是一只没有前臂的
+    # 干裂老手悬在缸口上方（用户问"这是什么"）。
+    # 判据：动作里有屏幕词 + 有手部词 + 没有面部词 → 屏幕特写，人只以指尖入画。
+    if (_SCREEN_PROP_RE.search(z) and _PART_ANATOMY_ZH.search(z)
+            and not _PART_FACE_ZH.search(z)):
+        return {"char_short": "",
+                "suffix": ("the phone screen fills the frame edge to edge, the display surface "
+                           "is the only subject in this frame, a tight macro crop inside the "
+                           "bezel, a single adult fingertip enters from the top edge of the "
+                           "frame and connects to a forearm that stays outside the frame, "
+                           "the fingertip hovers two millimetres above the digits without "
+                           "touching the glass, a dark interface with a red digital countdown "
+                           "glows at the centre of the screen, the digits in sharp focus, "
+                           "nothing of the room appears on the glass, "
+                           "object only, no person in frame")}
+    if not props:
         return None
     if any(n and n in z for n in (char_names or [])):
         return None
@@ -7862,6 +7883,12 @@ def _sky_guard(prompt: str, scene_text: str, int_ext: str) -> str:
     _ie = str(int_ext or "").strip()
     if not p:
         return p
+    # 【#388-AH 三修】纯物件帧不写空间：内景守卫那串"四面有墙有顶、只一道门帘、
+    # 油灯照出雕梁"会被当成"要拍这个房间"，而物件特写（屏幕/道具微距）根本没有房间——
+    # s24 的屏幕里就整块画成了染缸房（一块监控画面）。带物件标记的串直接跳过。
+    if (_NO_PERSON_FRAME_RE.search(p)
+            or "object only, no person in frame" in p.lower()):
+        return p
     if _ie == "外":
         if "heavy low cloud" in p.lower():
             return p
@@ -8430,11 +8457,22 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 vars_ff["action"] = ", ".join(x for x in (
                     vars_ff.get("action") or "", _ov["suffix"]) if x)
                 shot["_obj_only"] = True   # 【#294】纯物件特写：后面不写轴线站位
+                shot["_obj_scene_strip"] = True
+                vars_ff["scene"] = "nothing of the room appears on the glass"
+                vars_ff["scene_short"] = "nothing of the room appears on the glass"
         rendered = render(tpl_ff, vars_ff)
         shot["image_prompt"] = rendered if len(rendered) > 20 else assemble_shot_prompt(
             {**slots_en, "light": apply_grade(_en_of(shot, "light", slots_en.get("light", "")),
                                               (shot.get("light_grade") or "") or _proj_grade)},
             preset, scene_concept, char_looks, lifelike, lifelike_full)
+        # 【#388-AH 二修】物件特写不写空间：场景串照旧被注入，模型会把**整间房**
+        # 画进屏幕里（s24 第一版就是一块"监控画面"，屏幕里是染缸房）。render 之后摘。
+        if shot.get("_obj_scene_strip"):
+            for _sk in ("scene_short", "scene"):
+                _sv = str(vars_ff.get(_sk) or "").strip()
+                if len(_sv) > 12 and _sv in shot["image_prompt"]:
+                    shot["image_prompt"] = shot["image_prompt"].replace(
+                        _sv, "nothing of the room appears on the glass")
         shot["image_prompt"] = _empty_prompt_clean(shot["image_prompt"],
                                                    len(shot.get("characters") or []))
         # 【#355】纸面文字：有人的镜也要把"该写什么字"写死
@@ -9261,7 +9299,19 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 v["action"] = ", ".join(x for x in (
                     v.get("action") or "", _ov2["suffix"]) if x)
                 d["_obj_only"] = True   # 【#294】纯物件特写：不写轴线站位
+                d["_obj_scene_strip"] = True
+                # 场景槽直接换掉（置空会留空段，换一句"玻璃上什么都没有"更稳）
+                v["scene"] = "nothing of the room appears on the glass"
+                v["scene_short"] = "nothing of the room appears on the glass"
         r.image_prompt = render(tpl_ff_shot, v)
+        # 【#388-AH】物件特写不写空间：场景串照旧进提示词，模型会把**整间房**画进屏幕里
+        # （s24 第一版就是一块"监控画面"，屏幕里是染缸房）。必须在 render 之后摘。
+        if d.get("_obj_scene_strip"):
+            for _sk in ("scene_short", "scene"):
+                _sv = str(v.get(_sk) or "").strip()
+                if len(_sv) > 12 and _sv in r.image_prompt:
+                    r.image_prompt = r.image_prompt.replace(
+                        _sv, "nothing of the room appears on the glass")
         r.image_prompt = _empty_prompt_clean(r.image_prompt, len(d.get("characters") or []))
         # 【#355】与拆解组装同一处口径：纸面文字必须写死
         _pt2 = _paper_text_seg(d.get("props") or [], props_db)

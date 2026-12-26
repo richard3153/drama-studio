@@ -1846,9 +1846,26 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     if isinstance(hands, dict) and "ok" in hands:
         _hok = bool(hands.get("ok"))
         _hn = int(hands.get("hands") or 0)
+        # 【#388-AH P27 ep15 s24 现场】"未检出手，跳过"放过了一张废帧：
+        # 镜头卡是"手指悬在屏幕上方两毫米"（手就是主体），画面里只有一只没有前臂的
+        # 干裂老手悬在缸口，关键点一只都没检到，判据却写"未检出手，跳过"→ 82 分过。
+        # 补：真特写 + 动作里点明了手 + 不是纯物件帧 + 不是空镜，却一只都检不到 →
+        # 说明手根本没成形（断手/糊成一团），判 fail。
+        _hp = str(getattr(shot, "image_prompt", "") or "")
+        _obj_frame = bool(re.search(r"object only, no person in frame|"
+                                    r"the only subject in this frame|macro crop inside the bezel",
+                                    _hp))
+        _hand_named = bool(re.search(r"手指|指尖|指节|指腹|手掌|掌心|手背|指甲|拳头|双手|一只手|手腕|"
+                                     r"虎口|拇指|食指", str(getattr(shot, "subject_action", "") or "")))
+        _hand_expected = bool(_hand_named and not _obj_frame and not is_empty_shot
+                              and "特写" in (shot_size or ""))
+        if _hn == 0 and _hand_expected:
+            _hok = False
         items.append({"k": "hands", "ok": _hok,
                       "why": (hands.get("why") or ("手型正常" if _hok else "手型异常"))
-                             if _hn else "未检出手，跳过"})
+                             if _hn else ("一只手都没检出来，可这镜拍的正是手——"
+                                          "手没成形（断手/糊成一团），必须重出"
+                                          if _hand_expected else "未检出手，跳过")})
         if not _hok:
             issues.append(f"手部畸形：{hands.get('why') or '指骨比例异常'}——"
                           f"这种帧一出特写就露馅，必须重出")
