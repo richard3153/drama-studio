@@ -44,6 +44,67 @@ function timelineOf(clips) {
 
 const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`
 
+/* #396 示波器三张图共用一块画布组件：直方图/波形/矢量图都从后端给的归一化数组画，
+ * 不在前端做色彩换算——前端只负责"画得像 Lumetri"，判据全在后端。 */
+function ScopeCanvas({ kind, scope }) {
+  const ref = useRef(null)
+  useEffect(() => {
+    const cv = ref.current
+    if (!cv) return
+    if (!scope?.ok) {
+      const c = cv.getContext('2d')
+      c.fillStyle = '#0b0d10'; c.fillRect(0, 0, cv.width, cv.height)
+      return
+    }
+    const ctx = cv.getContext('2d')
+    const W = cv.width, H = cv.height
+    ctx.fillStyle = '#0b0d10'; ctx.fillRect(0, 0, W, H)
+    if (kind === 'hist') {
+      const chans = [['r', '#ff5b5b'], ['g', '#5bff8a'], ['b', '#6aa8ff'], ['y', '#e8e8e8']]
+      chans.forEach(([k, color]) => {
+        const arr = scope.hist?.[k] || []
+        if (!arr.length) return
+        ctx.strokeStyle = color
+        ctx.globalAlpha = k === 'y' ? 0.9 : 0.55
+        ctx.beginPath()
+        arr.forEach((v, i) => {
+          const x = i / Math.max(1, arr.length - 1) * W
+          const y = H - v * H
+          if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y)
+        })
+        ctx.stroke()
+      })
+      ctx.globalAlpha = 1
+    } else if (kind === 'wave') {
+      const rows = scope.wave || []
+      if (!rows.length) return
+      const img = ctx.createImageData(W, H)
+      for (let y = 0; y < H; y++) {
+        const row = rows[Math.floor(y / H * rows.length)] || []
+        for (let x = 0; x < W; x++) {
+          const v = row[Math.floor(x / W * row.length)] || 0
+          const p = (y * W + x) * 4
+          img.data[p] = v; img.data[p + 1] = v; img.data[p + 2] = v; img.data[p + 3] = 255
+        }
+      }
+      ctx.putImageData(img, 0, 0)
+    } else {
+      const rows = scope.vector || []
+      const n = rows.length || 1
+      for (let y = 0; y < n; y++) {
+        const row = rows[y] || []
+        for (let x = 0; x < row.length; x++) {
+          const v = row[x]
+          if (!v) continue
+          ctx.fillStyle = `rgba(120,255,180,${Math.min(1, v / 255)})`
+          ctx.fillRect(x / n * W, y / n * H, W / n + 1, H / n + 1)
+        }
+      }
+    }
+  }, [kind, scope])
+  return <canvas ref={ref} width={150} height={96} style={{ borderRadius: 4 }} />
+}
+
 export default function EditPage({ project }) {
   const pid = project.id
   const [eps, setEps] = useState([])
@@ -98,6 +159,21 @@ export default function EditPage({ project }) {
   const [moJobs, setMoJobs] = useState([])
   const [moBusy, setMoBusy] = useState('')
   const [moTick, setMoTick] = useState(0)
+
+  /* ---- #396：标记 / 示波器 / 关键帧 / 覆盖轨 / 代理 / 预设 / 序列 ---- */
+  const [mkLabel, setMkLabel] = useState('')
+  const [scope, setScope] = useState(null)
+  const [scopeBusy, setScopeBusy] = useState('')
+  const [ovBusy, setOvBusy] = useState('')
+  const [pxBusy, setPxBusy] = useState(false)
+  const [presets, setPresets] = useState(['vertical_1080'])
+  const [prBusy, setPrBusy] = useState(false)
+  const [prRep, setPrRep] = useState(null)
+  const [seqs, setSeqs] = useState([])
+  const [seqName, setSeqName] = useState('预告')
+  const [seqIn, setSeqIn] = useState(0)
+  const [seqOut, setSeqOut] = useState(12)
+  const [seqBusy, setSeqBusy] = useState('')
 
   useEffect(() => {
     get('/motion/templates').then(r => {
@@ -386,6 +462,208 @@ export default function EditPage({ project }) {
     } catch (e) { setMsg('删除失败：' + e.message) }
   }
 
+  /* ---- #396 标记 / 示波器 / 关键帧 / 覆盖轨 / 代理 / 预设 / 序列 ---- */
+  const addMarker = async () => {
+    if (!eid || !cur || !mkLabel.trim()) { setMsg('先选中一段并写一句标记'); return }
+    try {
+      const d = await post(`/episodes/${eid}/edl/markers`,
+        { t: Number(cur.start) + 0.01, label: mkLabel.trim(), kind: 'note' })
+      setDoc(d); setMkLabel('')
+      setMsg(`已打点：${cur.start.toFixed(2)}s（导出 FCPXML 时落成 PR 标记）`)
+    } catch (e) { setMsg('打点失败：' + e.message) }
+  }
+
+  const delMarker = async (i) => {
+    try {
+      const d = await req(`/episodes/${eid}/edl/markers/${i}`, { method: 'DELETE' })
+      setDoc(d); setMsg('标记已删除')
+    } catch (e) { setMsg('删除标记失败：' + e.message) }
+  }
+
+  const runScope = async () => {
+    if (!cur) { setMsg('先在时间轴上选一段'); return }
+    setScopeBusy('clip'); setMsg('')
+    try {
+      const r = await get(`/episodes/${eid}/edl/scope?clip_id=${encodeURIComponent(cur.id)}`)
+      setScope(r)
+      setMsg(r.ok ? `s${r.shot_idx} 读数：${(r.notes || []).join('；')}` : `读数失败：${r.why}`)
+    } catch (e) { setMsg('读数失败：' + e.message) } finally { setScopeBusy('') }
+  }
+
+  const runFilmReport = async () => {
+    setScopeBusy('film'); setMsg('')
+    try {
+      const r = await get(`/episodes/${eid}/edl/scope`)
+      if (!r.ok) { setMsg('整集体检失败：' + r.why); return }
+      setMsg(`整集体检：${r.clips} 镜 · 亮度跨度 ${r.spread} · ${(r.notes || []).join('；')}`)
+    } catch (e) { setMsg('整集体检失败：' + e.message) } finally { setScopeBusy('') }
+  }
+
+  /* 关键帧快捷：推近 / 拉远 / 淡出 / 淡入。值写进 clip.kf，渲染端按时间线本地秒插值 */
+  const kfPreset = (kind) => {
+    if (!cur) return
+    const d = Math.max(0.3, Number(cur.dur) || 3)
+    const mk = (a, b) => [{ t: 0, z: a.z, o: a.o, x: 0, y: 0 },
+      { t: Number(d.toFixed(2)), z: b.z, o: b.o, x: 0, y: 0 }]
+    const table = {
+      push: mk({ z: 1, o: 1 }, { z: 1.12, o: 1 }),
+      pull: mk({ z: 1.12, o: 1 }, { z: 1, o: 1 }),
+      fadeout: mk({ z: 1, o: 1 }, { z: 1, o: 0 }),
+      fadein: mk({ z: 1, o: 0 }, { z: 1, o: 1 }),
+    }
+    patchClip(cur.id, { kf: table[kind] })
+    setMsg(`已设${kind === 'push' ? '推近' : kind === 'pull' ? '拉远' : kind === 'fadeout' ? '淡出' : '淡入'}关键帧（渲染后生效）`)
+  }
+
+  const kfSetEnd = (field, v) => {
+    if (!cur) return
+    const d = Math.max(0.3, Number(cur.dur) || 3)
+    const kf = (cur.kf && cur.kf.length >= 2)
+      ? [...cur.kf]
+      : [{ t: 0, z: 1, o: 1, x: 0, y: 0 }, { t: Number(d.toFixed(2)), z: 1, o: 1, x: 0, y: 0 }]
+    kf[kf.length - 1] = { ...kf[kf.length - 1], [field]: Number(v) }
+    patchClip(cur.id, { kf })
+  }
+
+  const addOverlay = async (job, dur, label) => {
+    setOvBusy(job); setMsg('')
+    try {
+      const d = await post(`/episodes/${eid}/edl/overlays`,
+        { job, label, t: Number(cur?.start || 0), dur: Number(dur) || 3, scale: 0.35 })
+      setDoc(d)
+      setMsg(`已叠到 ${Number(cur?.start || 0).toFixed(2)}s（覆盖轨 ${d.overlays?.length || 0} 条，渲染时合成）`)
+    } catch (e) { setMsg('叠加失败：' + e.message) } finally { setOvBusy('') }
+  }
+
+  const delOverlay = async (i) => {
+    try {
+      const d = await req(`/episodes/${eid}/edl/overlays/${i}`, { method: 'DELETE' })
+      setDoc(d); setMsg('覆盖轨已移除')
+    } catch (e) { setMsg('移除失败：' + e.message) }
+  }
+
+  const setOverlayAt = (i, patch) => {
+    const ovs = (doc.overlays || []).map((o, k) => (k === i ? { ...o, ...patch } : o))
+    setDoc({ ...doc, overlays: ovs })
+    clearTimeout(timer.current)
+    timer.current = setTimeout(() => {
+      put(`/episodes/${eid}/edl`, { clips: doc.clips, markers: doc.markers,
+        overlays: ovs, proxy: doc.proxy, subtitles: doc.subtitles })
+        .then(d => { if (d) setDoc({ ...d }); setDirty(false) })
+        .catch(e => setMsg('保存失败：' + e.message))
+    }, 450)
+  }
+
+  const toggleProxy = async (on) => {
+    setPxBusy(true); setMsg('')
+    try {
+      const r = await post(`/episodes/${eid}/edl/proxy`, { on })
+      if (r.doc) setDoc(r.doc)
+      if (r.task_id) {
+        setMsg('正在转代理（540p）…')
+        for (let i = 0; i < 200; i++) {
+          await new Promise(ok => setTimeout(ok, 2000))
+          const t = await get(`/tasks/${r.task_id}`)
+          if (FINAL.includes(t?.status)) {
+            setMsg(t.status === 'done'
+              ? `代理就绪：${t.result?.clips || 0} 段（渲染走 540p，成片换回原始素材前记得关掉）`
+              : `代理失败：${t.error || t.status}`)
+            break
+          }
+        }
+      } else {
+        setMsg(on ? '已开代理' : '已关代理（下一版渲染用原始素材）')
+      }
+      load(eid)
+    } catch (e) { setMsg('代理切换失败：' + e.message) } finally { setPxBusy(false) }
+  }
+
+  const PRESET_LIST = [
+    ['vertical_1080', '平台竖版 1080×1920'],
+    ['vertical_720', '平台竖版 720×1280'],
+    ['horizontal_1080', '横版 1920×1080'],
+    ['square_1080', '方版 1080×1080'],
+    ['master', '母版（原尺寸高码率）'],
+    ['preview', '审片预览 540p'],
+    ['audio', '只出音频 m4a'],
+  ]
+
+  const togglePreset = (k) => setPresets(p => (p.includes(k) ? p.filter(x => x !== k) : [...p, k]))
+
+  const exportPresets = async () => {
+    if (!presets.length) { setMsg('至少选一个预设'); return }
+    setPrBusy(true); setMsg(''); setPrRep(null)
+    try {
+      const r = await post(`/episodes/${eid}/export/presets`, { presets })
+      const tid = r.task_id
+      for (let i = 0; i < 400; i++) {
+        await new Promise(ok => setTimeout(ok, 2000))
+        const t = await get(`/tasks/${tid}`)
+        if (FINAL.includes(t?.status)) {
+          if (t.status !== 'done') throw new Error(t.error || t.status)
+          setPrRep(t.result)
+          setMsg(`预设导出完成：${t.result.made?.length || 0} 条 / 失败 ${t.result.failed?.length || 0}`)
+          return
+        }
+      }
+      throw new Error('超时')
+    } catch (e) { setMsg('预设导出失败：' + e.message) } finally { setPrBusy(false) }
+  }
+
+  useEffect(() => {
+    if (!pid) return
+    get(`/projects/${pid}/sequences`).then(r => setSeqs(r?.sequences || [])).catch(() => { })
+  }, [pid, seqBusy])
+
+  const saveSeq = async () => {
+    if (!eid) return
+    if (Number(seqOut) - Number(seqIn) < 0.5) { setMsg('区间太短：终点要大于起点至少 0.5s'); return }
+    setSeqBusy('save')
+    try {
+      const r = await post(`/projects/${pid}/sequences`, {
+        name: seqName, items: [{ eid, in: Number(seqIn), out: Number(seqOut) }],
+      })
+      setMsg(`序列已保存：${r.name}（${r._dur}s）——再往同一条里加别的集数可继续保存同 id`)
+      setSeqBusy('')
+    } catch (e) { setMsg('序列保存失败：' + e.message); setSeqBusy('') }
+  }
+
+  const appendSeq = async (sid) => {
+    const s = seqs.find(x => x.id === sid)
+    if (!s) return
+    setSeqBusy('save')
+    try {
+      const items = [...(s.items || []), { eid, in: Number(seqIn), out: Number(seqOut) }]
+      const r = await post(`/projects/${pid}/sequences`, { id: sid, name: s.name, items })
+      setMsg(`已追加本集区间：${r.name} 现 ${r._dur}s`)
+      setSeqBusy('')
+    } catch (e) { setMsg('追加失败：' + e.message); setSeqBusy('') }
+  }
+
+  const renderSeq = async (sid) => {
+    setSeqBusy(`r${sid}`); setMsg('')
+    try {
+      const r = await post(`/projects/${pid}/sequences/${sid}/render`, {})
+      for (let i = 0; i < 600; i++) {
+        await new Promise(ok => setTimeout(ok, 2000))
+        const t = await get(`/tasks/${r.task_id}`)
+        if (FINAL.includes(t?.status)) {
+          if (t.status !== 'done') throw new Error(t.error || t.status)
+          setMsg(`序列渲染完成：${t.result.duration}s · ${t.result.file?.split(/[\\/]/).pop()}`)
+          return
+        }
+      }
+      throw new Error('超时')
+    } catch (e) { setMsg('序列渲染失败：' + e.message) } finally { setSeqBusy('') }
+  }
+
+  const delSeq = async (sid) => {
+    try {
+      await req(`/projects/${pid}/sequences/${sid}`, { method: 'DELETE' })
+      setSeqBusy('del'); setMsg('序列已删除')
+    } catch (e) { setMsg('删除失败：' + e.message) }
+  }
+
   if (!epLoaded) return <div className="page-sub">正在读取剧集…</div>
   if (!eps.length) return <div className="page-sub">本项目还没有剧集。</div>
 
@@ -432,6 +710,12 @@ export default function EditPage({ project }) {
                 </div>
               )}
               {msg && <div className="cfg-tip">{msg}</div>}
+              <label className="edit-check" style={{ fontSize: 12 }}
+                title="打开后用 540p 代理素材渲染（草稿级，快），关掉用原始素材。代理按源文件体积+时间戳缓存，源一换自动重做。">
+                <input type="checkbox" checked={!!doc?.proxy?.on} disabled={pxBusy}
+                  onChange={e => toggleProxy(e.target.checked)} />
+                {' '}代理剪辑（{doc?.proxy?.h || 540}p）
+              </label>
               <div className="cfg-tip">
                 预览的是上一次渲染结果；改了入出点/变速/叠化后要重新渲染才会生效。
               </div>
@@ -458,6 +742,58 @@ export default function EditPage({ project }) {
               </div>
             ))}
           </div>
+
+          {/* #396 时间线标记：跟着工程走，导出 FCPXML 时落成 PR 标记 */}
+          <div className="edit-field" style={{ marginTop: 8, flexWrap: 'wrap', gap: 8 }}>
+            <span className="edit-label">标记</span>
+            <input value={mkLabel} placeholder="一句话批注，如「这里加心跳音效」「这段重出」"
+              onChange={e => setMkLabel(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') addMarker() }}
+              style={{ minWidth: 260, maxWidth: 380 }} />
+            <button className="small" disabled={!mkLabel.trim() || !cur} onClick={addMarker}
+              title="在当前选中镜的起点打一个标记。同一秒重复打会覆盖，不会堆一串。">
+              ＋ 在 {cur ? `${cur.start.toFixed(2)}s` : '当前镜'} 打点
+            </button>
+            {(doc.markers || []).map((m, i) => (
+              <span key={i} className="edit-anchor" title={m.label}>
+                {Number(m.t).toFixed(2)}s · {m.label}
+                <button className="small ghost" style={{ marginLeft: 6, padding: '0 6px' }}
+                  onClick={() => delMarker(i)}>✕</button>
+              </span>
+            ))}
+            {!(doc.markers || []).length && <span className="edit-hint">还没有标记</span>}
+          </div>
+
+          {/* #396 示波器：抽一帧算分布，给夜景/月光这类暗调戏一个客观读数 */}
+          <div className="edit-field" style={{ marginTop: 6, flexWrap: 'wrap', gap: 10 }}>
+            <span className="edit-label">示波器</span>
+            <button className="small" disabled={!!scopeBusy} onClick={runScope}>
+              {scopeBusy === 'clip' ? '读数中…' : '📊 读当前镜'}
+            </button>
+            <button className="small ghost" disabled={!!scopeBusy} onClick={runFilmReport}>
+              {scopeBusy === 'film' ? '体检中…' : '🩺 整集体检'}
+            </button>
+            <span className="edit-hint">
+              直方图 / 波形 / 矢量图；暗调戏判断"是不是黑成一团"用这个，别靠肉眼
+            </span>
+          </div>
+
+          {!!scope && (
+            <div className="edit-field" style={{ alignItems: 'flex-start', gap: 14, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <ScopeCanvas kind="hist" scope={scope} />
+                <ScopeCanvas kind="wave" scope={scope} />
+                <ScopeCanvas kind="vector" scope={scope} />
+              </div>
+              <div className="edit-hint" style={{ maxWidth: 420 }}>
+                <b>{scope.src}</b> @ {Number(scope.at).toFixed(2)}s ·
+                亮度 {scope.summary?.lum_mean} · 对比 {scope.summary?.contrast} ·
+                黑场 {scope.summary?.black_pct}% · 白切 {scope.summary?.white_pct}% ·
+                饱和 {scope.summary?.sat_mean}
+                <div>{(scope.notes || []).map((n, i) => <div key={i}>· {n}</div>)}</div>
+              </div>
+            </div>
+          )}
 
           {cur && (
             <div className="edit-inspector">
@@ -513,6 +849,33 @@ export default function EditPage({ project }) {
                   ))}
                 </div>
               )}
+
+              {/* #396 镜头内关键帧：以前一镜之内是死的，只能整镜变速 */}
+              <div className="edit-field" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <span className="edit-label">镜头内关键帧</span>
+                <button className="small ghost" onClick={() => kfPreset('push')} title="0→1.12 倍，取景窗居中">🔍 推近</button>
+                <button className="small ghost" onClick={() => kfPreset('pull')} title="1.12→1 倍">🔍 拉远</button>
+                <button className="small ghost" onClick={() => kfPreset('fadein')} title="从黑淡入">🌑 淡入</button>
+                <button className="small ghost" onClick={() => kfPreset('fadeout')} title="淡到黑（单轨上等价于不透明度）">🌑 淡出</button>
+                {(cur.kf || []).length >= 2 && (
+                  <>
+                    <span className="edit-label">终点缩放</span>
+                    <input type="number" step="0.02" min="0.5" max="2"
+                      value={cur.kf[cur.kf.length - 1].z}
+                      onChange={e => kfSetEnd('z', e.target.value)} style={{ width: 74 }} />
+                    <span className="edit-label">终点亮度</span>
+                    <input type="number" step="0.05" min="0" max="1"
+                      value={cur.kf[cur.kf.length - 1].o}
+                      onChange={e => kfSetEnd('o', e.target.value)} style={{ width: 74 }} />
+                    <button className="small ghost" onClick={() => patchClip(cur.id, { kf: [] })}>清空</button>
+                  </>
+                )}
+                <span className="edit-hint">
+                  {(cur.kf || []).length >= 2
+                    ? `推/拉 ${cur.kf[0].z}→${cur.kf[cur.kf.length - 1].z} · 亮度 ${cur.kf[0].o}→${cur.kf[cur.kf.length - 1].o}`
+                    : '未设：整镜匀速（设了之后静图段不再自动缓推）'}
+                </span>
+              </div>
             </div>
           )}
 
@@ -1066,6 +1429,10 @@ export default function EditPage({ project }) {
                       <div className="ops">
                         <a href={`/api/motion/${pid}/${j.job_id}/file?t=${moTick}`}
                           target="_blank" rel="noreferrer">▶ 看片</a>
+                        <button className="small" disabled={!!ovBusy} onClick={() => addOverlay(j.job_id, j.spec?.duration, moTpls.find(t => t.id === j.template)?.name || j.template)}
+                          title="把这条动效作为覆盖轨挂到时间轴上（落点是当前选中镜的起点）。mov 带 alpha，叠上去背景是透的。">
+                          {ovBusy === j.job_id ? '叠加中…' : '⤵ 叠到时间轴'}
+                        </button>
                         <button className="small" onClick={() => moDel(j.job_id)}
                           title="删掉这条动效的整个目录（合成、成片、封面、日志一起走）">删</button>
                       </div>
@@ -1074,6 +1441,123 @@ export default function EditPage({ project }) {
                 </div>
               </>
             )}
+          </div>
+
+          {/* #396 覆盖轨：贴片挂到时间线上，渲染时合成（不再"渲出来自己拿 PR 对"） */}
+          <div className="section-head" style={{ marginTop: 18 }}>
+            <h3>覆盖轨<em>（动效 / 贴纸 / 角标 压到画面上）</em></h3>
+            <span className="section-hint">
+              上面任一条动效点「⤵ 叠到时间轴」就挂到这里；渲染时按落点合成，改落点不用重渲整集
+            </span>
+          </div>
+
+          <div className="edit-bgm">
+            {!(doc.overlays || []).length ? (
+              <div className="edit-field">
+                <span className="edit-hint">还没有覆盖轨。先在「动效工具」渲一条，再点叠加。</span>
+              </div>
+            ) : (doc.overlays || []).map((o, i) => (
+              <div className="edit-field" key={o.id || i} style={{ flexWrap: 'wrap', gap: 8 }}>
+                <span className="edit-label">{o.label || `覆盖 ${i + 1}`}</span>
+                <span className="edit-label">起点</span>
+                <input type="number" step="0.1" min="0" value={o.t}
+                  onChange={e => setOverlayAt(i, { t: Number(e.target.value) })} style={{ width: 78 }} />s
+                <span className="edit-label">时长</span>
+                <input type="number" step="0.1" min="0.2" value={o.dur}
+                  onChange={e => setOverlayAt(i, { dur: Number(e.target.value) })} style={{ width: 70 }} />s
+                <span className="edit-label">宽占比</span>
+                <input type="number" step="0.05" min="0.1" max="2" value={o.scale}
+                  onChange={e => setOverlayAt(i, { scale: Number(e.target.value) })} style={{ width: 70 }} />
+                <span className="edit-label">不透明度</span>
+                <input type="number" step="0.05" min="0" max="1" value={o.opacity}
+                  onChange={e => setOverlayAt(i, { opacity: Number(e.target.value) })} style={{ width: 70 }} />
+                <label className="edit-check" style={{ fontSize: 12 }}
+                  title="去掉贴片里的黑底（动效 mp4 多数没有 alpha 通道，不抠就是一块黑板）">
+                  <input type="checkbox" checked={!!o.key}
+                    onChange={e => setOverlayAt(i, { key: e.target.checked })} />
+                  {' '}去黑底
+                </label>
+                <button className="small ghost" onClick={() => delOverlay(i)}>移除</button>
+              </div>
+            ))}
+          </div>
+
+          {/* #396 交付：预设队列 + 字幕独立文件 */}
+          <div className="section-head" style={{ marginTop: 18 }}>
+            <h3>交付导出<em>（预设队列 / 字幕独立文件）</em></h3>
+            <span className="section-hint">
+              一次出多条（平台版 + 母版 + 预览）；字幕不用烧在片子里也能单独给平台
+            </span>
+          </div>
+
+          <div className="edit-bgm">
+            <div className="edit-field" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <span className="edit-label">预设</span>
+              {PRESET_LIST.map(([k, label]) => (
+                <label key={k} className="edit-check" style={{ fontSize: 12 }}>
+                  <input type="checkbox" checked={presets.includes(k)} onChange={() => togglePreset(k)} />
+                  {' '}{label}
+                </label>
+              ))}
+            </div>
+            <div className="edit-field">
+              <button className="small accent" disabled={prBusy || !presets.length} onClick={exportPresets}>
+                {prBusy ? '导出中…' : `📦 按 ${presets.length} 个预设导出`}
+              </button>
+              <a href={`/api/episodes/${eid}/subtitles?fmt=srt`} download={`ep${eid}.srt`}>⬇ 字幕 SRT</a>
+              <a href={`/api/episodes/${eid}/subtitles?fmt=ass`} download={`ep${eid}.ass`}>⬇ 字幕 ASS（带样式）</a>
+              <span className="edit-hint">字幕按剪辑工程的台词时间轴排，不用先渲染</span>
+            </div>
+            {!!prRep && (
+              <div className="edit-field" style={{ flexWrap: 'wrap', gap: 10 }}>
+                {(prRep.made || []).map(m => (
+                  <span key={m.preset} className="edit-anchor">
+                    {m.name} · {m.mb}MB · {m.file.split(/[\\/]/).pop()}
+                  </span>
+                ))}
+                {(prRep.failed || []).map(f => (
+                  <span key={f.preset} className="edit-anchor" style={{ color: '#ff8a8a' }}>
+                    {f.preset} 失败：{f.error}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* #396 多序列：跨集拼预告/合集，引用成片区间，不重跑 conform */}
+          <div className="section-head" style={{ marginTop: 18 }}>
+            <h3>多序列<em>（预告 / 合集：跨集按区间引用成片）</em></h3>
+            <span className="section-hint">
+              每条序列是「第几集 + 成片第几秒到第几秒」的清单，渲染时直接裁成片再拼，几秒出片
+            </span>
+          </div>
+
+          <div className="edit-bgm">
+            <div className="edit-field" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <span className="edit-label">名称</span>
+              <input value={seqName} onChange={e => setSeqName(e.target.value)} style={{ width: 160 }} />
+              <span className="edit-label">本集区间</span>
+              <input type="number" step="0.5" min="0" value={seqIn}
+                onChange={e => setSeqIn(e.target.value)} style={{ width: 78 }} />s →
+              <input type="number" step="0.5" min="0" value={seqOut}
+                onChange={e => setSeqOut(e.target.value)} style={{ width: 78 }} />s
+              <button className="small" disabled={!!seqBusy} onClick={saveSeq}>＋ 新建序列</button>
+            </div>
+            {seqs.map(s => (
+              <div className="edit-field" key={s.id} style={{ flexWrap: 'wrap', gap: 8 }}>
+                <span className="edit-label">#{s.id} {s.name}</span>
+                <span className="edit-hint">
+                  {(s.items || []).map(i => `第 ${i.eid} 集 ${i.in}–${i.out}s`).join(' + ') || '空'} · 共 {s._dur}s
+                </span>
+                <button className="small ghost" disabled={!!seqBusy} onClick={() => appendSeq(s.id)}
+                  title="把当前集的区间追加到这条序列末尾">＋ 追加本集区间</button>
+                <button className="small accent" disabled={!!seqBusy} onClick={() => renderSeq(s.id)}>
+                  {seqBusy === `r${s.id}` ? '渲染中…' : '🎬 渲染'}
+                </button>
+                <button className="small ghost" onClick={() => delSeq(s.id)}>删</button>
+              </div>
+            ))}
+            {!seqs.length && <div className="edit-field"><span className="edit-hint">还没有序列</span></div>}
           </div>
         </>
       )}

@@ -735,12 +735,16 @@ def export_fcpxml(db, t: TaskRecord, params: dict) -> dict:
         dur = max(0.05, float(c.get("dur") or span))   # 时间线上的时长（已含变速）
         speed = float(c.get("speed") or 1.0)
         aid = f"a{idx if idx not in (None, '') else i}"
+        # 【#396】hasAudio：源视频自己有原生音轨就标 1——PR 里能直接听到现场声，
+        # 以前一律写 0，导进去每条 clip 都是静音，"画面有了、声音要另找"。
+        has_a = "1" if (Path(src).suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp")
+                        and voice_service._has_audio(Path(src))) else "0"
         # 素材时长按「源文件总长」，不按 out——PR 里还能往后拉
         assets.append(
             f'  <asset id="{aid}" name="s{idx}" '
             f'src="file://{Path(src).as_posix()}" start="0s" '
             f'duration="{ts(max(float(c.get("src_dur") or span), span))}" '
-            f'hasVideo="1" hasAudio="0" format="fmt"/>')
+            f'hasVideo="1" hasAudio="{has_a}" format="fmt"/>')
         tm = ""
         if abs(speed - 1.0) > 1e-3:
             tm = (f'\n      <timeMap>'
@@ -775,6 +779,61 @@ def export_fcpxml(db, t: TaskRecord, params: dict) -> dict:
         if 0.0 <= mt <= cursor:
             markers.append((mt, str(m.get("label") or "").strip() or "标记"))
 
+    # 【#396】配音随工程导出：每句台词一条 audio 素材，落在 lane -1。
+    # 落点算法与渲染器同一份（edit_render.line_plan），所以 PR 里听到的台词位置
+    # 和成片里一模一样，不是"按镜长均分"的估算。
+    audio_assets, audio_clips = [], []
+    note_audio = ""
+    try:
+        from . import edit_render as _er
+        from . import voice_service as _vs
+        vo_dir = _vs._proj_dir(pid) / "audio"
+        plan = []
+        missing_vo = 0
+        # 逐镜算，而不是整集一次算：`line_plan` 碰到缺配音会抛（渲染端就该抛），
+        # 但导出工程不该因为**某一镜**还没配音就整条音轨都没有——生成到一半也要能导。
+        for _it in rows:
+            if not (_it.get("lines") or []):
+                continue
+            try:
+                plan.extend(_er.line_plan([_it], vo_dir))
+            except Exception:
+                missing_vo += 1
+        if missing_vo:
+            note_audio = f"（{missing_vo} 镜缺配音，这几句未写音轨）"
+        for k, ln in enumerate(plan):
+            p = Path(ln["path"])
+            if not p.is_file():
+                continue
+            vid = f"vo{k}"
+            adur = float(ln.get("adur") or 0) or voice_service._ffprobe_duration(p)
+            audio_assets.append(
+                f'  <asset id="{vid}" name="{_xml_escape(p.stem)}" '
+                f'src="file://{p.as_posix()}" start="0s" duration="{ts(max(0.1, adur))}" '
+                f'hasVideo="0" hasAudio="1" audioSources="1" audioChannels="1" '
+                f'audioRate="44100"/>')
+            # 变速用 timeMap 表达，与画面同一套（语速修正在成片里是 atempo，这里等价成时间映射）
+            tm = ""
+            tempo = float(ln.get("tempo") or 1.0)
+            play = float(ln.get("play") or adur)
+            if abs(tempo - 1.0) > 1e-3:
+                tm = (f'\n        <timeMap><timept time="0s" value="0s"/>'
+                      f'<timept time="{ts(play)}" value="{ts(min(adur, play * tempo))}"/>'
+                      f'</timeMap>')
+            audio_clips.append(
+                f'    <asset-clip ref="{vid}" lane="-1" name="{_xml_escape(p.stem)}" '
+                f'offset="{ts(float(ln["start"]))}" start="0s" '
+                f'duration="{ts(play)}">'
+                + tm
+                + f'\n      <note>{_xml_escape(str(ln.get("text") or "")[:120])}</note>'
+                + f'\n    </asset-clip>')
+        if plan and not audio_clips:
+            note_audio = "（配音文件缺失，音轨未写入）"
+    except Exception as e:
+        # 缺配音不该让整个工程导不出来：画面先给，音轨缺了在进度里说清
+        note_audio = f"（配音未写入：{str(e)[:80]}）"
+        print(f"[#396] FCPXML 音轨跳过：{e}", flush=True)
+
     marker_xml = "".join(
         f'\n          <marker start="{ts(pos)}" duration="1/30s" '
         f'value="{_xml_escape(txt)}"/>' for pos, txt in sorted(markers))
@@ -785,6 +844,7 @@ def export_fcpxml(db, t: TaskRecord, params: dict) -> dict:
   <resources>
     <format id="fmt" frameDuration="1/30s" width="{cw}" height="{ch}"/>
 {chr(10).join(assets)}
+{chr(10).join(audio_assets)}
   </resources>
   <library>
     <event name="Drama Studio">
@@ -792,6 +852,7 @@ def export_fcpxml(db, t: TaskRecord, params: dict) -> dict:
         <sequence format="fmt" duration="{ts(cursor)}" tcStart="0s" tcFormat="NDF">
           <spine>{marker_xml}
 {chr(10).join(spine)}
+{chr(10).join(audio_clips)}
           </spine>
         </sequence>
       </project>
@@ -803,14 +864,16 @@ def export_fcpxml(db, t: TaskRecord, params: dict) -> dict:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(xml, encoding="utf-8")
     # 自检：良构 + 段数 + 总时长与 EDL 对得上（导坏一份工程比没导更糟）
-    _verify_fcpxml(out, kept, cursor)
+    _verify_fcpxml(out, kept, cursor, want_audio=len(audio_clips))
     update_progress(db, t, 1.0,
                     f"FCPXML 导出（按 EDL）：{kept} 段 / {cursor:.1f}s / "
-                    f"{cw}×{ch} / 标记 {len(markers)} 个"
+                    f"{cw}×{ch} / 标记 {len(markers)} 个 / 配音 {len(audio_clips)} 句"
+                    + note_audio
                     + (f" / 跳过 {skipped}" if skipped else ""))
     return {"file": str(out), "segments": kept, "skipped": skipped,
             "duration_s": round(cursor, 1), "canvas": f"{cw}x{ch}",
-            "markers": len(markers)}
+            "markers": len(markers), "audio_clips": len(audio_clips),
+            "audio_note": note_audio}
 
 
 def _xml_escape(s: str) -> str:
@@ -818,8 +881,13 @@ def _xml_escape(s: str) -> str:
             .replace(">", "&gt;").replace('"', "&quot;"))
 
 
-def _verify_fcpxml(path: Path, want_clips: int, want_dur: float) -> None:
-    """导完立刻自检三件事，任何一条不对就抛——宁可任务失败，也别让人拿到坏工程。"""
+def _verify_fcpxml(path: Path, want_clips: int, want_dur: float,
+                   want_audio: int = 0) -> None:
+    """导完立刻自检三件事，任何一条不对就抛——宁可任务失败，也别让人拿到坏工程。
+
+    【#396】音轨也算 asset-clip，但它在 lane 上、不参与总时长：段数按「画面+音轨」
+    一起核，时长只累加没有 lane 属性的那些。
+    """
     import xml.etree.ElementTree as ET
 
     try:
@@ -827,8 +895,9 @@ def _verify_fcpxml(path: Path, want_clips: int, want_dur: float) -> None:
     except ET.ParseError as e:
         raise RuntimeError(f"FCPXML 不是良构 XML：{e}") from e
     clips = [e for e in root.iter() if e.tag in ("asset-clip", "clip")]
-    if len(clips) != want_clips:
-        raise RuntimeError(f"FCPXML 段数对不上：写进 {len(clips)}，应为 {want_clips}")
+    if len(clips) != want_clips + want_audio:
+        raise RuntimeError(
+            f"FCPXML 段数对不上：写进 {len(clips)}（画面 {want_clips} + 音轨 {want_audio}）")
 
     def _secs(v: str | None) -> float:
         if not v:
@@ -841,7 +910,7 @@ def _verify_fcpxml(path: Path, want_clips: int, want_dur: float) -> None:
             return float(v[:-1])
         return float(v)
 
-    total = sum(_secs(c.get("duration")) for c in clips)
+    total = sum(_secs(c.get("duration")) for c in clips if c.get("lane") is None)
     if abs(total - want_dur) > 0.5:
         raise RuntimeError(
             f"FCPXML 总时长与剪辑工程不一致：{total:.2f}s vs {want_dur:.2f}s")

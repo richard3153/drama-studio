@@ -27,6 +27,7 @@ from .services.asset_service import (generate_asset, generate_portrait,
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service, cutout_cpu, asr_service, face_restore_service
 from .services import image_story
 from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx, video_retake
+from .services import edit_export, edit_scopes
 from .services import craft_rules
 from .services import motion_graphics
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
@@ -1033,6 +1034,10 @@ async def _run_task(task_id: int):
             "edit_render": lambda: asyncio.to_thread(edit_render.render, db, t, params),
             "motion_graphics": lambda: asyncio.to_thread(motion_graphics.render, db, t, params),
             "edit_upscale_film": lambda: asyncio.to_thread(edit_render.upscale_film, db, t, params),
+            # 【#396】成片侧新增三类任务：代理转码 / 交付预设 / 多序列渲染
+            "edl_proxy": lambda: asyncio.to_thread(edit_export.run_proxy, db, t, params),
+            "export_presets": lambda: asyncio.to_thread(edit_export.export_preset, db, t, params),
+            "sequence_render": lambda: asyncio.to_thread(edit_export.render_sequence, db, t, params),
             "batch_frames": lambda: pipeline_service.batch_frames(db, t, params),
             "batch_transitions": lambda: pipeline_service.batch_transitions(db, t, params),
             "batch_videos": lambda: pipeline_service.batch_videos(db, t, params),
@@ -6046,13 +6051,26 @@ async def episode_edl(eid: int):
 
 @router.put("/episodes/{eid}/edl")
 async def episode_edl_save(eid: int, body: dict = Body(...)):
-    """保存剪辑工程。只做数值/结构校验（区间、速度、重叠），不探测素材，可以频繁调用。"""
+    """保存剪辑工程。只做数值/结构校验（区间、速度、重叠），不探测素材，可以频繁调用。
+
+    【#396 增量合并】剪辑页拖入出点走的是 450ms 防抖保存，body 里**只有 `clips`**。
+    早先直接覆盖整份 doc，于是拖一下进度条就把 `markers / overlays / proxy` 全抹了
+    （实测：打点 → 点关键帧预设 → 标记消失）。现在先读旧 doc 再合并，body 里显式给了的键
+    仍然以 body 为准（清空标记、删覆盖轨照常生效）。
+    """
     with SessionLocal() as db:
         ep = db.get(Episode, eid)
         if not ep:
             raise HTTPException(404, "剧集不存在")
+        prev = {}
+        try:
+            p = edit_edl.edl_path(ep.project_id, eid)
+            if p.is_file():
+                prev = json.loads(p.read_text(encoding="utf-8")) or {}
+        except Exception:
+            prev = {}
         doc = edit_edl.save(ep.project_id, eid,
-                            {**body, "episode_id": eid, "project_id": ep.project_id})
+                            {**prev, **body, "episode_id": eid, "project_id": ep.project_id})
         doc["_timeline"] = edit_edl.timeline(doc)
         doc["_upgrades"] = edit_edl.upgrade_report(db, ep.project_id, eid)
         return doc
@@ -6167,6 +6185,210 @@ async def episode_edl_marker_del(eid: int, index: int):
         doc["_timeline"] = edit_edl.timeline(doc)
         doc["_upgrades"] = edit_edl.upgrade_report(db, ep.project_id, eid)
         return doc
+
+
+# ---------- #396 从 PR/AE 补的成片侧能力：示波器 / 覆盖轨 / 代理 / 预设 / 序列 / 字幕 ----------
+
+@router.get("/episodes/{eid}/edl/scope")
+async def episode_edl_scope(eid: int, clip_id: str = "", at: float | None = None):
+    """示波器读数：直方图 + 波形图 + 矢量图 + 一句人话结论。
+
+    `clip_id` 给某一段（`at` 是镜内秒，省略取中点）；不给就用整集体检。
+    这是**在看片上做判断**的工具，不改任何数据。
+    """
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        doc = edit_edl.load(db, ep.project_id, eid)
+        from .services import edit_scopes
+        if clip_id:
+            return edit_scopes.clip_scope(doc, clip_id, at)
+        film = Path(voice_service._proj_dir(ep.project_id)) / "export" / f"final_ep{eid}_edit.mp4"
+        return edit_scopes.film_report(doc, film)
+
+
+class OverlayIn(BaseModel):
+    path: str = ""
+    job: str = ""            # 动效任务号：给了就按 job 找产物
+    label: str = ""
+    t: float = 0.0
+    dur: float = 3.0
+    x: float = 0.0
+    y: float = 0.0
+    scale: float = 0.35
+    opacity: float = 1.0
+    key: bool | None = None  # 去黑底；不传则按后缀自动（.mp4 无 alpha → 抠黑，.mov 保留）
+
+
+@router.post("/episodes/{eid}/edl/overlays")
+async def episode_edl_overlay_add(eid: int, body: OverlayIn):
+    """把一条动效/贴片挂到时间线上（覆盖轨）。
+
+    素材路径优先用 `body.path`；只给 `job` 时按 `data/assets/{pid}/motion/{job}` 找
+    `out.mov`（带 alpha）→ `out.mp4`。
+    """
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        p = (body.path or "").strip()
+        if not p and body.job:
+            jdir = Path("data/assets") / str(ep.project_id) / "motion" / body.job
+            try:
+                from .services.motion_graphics import ASSETS_ROOT
+                jdir = Path(ASSETS_ROOT) / str(ep.project_id) / "motion" / body.job
+            except Exception:
+                pass
+            for nm in ("out.mov", "out.mp4"):
+                if (jdir / nm).is_file():
+                    p = str(jdir / nm)
+                    break
+        if not p or not Path(p).is_file():
+            raise HTTPException(400, "找不到覆盖轨素材（先在动效工具里渲一条）")
+        doc = edit_edl.load(db, ep.project_id, eid)
+        ovs = list(doc.get("overlays") or [])
+        # 动效产物 .mp4 一般没有 alpha（黑底 + 亮内容），直接压上去是一块黑板；
+        # 除非调用方明确说不要，否则 mp4 默认抠黑，.mov（prores4444）保留 alpha。
+        key = body.key
+        if key is None:
+            key = Path(p).suffix.lower() == ".mp4"
+        ovs.append({"id": f"ov{len(ovs) + 1}", "path": p, "job": body.job,
+                    "label": body.label or Path(p).stem, "t": body.t, "dur": body.dur,
+                    "x": body.x, "y": body.y, "scale": body.scale, "opacity": body.opacity,
+                    "key": bool(key)})
+        doc["overlays"] = ovs
+        doc = edit_edl.save(ep.project_id, eid, doc)
+        doc["_timeline"] = edit_edl.timeline(doc)
+        doc["_upgrades"] = edit_edl.upgrade_report(db, ep.project_id, eid)
+        return doc
+
+
+@router.delete("/episodes/{eid}/edl/overlays/{index}")
+async def episode_edl_overlay_del(eid: int, index: int):
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        doc = edit_edl.load(db, ep.project_id, eid)
+        ovs = list(doc.get("overlays") or [])
+        if not (0 <= index < len(ovs)):
+            raise HTTPException(404, "覆盖轨不存在")
+        ovs.pop(index)
+        doc["overlays"] = ovs
+        doc = edit_edl.save(ep.project_id, eid, doc)
+        doc["_timeline"] = edit_edl.timeline(doc)
+        doc["_upgrades"] = edit_edl.upgrade_report(db, ep.project_id, eid)
+        return doc
+
+
+@router.post("/episodes/{eid}/edl/proxy")
+async def episode_edl_proxy(eid: int, body: dict | None = None):
+    """开/关代理剪辑；打开时先起一个后台任务把代理转出来（4K 源在剪辑页不卡）。
+
+    `on=true` 时立即返回 task_id，代理转完再重渲染草稿；`on=false` 直接写回工程。
+    """
+    body = body or {}
+    on = bool(body.get("on", True))
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        doc = edit_edl.load(db, ep.project_id, eid)
+        doc["proxy"] = {"on": on, "h": int(body.get("h") or (doc.get("proxy") or {}).get("h") or 540)}
+        doc = edit_edl.save(ep.project_id, eid, doc)
+        if not on:
+            doc["_timeline"] = edit_edl.timeline(doc)
+            return {"doc": doc, "task_id": None}
+        t = task_queue.create_task(db, "edl_proxy",
+                                   {"episode_id": eid, "project_id": ep.project_id,
+                                    "h": int(doc["proxy"]["h"])})
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "task_type": "edl_proxy", "proxy": doc["proxy"]}
+
+
+@router.post("/episodes/{eid}/export/presets")
+async def episode_export_presets(eid: int, body: dict | None = None):
+    """按交付预设一次出海多条片子（平台版 / 母版 / 预览 / 纯音频）。
+
+    body: `{"presets": ["vertical_1080", "preview"]}`；省略给平台竖版一条。
+    """
+    body = body or {}
+    presets = [str(x) for x in (body.get("presets") or ["vertical_1080"])]
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        from .services.edit_export import PRESETS
+        bad = [p for p in presets if p not in PRESETS]
+        if bad:
+            raise HTTPException(400, f"未知预设 {bad}，可用 {list(PRESETS)}")
+        t = task_queue.create_task(db, "export_presets",
+                                   {"episode_id": eid, "project_id": ep.project_id,
+                                    "presets": presets})
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "task_type": "export_presets", "presets": presets}
+
+
+@router.get("/episodes/{eid}/subtitles")
+def episode_subtitles(eid: int, fmt: str = "srt"):
+    """字幕独立文件（srt / ass），**不用先渲染**——投稿平台要单独字幕时就靠它。"""
+    fmt = (fmt or "srt").lower()
+    if fmt not in ("srt", "ass"):
+        raise HTTPException(400, "fmt 只支持 srt / ass")
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        from .services import edit_export
+        rows = edit_export.subtitle_rows(db, ep.project_id, eid)
+        if not rows:
+            raise HTTPException(400, "这一集还没有台词时间轴（先出配音或剧本）")
+        doc = edit_edl.load(db, ep.project_id, eid)
+        cv = doc.get("canvas") or {}
+        out = Path(voice_service._proj_dir(ep.project_id)) / "export" / f"final_ep{eid}_edit.{fmt}"
+        if fmt == "srt":
+            edit_export.write_srt(rows, out)
+            media = "application/x-subrip"
+        else:
+            edit_export.write_ass(rows, out, int(cv.get("w") or 1080), int(cv.get("h") or 1920))
+            media = "text/plain"
+    return FileResponse(out, media_type=media, filename=out.name)
+
+
+@router.get("/projects/{pid}/sequences")
+def list_sequences(pid: int):
+    """多序列（预告 / 合集）：每条序列按 `eid + 成片绝对区间` 引用，不嵌套 EDL。"""
+    return {"sequences": edit_edl.list_sequences(pid)}
+
+
+@router.post("/projects/{pid}/sequences")
+def save_sequence(pid: int, body: dict = Body(...)):
+    seq = edit_edl.save_sequence(pid, body)
+    return seq
+
+
+@router.delete("/projects/{pid}/sequences/{sid}")
+def delete_sequence(pid: int, sid: int):
+    return {"deleted": edit_edl.delete_sequence(pid, sid)}
+
+
+@router.get("/projects/{pid}/sequences/{sid}/manifest")
+def sequence_manifest(pid: int, sid: int):
+    """素材体检：每段引用的成片在不在、够不够长。"""
+    from .services import edit_export
+    return edit_export.sequence_manifest(pid, sid)
+
+
+@router.post("/projects/{pid}/sequences/{sid}/render")
+async def render_sequence(pid: int, sid: int):
+    with SessionLocal() as db:
+        if not edit_edl.load_sequence(pid, sid):
+            raise HTTPException(404, "序列不存在")
+        t = task_queue.create_task(db, "sequence_render",
+                                   {"project_id": pid, "sid": sid})
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "task_type": "sequence_render"}
 
 
 @router.post("/episodes/{eid}/edl/render")

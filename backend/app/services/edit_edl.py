@@ -18,11 +18,14 @@ from sqlalchemy import select
 
 from ..db import Shot
 from . import voice_service as vs
+from . import edit_kf
 
 EDIT_VERSION = 1
+SEQ_VERSION = 1
 SPEED_MIN, SPEED_MAX = 0.25, 4.0
 XFADE_MAX = 1.0
 MIN_CLIP_SEC = 0.4          # 短于这个的入出区间等于空镜，直接抬到 0.4s
+OVERLAY_MAX = 24            # 覆盖轨条数上限：这是贴片，不是第二条第时间线
 
 
 def edit_dir(pid: int) -> Path:
@@ -121,12 +124,50 @@ def build(db, pid: int, eid: int) -> dict:
         "canvas": canvas,
         "clips": clips,
         "subtitles": {"burn": True},
+        "markers": [],
+        "overlays": [],
+        "proxy": {"on": False, "h": 540},
         "updated": datetime.now().isoformat(timespec="seconds"),
     }
     return normalize(doc, db=db, pid=pid)
 
 
 # ---------------------------------------------------------------- 校验
+
+def _norm_overlays(items) -> list[dict]:
+    """覆盖轨条目：谁、从哪一秒开始、多长、放哪、多大、多不透明。
+
+    素材只认 `path`（动效 .mp4/.mov 或任意带 alpha 的视频）与 `job`（动效任务号，
+    便于在界面上反查"这条贴片是哪个模板渲的"）。文件是否存在在渲染端判断，
+    这里不做 IO——界面每拖一次滑块都会走这个函数。
+    """
+    out = []
+    for i, o in enumerate(items):
+        if not isinstance(o, dict):
+            continue
+        path = str(o.get("path") or "").strip()
+        if not path:
+            continue
+        try:
+            start = max(0.0, float(o.get("t") or 0))
+            dur = max(0.2, float(o.get("dur") or 3.0))
+            scale = min(2.0, max(0.1, float(o.get("scale") or 1.0)))
+            op = min(1.0, max(0.0, float(o.get("opacity") if o.get("opacity") is not None else 1.0)))
+            x = min(1.0, max(-1.0, float(o.get("x") or 0)))
+            y = min(1.0, max(-1.0, float(o.get("y") or 0)))
+        except (TypeError, ValueError):
+            continue
+        out.append({"id": str(o.get("id") or f"ov{i + 1}"), "path": path,
+                    "job": str(o.get("job") or ""), "label": str(o.get("label") or "")[:60],
+                    "t": round(start, 3), "dur": round(dur, 3),
+                    "x": round(x, 3), "y": round(y, 3),
+                    "scale": round(scale, 3), "opacity": round(op, 3),
+                    # 动效产物多是无 alpha 的 mp4（黑底 + 亮内容），压上去会是一块黑板；
+                    # key=True 时渲染端抠掉近黑像素，等价于 AE 的「滤色 / 去黑底」。
+                    "key": bool(o.get("key"))})
+    out.sort(key=lambda x: x["t"])
+    return out[:OVERLAY_MAX]
+
 
 def normalize(doc: dict, db=None, pid: int | None = None) -> dict:
     """把外部传进来的 EDL 收成可控范围：区间不出片、速度不越界、重叠不超过任一镜的一半。
@@ -170,6 +211,12 @@ def normalize(doc: dict, db=None, pid: int | None = None) -> dict:
         except (TypeError, ValueError):
             src_dur = cout
         src_dur = max(src_dur, cout)
+        dur_tl = max(0.05, (cout - cin) / speed)
+        # 【#396】关键帧按本镜时间线时长夹一次：用户把入出点改短之后，落在镜外的
+        # 关键帧不会被静默删掉（改回来还在），但渲染端只认镜内的那部分。
+        kfs = edit_kf.norm(c.get("kf") or [])
+        for k in kfs:
+            k["t"] = round(min(dur_tl, k["t"]), 3)
         clips_out.append({
             "id": str(c.get("id") or f"c{i + 1}"),
             # 【#369 真 bug】这里原来是 `int(c.get("shot_idx") or i+1)`——片头卡 idx=0 被
@@ -192,6 +239,8 @@ def normalize(doc: dict, db=None, pid: int | None = None) -> dict:
             "xfade": round(xf, 3),
             "scene": str(c.get("scene") or ""),
             "lines": lines,
+            # 【#396】镜头内关键帧（位置/缩放/不透明度），空数组 = 不加任何滤镜
+            "kf": kfs,
         })
     # 第二镜起，重叠不能吃掉整段：夹到相邻两镜较短时长的一半以内
     for i in range(1, len(clips_out)):
@@ -218,6 +267,12 @@ def normalize(doc: dict, db=None, pid: int | None = None) -> dict:
                    "kind": str(m.get("kind") or "note")[:16]})
     mk.sort(key=lambda x: x["t"])
     doc["markers"] = mk[:200]        # 200 条上限：这是批注，不是数据库
+    # 【#396】覆盖轨：贴片动效/角标/水印。与 clip 平级而不是塞进 clip——
+    # 它跨镜（一个 3s 的贴纸可能压在两个镜头上），挂 clip 上就表达不了。
+    doc["overlays"] = _norm_overlays(doc.get("overlays") or [])
+    # 【#396】代理：开着就用 540p 代理素材渲染（草稿级），关着用原始素材
+    pr = doc.get("proxy") or {}
+    doc["proxy"] = {"on": bool(pr.get("on")), "h": int(pr.get("h") or 540)}
     doc["version"] = EDIT_VERSION
     doc.setdefault("subtitles", {"burn": True})
     doc["project_id"] = pid
@@ -301,3 +356,86 @@ def upgrade_report(db, pid: int, eid: int) -> list[dict]:
                         "old": cur_ver, "new": Path(want).name, "path": want,
                         "kind": c.get("kind"), "to_kind": to_kind})
     return out
+
+
+# ---------------------------------------------------------------- 多序列（预告 / 合集）
+#
+# 借 Premiere 的 Sequence 概念：一集一条 EDL，但**跨集拼一版预告**需要"序列引用序列"。
+# 做法刻意简化：序列不嵌套 EDL 的 clip，而是按 **episode_id + 时间线上的绝对区间**
+# 引用（`{eid, in, out}`），因为成片侧的观众语义是"第 3 集 12.4–18.0 秒这一段"，
+# 不是"第 3 集第 7 个 clip"。渲染端直接对已渲好的 final_ep{eid}_edit.mp4 做流拷贝
+# 裁切再拼——不重跑 conform，一版预告 30 秒只要几秒。
+# 代价：序列里的片段跟着成片走。重渲了某一集，预告要重渲一次（界面会提示）。
+
+def seq_dir(pid: int) -> Path:
+    d = edit_dir(pid) / "seq"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def seq_path(pid: int, sid: int) -> Path:
+    return seq_dir(pid) / f"seq{sid}.json"
+
+
+def norm_sequence(seq: dict, pid: int) -> dict:
+    items = []
+    for i, it in enumerate(seq.get("items") or []):
+        if not isinstance(it, dict):
+            continue
+        try:
+            eid = int(it.get("eid") or 0)
+            a = max(0.0, float(it.get("in") or 0))
+            b = float(it.get("out") or 0)
+        except (TypeError, ValueError):
+            continue
+        if eid <= 0 or b - a < 0.3:
+            continue
+        items.append({"eid": eid, "in": round(a, 3), "out": round(b, 3),
+                      "label": str(it.get("label") or "")[:60]})
+    return {"version": SEQ_VERSION, "project_id": pid,
+            "id": int(seq.get("id") or 0), "name": str(seq.get("name") or "未命名序列")[:60],
+            "items": items,
+            "updated": datetime.now().isoformat(timespec="seconds")}
+
+
+def list_sequences(pid: int) -> list[dict]:
+    out = []
+    for p in sorted(seq_dir(pid).glob("seq*.json")):
+        try:
+            s = json.loads(p.read_text(encoding="utf-8"))
+            s["_dur"] = round(sum(i["out"] - i["in"] for i in s.get("items") or []), 2)
+            out.append(s)
+        except Exception:
+            continue
+    return out
+
+
+def load_sequence(pid: int, sid: int) -> dict | None:
+    p = seq_path(pid, sid)
+    if not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def save_sequence(pid: int, seq: dict) -> dict:
+    sid = int(seq.get("id") or 0)
+    if sid <= 0:
+        sid = max([int(p.stem[3:]) for p in seq_dir(pid).glob("seq*.json")] + [0]) + 1
+    doc = norm_sequence({**seq, "id": sid}, pid)
+    p = seq_path(pid, sid)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(p)
+    doc["_dur"] = round(sum(i["out"] - i["in"] for i in doc["items"]), 2)
+    return doc
+
+
+def delete_sequence(pid: int, sid: int) -> bool:
+    p = seq_path(pid, sid)
+    if p.is_file():
+        p.unlink()
+        return True
+    return False

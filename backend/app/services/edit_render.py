@@ -81,7 +81,8 @@ def _base_params(doc: dict, pid: int, db=None) -> tuple[int, int, float]:
 def _segment_filters(w: int, h: int, fps: float, speed: float, key: str,
                      cfg: dict, look: str, enter: str, *,
                      still_motion: str = "", interp: str = "",
-                     pre_dense: bool = False) -> tuple[list[str], str]:
+                     pre_dense: bool = False,
+                     kf_zoom: str = "", kf_op: str = "") -> tuple[list[str], str]:
     """构造一段（video/still 通用）的 filter_complex，输出标签 [key_out]。
 
     `still_motion`：静图段的前置运镜（zoompan），非空时不再走"缩放+裁切"那条。
@@ -93,7 +94,12 @@ def _segment_filters(w: int, h: int, fps: float, speed: float, key: str,
     lut = cfg.get("lut") or {}
     bloom = cfg.get("bloom") or {}
     gr = cfg.get("grain") or {}
-    if still_motion:
+    # 【#396】镜头内关键帧：有 kf 缩放/位移时，取景窗由 kf 决定（zoompan），
+    # 静图段的自动缓推要让位——两个 zoompan 叠在一起会互相覆盖取景。
+    if kf_zoom:
+        head = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                f"crop={w}:{h},setsar=1,{kf_zoom}")
+    elif still_motion:
         head = f"[0:v]{still_motion},setsar=1"
     else:
         head = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
@@ -111,6 +117,12 @@ def _segment_filters(w: int, h: int, fps: float, speed: float, key: str,
 
     cur = f"[{key}_b]"
     stage = 0
+    # 【#396】不透明度关键帧：亮度系数（单轨上等价于对黑场的不透明度），
+    # 放在调色之前——先按导演意图压暗，再上风格色，否则 LUT 会把压暗过程又拉回来。
+    if kf_op:
+        parts.append(f"{cur}{kf_op},format=yuv420p[{key}_kf]")
+        cur = f"[{key}_kf]"
+        stage += 1
     # 【#364 零色偏 ③】段间接力 LUT：按上一段末帧算出的逐通道增益/偏置。
     # 放在调色档位**之前**——它修的是"这段素材本身偏色"，先校素材再上风格色，
     # 顺序反过来会把风格色的偏置也一起当素材偏差抹掉。
@@ -163,7 +175,10 @@ def _conform_video(clip: dict, w: int, h: int, fps: float, out: Path, *,
     from . import edit_motion
     mot = cfg.get("motion") or {}
     still_motion = ""
-    if clip.get("kind") == "still" and mot.get("on", True) and not card:
+    # 【#396】镜头内关键帧优先于「定格运镜」的自动缓推
+    from . import edit_kf
+    kf_zoom, kf_op = edit_kf.chain(clip, w, h, fps)
+    if clip.get("kind") == "still" and mot.get("on", True) and not card and not kf_zoom:
         still_motion = edit_motion.still_filter(
             w, h, fps, dur, zoom=float(mot.get("zoom") or 0.10),
             pan=float(mot.get("pan") or 0.4),
@@ -185,7 +200,8 @@ def _conform_video(clip: dict, w: int, h: int, fps: float, out: Path, *,
             itp = edit_motion.interp_clause(fps, speed)
     parts, vlabel = _segment_filters(w, h, fps, speed, key, cfg, look, enter,
                                      still_motion=still_motion, interp=itp,
-                                     pre_dense=src_override is not None)
+                                     pre_dense=src_override is not None,
+                                     kf_zoom=kf_zoom, kf_op=kf_op)
     if clip.get("kind") == "still":
         args = ["-loop", "1", "-framerate", f"{fps:.3f}", "-i", str(clip["src"]),
                 "-t", f"{dur:.3f}"]
@@ -748,6 +764,24 @@ def render(db, t: TaskRecord, params: dict) -> dict:
         print(f"[#296] 片头卡 {offset:.2f}s，台词/字幕整体后移", flush=True)
 
     # 第一遍：逐段 conform（调色/泛光/颗粒/入点效果与变速都在这里定死）
+    # 【#396】代理模式：剪辑工程里 proxy.on 打开时，视频段改用 540p 代理素材。
+    # 代理与源同长同时间轴，所以 in/out 不用换算；只影响画面分辨率与解码速度。
+    proxy_on = bool((doc.get("proxy") or {}).get("on"))
+    n_proxy = 0
+    if proxy_on:
+        from . import edit_export as _ex
+        ph = int((doc.get("proxy") or {}).get("h") or 540)
+        new_clips = []
+        for c in clips:
+            if c.get("kind") == "video":
+                p = _ex.proxy_for(pid, Path(c.get("src") or ""), ph)
+                if p is not None:
+                    c = {**c, "src": str(p), "proxy": True}
+                    n_proxy += 1
+            new_clips.append(c)
+        clips = new_clips
+        if n_proxy:
+            print(f"[#396] 代理渲染：{n_proxy}/{len(clips)} 段走 540p 代理", flush=True)
     update_progress(db, t, 0.03, f"逐段 conform {len(clips)} 段（{w}×{h}@{fps:g}）")
     segs, auds, any_sound = [], [], False
     styles: list[str] = []
@@ -843,6 +877,21 @@ def render(db, t: TaskRecord, params: dict) -> dict:
 
     total_dur = _dur(novoice) or total_plan
     sub_w, sub_h = vs._video_size(novoice)
+
+    # 【#396】覆盖轨：贴片动效/角标压在成片上，最后一步做（改落点只重跑这一段）
+    ov_n = 0
+    ovs = doc.get("overlays") or []
+    if ovs:
+        update_progress(db, t, 0.55, f"覆盖轨合成（{len(ovs)} 条）")
+        try:
+            from . import edit_export as _ex
+            merged = _ex.apply_overlays(novoice, ovs, sub_w, sub_h, fps, work, offset=offset)
+            if merged != novoice:
+                novoice = merged
+                ov_n = len(ovs)
+                total_dur = _dur(novoice) or total_dur
+        except Exception as e:
+            print(f"[#396] 覆盖轨合成失败（成片不含贴片）：{e}", flush=True)
 
     update_progress(db, t, 0.6, "混音")
     ambient = _ambient_track(auds, work / "ambient.m4a", work, any_sound,
@@ -942,7 +991,11 @@ def render(db, t: TaskRecord, params: dict) -> dict:
             "motion": {"video": n_video, "still": n_still,
                        "still_motion": bool((cfg.get("motion") or {}).get("on", True)),
                        "slow_interp": n_slow, "interp_engine": interp_engine},
-            "sfx": bool(sfx_n), "native_audio": n_native, "upscale": up_line}
+            "sfx": bool(sfx_n), "native_audio": n_native, "upscale": up_line,
+            # 【#396】新增三项：代理段数 / 覆盖轨条数 / 带关键帧的镜数
+            "proxy": {"on": proxy_on, "clips": n_proxy},
+            "overlays": ov_n,
+            "keyframed": sum(1 for c in clips if len(c.get("kf") or []) >= 2)}
 
 
 def upscale_film(db, t: TaskRecord, params: dict) -> dict:
