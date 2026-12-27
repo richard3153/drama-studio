@@ -111,19 +111,70 @@ P29 实测（`force:true` 重建）：
 
 出问题的帧在标签上直接打 ✗，一眼看出"从第几帧开始不像"。
 
-### 通道选择
+### 通道选择：能占位就占位，只在斜角动模型
 
-**Qwen-Image-Edit 2511 单图编辑**（`_qwen_edit_two`，只喂 image1）。这是 #381 五修得出的
-结论：单图 edit 是唯一"同脸同装 + 姿态真能变"的通道；img2img 到 0.62 姿势一动不动，
-喂两张时 2511 会把第二张的衣服整段抄走。
+第一版是"每帧都从正面转过去"（8 次 Qwen-Edit），真跑完挂在墙上一看：45° 与 180° 都长出
+半透明重影，人眼一眼就否了。**从正面直接转 135°/180° 正是 Qwen-Edit 出重影的主场景**，
+负向词压不住。
 
-指令只写**转角度**，其余全部要求保持一致：
+现在按"这张角度有没有现成素材"分级（`plan_angle()`）：
 
-> rotate the same person to {angle} degrees around the vertical axis, full body, camera at
-> chest height and same distance; keep the face, hairstyle, garment cut, colours, fabric and
-> props exactly identical; no change of clothing, no change of background
+| 角度 | 来源 | 烧显卡 | 说明 |
+|---|---|---|---|
+| 0° | front 立绘 | 否 | 基准帧 |
+| 90° | side 立绘 | 否 | 现成的侧视，比重画准 |
+| 180° | back 立绘 | 否 | 同上 |
+| 270° | side **镜像**（PIL 水平翻转） | 否 | 标签标 `·镜像`：交领/右衽这类不对称处会反，只作参照 |
+| 45° / 315° | front 转 ±45° | 是 | 小步编辑 |
+| 135° / 225° | back 转 ±45° | 是 | 小步编辑 |
+| 缺 side/back 时 | front 大角度编辑 | 是 | `note` 里如实写"缺立绘，本帧不可靠"，不假装 45° |
 
-每帧都以**正面原图**为输入（不链式递进），避免 8 次编辑累积漂移。
+于是 8 帧里只有 4 帧过模型，重影帧从 8 帧降到最多 4 帧、实测 2 帧。斜角指令也从
+"turn the person"（模型会既保留原姿势又画一个转身的人 → 就成重影）改成**描述机位**：
+
+> same character, same costume, same plain light grey backdrop; redraw this standing figure
+> as seen from a camera moved about {45} degrees around {the character's right} —
+> {front-right three-quarter} view; the figure keeps the SAME size and the SAME position in
+> the frame as the input image: head fully inside with a small margin above, both feet fully
+> visible, no zoom in, no tighter crop; same hair colour and length, same face, same garment
+> cut/fabric/colours/props; exactly one person, one solid single figure
+
+左右手不再用 left/right 描述（相对谁很容易被模型理解反），直接给机位英文
+`ANGLE_EN`（front-right three-quarter / back-left three-quarter …）。
+
+#### 斜角两版提示词的实测（P29 沈拾，640×960）
+
+| 帧 | v1「turn the person」 | v2「camera moved around」 |
+|---|---|---|
+| 45° | 脸 7 · 配色 **35.7**，人物放大、头顶被切、头发变灰白 | 脸 11 · 配色 **23.8**，构图仍偏近，有淡重影 |
+| 135° | 脸 — · 配色 **36.2**，明显双人重影 | 脸 11 · 配色 **28.5**，重影变淡但仍在 |
+
+结论：v2 把配色漂移压掉 8–12（更接近侧视立绘自身的 19 基线），但**重影没根治**。
+在这个底模 + 单图 edit 通道上，"转身"这件事本身就带伪影，靠提示词只能减轻不能消除。
+因此斜角帧在环绕带里只当**参照**，真验收看下面那条腿。
+
+v2 全量重跑（task 2811，8 帧 15 分 40 秒）：四张斜角帧配色 22.6 / 27.7 / 28.6 / 20.7，
+脸 11 / — / — / 11，**8 帧全部 100 分**——但人眼看 45°/135°/225°/315° 四帧仍有淡白雾状
+叠影，水平方向各多出一条半透明人形。所以"100 分"只说明配色与脸指纹没飘，不说明画面干净。
+`probe_orbit_edit.py` 可以单独把某一角的提示词重跑一遍（`--angles 45,135 --tag v3`），
+不必整条环绕带重来。
+
+### 第二腿：拿真实分镜帧核对（零显卡、零重影）
+
+环绕带证明的是"模型能画一个像他的人"，证明不了"这集 27 个镜头里是同一个人"。所以另开
+一条只读通道 `check_shots()`：把这个项目里**已经出过的**该角色首帧全部捞出来，跟定妆照
+逐张比脸指纹与配色，拼成一张表。
+
+- 选帧：`Shot.characters_json` 含该角色名 且 有 `first_frame_path`/`composite_path`，新→旧取 N 条；
+- 每帧读数：`face_dhash`（远景/全景/中景以外才比脸，脸太小的标"不适用"）、`color_shift`、
+  `aspect_drift`；标签写 `s{idx} · {景别}` 与两行数字；
+- **只出读数，不打分**。
+
+为什么不打分：阈值（脸 14 / 配色 38）是在"同影棚、同光、同机位"的定妆照之间校准的。
+P27 沈砚 8 帧实拍真跑：脸 22–38、配色 139–191，**八帧全部越线**，但拼图一眼看过去就是
+同一个人在同一个作坊里——深蓝工装在夜景暗调里，服装区域平均色距基准天然过百；换个光，
+同一个人的脸指纹也能到 30+。硬套阈值等于把对的判成错的，比不判更糟。所以这里摆数字
+（便于横向看谁偏得最多）+ 摆图，判定交回眼睛。
 
 ### 三个指标（两个判定、一个读数）
 
@@ -152,24 +203,34 @@ P29 实测（`force:true` 重建）：
 
 ### 产物
 
-- `assets/orbit/orbit_{cid}_{ts}.png`：N 帧环绕带（260px/帧，带角度标签，坏帧红字 ✗）；
-  标签优先用系统中文字体（msyh/simhei），一个都取不到时退成 ASCII 缩写（`045 FR`）——
-  默认位图字体渲染中文会出方块；
-- 返回体逐帧带 `face_dhash / aspect_drift / color_shift / face_na / aspect_na / ok / bad`；
-- `score` = 合格帧占比，`note` 直接列坏帧原因（例：`90° 脸 19>14`）与不适用项。
+- `assets/orbit/orbit_{cid}_{ts}.png`：N 帧环绕带（260px/帧，带角度标签，坏帧红字 ✗，
+  镜像帧标 `·镜像`）；标签优先用系统中文字体（msyh/simhei），取不到时退成 ASCII 缩写
+  （`045 FR`）—— 默认位图字体渲染中文会出方块；
+- `assets/orbit/shots_{cid}_{ts}.png`：实拍核对表（300px/帧，每帧两行读数）；
+- 环绕带返回体逐帧带 `angle / source / kind(native|mirror|edit) / step / face_dhash /
+  aspect_drift / color_shift / face_na / aspect_na / ok / bad`；
+- `score` = 合格帧占比，`note` 先写"现有立绘 x 帧 + 镜像 y 帧 + 小步编辑 z 帧"，
+  再列坏帧原因与不适用项。
 
 ### 接口
 
-`POST /projects/{pid}/characters/{cid}/orbit`，body `{"views":8,"seed":0}`（views 4/6/8）。
-任务类型 `orbit_check`，8 帧 ≈ Qwen-Edit 8 次调用（本机实测 8 帧约 15 分钟）。
+- `POST /projects/{pid}/characters/{cid}/orbit`，body `{"character_id":78,"views":8,"seed":0}`
+  （**character_id 必填**，否则 422；views 4/6/8）。任务类型 `orbit_check`，异步，
+  轮询 `GET /tasks/{id}`。8 帧本机实测：旧版（8 次全编辑）约 15 分钟；
+  新版 4 帧占位 + 4 帧编辑，P29 实测 **14 分 50 秒**（每次编辑 3.2–3.7 分钟）。
+- `GET /projects/{pid}/characters/{cid}/consistency?limit=8`：实拍帧核对，**同步返回**，
+  零显卡、秒级。
 
 ### 已知边界
 
 - 背面帧（180°）**不参与脸部判定**：那里没有脸，硬算出来的 dHash 是后脑勺和发型的轮廓，
   会给一个"通过"的假安心。该帧 `face_dhash=null`、`face_na=true`，只看 `color_shift`；
-- 4/6 视角时角度是等分的（`360/views` 一档），标签用 `ANGLE_CN` 里能对上的那一档；
+- 4/6 视角时角度是等分的（`360/views` 一档），4 档正好全是立绘占位（0/90/180/270），
+  一帧都不烧显卡；
 - 分辨率取正面立绘原尺寸，超过 1024 长边的项目会先在 Qwen 侧被缩，`face_dhash` 因此有
   约 1–2 的正常抖动（阈值 14 已留余量）；
-- 180° 帧在 Qwen-Edit 上容易出"重影"（半透明的人影叠在原图上）。负向词已加
-  `ghosting / double exposure / translucent duplicate / outline echo` 压这一类，
-  但仍不能保证 0 次；出现重影时该帧会被 `color_shift` 判出（重影会把躯干mean拽向背景色）。
+- **斜角合成的重影没有根治**（两版提示词实测见上），要根治只有换通道（t2i 带服装卡文本重画）
+  或干脆不合成、直接用斜角实拍帧；当前选择是"标注 + 只当参照"；
+- 270° 用 side 镜像只是权宜：交领、右衽、单侧佩饰会反向。要真左视需要单独出一张 left 立绘；
+- 实拍核对只认 `characters_json` 里的名字，重名角色会串；
+- 实拍帧的读数**不要跟环绕带阈值混用**（光/景别/背景全变了），它只用来横向比较。

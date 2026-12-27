@@ -2876,6 +2876,23 @@ async def start_orbit_check(pid: int, cid: int, body: OrbitIn):
     return {"task_id": t.id, "character_id": cid, "views": params["views"]}
 
 
+@router.get("/projects/{pid}/characters/{cid}/consistency")
+async def character_consistency(pid: int, cid: int, limit: int = 8):
+    """【B3-b】实拍帧一致性核对：拿项目里该角色已出的首帧跟定妆照逐张比。
+
+    与 `/orbit` 的分工：orbit 是"合成一圈看会不会换人"（占显卡、斜角有重影），
+    这一个是"这集真正要发出去的帧里是不是同一个人"（零显卡、零重影）。
+    发片前看这张表，比看环绕带更有意义。
+    """
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+        try:
+            return orbit_check.check_shots(db, pid, cid, limit=max(1, min(24, limit)))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+
 class TextEditIn(BaseModel):
     text: str                          # 要写的文字（中文如「青云宗令牌」，英文如 "QING YUN"）
     box: dict | None = None            # 归一化框 {x,y,w,h}，0-1；缺省按资产类型给默认框

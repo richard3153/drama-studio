@@ -35,16 +35,40 @@ logger = logging.getLogger(__name__)
 ANGLES = (0, 45, 90, 135, 180, 225, 270, 315)
 ANGLE_CN = {0: "正面", 45: "右前 45°", 90: "右侧 90°", 135: "右后 135°",
             180: "背面", 225: "左后 225°", 270: "左侧 270°", 315: "左前 315°"}
+# 英文机位描述：比"往左转/往右转"稳。左右是相对谁说的很容易被模型理解反，
+# 直接说"镜头看到哪个机位"没有歧义。
+ANGLE_EN = {0: "front", 45: "front-right three-quarter", 90: "right profile",
+            135: "back-right three-quarter", 180: "back", 225: "back-left three-quarter",
+            270: "left profile", 315: "front-left three-quarter"}
 
 EDIT_PROMPT = ("rotate the same person to {angle} degrees around the vertical axis "
                "({cn} view), full body, the camera stays at chest height and the same distance; "
                "keep the face, hairstyle, garment cut, colours, fabric and props exactly "
                "identical to the input image; no change of clothing, no change of background")
 
+# 只转 45° 的小步编辑（落在已有立绘上）。相对转角比"从正面转 135°"靠谱得多：
+# 大角度旋转是 Qwen-Edit 出重影的主要来源（P29 实测 45°/180° 都有半透明人影叠加）。
+STEP_PROMPT = ("same character, same costume, same plain light grey studio backdrop; "
+               "redraw this standing figure as seen from a camera moved about {step} degrees "
+               "around {them} — {target} ({cn}); the figure keeps the SAME size and the SAME "
+               "position in the frame as the input image: head fully inside with a small margin "
+               "above, both feet fully visible at the bottom, no zoom in, no tighter crop; "
+               "keeping exactly the same hair colour and hair length, the same face, the same "
+               "garment cut, fabric, colours and props; exactly one person in the picture, "
+               "one solid single figure")
+
+# 这些角度是**已有的三视图立绘**，直接占位，不跑 edit
+NATIVE = {90: "side", 180: "back", 270: "side"}
+
+# 脸只在接近正面的角度与正面帧比；侧面/背面没有可比的脸，硬比会把正确结果判成换人
+FACE_ANGLES = (0, 45, 315)
+
 NEG = ("ghosting, double exposure, translucent duplicate, semi-transparent silhouette, "
        "motion blur echo, outline echo, two overlapping copies of the same person, "
-       "different person, changed face, new hairstyle, different clothes, different colours, "
-       "extra limbs, distorted body, cropped feet, cut head, watermark, text")
+       "different person, changed face, new hairstyle, grey hair, white hair, long hair, "
+       "different clothes, different colours, "
+       "extra limbs, distorted body, cropped feet, cut head, zoom in, tighter framing, "
+       "second figure in background, watermark, text")
 
 # 判据阈值（改动要同步 docs/costume_and_orbit.md）
 TH_DHASH = 14      # 脸部指纹汉明距离上限
@@ -166,6 +190,74 @@ def verdict_of(m: dict) -> tuple[bool, str]:
 
 # ---------------------------------------------------------------- 底图解析
 
+def _resolve_views(db, ch: Character) -> dict:
+    """取该角色已有的三视图：`{"front":path, "side":path, "back":path}`（缺的键不出现）。"""
+    root = ASSETS_ROOT / str(ch.project_id) / "assets"
+    out: dict[str, str] = {}
+    ent: dict = {}
+    idx = root / "_view_index.json"
+    if idx.exists():
+        try:
+            d = json.loads(idx.read_text(encoding="utf-8"))
+            ent = d.get(str(ch.id)) or {}
+        except Exception:
+            ent = {}
+    for k in ("front", "side", "back"):
+        p = ent.get(k)
+        if not p:
+            continue
+        cand = Path(p)
+        if not cand.is_absolute():
+            cand = root / p
+        if cand.is_file():
+            out[k] = str(cand)
+    for k in ("front", "side", "back"):
+        if k in out:
+            continue
+        cands = sorted(root.glob(f"p{ch.project_id}_view_{k}_*.png"), key=lambda x: -x.stat().st_mtime)
+        if cands:
+            out[k] = str(cands[0])
+    return out
+
+
+def plan_angle(angle: int, have: dict) -> dict:
+    """决定某个角度「从哪张图来、转多少」。
+
+    返回 `{"kind": "native"|"edit"|"mirror", "src": 视图名, "step": 带符号角度, "note": ""}`。
+
+    为什么不再"全部从正面转"：从正面直接转 135°/180° 是 Qwen-Edit 出重影的主要场景
+    （P29 实测 45°/180° 都有半透明人影叠加）。改成只在**已有立绘的斜角**上做一次 45°
+    小步编辑，90/180/270 直接用三视图占位：
+
+        45°  ← 正面转 45°（右）      315° ← 正面转 45°（左）
+        135° ← 背面转 45°（右）      225° ← 背面转 45°（左）
+        90°  ← side 立绘              180° ← back 立绘
+        270° ← side 镜像（标注 mirror：交领/右衽这类不对称处会反，仅作参考）
+    """
+    if angle == 0:
+        return {"kind": "native", "src": "front", "step": 0, "note": ""}
+    if angle in NATIVE:
+        name = NATIVE[angle]
+        if name in have:
+            if angle == 270:
+                return {"kind": "mirror", "src": "side", "step": 0,
+                        "note": "270° 为 side 镜像（不对称处会反，仅作参考）"}
+            return {"kind": "native", "src": name, "step": 0, "note": ""}
+    # 斜角（或缺少对应立绘时的退化）：选最近的已有一侧，只转 45°
+    if angle < 90 or angle > 270:
+        src, step = "front", (angle if angle < 180 else angle - 360)
+    elif "back" in have:
+        src, step = "back", angle - 180
+    else:
+        # 没有 back 立绘：只能从正面大角度转，这一帧本来就是"易重影"的旧路子，
+        # 不假装成 45° 小步，如实标注出来（读数的人要知道这帧不可靠）
+        return {"kind": "edit", "src": "front", "step": angle,
+                "note": f"缺 side/back 立绘：{angle}° 由正面大角度编辑，易出重影"}
+    if step == 0:
+        return {"kind": "native", "src": src, "step": 0, "note": ""}
+    return {"kind": "edit", "src": src, "step": step, "note": ""}
+
+
 def front_view_of(db, ch: Character) -> str | None:
     """取该角色的正面全身立绘：先查 `_view_index.json`，再退回资产目录里最新的 view_front。
 
@@ -223,10 +315,14 @@ def _font(size: int = 15):
     return ImageFont.load_default(), False
 
 
-def _label(angle: int, ok: bool, cjk: bool) -> str:
+def _label(angle: int, ok: bool, cjk: bool, kind: str = "") -> str:
     cn = ANGLE_CN.get(angle, "")
     short = {0: "F", 45: "FR", 90: "R", 135: "BR", 180: "B", 225: "BL", 270: "L", 315: "FL"}.get(angle, "")
     txt = f"{angle:03d} {short}" if not cjk else f"{angle:03d}° {cn}"
+    # 标出来源：立绘占位 / 镜像 / 小步编辑，避免"看起来转了一圈其实只有 4 帧是画的"
+    tag = {"native": "", "mirror": ("镜像" if cjk else "M"), "edit": ""}.get(kind, "")
+    if tag:
+        txt += f"·{tag}"
     return txt if ok else txt + " ✗"
 
 async def generate_orbit(db, task, params: dict) -> dict:
@@ -243,9 +339,12 @@ async def generate_orbit(db, task, params: dict) -> dict:
     ch = db.get(Character, cid)
     if ch is None:
         raise ValueError(f"角色 {cid} 不存在")
-    base = params.get("base_path") or front_view_of(db, ch)
+    have = _resolve_views(db, ch)
+    base = params.get("base_path") or have.get("front") or front_view_of(db, ch)
     if not base:
         raise ValueError(f"角色 {ch.name} 没有可用的正面立绘（先出三视图/定妆照）")
+    if "front" not in have and base:
+        have["front"] = base
 
     views = max(4, min(8, int(params.get("views") or 8)))
     angles = ANGLES[:views] if views == 8 else [round(360 / views * i) for i in range(views)]
@@ -261,27 +360,54 @@ async def generate_orbit(db, task, params: dict) -> dict:
     with Image.open(base) as im0:
         qw, qh = im0.size
     seed = int(params.get("seed") or 0) or 20261227
+    from ..scheduler.queue import update_progress
 
     frames = []
     for i, ang in enumerate(angles):
-        if i == 0:
-            frames.append({"angle": ang, "path": base, "reused": True, **{}})
+        plan = plan_angle(ang, have)
+        kind, src_key = plan["kind"], plan["src"]
+        update_progress(db, task, 0.1 + 0.8 * i / views,
+                        f"环绕 {i + 1}/{views}（{ANGLE_CN.get(ang, ang)}·{kind}）")
+        # ① 已有立绘直接占位（90/180/270），不烧 GPU，也不会重影
+        if kind == "native" and src_key in have:
+            path = have[src_key]
+            frames.append({"angle": ang, "path": path, "reused": (ang == 0),
+                           "source": src_key, "kind": "native",
+                           "note": "" if ang else ""})
             continue
-        prompt = EDIT_PROMPT.format(angle=ang, cn=ANGLE_CN.get(ang, f"{ang}°"))
-        from ..scheduler.queue import update_progress
-        update_progress(db, task, 0.1 + 0.8 * i / views, f"环绕 {i + 1}/{views}（{ANGLE_CN.get(ang, ang)}）")
-        p = await A._qwen_edit_two(comfy, model, prompt, NEG, base, None,
-                                   qw, qh, seed, out_dir,
+        # ② side 镜像当左视：纯本地翻转，标注 mirror
+        if kind == "mirror" and "side" in have:
+            from PIL import Image as _Im
+            mp = out_dir / f"orbit_{cid}_{ang:03d}_mirror.png"
+            with _Im.open(have["side"]) as im:
+                im.transpose(_Im.FLIP_LEFT_RIGHT).save(mp)
+            frames.append({"angle": ang, "path": str(mp), "reused": False,
+                           "source": "side", "kind": "mirror", "note": plan["note"]})
+            continue
+        # ③ 斜角：从最近的一侧做一次 ≤45° 小步编辑
+        src = have.get(src_key) or base
+        step = plan["step"] or ang
+        prompt = STEP_PROMPT.format(step=abs(int(step)),
+                                    them=("the character's right" if ang in (45, 90, 135)
+                                          else "the character's left"),
+                                    target=ANGLE_EN.get(ang, f"{ang} degrees"),
+                                    cn=ANGLE_CN.get(ang, f"{ang}°"))
+        with Image.open(src) as im0:
+            sw_, sh_ = im0.size
+        p = await A._qwen_edit_two(comfy, model, prompt, NEG, src, None,
+                                   sw_, sh_, seed, out_dir,
                                    f"drama_studio/p{ch.project_id}_orbit_{cid}_{ang:03d}")
-        frames.append({"angle": ang, "path": str(p), "reused": False})
+        frames.append({"angle": ang, "path": str(p), "reused": False,
+                       "source": src_key, "kind": "edit", "step": step,
+                       "note": plan.get("note") or ""})
 
-    # 逐帧度量（基准 = 正面帧）；背面帧不参与脸部判定
+    # 逐帧度量（基准 = 正面帧）；侧面/背面不与正面比脸
     for f in frames:
-        if f["reused"]:
+        if f.get("reused"):
             f.update({"face_dhash": 0, "aspect_drift": 0.0, "color_shift": 0.0,
                       "face_na": False, "aspect_na": False, "ok": True, "bad": ""})
             continue
-        m = measure(base, f["path"], skip_face=(f["angle"] == 180))
+        m = measure(base, f["path"], skip_face=(f["angle"] not in FACE_ANGLES))
         ok, bad = verdict_of(m)
         f.update({**m, "ok": ok, "bad": bad})
 
@@ -296,7 +422,7 @@ async def generate_orbit(db, task, params: dict) -> dict:
         for i, f in enumerate(frames):
             with Image.open(f["path"]) as im:
                 sheet.paste(im.convert("RGB").resize((tw, th)), (i * tw, 28))
-            dr.text((i * tw + 6, 5), _label(f["angle"], f["ok"], cjk), font=font,
+            dr.text((i * tw + 6, 5), _label(f["angle"], f["ok"], cjk, f.get("kind", "")), font=font,
                     fill=(20, 20, 20) if f["ok"] else (190, 30, 30))
         strip = out_dir / f"orbit_{cid}_{stamp}.png"
         sheet.save(strip)
@@ -306,7 +432,11 @@ async def generate_orbit(db, task, params: dict) -> dict:
 
     bad_frames = [f for f in frames if not f["ok"]]
     score = round(100 * (len(frames) - len(bad_frames)) / len(frames))
-    note = f"环绕 {len(frames)} 帧，一致 {len(frames) - len(bad_frames)} 帧（{score} 分）"
+    n_nat = len([f for f in frames if f.get("kind") == "native" and not f.get("reused")])
+    n_mir = len([f for f in frames if f.get("kind") == "mirror"])
+    n_edit = len([f for f in frames if f.get("kind") == "edit"])
+    note = (f"环绕 {len(frames)} 帧，一致 {len(frames) - len(bad_frames)} 帧（{score} 分）；"
+            f"现有立绘 {n_nat} 帧 + 镜像 {n_mir} 帧 + 小步编辑 {n_edit} 帧")
     if bad_frames:
         note += "；" + "，".join(f"{f['angle']}° {f['bad']}" for f in bad_frames)
     _na = [f for f in frames if f.get("face_na") or f.get("aspect_na")]
@@ -320,3 +450,122 @@ async def generate_orbit(db, task, params: dict) -> dict:
             "frames": frames, "strip": str(strip) if strip else "",
             "score": score, "note": note,
             "angles": angles}
+
+
+# ---------------------------------------------------------------- 实拍帧核对
+# 环绕带里的斜角是"合成"的：Qwen-Edit 2511 在 640×960 全身上做视角旋转，两版提示词
+# （"turn the person…" 与 "camera moved … around the character"）都留半透明重影，
+# 而且会被重新构图（放大、切头顶/脚底）。合成帧再好看，也只证明"模型能画一个像的人"，
+# 证明不了"这集 27 个镜头里这个人是同一个人"。
+#
+# 所以验收还有第二条腿：直接把项目里**已经出过的**该角色首帧拿来回测——
+# 同一张定妆照当基准，逐张比脸指纹与配色。零显卡、零重影，且样本就是最终成片里
+# 观众真会看到的那几帧。这条腿才是"发片前该看的那张表"。
+
+SHOT_FACE_OK = ("特写", "近景", "中近景", "中景")
+
+
+def _shot_path(p: str) -> Path | None:
+    """分镜图路径可能是绝对路径也可能是相对 backend 的路径，两种都认。"""
+    if not p:
+        return None
+    q = Path(p)
+    if q.is_file():
+        return q
+    from ..config import BACKEND_DIR
+    q2 = Path(BACKEND_DIR) / p
+    return q2 if q2.is_file() else None
+
+
+def shot_frames(db, pid: int, cid: int, limit: int = 8) -> list[dict]:
+    """该项目里含该角色、且已经有首帧/合成图的分镜（新→旧）。"""
+    from ..db import Shot
+
+    ch = db.get(Character, cid)
+    if ch is None:
+        raise ValueError(f"角色 {cid} 不存在")
+    out: list[dict] = []
+    rows = db.query(Shot).filter(Shot.project_id == pid).order_by(Shot.id.desc()).all()
+    for s in rows:
+        try:
+            chars = json.loads(s.characters_json or "[]")
+        except Exception:
+            chars = []
+        if ch.name not in [str(x) for x in chars]:
+            continue
+        f = _shot_path(s.first_frame_path or s.composite_path or "")
+        if f is None:
+            continue
+        out.append({"shot_id": s.id, "episode_id": s.episode_id, "idx": s.idx,
+                    "shot_size": s.shot_size or "", "camera_angle": s.camera_angle or "",
+                    "path": str(f)})
+        if len(out) >= max(1, limit):
+            break
+    return out
+
+
+def check_shots(db, pid: int, cid: int, limit: int = 8) -> dict:
+    """拿真实分镜首帧核对角色一致性（发片前最后一道人眼关）。
+
+    **只出读数，不打分。** 这一点是 P27 真跑（沈砚 8 帧）后定下来的：环绕带的阈值
+    （脸 14 / 配色 38）是在"同影棚、同光、同机位、同背景"的定妆照之间校准出来的；
+    实拍帧是夜景 + 环境光 + 不同景别，同一件深蓝工装在暗调里的平均色距基准能到 180，
+    同一张脸换个光也能到 30+。硬套阈值会把"一眼看就是同一个人"的 8 帧全判成 0 分,
+    那是假警报，比不判更糟。所以这里只把数字摆出来（便于横向比较谁偏得最多），
+    判定交给眼睛——这也符合本项目一贯口径：审美判据是第一眼像不像，不是分数。
+    """
+    from PIL import Image, ImageDraw
+
+    ch = db.get(Character, cid)
+    if ch is None:
+        raise ValueError(f"角色 {cid} 不存在")
+    have = _resolve_views(db, ch)
+    base = have.get("front") or front_view_of(db, ch)
+    if not base:
+        raise ValueError(f"角色 {ch.name} 没有正面定妆照，无法做基准")
+
+    frames = []
+    for s in shot_frames(db, pid, cid, limit=limit):
+        m = measure(base, s["path"], skip_face=(s["shot_size"] not in SHOT_FACE_OK))
+        frames.append({**s, **m})
+
+    out_dir = ASSETS_ROOT / str(pid) / "assets" / "orbit"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    sheet = None
+    try:
+        if frames:
+            tw = 300
+            with Image.open(base) as im0:
+                th = int(im0.height * tw / max(1, im0.width))
+            pic = Image.new("RGB", (tw * len(frames), th + 44), (246, 246, 246))
+            dr = ImageDraw.Draw(pic)
+            font, cjk = _font(13)
+            for i, f in enumerate(frames):
+                with Image.open(f["path"]) as im:
+                    pic.paste(im.convert("RGB").resize((tw, th)), (i * tw, 44))
+                dr.text((i * tw + 6, 4), f"s{f['idx']} {f['shot_size']}", font=font, fill=(20, 20, 20))
+                d = "—" if f.get("face_dhash") is None else str(f["face_dhash"])
+                dr.text((i * tw + 6, 22), f"脸 {d} · 配色 {f.get('color_shift', 0):.0f}",
+                        font=font, fill=(90, 90, 90))
+            sp = out_dir / f"shots_{cid}_{stamp}.png"
+            pic.save(sp)
+            sheet = sp
+    except Exception as e:
+        logger.warning("[B3] 实拍帧拼图失败：%s", e)
+        sheet = None
+
+    dh = [f["face_dhash"] for f in frames if f.get("face_dhash") is not None]
+    co = [round(f.get("color_shift") or 0) for f in frames]
+    if not frames:
+        note = "该项目还没有含该角色的首帧可用（先出首帧再回来核对）"
+    else:
+        note = f"实拍 {len(frames)} 帧（读数，不判定）"
+        if dh:
+            note += f"；脸指纹 {min(dh)}–{max(dh)}"
+        if co:
+            note += f"；配色距 {min(co)}–{max(co)}"
+        note += "。基准是同影棚定妆照，实拍换了光/景别/背景，数值不能套环绕带阈值，请看拼图判断"
+    return {"character_id": cid, "name": ch.name, "base": base,
+            "frames": frames, "sheet": str(sheet) if sheet else "",
+            "score": None, "note": note}
