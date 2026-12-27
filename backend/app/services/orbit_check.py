@@ -1,24 +1,29 @@
-"""B3 360° 环绕验收：把定妆立绘转一圈，用眼睛（和三个硬指标）判断一致性。
+"""B3 角色一致性验收：用**现成图**拼一张六帧表，让眼睛判断"换个角度还是不是这个人"。
 
 为什么需要它：单张定妆照再好看，也证明不了"这个人换个角度还是这个人"。实际翻车
 现场（P24/P25）大多是"正面没问题，一到 3/4 侧脸就换人"——而短剧里 3/4 侧脸占了
-大半镜头。环绕验收就是把这个盲区摊开：同一套提示词、同一张底图，按 45° 递进转 8 帧，
-拼成一条环绕带，让人一眼看出"转到第几帧开始不像了"。
+大半镜头。
 
-三个可判指标（全部程序算，不靠人眼打分）：
-  1. `face_dhash`：脸部裁剪的 dHash 汉明距离（0=几乎一致，>14 视为换人）——
-     纯像素级指纹，对光照宽容，对五官结构敏感，够用且不需要额外模型；
-  2. `aspect_drift`：主体包围盒宽高比相对正面帧的偏移（>18% 说明体型/服装被改胖改瘦）；
+【2026-12-28 口径变更 —— 斜角彻底不合成】
+此前是"45° 递进转 8 帧拼环绕带"，靠 Qwen-Edit 2511 逐帧转视角。两版提示词
+（"turn the person…" / "camera moved … around the character"）都在 640×960 全身上
+留下半透明雾状叠影，重新构图还会切头顶/脚底。用户拍板：**不再合成**。
+现在的产物是**六帧表** `consistency_sheet()`：
+    三视图立绘（0°/90°/180°，有左视时 +270°） + 3 张斜角实拍帧
+每一格都是磁盘上已有的真图，编辑次数 0 ⇒ 结构上不可能有重影；而且实拍帧就是
+成片里观众真会看到的那几帧，比合成帧更有说服力。
+
+三指标（程序算，只作读数、不打分）：
+  1. `face_dhash`：脸部裁剪的 dHash 汉明距离（0=几乎一致，>14 视为换人）；
+  2. `aspect_drift`：主体包围盒宽高比相对正面帧的偏移（只做提示，见 verdict_of）；
   3. `color_shift`：服装区域平均色相对正面帧的 RGB 距离（>38 说明换了衣服颜色）。
-
-通道选择：Qwen-Image-Edit 2511 单图编辑（`_qwen_edit_two`，只喂 image1），
-指令只写"转角度"，别的全部要求保持不变——这与 #381 五修的结论一致：
-单图 edit 是唯一能同时保住"同脸同装"又能真的改姿态的通道；img2img 到 0.62
-姿势一动不动，喂两张时又会把第二张的衣服整段抄走。
+这套阈值只在"同影棚、同光、同机位"的立绘之间有参考意义；实拍帧换了光/景别，
+只把数字摆出来横向比较（P27 沈砚 8 帧实测：脸 22–38、配色 139–191 全部越线，
+但拼图一眼是同一人 —— 硬套阈值会把对判成错）。
 
 用法（服务层）：
-    from .orbit_check import generate_orbit
-    res = await generate_orbit(db, task, {"character_id": 55, "views": 8})
+    from .orbit_check import consistency_sheet
+    res = consistency_sheet(db, pid, cid, shots=3, include_left=True)
 """
 from __future__ import annotations
 
@@ -57,8 +62,15 @@ STEP_PROMPT = ("same character, same costume, same plain light grey studio backd
                "garment cut, fabric, colours and props; exactly one person in the picture, "
                "one solid single figure")
 
-# 这些角度是**已有的三视图立绘**，直接占位，不跑 edit
-NATIVE = {90: "side", 180: "back", 270: "side"}
+# 这些角度是**已有的立绘**，直接占位，不跑 edit。
+# 【B3-② 2026-12-28】270° 改用单独出的 `left` 立绘（`POST .../left-view`），
+# 不再拿 side 水平镜像充数：镜像会把交领/右衽、单侧配饰整体翻反，270° 反而比没有更糟。
+# 老项目还没有 left 立绘时，`plan_angle` 会退回镜像并在标签上写「镜像」，不静默糊过去。
+NATIVE = {90: "side", 180: "back", 270: "left"}
+
+# 立绘四格（六帧表里按这个顺序排；缺的格子跳过）
+VIEW_KEYS = ("front", "side", "back", "left")
+VIEW_ANGLE = {"front": 0, "side": 90, "back": 180, "left": 270}
 
 # 脸只在接近正面的角度与正面帧比；侧面/背面没有可比的脸，硬比会把正确结果判成换人
 FACE_ANGLES = (0, 45, 315)
@@ -191,7 +203,7 @@ def verdict_of(m: dict) -> tuple[bool, str]:
 # ---------------------------------------------------------------- 底图解析
 
 def _resolve_views(db, ch: Character) -> dict:
-    """取该角色已有的三视图：`{"front":path, "side":path, "back":path}`（缺的键不出现）。"""
+    """取该角色已有的立绘：`{"front"|"side"|"back"|"left": path}`（缺的键不出现）。"""
     root = ASSETS_ROOT / str(ch.project_id) / "assets"
     out: dict[str, str] = {}
     ent: dict = {}
@@ -202,7 +214,7 @@ def _resolve_views(db, ch: Character) -> dict:
             ent = d.get(str(ch.id)) or {}
         except Exception:
             ent = {}
-    for k in ("front", "side", "back"):
+    for k in VIEW_KEYS:
         p = ent.get(k)
         if not p:
             continue
@@ -211,7 +223,7 @@ def _resolve_views(db, ch: Character) -> dict:
             cand = root / p
         if cand.is_file():
             out[k] = str(cand)
-    for k in ("front", "side", "back"):
+    for k in VIEW_KEYS:
         if k in out:
             continue
         cands = sorted(root.glob(f"p{ch.project_id}_view_{k}_*.png"), key=lambda x: -x.stat().st_mtime)
@@ -232,17 +244,22 @@ def plan_angle(angle: int, have: dict) -> dict:
         45°  ← 正面转 45°（右）      315° ← 正面转 45°（左）
         135° ← 背面转 45°（右）      225° ← 背面转 45°（左）
         90°  ← side 立绘              180° ← back 立绘
-        270° ← side 镜像（标注 mirror：交领/右衽这类不对称处会反，仅作参考）
+        270° ← left 立绘（缺 left 时降级为 side 镜像，标签写「镜像」）
+
+    【2026-12-28 口径变更】斜角合成这条路已被用户否掉：45/135/225/315 两版提示词都留
+    半透明重影，改由「六帧表」用**斜角实拍帧**替代（见 `consistency_sheet`）。
+    这个函数现在只服务 `generate_orbit(mode="synth")` 这条已弃用的旧路。
     """
     if angle == 0:
         return {"kind": "native", "src": "front", "step": 0, "note": ""}
     if angle in NATIVE:
         name = NATIVE[angle]
         if name in have:
-            if angle == 270:
-                return {"kind": "mirror", "src": "side", "step": 0,
-                        "note": "270° 为 side 镜像（不对称处会反，仅作参考）"}
             return {"kind": "native", "src": name, "step": 0, "note": ""}
+        if angle == 270 and "side" in have:
+            # 降级：还没有 left 立绘（老项目/没点补图按钮）才临时镜像，且必须标出来
+            return {"kind": "mirror", "src": "side", "step": 0,
+                    "note": "缺 left 立绘：270° 暂用 side 镜像，交领/单侧配饰会反"}
     # 斜角（或缺少对应立绘时的退化）：选最近的已有一侧，只转 45°
     if angle < 90 or angle > 270:
         src, step = "front", (angle if angle < 180 else angle - 360)
@@ -326,9 +343,31 @@ def _label(angle: int, ok: bool, cjk: bool, kind: str = "") -> str:
     return txt if ok else txt + " ✗"
 
 async def generate_orbit(db, task, params: dict) -> dict:
-    """按 45° 递进转 8 帧（可配 `views`），拼环绕带 + 三指标报告。
+    """B3 入口。默认产出**六帧表**（零合成）；`mode="synth"` 才走旧的 45° 环绕合成。
 
-    params: {character_id, views=8, denoise?, model_key?}
+    params: {character_id, mode="sheet"|"synth", shots=3, include_left=True,
+             views=8, seed?, model_key?}
+    """
+    mode = str(params.get("mode") or "sheet").lower()
+    if mode == "synth":
+        return await _synth_orbit(db, task, params)
+    from ..scheduler.queue import update_progress
+    pid = int(params.get("project_id") or 0)
+    cid = int(params.get("character_id") or 0)
+    update_progress(db, task, 0.2, "六帧表：取立绘 + 斜角实拍帧（不合成、不占显卡）")
+    res = consistency_sheet(db, pid, cid,
+                            shots=max(1, min(6, int(params.get("shots") or 3))),
+                            include_left=bool(params.get("include_left", True)))
+    task.model_key = None
+    update_progress(db, task, 1.0, "六帧表完成")
+    return res
+
+
+async def _synth_orbit(db, task, params: dict) -> dict:
+    """【已弃用】按 45° 递进转 8 帧拼环带。
+
+    保留原因：历史产物与 v1/v2 实测数据要能复现（docs/costume_and_orbit.md）。
+    斜角帧有半透明重影，**不要再用它做验收**，除非只是想复现旧实验。
     """
     from PIL import Image, ImageDraw
     from . import asset_service as A
@@ -505,14 +544,94 @@ def shot_frames(db, pid: int, cid: int, limit: int = 8) -> list[dict]:
 
 
 def check_shots(db, pid: int, cid: int, limit: int = 8) -> dict:
-    """拿真实分镜首帧核对角色一致性（发片前最后一道人眼关）。
+    """【兼容入口】等价于 `consistency_sheet(..., shots=limit)`，只留旧调用点可用。
 
-    **只出读数，不打分。** 这一点是 P27 真跑（沈砚 8 帧）后定下来的：环绕带的阈值
-    （脸 14 / 配色 38）是在"同影棚、同光、同机位、同背景"的定妆照之间校准出来的；
-    实拍帧是夜景 + 环境光 + 不同景别，同一件深蓝工装在暗调里的平均色距基准能到 180，
-    同一张脸换个光也能到 30+。硬套阈值会把"一眼看就是同一个人"的 8 帧全判成 0 分,
-    那是假警报，比不判更糟。所以这里只把数字摆出来（便于横向比较谁偏得最多），
-    判定交给眼睛——这也符合本项目一贯口径：审美判据是第一眼像不像，不是分数。
+    2026-12-28 起六帧表统一由 `consistency_sheet` 出（立绘 3~4 格 + 斜角实拍 3 格），
+    这个函数不再单独实现拼图逻辑，避免两份表各说一套。
+    """
+    return consistency_sheet(db, pid, cid, shots=limit, include_left=True)
+
+
+# ---------------------------------------------------------------- 六帧表（零合成）
+# 【2026-12-28 用户口径】斜角**彻底不合成**：
+#   ① 45/135/225/315 两版提示词（"turn the person…" / "camera moved … around the
+#      character"）都留半透明重影，逐帧调提示词是死路；
+#   ② 验收要回答的是"成片里这个人是同一个人"，那就该拿成片帧来比，合成帧证明不了。
+# 所以表改成：**三视图立绘 + 斜角实拍帧**。每一格都是已经在磁盘上的真图，
+# 零编辑 ⇒ 结构上不可能有重影。
+#
+# 斜角帧怎么选：用 COCO 人体姿态的关键点估一个"侧脸程度"（鼻子相对两眼中点的
+# 偏移 / 眼距，外加"只有一只耳朵可见"加成），按侧脸程度从高到低取前 3 张，
+# 并且优先景别够近（脸能看清）的帧。这个分数只用来**排序**，不进判定 ——
+# 估歪了最多是挑到的帧不够斜，不会把好帧判成坏帧。
+
+
+def _yaw_of(path: str) -> float | None:
+    """估侧脸程度：0 ≈ 正脸，1 ≈ 正侧。检不出人/缺权重时返回 None。"""
+    try:
+        from . import body_qc
+        ok, _why = body_qc.available()
+        if not ok:
+            return None
+        import numpy as np
+        from PIL import Image
+        with Image.open(path) as im:
+            arr = np.asarray(im.convert("RGB"))[:, :, ::-1].copy()   # cv2 要 BGR
+        ppl = body_qc.detect(arr, conf=0.35)
+        if not ppl:
+            return None
+        kp = ppl[0]["kpts"]          # (17,3)：x, y, conf
+        nose, e1, e2, r1, r2 = kp[0], kp[1], kp[2], kp[3], kp[4]
+        eyes = [e for e in (e1, e2) if e[2] >= 0.30]
+        d = abs(float(e1[0]) - float(e2[0])) if (e1[2] >= 0.30 and e2[2] >= 0.30) else 0.0
+        yaw = 0.0
+        if len(eyes) == 2 and d >= 6.0 and nose[2] >= 0.30:
+            mid = (float(e1[0]) + float(e2[0])) / 2.0
+            yaw = min(1.0, abs(float(nose[0]) - mid) / (0.5 * d))
+        ears = [r for r in (r1, r2) if r[2] >= 0.30]
+        if len(ears) == 1:                    # 只看得见一只耳朵 —— 侧了
+            yaw = max(yaw, 0.65)
+        elif len(ears) == 0:
+            yaw = max(yaw, 0.45)              # 两只都看不见：多半是背身或大侧
+        return round(min(1.0, yaw), 2)
+    except Exception as e:
+        logger.debug("[B3] 侧脸估计失败（不影响拼表）：%s", e)
+        return None
+
+
+def _pick_oblique(db, pid: int, cid: int, want: int = 3,
+                  scan: int = 12) -> tuple[list[dict], str]:
+    """从该项目已出的该角色首帧里挑 `want` 张最"斜"且脸看得清的帧。"""
+    cands = shot_frames(db, pid, cid, limit=max(scan, want))
+    for c in cands:
+        c["yaw"] = _yaw_of(c["path"])
+        c["face_ok"] = c["shot_size"] in SHOT_FACE_OK
+    ranked = sorted(
+        cands,
+        key=lambda c: (0 if c["face_ok"] else 1,
+                       -(c["yaw"] if c["yaw"] is not None else -1),
+                       -c["shot_id"]),
+    )
+    picked = ranked[:want]
+    why = ""
+    if len(picked) < want:
+        why = (f"实拍帧不够（找到 {len(picked)} 张，要 {want} 张）"
+               if cands else "项目里还没有含该角色的首帧")
+    return picked, why
+
+
+def consistency_sheet(db, pid: int, cid: int, shots: int = 3,
+                      include_left: bool = True) -> dict:
+    """**[B3] 六帧表**：三视图立绘（0/90/180，可选 + 270 左视）+ 斜角实拍帧。
+
+    **只出读数，不打分。** 阈值（脸 14 / 配色 38）是在同影棚定妆照之间校准的；
+    实拍帧换了光、景别、背景，同一张脸也能到 30+、同一件深蓝工装能到 180。
+    硬套阈值会把"一眼看就是同一个人"的帧全判成 0 分——那是假警报，比不判更糟
+    （P27 沈砚 8 帧实测如此）。所以这里只把数字摆出来，判定交给眼睛。
+
+    Returns:
+        {"character_id","name","base","frames":[...],"sheet","score": None,"note",
+         "views": {角度: 立绘路径}, "n_views", "n_shots"}
     """
     from PIL import Image, ImageDraw
 
@@ -524,48 +643,84 @@ def check_shots(db, pid: int, cid: int, limit: int = 8) -> dict:
     if not base:
         raise ValueError(f"角色 {ch.name} 没有正面定妆照，无法做基准")
 
-    frames = []
-    for s in shot_frames(db, pid, cid, limit=limit):
+    frames: list[dict] = []
+    # ① 立绘格：全是现成图，直接占位（零编辑）
+    want_keys = ["front", "side", "back"] + (["left"] if include_left else [])
+    for k in want_keys:
+        p = have.get(k)
+        if not p:
+            continue
+        ang = VIEW_ANGLE[k]
+        if k == "front":
+            m = {"face_dhash": 0, "aspect_drift": 0.0, "color_shift": 0.0,
+                 "face_na": False, "aspect_na": False}
+        else:
+            m = measure(base, p, skip_face=(ang not in FACE_ANGLES))
+        frames.append({"kind": "view", "view": k, "angle": ang, "path": p,
+                       "shot_size": "", "camera_angle": "", "idx": None,
+                       "shot_id": None, **m})
+    # 缺 left 立绘时补一格"镜像"占位？—— 不补。宁可少一格，也不把翻反的衣服当左视。
+    if include_left and "left" not in have and "side" in have:
+        frames.append({"kind": "missing", "view": "left", "angle": 270,
+                       "path": "", "note": "缺 left 立绘（点「补左视」出一次）"})
+
+    # ② 斜角实拍格
+    picked, why = _pick_oblique(db, pid, cid, want=max(1, min(6, shots)))
+    for s in picked:
         m = measure(base, s["path"], skip_face=(s["shot_size"] not in SHOT_FACE_OK))
-        frames.append({**s, **m})
+        frames.append({"kind": "shot", **s, **m})
 
     out_dir = ASSETS_ROOT / str(pid) / "assets" / "orbit"
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     sheet = None
     try:
-        if frames:
-            tw = 300
-            with Image.open(base) as im0:
-                th = int(im0.height * tw / max(1, im0.width))
-            pic = Image.new("RGB", (tw * len(frames), th + 44), (246, 246, 246))
-            dr = ImageDraw.Draw(pic)
-            font, cjk = _font(13)
-            for i, f in enumerate(frames):
-                with Image.open(f["path"]) as im:
-                    pic.paste(im.convert("RGB").resize((tw, th)), (i * tw, 44))
-                dr.text((i * tw + 6, 4), f"s{f['idx']} {f['shot_size']}", font=font, fill=(20, 20, 20))
-                d = "—" if f.get("face_dhash") is None else str(f["face_dhash"])
-                dr.text((i * tw + 6, 22), f"脸 {d} · 配色 {f.get('color_shift', 0):.0f}",
-                        font=font, fill=(90, 90, 90))
-            sp = out_dir / f"shots_{cid}_{stamp}.png"
-            pic.save(sp)
-            sheet = sp
+        tw = 300
+        with Image.open(base) as im0:
+            th = int(im0.height * tw / max(1, im0.width))
+        shown = [f for f in frames if f.get("path")]
+        if not shown:
+            raise RuntimeError("没有可拼的图")
+        pic = Image.new("RGB", (tw * len(shown), th + 46), (246, 246, 246))
+        dr = ImageDraw.Draw(pic)
+        font, cjk = _font(13)
+        for i, f in enumerate(shown):
+            with Image.open(f["path"]) as im:
+                pic.paste(im.convert("RGB").resize((tw, th)), (i * tw, 46))
+            if f["kind"] == "view":
+                head = (f"立绘 {f['angle']:03d}° {ANGLE_CN.get(f['angle'], '')}"
+                        if cjk else f"VIEW {f['angle']:03d}")
+            else:
+                head = (f"实拍 s{f['idx']} {f['shot_size']}"
+                        if cjk else f"SHOT s{f['idx']}")
+            d = "—" if f.get("face_dhash") is None else str(f["face_dhash"])
+            sub = (f"脸 {d} · 配色 {f.get('color_shift', 0):.0f}"
+                   if cjk else f"face {d} / col {f.get('color_shift', 0):.0f}")
+            if f.get("yaw") is not None:
+                sub = (f"斜 {f['yaw']:.2f} · " if cjk else f"yaw {f['yaw']:.2f} / ") + sub
+            dr.text((i * tw + 6, 4), head, font=font, fill=(20, 20, 20))
+            dr.text((i * tw + 6, 24), sub, font=font, fill=(90, 90, 90))
+        sp = out_dir / f"six_{cid}_{stamp}.png"
+        pic.save(sp)
+        sheet = sp
     except Exception as e:
-        logger.warning("[B3] 实拍帧拼图失败：%s", e)
+        logger.warning("[B3] 六帧表拼图失败：%s", e)
         sheet = None
 
-    dh = [f["face_dhash"] for f in frames if f.get("face_dhash") is not None]
-    co = [round(f.get("color_shift") or 0) for f in frames]
-    if not frames:
-        note = "该项目还没有含该角色的首帧可用（先出首帧再回来核对）"
-    else:
-        note = f"实拍 {len(frames)} 帧（读数，不判定）"
-        if dh:
-            note += f"；脸指纹 {min(dh)}–{max(dh)}"
-        if co:
-            note += f"；配色距 {min(co)}–{max(co)}"
-        note += "。基准是同影棚定妆照，实拍换了光/景别/背景，数值不能套环绕带阈值，请看拼图判断"
+    n_views = len([f for f in frames if f["kind"] == "view"])
+    n_shots = len([f for f in frames if f["kind"] == "shot"])
+    face_vals = [f["face_dhash"] for f in frames
+                 if f["kind"] == "shot" and f.get("face_dhash") is not None]
+    note = (f"六帧表：立绘 {n_views} 格 + 斜角实拍 {n_shots} 格，零合成（编辑 0 次）")
+    if face_vals:
+        note += f"；实拍脸指纹 {min(face_vals)}–{max(face_vals)}"
+    if "left" not in have and include_left:
+        note += "；缺 left 立绘：270° 一格空着（先点「补左视立绘」）"
+    if why:
+        note += f"；{why}"
+    note += "。全部是现成图，读数只作横向比较，判定看眼睛（实拍换了光/景别，套不了定妆照阈值）"
     return {"character_id": cid, "name": ch.name, "base": base,
             "frames": frames, "sheet": str(sheet) if sheet else "",
-            "score": None, "note": note}
+            "score": None, "note": note,
+            "views": {k: v for k, v in have.items()},
+            "n_views": n_views, "n_shots": n_shots}

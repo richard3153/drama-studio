@@ -3430,7 +3430,36 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [faceBusy, setFaceBusy] = useState(false)
   const [faceMsg, setFaceMsg] = useState('')
   const [faceW, setFaceW] = useState(0.7)
+  // 【B3】一致性六帧表（三视图 + 斜角实拍帧，零合成）与补左视立绘
+  const [sixBusy, setSixBusy] = useState(false)
+  const [sixSheet, setSixSheet] = useState('')
+  const [sixNote, setSixNote] = useState('')
+  const [leftBusy, setLeftBusy] = useState(false)
+  const [leftMsg, setLeftMsg] = useState('')
   const img = id => `${API}/assets/${id}/file${asset.project_id ? `?p=${asset.project_id}` : ''}`
+
+  // 【B3】一致性六帧表：三视图 3~4 格 + 斜角实拍 3 格，全是现成图，零合成、零显卡
+  const doSixSheet = async () => {
+    setSixBusy(true); setSixNote('')
+    try {
+      const r = await get(`/projects/${asset.project_id}/characters/${asset.id}/consistency?limit=3`)
+      setSixSheet(r.sheet || '')
+      setSixNote(r.note || '')
+    } catch (e) {
+      setSixNote('拼表失败：' + (e.message || e))
+    } finally { setSixBusy(false) }
+  }
+  // 【B3-②】补一张左视（270°）立绘：替掉"side 水平镜像"（镜像会把交领/单侧配饰翻反）
+  const doLeftView = async () => {
+    setLeftBusy(true); setLeftMsg('')
+    try {
+      const r = await post(`/projects/${asset.project_id}/characters/${asset.id}/left-view`, {})
+      setLeftMsg(`已入队任务 #${r.task_id}（约 50 秒）；完成后点「🎞 一致性六帧表」看 270° 那一格`)
+      refreshTasks && refreshTasks()
+    } catch (e) {
+      setLeftMsg('失败：' + (e.message || e))
+    } finally { setLeftBusy(false) }
+  }
 
   // #311 抠图：拿最新一版图去跑本地 BiRefNet，产物是新的资产版本（带 Alpha）
   const doCutout = async () => {
@@ -3779,6 +3808,14 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
               <span className="ops-div" />
               <button className="small ghost" onClick={polish} disabled={busy || !versions.length} title="img2img denoise 0.12，构图与身份不变，仅补自然质感">✨ 微调 10%</button>
               <button className="small ghost" onClick={upscale} disabled={busy || !versions.length} title="像素级超分放大（写实 4xNomos / 动漫 4x-ESRGAN / 通用 RealESRGAN），构图身份不变，追加高清版本">🔍 超分放大</button>
+              {asset._etype === 'character' && <button className="small ghost" onClick={doSixSheet} disabled={sixBusy}
+                title="B3 一致性六帧表：三视图立绘（0/90/180，有左视时 +270）+ 3 张斜角实拍帧。全部是现成图，不合成、不占显卡，所以不可能有重影；读数只作横向比较，判定看眼睛">
+                🎞 {sixBusy ? '拼表中…' : '一致性六帧表'}
+              </button>}
+              {asset._etype === 'character' && <button className="small ghost" onClick={doLeftView} disabled={leftBusy}
+                title="补一张真正的左视（270°）立绘，替掉此前用 side 水平镜像的权宜做法——镜像会把交领/右衽、单侧配饰、衣摆开衩整体翻反">
+                ◀ {leftBusy ? '提交中…' : '补左视立绘'}
+              </button>}
               {asset._etype === 'character' && <button className="small ghost" onClick={characterMesh} disabled={busy}
                 title="从角色设计板中间那一整身重建可环绕的全身白模（Blender 式黏土视口），不是只到脖子">
                 🗿 {asset.white_mesh_id ? '环绕全身白模' : '全身 3D 白模'}
@@ -3804,6 +3841,14 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
               </div>
             )}
             {meshMsg && <div style={{ marginTop: 8, fontSize: 12, color: 'var(--accent-strong)' }}>{meshMsg}</div>}
+            {leftMsg && <div style={{ marginTop: 8, fontSize: 12, color: 'var(--accent-strong)' }}>{leftMsg}</div>}
+            {sixNote && <div style={{ marginTop: 10, fontSize: 12, color: 'var(--dim)', lineHeight: 1.6 }}>🎞 {sixNote}</div>}
+            {sixSheet && (
+              <img
+                src={`${API}/asset-file-by-path?path=${encodeURIComponent(sixSheet)}&p=${asset.project_id}`}
+                alt="一致性六帧表"
+                style={{ marginTop: 8, width: '100%', borderRadius: 8, border: '1px solid var(--line)' }} />
+            )}
             {!prompt.trim() && !Object.keys(slots).length && (
               <div style={{ marginTop: 10, padding: '8px 10px', border: '1px solid var(--accent2)', borderRadius: 8, fontSize: 12, color: 'var(--text)' }}>
                 ⚠ 提示词为空（拆解自动发现的候选）：直接渲染会被拦截。点上方 <b>🪄 从描述重铸槽位</b>，LLM 会自动从剧本正文抽取该角色出场片段反推外观设定。

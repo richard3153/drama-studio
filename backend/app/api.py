@@ -993,6 +993,8 @@ async def _run_task(task_id: int):
             "asset_board": lambda: asset_service.generate_portrait_board(db, t, params),
             "character_wardrobe": lambda: asset_service.generate_character_wardrobe(db, t, params),
             "character_library": lambda: asset_service.generate_character_library(db, t, params),
+            # 【B3-②】单独补一张左视（270°）立绘，替掉 side 镜像
+            "character_left_view": lambda: asset_service.generate_left_view(db, t, params),
             "rebuild_slots": lambda: script_service.rebuild_slots(db, t, params),
             "ref_redraw": lambda: asset_service.generate_from_reference(db, t, params),
             "upscale": lambda: asset_service.upscale_asset(db, t, params),
@@ -2852,37 +2854,76 @@ async def list_costume_cards(pid: int):
 
 class OrbitIn(BaseModel):
     character_id: int
-    views: int = 8            # 4/6/8，默认 8（45° 一档）
+    mode: str = "sheet"       # sheet=六帧表（零合成，默认）/ synth=旧的 45° 环绕合成（已弃用）
+    shots: int = 3            # 六帧表里斜角实拍帧的格数
+    include_left: bool = True # 有 left 立绘时是否把 270° 也放进表
+    views: int = 8            # 仅 mode=synth：4/6/8
     seed: int | None = None
 
 
 @router.post("/projects/{pid}/characters/{cid}/orbit")
 async def start_orbit_check(pid: int, cid: int, body: OrbitIn):
-    """【B3】360° 环绕验收：45° 递进转 N 帧 + 三指标（脸指纹/体型/配色）。
+    """【B3】角色一致性验收表。
 
-    产物：`assets/orbit/orbit_{cid}_{ts}.png` 环绕带（出问题的那一帧在标签上打 ✗），
-    返回体里每帧都带 `face_dhash / aspect_drift / color_shift` 与判定，
-    让"这个人换角度还是不是他"变成可核对的三行数字，而不是凭感觉。
+    默认产出**六帧表**：三视图立绘（0/90/180，可选 +270 左视）+ 3 张斜角实拍帧。
+    全部是磁盘上已有的真图，**零合成**——绕开了 Qwen-Edit 转视角必出的半透明重影。
+    产物：`assets/orbit/six_{cid}_{ts}.png`；返回体每格带 `face_dhash / color_shift`。
+
+    `mode="synth"` 才走旧的 45° 递进合成环带（保留用于复现 v1/v2 实验，不要用来验收）。
     """
     with SessionLocal() as db:
         ch = db.get(Character, cid)
         if not ch or ch.project_id != pid:
             raise HTTPException(404, "角色不存在或不属于本项目")
         params = {"project_id": pid, "character_id": cid,
+                  "mode": (body.mode or "sheet").lower(),
+                  "shots": max(1, min(6, int(body.shots or 3))),
+                  "include_left": bool(body.include_left),
                   "views": max(4, min(8, int(body.views or 8))),
                   "seed": int(body.seed or 0)}
         t = task_queue.create_task(db, "orbit_check", params)
     task_queue.spawn_bg(_run_bg(t.id))
-    return {"task_id": t.id, "character_id": cid, "views": params["views"]}
+    return {"task_id": t.id, "character_id": cid, "mode": params["mode"],
+            "shots": params["shots"]}
+
+
+@router.post("/projects/{pid}/characters/{cid}/left-view")
+async def start_left_view(pid: int, cid: int, body: dict | None = None):
+    """【B3-②】给角色补一张**左视（270°）立绘**，替掉"side 水平镜像"。
+
+    镜像会把交领/右衽、单侧配饰、衣摆开衩整体翻反；左视立绘是独立采样出来的真图，
+    270° 才有自己的底图。产物：`assets/p{pid}_view_left_*.png`，并写进 `_view_index.json`。
+    """
+    body = body or {}
+    with SessionLocal() as db:
+        ch = db.get(Character, cid)
+        if not ch or ch.project_id != pid:
+            raise HTTPException(404, "角色不存在或不属于本项目")
+        proj = db.get(Project, pid)
+        slots = json.loads(getattr(ch, "prompt_json", "{}") or "{}")
+        if not slots:
+            raise HTTPException(400, "该角色还没有槽位（先出三视图，左视要与三视图同一套词）")
+        params = {"project_id": pid, "entity_type": "character",
+                  "entity_id": cid, "entity_name": ch.name,
+                  "style_preset": proj.style_preset if proj else "anime_2d",
+                  "lifelike": bool(proj.lifelike) if proj else True,
+                  "lifelike_full": bool(proj.lifelike_full) if proj else False,
+                  "slots": slots,
+                  "prefer_tier": body.get("prefer_tier"),
+                  "model_key": body.get("model_key"),
+                  "seed": body.get("seed")}
+        t = task_queue.create_task(db, "character_left_view", params)
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "character_id": cid, "view": "left"}
 
 
 @router.get("/projects/{pid}/characters/{cid}/consistency")
 async def character_consistency(pid: int, cid: int, limit: int = 8):
-    """【B3-b】实拍帧一致性核对：拿项目里该角色已出的首帧跟定妆照逐张比。
+    """【B3】六帧表（同步、零显卡）：立绘 3~4 格 + 斜角实拍帧。
 
-    与 `/orbit` 的分工：orbit 是"合成一圈看会不会换人"（占显卡、斜角有重影），
-    这一个是"这集真正要发出去的帧里是不是同一个人"（零显卡、零重影）。
-    发片前看这张表，比看环绕带更有意义。
+    与 `POST /orbit` 是同一份实现（`consistency_sheet`）：`/orbit` 走任务队列（前端按钮用），
+    这里同步返回（跑脚本/看数据用）。斜角合成环带已弃用 —— 要复现旧实验请用
+    `/orbit` 且显式传 `mode="synth"`。
     """
     with SessionLocal() as db:
         if not db.get(Project, pid):

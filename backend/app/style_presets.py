@@ -525,6 +525,13 @@ VIEW_SPEC = {
              "the head faces away from the camera, only the back of the head and the hairline "
              "show, (facial features not visible:1.3), "
              "standing straight, solid plain light-gray studio backdrop"),
+    # 【B3-②】左视（270°）单独出图，替掉"side 水平镜像"那条权宜路。理由：镜像会把
+    # 交领/右衽、单侧配饰、衣摆开衩这类不对称结构整体翻反，而它们正是国风戏的身份细节。
+    # 与 side 的差别只有朝向：side 写 facing left（镜头在人物右肩侧），left 写 facing right。
+    "left": ("exactly one single view of one person, one figure only, no inset, no collage, "
+             "full body photograph, entire body visible from head to feet, wide full-length "
+             "framing, (left profile view:1.5), (facing right, 90 degree profile:1.3), "
+             "standing straight, solid plain light-gray studio backdrop"),
 }
 
 # 【#391】背面必错项：实测 P30 老陈的背视图把脸转了 90° 朝镜头（连续两版），

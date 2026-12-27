@@ -1120,6 +1120,97 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
     return {"assets": saved, "model_key": model_key, "compose": "A", "layout": "turn21x9"}
 
 
+# ── B3-② 左视立绘（270°）─────────────────────────────────────────────
+# 为什么单独出一张：环绕验收里 270° 原来是把 side 立绘水平镜像，代价是交领/右衽、
+# 单侧配饰、衣摆开衩这些**不对称**结构被整体翻反 —— 国风戏里那是身份细节，翻反了
+# 就等于换了一件衣服，验收表反而会骗人。补一张真正的左视立绘（朝向相反、不是翻转），
+# 270° 就有了自己的底图。
+#
+# 通道选择：跟三视图的 side/back 同一条路 —— **独立采样**（Qwen-Image 对视角词服从度高，
+# 服装一致性交给槽位文字），不走 Qwen-Edit 旋转。旋转类编辑在 640×960 全身上会留
+# 半透明重影（v1/v2 两版提示词实测），而这里要的恰恰是"零重影"。
+async def generate_left_view(db, task, params: dict) -> dict:
+    """给一个已有三视图的角色补一张左视（270°）立绘。
+
+    params: {project_id, entity_id, entity_name, style_preset, lifelike,
+             lifelike_full, slots, prefer_tier?, model_key?, seed?}
+    """
+    from ..scheduler.queue import update_progress
+
+    pid = int(params["project_id"])
+    eid = params.get("entity_id")
+    if eid is None:
+        raise ValueError("缺少 entity_id（左视立绘只能给已存在的角色补）")
+    preset = params.get("style_preset") or "anime_2d"
+    slots = params.get("slots") or {}
+    if not slots:
+        raise ValueError("角色槽位为空（先出三视图，左侧视图要与三视图同一套词）")
+    lifelike = bool(params.get("lifelike", True))
+    full = bool(params.get("lifelike_full", False))
+
+    model_key, model = await pick_model("portrait", params.get("prefer_tier"),
+                                        params.get("model_key"),
+                                        style_family=style_family(preset),
+                                        allowed_families=_supported_families("portrait"))
+    task.model_key = model_key
+    task.vram_gb = model["vram_gb"]
+    family = model.get("family", "sdxl")
+    template_name = FAMILY_TEMPLATE.get(family, {}).get("portrait", "char_portrait.json")
+
+    seed = int(params.get("seed") or 0) or random.randint(0, 2 ** 31 - 1)
+    w, h = 640, 960
+    comfy = ComfyUIAdapter()
+    save_root = ASSETS_ROOT / str(pid) / "assets"
+    save_root.mkdir(parents=True, exist_ok=True)
+
+    update_progress(db, task, 0.1, "左视立绘（270°）：独立采样，不做镜像、不做旋转编辑")
+    prompt = character_view_prompt(slots, preset, "left", lifelike, full)
+    neg = f"{NEGATIVE}, {CHAR_VIEW_NEG}"
+    extra = char_view_neg_extra(slots, preset)
+    if extra:
+        neg += f", {extra}"
+    overrides = {
+        "positive_text": prompt,
+        "negative_text": neg,
+        "EmptyLatentImage.width": w,
+        "EmptyLatentImage.height": h,
+        "KSampler.seed": seed,
+    }
+    if family == "sdxl":
+        overrides["CheckpointLoaderSimple.ckpt_name"] = model["weight"]
+    elif family in ("flux2_klein", "qwen_image"):
+        overrides["UNETLoader.unet_name"] = model["weight"]
+
+    wf = comfy.apply_overrides(comfy.load_template(template_name), overrides)
+    out = await comfy.run(wf, filename_prefix=f"drama_studio/p{pid}_view_left",
+                          save_root=save_root, timeout=600)
+    if not out:
+        raise RuntimeError("左视立绘没有产出文件（ComfyUI 返回空）")
+    path = Path(out[0])
+
+    # 记进立绘索引（只补 left 这一格，front/side/back 不动）
+    try:
+        from .shot_service import _view_index_patch
+        _view_index_patch(save_root, eid, left=path.name)
+    except Exception as e:
+        print(f"[B3] 写 left 索引失败（不阻断）：{e}", flush=True)
+
+    img = AssetImage(project_id=pid, kind="base_look", character_id=int(eid),
+                     file_path=str(path), prompt=prompt,
+                     meta_json=json.dumps({"compose": "left_view", "view": "left",
+                                           "ratio": "2:3", "views": ["left"],
+                                           "entity_type": "character", "entity_id": int(eid),
+                                           "seed": seed, "model_key": model_key},
+                                          ensure_ascii=False))
+    db.add(img)
+    db.commit()
+    db.refresh(img)
+    update_progress(db, task, 1.0, "左视立绘完成")
+    await comfy.free_memory()
+    return {"asset_id": img.id, "character_id": int(eid), "path": str(path),
+            "view": "left", "model_key": model_key, "seed": seed}
+
+
 # ── #362 角色衣橱：一个角色 8 套服装（换装用）─────────────────────────────
 # 用户口径：「像场景设计图组合一样，在角色"三视图+特写"图这边再加一组关联角色人物的
 # 8 个服装图，用于不同场景换装。」

@@ -2426,13 +2426,38 @@ def _view_index_write(dir_: Path, eid, front: str, side: str, back: str,
         return
     try:
         d = _view_index_read(dir_)
-        d[str(int(eid))] = {"front": Path(front).name, "side": Path(side).name,
-                            "back": Path(back).name, "sheet": Path(sheet).name,
-                            "face": Path(face).name}
+        # 【B3-②】合并而不是整条覆盖：left 是事后单独补的一张，重出三视图时不能把它冲掉
+        ent = d.get(str(int(eid))) or {}
+        ent.update({"front": Path(front).name, "side": Path(side).name,
+                    "back": Path(back).name, "sheet": Path(sheet).name,
+                    "face": Path(face).name})
+        d[str(int(eid))] = ent
         (dir_ / VIEW_INDEX_NAME).write_text(
             json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
     except Exception as e:
         print(f"[outfit] 写 {VIEW_INDEX_NAME} 失败（不阻断）：{e}", flush=True)
+
+
+def _view_index_patch(dir_: Path, eid, **kv) -> None:
+    """给已有的角色条目补格子（不重写 front/side/back/sheet/face）。
+
+    B3-② 左视立绘是**事后单独补**的一张，不经过三视图拼版，所以不能用
+    `_view_index_write`（它要求同时给齐 front/side/back）。这里只合并传入的键：
+    `_view_index_patch(assets, 78, left="p29_view_left_00002_.png")`。
+    """
+    if eid is None:
+        return
+    try:
+        d = _view_index_read(dir_)
+        ent = d.get(str(int(eid))) or {}
+        for k, v in kv.items():
+            if v:
+                ent[k] = str(v)
+        d[str(int(eid))] = ent
+        (dir_ / VIEW_INDEX_NAME).write_text(
+            json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:
+        print(f"[B3] 补写 {VIEW_INDEX_NAME} 失败（不阻断）：{e}", flush=True)
 
 
 def _is_single_standing(cand: Path) -> bool:
