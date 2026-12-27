@@ -1,5 +1,45 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **#394 本地 LLM 扩档：Gemma4 / DeepSeek 进 Ollama + 按角色自适应选型（2026-12-27）**
+
+  口径是用户给的硬要求：**离线纯本地、无 token、无收费**，所以只走 Ollama 本地权重。
+  细节与实测表在 `docs/local-llm.md`，这里只记结论与踩坑。
+
+  **先说清楚一件事**：Gemini **没有开源权重**（registry 里 `gemini`/`gemini3` 都是 404），
+  「本地 gemini」这一档只能落到 Google 的 **Gemma 家族**，本轮装的是 `gemma4:e2b`（4.6B）。
+  它不是 Gemini，文本水平就是 4B 级开源模型，交付时不能按 Gemini 的预期讲。
+
+  **装了什么**：`gemma4:e2b` 4.59GB、`deepseek-r1:7b` 4.68GB、`deepseek-r1:8b` 5.23GB。
+
+  **选型从"一个写死档位"改成"按角色 + 显存 + 本机实测"**（新模块 `services/llm_router.py`）：
+  五个角色 `script / breakdown / plan / qc / repair`，各自看显存能否塞下（权重 + KV + 缓冲，
+  塞不下先压 `num_ctx`），再用 `data/llm_bench.json` 里的本机实测分排序，面板可钉死。
+  适配器 `effective_model(role, chars)`、`ctx_for()`、`shot_pipeline.plan_model()/shot_model()`、
+  `frame_qc.qc_model()` 全部接到路由上；新增 `GET /api/llm/models` 与 `POST /api/llm/bench`。
+
+  实测（8GB 卡，`tools/llm_bench.py`）：`gemma4:e2b` 3 镜 JSON 0.92s、**12 镜长 JSON 给满 12 镜 4.25s**、
+  163 tok/s、prefill 4078 tok/s；`qwen3.5:4b` 3 镜题全对但 **12 镜题只给 3 镜**；`deepseek-r1:7b`
+  能用但只有 4.17 tok/s（4.7GB 权重几乎吃满 8GB 卡）；`deepseek-r1:8b` **chat 通道零输出**。
+  当前路由：`script→qwen3.5:4b`（文笔不可自动评分，只给推荐）、`breakdown/plan/repair→gemma4:e2b`、
+  `qc→qwen3-vl:2b`。
+
+  五条硬教训：
+
+  1. **`deepseek-r1:8b` 的 chat 模板是坏的**：`/api/chat` 连 `你好` 都 180s 零 token，
+     同模型 `/api/generate`(raw) 86s 能出 24 token —— 坏在 GGUF 模板（`[completion thinking]`），
+     不是显存也不是权重。已进 `llm_router.CHAT_BROKEN`，自动选型永久排除并在 `unusable` 里给原因。
+  2. **`gemma4` 不能拿去跑 QC**：三张人工 PASS 的帧判掉两张，理由是"要 3D 渲染，画面是手绘插画"
+     这种画风误读；`qwen3-vl:2b` 的 fail 判与人工一致。故 `qc` 角色只看 `qc_ok`、不给速度加分。
+  3. **带 vision 的模型要扣投影器**：`gemma4:e2b` 4.6GB 里 0.9GB 是视觉投影器，跑文本不加载，
+     不扣会判"塞不下"而降级误选。
+  4. **bench 必须自己卸 ComfyUI**：不卸只剩几百 MB，7b 预热 5 分钟不出第一个 token，会被测成"模型不行"。
+     另 `--quick` 只量结构化一项，直接覆盖会把 `long_json_ok/prefill/prose` 冲成 None，现按旧记录打底合并。
+  5. **`think:false` 要显式传**：gemma4 不传会烧 1208 字思考到 `done=length`、content 为空；
+     deepseek-r1 的 `think:false` 实际不生效（仍写 510 字思考）。
+
+  遗留：前端选型面板未做；没跑过真项目 `/api/projects/{pid}/breakdown` 端到端；
+  `gemma4:latest/12b` 未拉未比；bench 分没有时间衰减。
+
 - **#393 从 PR / AE 借功能：FCPXML 改由剪辑工程导出 + 时间线标记（2026-12-27）**
 
   对着 Premiere Pro / After Effects 的功能面复核了剪辑→交付这一环，结论写在

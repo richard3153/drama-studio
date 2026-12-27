@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+import subprocess
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -245,6 +246,8 @@ async def settings_get():
             "accel.video_steps": "即时生效（下次提交采样参数）",
             "accel.attention": "需重启 ComfyUI 生效（面板「重启 ComfyUI」即带 --use-sage-attention 拉起；sage 需已安装 sageattention）",
             "server.ollama_model": "即时生效（下一次剧本/拆解调用即换模型）",
+            # 【#394】按角色分开选档后，面板改 llm.* 同样是即时生效
+            "llm.*": "即时生效（下一次剧本/拆解/切镜/质检按新档选模；留空或 auto = 交给路由按显存+实测挑）",
             "server.comfyui_dir": "需重启 ComfyUI 生效（安装目录与 python 解释器按它重算）",
             "server.extra_model_paths": "需重启 ComfyUI 生效（启动参数 --extra-model-paths-config 按它重算）",
             "server.comfyui_url": "需重启后端生效（服务地址在进程启动时写入环境变量）",
@@ -448,6 +451,44 @@ def settings_put(body: dict):
 def settings_loras():
     from . import settings as S
     return {"dir": S.get("lora", "dir"), "loras": _scan_loras()}
+
+
+# ---------- 本地 LLM 选型（#394） ----------
+
+@router.get("/llm/models")
+def llm_models():
+    """本地 LLM 选型视图：每个角色现在选的是哪个模型、为什么、还有什么候选。
+
+    【为什么要有这个接口】以前「用哪个 LLM」只有一个 `server.ollama_model`，
+    面板上看不出"这台 8G 卡到底能跑哪个"、"为什么质检是 2b 而拆解是 4b"。
+    现在按角色分开给：剧本（要文笔）/ 拆解（要长 JSON）/ 切镜（要快）/ 质检（要 vision），
+    每个角色都带候选的实测分与显存账（`est_gb` vs `可用`），换模型前就能判断值不值。
+    """
+    from .services import llm_router
+    return llm_router.report()
+
+
+@router.post("/llm/bench")
+def llm_bench(body: dict = Body(default={})):
+    """跑本机实测（结构化 JSON / 创意长文 / 长上下文 prefill），写 `data/llm_bench.json`。
+
+    同步执行（每个模型 1~3 分钟），前端请用异步/轮询，不要在页面加载时调。
+    """
+    import sys as _sys
+    models = [m for m in (body.get("models") or []) if isinstance(m, str) and m.strip()]
+    quick = bool(body.get("quick"))
+    scripts = [str(Path(__file__).resolve().parent.parent / "tools" / "llm_bench.py")]
+    cmd = [_sys.executable, scripts[0]] + models + (["--quick"] if quick else [])
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=3600,
+                           cwd=str(Path(__file__).resolve().parent.parent))
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "实测超时（>1 小时），缩小到单个模型再试")
+    if p.returncode != 0:
+        raise HTTPException(500, (p.stderr or p.stdout or "实测脚本失败")[-800:])
+    from .services import llm_router
+    llm_router.installed(force=True)
+    return {"ok": True, "tail": (p.stdout or "")[-1500:], "bench": llm_router.report()["bench"]}
 
 
 @router.post("/settings/restart-comfy")

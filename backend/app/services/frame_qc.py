@@ -69,7 +69,19 @@ _TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
 
 
 def qc_model() -> str:
-    return (app_settings.get("server", "qc_model") or "").strip() or QC_MODEL_DEFAULT
+    """质检模型：【#394】走 `qc` 角色（必须 vision，且 8GB 卡上只有 2b 级能全上 GPU）。
+
+    优先级：`server.qc_model` 手填 > `llm.qc_model` > 路由挑 > 默认 qwen3-vl:2b。
+    路由挂掉也不会让质检停摆——直接回落默认档。
+    """
+    pinned = (app_settings.get("llm", "qc_model") or "").strip()
+    if pinned and pinned.lower() != "auto":
+        return pinned
+    try:
+        from . import llm_router
+        return llm_router.pick("qc", 900)[0] or QC_MODEL_DEFAULT
+    except Exception:
+        return (app_settings.get("server", "qc_model") or "").strip() or QC_MODEL_DEFAULT
 
 
 # ---------------------------------------------------------------- 图像预处理

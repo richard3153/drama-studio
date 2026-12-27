@@ -140,6 +140,18 @@ DEFAULTS: dict[str, Any] = {
         # 抬到 20 步（16-24 区间实测可用）。开着蒸馏时工作流自带 4 步，这个值不参与。
         "video_steps": 20,
     },
+    # 【#394】本地 LLM 选型（视觉/拆解/剧本各自一档，见 services/llm_router.py）。
+    # 留空或 auto = 交给路由按「角色 + 显存 + 实测分」自己挑；填具体模型名 = 钉死这一档。
+    # 之所以单独一组：LLM 是**唯一完全不烧 ComfyUI、可以换供应商**的一环，
+    # 而三处调用（剧本长文 / 拆解长 JSON / 看图质检）对模型的要求根本不兼容。
+    "llm": {
+        "script_model": "",      # 剧本/大纲：要文笔与长段连贯
+        "breakdown_model": "",   # 拆解：一次 12~25 镜的长 JSON
+        "plan_model": "",        # 切镜表：短 JSON，越快越好
+        "qc_model": "",          # 首帧质检：必须 vision
+        "repair_model": "",      # JSON 修补：小模型够用
+        "ban": "",               # 黑名单（逗号分隔），比如某版模型复读就写进来
+    },
     # 元素特效（fx_engine）——**#197 起默认不再生成画面内容**。
     # 历史：原来出片后逐帧合成雨雪雷电，理由是"让模型自己画雨，雨丝逐帧变形闪烁，
     # 糊成一片；程序层是确定性渲染，不会抖"。
@@ -227,6 +239,8 @@ _ALLOWED = {
            "contact_grip_hold", "contact_push",
            "flare_enabled", "flare_gain", "flare_ghosts", "flare_streak", "flare_veil"},
     "queue": {"light_concurrency"},
+    "llm": {"script_model", "breakdown_model", "plan_model", "qc_model",
+            "repair_model", "ban"},
 }
 
 

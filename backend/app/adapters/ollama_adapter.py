@@ -72,9 +72,32 @@ async def _comfy_yield(max_wait: float = 60.0) -> None:
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
-def effective_model() -> str:
-    """当前生效的 LLM 档：后台配置面板 > 适配器默认（qwen3.5:4b）。"""
+def effective_model(role: str = "script", chars: int = 0) -> str:
+    """当前生效的 LLM 档。
+
+    【#394】以前就是"后台配置里那一个 ollama_model"，所有角色共用一个模型。
+    现在交给 `llm_router.pick(role)`：按角色（剧本/拆解/切镜/质检/修补）+ 当前显存
+    + 本机实测分来挑，面板里 `llm.<role>_model` 写了就钉死。
+    Ollama 没起/一个模型都没装时，仍然回落到 `server.ollama_model`（默认 qwen3.5:4b），
+    行为与旧版一致，不会因为路由器自身出错把剧本环节拖死。
+    """
+    try:
+        from ..services import llm_router
+        model, _ctx, _why = llm_router.pick(role, chars)
+        if model:
+            return model
+    except Exception:
+        pass
     return (app_settings.get("server", "ollama_model") or "").strip() or "qwen3.5:4b"
+
+
+def ctx_for(model: str, chars: int = 0, want: int = 8192) -> int:
+    """按显存给 num_ctx 收口（#394）。见 llm_router.fit_ctx 里的标定与取舍。"""
+    try:
+        from ..services import llm_router
+        return llm_router.fit_ctx(model, min(want, llm_router.need_ctx(chars)))
+    except Exception:
+        return want
 
 
 def _strip_think(text: str) -> str:
@@ -92,6 +115,10 @@ class OllamaAdapter:
                    num_predict: int | None = None,
                    disable_think: bool = True) -> str:
         model = (model or "").strip() or effective_model()
+        # 【#394】上下文按显存+提示词长度收口：调用方仍可传 8192，但真装不下时
+        # 会自动压到装得下的档——宁可变小，也不要"46% 落 CPU、单次 >120s"的白等
+        # （qwen3:8b 默认 40k 那次事故）。压不动的极端情况留给 Ollama 自己分页。
+        num_ctx = ctx_for(model, len(prompt or "") + len(system or ""), num_ctx)
         # 【#193 现场】超时原来写死 600s，拆解一次要出 12~25 镜 JSON（num_predict=12288），
         # 本地 4B 模型写满这段预算要 20 分钟以上 → 连接读超时 → 重试 3 次共 32 分钟，
         # 最后报错只有一个空的 "LLM 结构化输出失败:"（httpx.TimeoutException 的 str 是空串）。

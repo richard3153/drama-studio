@@ -301,10 +301,15 @@ POST 到 `/prompt`，再轮询 `/history` 取产物。所以「装好它 + 让�
 # 装好后默认就在 127.0.0.1:11434；确认活着
 curl http://127.0.0.1:11434/api/tags
 
-ollama pull qwen3.5:4b    # 大纲 / 剧本 / 拆解 / 续写（8G 卡默认档）
+ollama pull qwen3.5:4b    # 大纲 / 剧本 / 续写（8G 卡默认档）
 ollama pull qwen3-vl:2b   # 首帧质检的视觉模型（对照镜头卡看画面）
+ollama pull gemma4:e2b    # 拆解 / 切镜 / JSON 修补：长 JSON 不漏镜，8G 卡上 163 tok/s（推荐）
 # 16G 以上显存可再拉 ollama pull qwen3:8b，并把 ollama_model 换成它
 ```
+
+> 关于「本地跑 Gemini」：Gemini **没有开源权重**，本地能跑的 Google 系只有 Gemma，
+> `gemma4` 就是它的新一代（见 `docs/local-llm.md`）。DeepSeek 系在 8G 卡上不划算——
+> `deepseek-r1:8b` 的 chat 模板在本机 Ollama 下直接挂死，`7b` 能跑但只有 4 tok/s，只作离线备用。
 
 **2. 怎么和程序关联**
 
@@ -314,6 +319,8 @@ ollama pull qwen3-vl:2b   # 首帧质检的视觉模型（对照镜头卡看画�
 | 文本模型 | — | `ollama_model` | `qwen3.5:4b` |
 | 质检视觉模型 | — | `qc_model` | `qwen3-vl:2b` |
 | 上卡层数 | — | `ollama_num_gpu` | 留空（Ollama 自动分层）；填 `0` = 纯 CPU |
+| 分角色模型 | — | `llm.script_model` / `breakdown_model` / `plan_model` / `qc_model` / `repair_model` | 留空 = 自动按显存与实测分选（见 `docs/local-llm.md`） |
+| 选型黑名单 | — | `llm.ban` | 留空；逗号分隔的模型名，自动选型永不选 |
 
 `ollama_model` 改了**立即生效**（每次调用都读后台配置），不用重启后端；`ollama_url` 改完要重启后端。
 
@@ -375,6 +382,44 @@ PATH 已还原。实测数据与卡点（包括"为什么接不了本机 Ollama"
 | `paused` | 手动暂停 | 「继续」从断点跑 |
 | `interrupted` | 服务重启/断电打断 | 「继续」直接续跑（不是失败） |
 | `failed` | 真失败，带错误 | 「重试」；同一参数重试仍失败就查 `_server.err.log` |
+
+---
+
+## 本轮（#394，2026-12-27）本地 LLM 扩档：Gemma4 / DeepSeek 进 Ollama，选型改成按角色自适应
+
+口径是硬要求：**离线纯本地、无 token、无收费**，所以只走 Ollama 本地权重，任何云 API 都不碰。
+
+**先把一件事说清**：Gemini **没有开源权重**（Ollama registry 里 `gemini`/`gemini3` 都是 404），
+「本地 gemini」这一档只能落到 Google 的 **Gemma 家族**——本轮装的是 `gemma4:e2b`（4.6B）。
+它不是 Gemini，文本就是 4B 级开源模型的水平。
+
+**装了三档**：`gemma4:e2b` 4.59GB、`deepseek-r1:7b` 4.68GB、`deepseek-r1:8b` 5.23GB。
+
+**选型从"一个写死档位"改成"按角色 + 显存 + 本机实测"**。程序里 LLM 出现五处，需求各不相同：
+剧本要文笔、拆解要长 JSON 不漏镜、质检要能看图——用一个 `ollama_model` 顶所有角色必然拧巴。
+新模块 `services/llm_router.py`：先看显存能不能塞下（权重 + KV + 缓冲，塞不下先压 `num_ctx`），
+再用 `backend/data/llm_bench.json` 里**本机实测分**排序，没实测的退回家族先验，面板里可钉死。
+新增 `GET /api/llm/models`（各角色选型 + 候选表 + 显存估算）与 `POST /api/llm/bench`（跑实测）。
+
+实测（RTX 4070 Laptop 8GB）：
+
+| 模型 | 3 镜 JSON | **12 镜长 JSON** | 生成 | 结论 |
+| --- | --- | --- | --- | --- |
+| `gemma4:e2b` | ✅ 0.92s | ✅ **给满 12 镜 4.25s** | **163 tok/s** | 拆解/切镜/修补定档 |
+| `qwen3.5:4b` | ✅ | ❌ **只给 3 镜** | 17 tok/s | 剧本沿用（文笔分不出自动高低） |
+| `deepseek-r1:7b` | ✅ 100s+ | ❌ ctx 2048 跑不完 | 4.17 tok/s | chat 正常但卡装不下，离线备用 |
+| `deepseek-r1:8b` | — | — | **chat 零输出** | GGUF 模板坏，永久排除 |
+
+「12 镜长 JSON」是这轮最值钱的一项：3 镜小题所有模型都对，但真实拆解是 4k 字 + 12~25 镜，
+**qwen3.5:4b 在这题上只给 3 镜**——拆解"漏镜"的根因就在这里，小题目测不出来。
+
+三条硬教训：`deepseek-r1:8b` 的 chat 模板是坏的（`/api/chat` 180s 零 token，同模型 `/api/generate`
+86s 能出) —— 已登记 `CHAT_BROKEN` 永久排除，接口的 `unusable` 字段给原因；**`gemma4` 不能拿去跑
+QC**（三张人工 PASS 的帧判掉两张，理由是"要 3D 渲染，画面是手绘插画"这种画风误读）；**带 vision
+的模型要扣视觉投影器**（gemma4 4.6GB 里 0.9GB 是投影器，跑文本不加载，不扣会被判"塞不下"而降级）。
+
+细节与全部实测数据在 `docs/local-llm.md`。遗留：前端选型面板未做；没跑过真项目的
+`/api/projects/{pid}/breakdown` 端到端；`gemma4:latest/12b` 未拉未比。
 
 ---
 

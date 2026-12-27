@@ -144,23 +144,30 @@ def _ollama_models() -> list[str]:
 
 
 def plan_model() -> str:
-    """层 2（切镜）模型：默认跟全局配置档（4b）。
+    """层 2（切镜）模型：【#394】交给 llm_router 按 `plan` 角色挑。
 
-    【2026-12-17 实测纠正】原本想用 8b 换"不漏镜"，但这台 8GB 卡上 8b + 8k 上下文
-    会往 CPU 掉页：一次 1600 token 的镜头表跑了 5 分钟还没收尾（GPU 100% 但 tok/s
-    掉到个位数）。4b 同任务 12.5~20s，而且带切镜规则后要求 3 镜就真给 3 镜。
-    16G 以上的卡可以在后台把 `breakdown_plan_model` 设成 qwen3:8b 再试。
+    历史（仍作参考）：这台 8GB 卡上 8b + 8k 上下文会往 CPU 掉页，一次 1600 token 的
+    镜头表能跑 5 分钟；4b 同任务 12.5~20s。现在路由器把"塞不塞得进显存"算进去了，
+    面板里 `server.breakdown_plan_model` 或 `llm.plan_model` 写了就钉死。
     """
-    want = _setting("breakdown_plan_model", "")
+    want = (_setting("breakdown_plan_model", "") or "").strip()
     models = _ollama_models()
     if want and (not models or want in models):
         return want
-    return effective_model()
+    try:
+        from . import llm_router
+        return llm_router.pick("plan", 1600)[0]
+    except Exception:
+        return effective_model()
 
 
 def shot_model() -> str:
-    """层 3（单镜画面）模型：默认用全局配置档（4b 足够，实测 5.8s/镜）。"""
-    return effective_model()
+    """层 3（单镜画面）模型：走 `breakdown` 角色（同一个长 JSON 链路）。"""
+    try:
+        from . import llm_router
+        return llm_router.pick("breakdown", 2000)[0]
+    except Exception:
+        return effective_model()
 
 
 def _assets_text(assets: dict) -> str:
