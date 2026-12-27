@@ -49,11 +49,11 @@ ROLE_SPEC: dict[str, dict[str, Any]] = {
         # 创意长文：指令遵循 + 不复读 + 中文文笔。R1 类推理模型会把预算烧在思考上、
         # 正文变"分析报告"，所以排最后。
         "prior": ["gemma4", "qwen3.5", "gemma3", "qwen3", "deepseek-r1"],
-        # 【刻意不自动切】文笔好坏没法自动打分，`prose_ok` 只量"有没有整块复读"。
-        # 实测同一题：gemma4:e2b 严格 8 行、但句子像条目（"惊恐的尖叫，木偶指向暗处"），
-        # qwen3.5:4b 少给一行、但画面感更好（"死寂声音低语"）。这种差别只能人判，
-        # 所以脚本角色默认沿用 `server.ollama_model`，路由只在面板里给出推荐与实测数据，
-        # 想换就在 `llm.script_model` 里写死——别让"自动优化"把你的文风悄悄换掉。
+        # 【用户口径 2026-12-27】分集大纲/本集剧本默认 gemma4:e4b，qwen3.5:4b 备选。
+        # 依据 `data/llm_role_eval.json`：三道生产题（大纲/剧本/拆解）gemma4:e4b 合计 93 分、
+        # decode 53~87 tok/s；qwen3.5:4b 85 分、11~13 tok/s（T2 剧本只写 422 字就自己收尾）。
+        # 路由仍不自动按分切换文笔角色，只按这条**固定优先链**走，保证"今天写的和昨天一样"。
+        "prefer": ["gemma4:e4b", "qwen3.5:4b"],
         "auto": False,
         "setting": "script_model",
         "fallback": "ollama_model",
@@ -66,6 +66,9 @@ ROLE_SPEC: dict[str, dict[str, Any]] = {
         # 拆解是"4k 字提示词 + 12~25 镜输出"，prefill 权重给足（差 8 倍实测见 _score）
         "prefill_w": 0.01,
         "prior": ["gemma4", "qwen3.5", "gemma3", "qwen3", "deepseek-r1"],
+        # 同上：结构化拆解默认 gemma4:e4b，qwen3.5:4b 备选（两者 T3 都是 100 分，
+        # 但 gemma 的 prefill 快 8 倍，4k 字提示词下就是 30s 与 4 分钟的差别）
+        "prefer": ["gemma4:e4b", "qwen3.5:4b"],
         "setting": "breakdown_model",
         "fallback": "breakdown_plan_model",
     },
@@ -76,6 +79,11 @@ ROLE_SPEC: dict[str, dict[str, Any]] = {
         "chars": 1600,
         "prefill_w": 0.008,
         "prior": ["gemma4:e2b", "qwen3.5:4b", "qwen3.5:2b", "gemma4", "qwen3", "deepseek-r1"],
+        # `breakdown_mode=pipeline` 时，**场次→镜头这张主表就是这一层出的**，
+        # 所以"结构化拆解默认 gemma4:e4b"必须落到这里，否则拆解实际还是 e2b。
+        # 代价是这一层从 e2b（163 tok/s）换成 e4b（66 tok/s），一张 1800 token 的镜头表
+        # 约 24s → 60s。要速度回退，在面板 `llm.plan_model` 钉 `gemma4:e2b` 即可。
+        "prefer": ["gemma4:e4b", "qwen3.5:4b"],
         "setting": "plan_model",
         "fallback": "breakdown_plan_model",
     },
@@ -261,12 +269,29 @@ def free_budget_gb() -> float:
     return max(0.0, free)
 
 
+def cpu_mode() -> bool:
+    """本机是否被钉成"纯 CPU 跑 LLM"（`server.ollama_num_gpu = 0`）。
+
+    为什么单列一个函数：显存账在 CPU 档下**完全不适用**。P29 现场就是 `num_gpu: '0'`
+    （GPU 路径曾崩在 `CUDA error: device kernel image is invalid`），而 `fit_ctx` 只看
+    显存 → gemma4:e4b 权重 6.6GB 比可用预算 5.2GB 大，直接被压到 2048 上下文。
+    拆解一次要吃 4k 字提示词（≈2.6k token）+ 4k 输出，2048 会把它截成半截 JSON。
+    CPU 档下改看内存（本机 63.6GB），够就按需求给满。
+    """
+    return (app_settings.get("server", "ollama_num_gpu") or "").strip() == "0"
+
+
 def fit_ctx(model: str, want: int = MAX_CTX) -> int:
     """把 num_ctx 压到"塞得进显存"的最大值。
 
     这是这套链路里**最划算的一个旋钮**：同样是 qwen3:8b，40k 上下文要 11GB（46% 落 CPU、
     单次 >120s），压到 8k 就全上 GPU。上下文不是越大越好，够装提示词 + 输出预算就够。
+
+    CPU 档（`num_gpu=0`）不走显存账：给满 `want`（上限 MAX_CTX），见 `cpu_mode()`。
     """
+    want = int(max(MIN_CTX, min(want, MAX_CTX)))
+    if cpu_mode():
+        return int(want // 512 * 512)
     budget = free_budget_gb()
     if budget <= 0:
         return min(max(MIN_CTX, 4096), max(want, MIN_CTX))
@@ -386,7 +411,7 @@ def candidates(role: str) -> list[dict]:
 def pick(role: str, chars: int = 0) -> tuple[str, int, str]:
     """选一个角色该用的模型 → (model, num_ctx, 理由)。
 
-    优先级：面板钉死 > （能全上显存 → 高分）> 小模型兜底 > 全局默认档。
+    优先级：面板钉死 > 角色固定优先链（`prefer`，只认装了的）> 能全上显存的高分 > 全局默认档。
     永不抛异常：Ollama 挂了就返回配置里的默认名，让上层照旧报它自己的错。
     """
     spec = ROLE_SPEC.get(role) or ROLE_SPEC["script"]
@@ -398,6 +423,22 @@ def pick(role: str, chars: int = 0) -> tuple[str, int, str]:
         if not ins or want in ins:
             ctx = fit_ctx(want, need_ctx(chars or spec["chars"]))
             return want, ctx, f"面板指定 {role}_model={want}（num_ctx 按显存压到 {ctx}）"
+
+    # 1.5) 角色固定优先链：默认档 → 备选档，写死顺序、不参与打分排序。
+    #      为什么单独一层：这三件事（大纲/剧本/拆解）要的是"稳定出同一种东西"，
+    #      不是"每次跑分最高的那个"。装了就按链走，一个都没装才往后面的逻辑落。
+    prefer = [m for m in (spec.get("prefer") or []) if m]
+    if prefer:
+        for i, name in enumerate(prefer):
+            if ins and name not in ins:
+                continue
+            ctx = fit_ctx(name, need_ctx(chars or spec["chars"]))
+            tag = "默认档" if i == 0 else f"备选档 {i}"
+            why = f"{spec['label']}：{tag} {name}"
+            if i:
+                why += f"（首选 {prefer[0]} 未安装）"
+            why += f"，num_ctx {ctx}"
+            return name, ctx, why
 
     rows = candidates(role)
 
