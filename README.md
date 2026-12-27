@@ -353,9 +353,10 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 
 ### 本地编码 Agent（Codex CLI / Claude Code）
 
-两个终端里的编码 Agent 已装到 `%APPDATA%\npm`（用户 PATH），在仓库根目录直接 `codex` / `claude`
-即可读到 `AGENTS.md`（仓库说明）与 `CLAUDE.md`。认证方式、能做什么、以及"本地模型这一档为什么只通了
-一半"，见 `docs/local-agents.md`。
+评估过、**未采用**：两家都要付费额度（订阅或 API 计费），按本项目"要额度就卸载"的口径已全部卸载、
+PATH 已还原。实测数据与卡点（包括"为什么接不了本机 Ollama"）留档在 `docs/local-agents.md`。
+仓库里的 `AGENTS.md`（环境硬事实 / 接口速查 / 改卡三铁律）与 `CLAUDE.md` 保留——对任何编码 Agent
+都是有用的上下文。
 
 ### 常驻与自启
 

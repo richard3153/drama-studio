@@ -1,19 +1,22 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
-- **#392 接入本地 Codex CLI 与 Claude Code（2026-12-27）**
+- **#392 评估本地 Codex CLI / Claude Code：都要付费额度，按口径卸载（2026-12-27）**
 
-  两个终端编码 Agent 装成用户级全局（`%APPDATA%\npm`，已进用户 PATH）：`codex-cli 0.180.0`、
-  `Claude Code 2.1.358`。仓库侧补 `AGENTS.md`（环境硬事实 / 接口速查 / 改卡三铁律 / Qwen 通道硬边界）、
-  `CLAUDE.md`（指向 AGENTS.md + PowerShell-only 补充）、`docs/local-agents.md`（安装、认证、用法）。
+  试装并实测：`codex-cli 0.180.0`、`Claude Code 2.1.358`（走 npmmirror，装到 `%APPDATA%\npm`）。
+  两家都**必须**有额度才能干活——Codex 只有 ChatGPT 订阅 OAuth 或 `OPENAI_API_KEY`，Claude Code
+  未登录直接 `Not logged in · Please run /login`。按"要额度就卸载"的口径全部卸掉，用户 PATH 还原，
+  沙箱运行时的软链与 `~/.codex` 备份一并清掉。
 
-  实测边界，两条路都堵：`codex exec --oss -m <自建派生模型>` 会先按名字去 registry 校验收不到；
-  改用自定义 provider 时 0.180 只认 `wire_api="responses"`，Ollama 只给 `/v1/chat/completions`，
-  配置阶段就报错。要跑纯本地模型必须在中间加 Responses→Chat 的代理，本轮没做（也不动全局
-  `OLLAMA_CONTEXT_LENGTH`，本机 Ollama 还被文本链路用着）。
+  留档两条硬事实（写进 `docs/local-agents.md`）：
 
-  顺带测清楚本机显存边界：`qwen3:8b` 默认 40k 上下文 → 11GB、46% 落 CPU、>120s 超时；
-  派生 `qwen35-8k`（num_ctx 8192）可压回纯 GPU，24 token/1.2s。
+  1. **Codex 0.180 接不了本机 Ollama**——`--oss` 会按模型名去 registry 校验（自建派生模型校验不过），
+     改自定义 provider 又只认 `wire_api="responses"`，Ollama 只给 `/v1/chat/completions`。要走通必须
+     加 Responses→Chat 代理。
+  2. **本机显存边界**——`qwen3:8b` 默认 40k 上下文实占 11GB、46% 落 CPU、单次 >120s 超时；
+     派生 `qwen35-8k`（num_ctx 8192）可压回纯 GPU，24 token/1.2s。思考型模型 `max_tokens` 给小了
+     会只剩 thinking、content 为空。
 
+  保留 `AGENTS.md` / `CLAUDE.md`：这是给任何编码 Agent 的仓库上下文，与是否装 CLI 无关。
 - **#391 新风格冒烟（二）：黏土定格 `clay_stopmotion` 全链路，12 处修复（2026-12-27）**
 
   换第六种风格跑冒烟（P30，童话寓言，9:16，25 实镜）。这条风格把链路里几条长期潜伏的问题照了出来：
