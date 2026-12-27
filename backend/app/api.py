@@ -25,6 +25,7 @@ from .scheduler.vram import comfy_free_vram_gb, registry
 from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service, cutout_cpu, asr_service, face_restore_service
+from .services import image_story
 from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx, video_retake
 from .services import craft_rules
 from .services import motion_graphics
@@ -1004,6 +1005,7 @@ async def _run_task(task_id: int):
             "scene_anchor": lambda: asset_service.auto_scene_anchors(db, t, params),
             "outline": lambda: script_service.generate_outline(db, t, params),
             "continue_outline": lambda: script_service.continue_outline(db, t, params),
+            "outline_images": lambda: image_story.outline_from_images(db, t, params),
             "script": lambda: script_service.write_episode_script(db, t, params),
             "breakdown": lambda: script_service.breakdown_episode(db, t, params),
             "refine": lambda: script_service.refine_text(db, t, params),
@@ -2688,6 +2690,116 @@ async def canvas_upload_ref(pid: int, file: UploadFile = File(...)):
         aid = img.id
     return {"ok": True, "asset_id": aid, "path": str(p),
             "url": f"/api/assets/{aid}/file?p={pid}"}
+
+
+# ---------- #395 创意/大纲：多图 → 分镜 ----------
+# 与「一句话生成分集」并列的第二种起点：用户手上一堆图（草稿/参考图/自拍照着/AI 出的一批图），
+# 要的是"这些图连起来是什么故事、怎么拍成片子"。落成真分镜（图直接作首帧），
+# 而不是只回一段文字——否则下游视频/质检/剪辑全都接不上。见 services/image_story.py。
+
+_OUTLINE_IMG_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+
+
+@router.post("/projects/{pid}/outline/images/upload")
+async def outline_images_upload(pid: int, files: list[UploadFile] = File(...)):
+    """上传一组图（多选），登记成 kind=outline_ref 的资产。只落盘，不烧 GPU。"""
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+    d = ASSETS_ROOT / str(pid) / "outline_imgs"
+    d.mkdir(parents=True, exist_ok=True)
+    out = []
+    for f in files:
+        suffix = Path(f.filename or "").suffix.lower()
+        if suffix not in _OUTLINE_IMG_EXT:
+            raise HTTPException(400, f"不支持的图片格式：{suffix or '未知'}（{f.filename}）")
+        data = await f.read()
+        if not data:
+            raise HTTPException(400, f"空文件：{f.filename}")
+        if len(data) > 24 * 1024 * 1024:
+            raise HTTPException(400, f"图片过大（> 24MB）：{f.filename}")
+        p = d / f"ol_{time.time_ns()}{suffix}"
+        p.write_bytes(data)
+        with SessionLocal() as db:
+            img = AssetImage(project_id=pid, kind="outline_ref", file_path=str(p),
+                             prompt="大纲图片分镜输入",
+                             meta_json=json.dumps({"source": "outline_images",
+                                                   "name": (f.filename or p.name)[:120]},
+                                                  ensure_ascii=False))
+            db.add(img)
+            db.commit()
+            db.refresh(img)
+            out.append({"asset_id": img.id, "name": (f.filename or p.name)[:120],
+                        "url": f"/api/assets/{img.id}/file?p={pid}"})
+    return {"ok": True, "images": out}
+
+
+@router.get("/projects/{pid}/outline/images")
+def outline_images_list(pid: int):
+    """已上传的图（按上传顺序）。刷新页面后前端靠它还原缩略图条。"""
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+        rows = db.scalars(select(AssetImage)
+                          .where(AssetImage.project_id == pid,
+                                 AssetImage.kind == "outline_ref")
+                          .order_by(AssetImage.id)).all()
+        images = []
+        for r in rows:
+            if not Path(r.file_path).is_file():
+                continue                     # 文件被手动删了就不展示（但不删库记录以外的东西）
+            try:
+                name = json.loads(r.meta_json or "{}").get("name") or Path(r.file_path).name
+            except Exception:
+                name = Path(r.file_path).name
+            images.append({"asset_id": r.id, "name": name,
+                           "url": f"/api/assets/{r.id}/file?p={pid}"})
+    return {"images": images}
+
+
+@router.delete("/projects/{pid}/outline/images/{aid}")
+def outline_images_delete(pid: int, aid: int):
+    """从待串联的图里移除一张（删库记录 + 删文件；不影响已生成的分镜）。"""
+    with SessionLocal() as db:
+        a = db.get(AssetImage, aid)
+        if not a or a.project_id != pid or a.kind != "outline_ref":
+            raise HTTPException(404, "图片不存在")
+        p = Path(a.file_path)
+        db.delete(a)
+        db.commit()
+    p.unlink(missing_ok=True)
+    return {"ok": True}
+
+
+class OutlineFromImagesIn(BaseModel):
+    asset_ids: list[int]
+    idea: str = ""          # 一句话创意（可空：不给就按图片自己判断故事）
+    genre: str = ""         # 题材；空则用项目自己的 genre
+
+
+@router.post("/projects/{pid}/outline/from-images")
+async def outline_from_images(pid: int, body: OutlineFromImagesIn):
+    """把选中的图串成一集分镜（异步任务）。产物 = 1 个 Episode + N 个 Shot（图作首帧）。"""
+    if not body.asset_ids:
+        raise HTTPException(400, "请先选择至少 1 张图")
+    with SessionLocal() as db:
+        proj = db.get(Project, pid)
+        if not proj:
+            raise HTTPException(404, "项目不存在")
+        ids = [int(x) for x in body.asset_ids][:image_story.MAX_IMAGES]
+        have = set(db.scalars(select(AssetImage.id)
+                              .where(AssetImage.id.in_(ids),
+                                     AssetImage.project_id == pid,
+                                     AssetImage.kind == "outline_ref")).all())
+        ids = [i for i in ids if i in have]
+        if not ids:
+            raise HTTPException(400, "这些图不属于本项目，请重新上传")
+        params = {"project_id": pid, "asset_ids": ids,
+                  "idea": (body.idea or "").strip(),
+                  "genre": (body.genre or "").strip() or (getattr(proj, "genre", "") or "")}
+        t = task_queue.create_task(db, "outline_images", params)
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "n_images": len(ids)}
 
 
 class TextEditIn(BaseModel):

@@ -151,7 +151,7 @@ edge-tts 在线（零显存零费用），**1262 个 · 11 组**（普通话男�
 | 步 | 页面 | 关键动作 | 主要接口 |
 |---|---|---|---|
 | 1 | 项目 | 建项目、锁风格与题材 | `POST /api/projects`、`PUT /api/projects/{pid}` |
-| 2 | 剧本 | 大纲 → 分集 → 剧本 → 拆解 | `POST /api/projects/{pid}/outline`、`POST /api/episodes/{eid}/breakdown` |
+| 2 | 剧本 | 大纲 → 分集 → 剧本 → 拆解；也可**给一组图直接串成分镜**（每图一镜、图作首帧） | `POST /api/projects/{pid}/outline`、`POST /api/projects/{pid}/outline/from-images`、`POST /api/episodes/{eid}/breakdown` |
 | 3 | 资产 | 候选确认 → 实体入库 → 设计图 | `POST /api/projects/{pid}/confirm-candidates`、`POST /api/regenerate` |
 | 4 | 分镜 | 首帧 / 尾帧 / 视频 / 质检 + 集数卡 | `POST /api/episodes/{eid}/batch-frames`、`POST /api/shots/{sid}/frame`、`POST /api/episodes/{eid}/cards` |
 | 5 | 配音 | 锁音色 → 逐句 TTS → SRT | `POST /api/episodes/{eid}/tts` |
@@ -174,6 +174,12 @@ edge-tts 在线（零显存零费用），**1262 个 · 11 组**（普通话男�
 
 **剧本与结构。** 一句话→高概念→分集大纲→标准剧本；内建爆款结构模板（0–300s 八节拍、每 15–20s 必须给新信息）、
 实体状态账本（人物手里拿什么、身上几道血，跨镜继承）、十套导演/表演方法论（按镜注入，不堆词）。
+
+**也可以从一堆图开始。** 剧本页 ① 卡片底部「🖼 上传图片」多选一组图（草稿/参考图/自拍照着/上一轮出的图），
+点「按图生成分镜」即出**真分镜**：本地视觉模型逐图取证（景别/主体/道具/光影/可拍运动）→ 本地文本模型
+把 N 张图串成一集的因果分镜（一图一镜、图号升序）→ 每镜首帧直接用你那张图，`status=first_ready`，
+接着批量视频/配音/剪辑/成片全都接得上。全程 Ollama 本地，零 token；4 张图端到端约 75s。
+细节与口径见 `docs/image-to-storyboard.md`。
 
 **资产与一致性。** 角色按「角色圣经」六层固化（脸型/发型/肤色/服装/配饰/体态）。
 定妆照走 **21:9 三视图 + 胸像特写**（同一块版里四种角度比例统一，修掉了"三视图和特写比例不一致"的老毛病）；

@@ -2806,6 +2806,73 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
       setEpPage(Math.max(0, Math.floor((list.length - 1) / 5)))   // 跳到新分集所在末页
     } finally { setBusy(false) }
   }
+  // ---------- #395 多图 → 分镜（与「一句话生成分集」并列的第二种起点）----------
+  // 图先上传成 outline_ref 资产（刷新页面能还原缩略图条），点「按图生成分镜」才起任务；
+  // 图片顺序 = 镜头顺序，所以缩略图条支持左右调序。
+  const [imgRefs, setImgRefs] = useState([])
+  const [imgMsg, setImgMsg] = useState('')
+  const loadOutlineImgs = async () => {
+    try {
+      const r = await api(`/projects/${project.id}/outline/images`)
+      setImgRefs(r.images || [])
+    } catch { setImgRefs([]) }
+  }
+  useEffect(() => { loadOutlineImgs() }, [project.id])
+
+  const uploadOutlineImgs = async (e) => {
+    const fs = Array.from(e.target.files || [])
+    e.target.value = ''                        // 允许重复选同一批文件
+    if (!fs.length) return
+    setImgMsg(`上传中… 0/${fs.length}`)
+    try {
+      const fd = new FormData()
+      fs.forEach(f => fd.append('files', f))
+      const r = await fetch(`${API}/projects/${project.id}/outline/images/upload`, { method: 'POST', body: fd })
+      const j = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(j.detail || `HTTP ${r.status}`)
+      setImgRefs(prev => [...prev, ...(j.images || [])])
+      setImgMsg(`已加入 ${(j.images || []).length} 张（共 ${imgRefs.length + (j.images || []).length} 张，顺序即镜头顺序）`)
+    } catch (err) { setImgMsg('上传失败：' + err.message) }
+  }
+  const moveImg = (i, d) => {
+    setImgRefs(prev => {
+      const n = [...prev]; const j = i + d
+      if (j < 0 || j >= n.length) return prev
+      const t = n[i]; n[i] = n[j]; n[j] = t
+      return n
+    })
+  }
+  const delImg = async (i) => {
+    const it = imgRefs[i]
+    if (!it) return
+    setImgRefs(prev => prev.filter((_, k) => k !== i))
+    try { await fetch(`${API}/projects/${project.id}/outline/images/${it.asset_id}`, { method: 'DELETE' }) } catch { /* 单张删失败不打断 */ }
+  }
+  const clearImgs = async () => {
+    const old = imgRefs
+    setImgRefs([])
+    for (const it of old) {
+      try { await fetch(`${API}/projects/${project.id}/outline/images/${it.asset_id}`, { method: 'DELETE' }) } catch { /* 忽略单张 */ }
+    }
+    setImgMsg('已清空待生成的图片')
+  }
+  const genFromImages = async () => {
+    if (!imgRefs.length) return
+    setBusy(true)
+    setImgMsg(`正在读图并串分镜（${imgRefs.length} 张）：本地视觉模型逐图取证 → 文本模型串联，进度看底部任务栏`)
+    try {
+      const r = await post(`/projects/${project.id}/outline/from-images`, {
+        asset_ids: imgRefs.map(x => x.asset_id), idea, genre: project.genre || '',
+      })
+      await pollTask(r.task_id, loadEpisodes)
+      const list = await api(`/projects/${project.id}/episodes`)
+      setEpisodes(list)
+      setEpPage(Math.max(0, Math.floor((list.length - 1) / 5)))   // 跳到新集所在末页
+      setImgMsg(`✔ 已生成第 ${list.length} 集分镜：${list[list.length - 1]?.title || ''}（图已直接作首帧，可直接出视频）`)
+    } catch (e) { setImgMsg('生成失败：' + e.message) }
+    finally { setBusy(false) }
+  }
+
   const saveScript = async () => { await put(`/episodes/${selId}`, { script_text: script }); loadEpisodes() }
   const writeScript = async () => {
     setBusy(true)
@@ -3163,6 +3230,52 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
         {idea.length > 4000 && (
           <div className="field-hint" style={{ marginTop: 4 }}>提示：文本较长，本地模型上下文有限，超长部分可能被截断，建议 3000–4000 字内。</div>
         )}
+
+        {/* 图片起点：一组图 → 读图 → 串成一条分镜（图直接作首帧） */}
+        <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px dashed var(--line, #333)' }}>
+          <div className="row" style={{ alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 12, color: 'var(--dim)' }}>或者：给一组图，按图生成分镜</span>
+            <label className="chip" title="多选 png/jpg/webp；图片顺序就是镜头顺序，上传后可左右调序">
+              🖼 上传图片
+              <input type="file" multiple accept=".png,.jpg,.jpeg,.webp,.bmp" style={{ display: 'none' }} onChange={uploadOutlineImgs} />
+            </label>
+            <button className="ghost" style={{ padding: '5px 12px', fontSize: 12 }}
+              disabled={busy || !imgRefs.length} onClick={genFromImages}
+              title="本地视觉模型逐图取证 → 本地文本模型串成一集分镜；图片直接作为各镜首帧">
+              按图生成分镜{imgRefs.length ? `（${imgRefs.length} 张）` : ''}
+            </button>
+            {!!imgRefs.length && (
+              <button className="ghost" style={{ padding: '5px 10px', fontSize: 12 }}
+                disabled={busy} onClick={clearImgs} title="全部移出列表并删掉本次上传的临时图（不影响已生成的分镜）">
+                全部移除
+              </button>
+            )}
+          </div>
+          {!!imgRefs.length && (
+            <div style={{ display: 'flex', gap: 8, overflowX: 'auto', padding: '8px 2px 2px' }}>
+              {imgRefs.map((it, i) => (
+                <div key={it.asset_id} style={{ position: 'relative', flex: '0 0 auto', width: 96 }}>
+                  <img src={it.url} alt={it.name} title={it.name}
+                    style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 6, border: '1px solid var(--line, #333)', display: 'block' }} />
+                  <div style={{ position: 'absolute', top: 2, left: 4, fontSize: 11, color: '#fff', background: 'rgba(0,0,0,.62)', borderRadius: 4, padding: '0 5px' }}>
+                    {i + 1}
+                  </div>
+                  <div style={{ display: 'flex', gap: 2, justifyContent: 'center', marginTop: 2 }}>
+                    <button className="ghost" style={{ padding: '0 5px', fontSize: 11 }} disabled={i === 0} onClick={() => moveImg(i, -1)} title="前移（提前出镜）">‹</button>
+                    <button className="ghost" style={{ padding: '0 5px', fontSize: 11 }} disabled={i === imgRefs.length - 1} onClick={() => moveImg(i, 1)} title="后移">›</button>
+                    <button className="ghost" style={{ padding: '0 5px', fontSize: 11 }} onClick={() => delImg(i)} title="移出列表">✕</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {imgMsg && <div className="field-hint" style={{ marginTop: 6 }}>{imgMsg}</div>}
+          {!!imgRefs.length && (
+            <div className="field-hint" style={{ marginTop: 4 }}>
+              一张图对一镜，顺序即镜序；上方「创意」会作为故事走向约束（留空则按图自己判断）。生成后追加为新的最后一集。
+            </div>
+          )}
+        </div>
       </div>
 
       {ideaFull && (

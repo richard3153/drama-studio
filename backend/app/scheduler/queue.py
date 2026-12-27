@@ -122,6 +122,8 @@ _GPU_TYPES = frozenset({
     # 剧本/拆解（Ollama 也在显卡上）
     "outline", "continue_outline", "script", "breakdown", "refine",
     "rebuild_slots", "scene_anchor",
+    # 【#395】多图串分镜（视觉模型 + 文本模型，都在显卡上）
+    "outline_images",
     # 首帧 / 质检 / 3D 预演
     "shot_frame", "shot_qc", "episode_qc", "previz3d", "camera_rig",
     # 【#361】合成图（角色+场景+道具 → 一张基准图，首帧的 img2img 底图）
