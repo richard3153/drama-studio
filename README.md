@@ -351,6 +351,12 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 
 前端开发模式：`cd frontend; npm run dev`（生产用 `npm run build` 后的静态产物，后端直接托管）。
 
+### 本地编码 Agent（Codex CLI / Claude Code）
+
+两个终端里的编码 Agent 已装到 `%APPDATA%\npm`（用户 PATH），在仓库根目录直接 `codex` / `claude`
+即可读到 `AGENTS.md`（仓库说明）与 `CLAUDE.md`。认证方式、能做什么、以及"本地模型这一档为什么只通了
+一半"，见 `docs/local-agents.md`。
+
 ### 常驻与自启
 
 - `watchdog.ps1`：后端进程被杀死/崩溃后自动拉起（约 10–50 秒），状态写 `_watchdog.log`
