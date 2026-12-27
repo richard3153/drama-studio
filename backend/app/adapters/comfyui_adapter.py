@@ -304,6 +304,14 @@ class ComfyUIAdapter:
         "EmptyLatentImage": ("EmptyLatentImage", "EmptyFlux2LatentImage", "EmptySD3LatentImage"),
     }
 
+    # 【#397】视频首帧节点别名：Wan2.2 TI2V-5B 用 Wan22ImageToVideoLatent（单输出 latent，
+    # 没有 end_image），与 14B 的 WanFirstLastFrameToVideo（三输出 pos/neg/latent）签名不同。
+    # 业务层统一写 "WanFirstLastFrameToVideo.width/height/length"，这里按家族映射过去，
+    # 于是 5B 档不用在 shot_service 里再开一条分支。
+    NODE_ALIASES = {
+        "WanFirstLastFrameToVideo": ("WanFirstLastFrameToVideo", "Wan22ImageToVideoLatent"),
+    }
+
     def apply_overrides(self, wf: dict, overrides: dict) -> dict:
         """D 范式核心：按 class_type 结构化覆盖，不依赖节点编号。"""
         idx = self.index_by_class(wf)
@@ -340,11 +348,20 @@ class ComfyUIAdapter:
                     if alias in idx:
                         cls, ids = alias, idx[alias]
                         break
+            if not ids and cls in self.NODE_ALIASES:
+                for alias in self.NODE_ALIASES[cls]:
+                    if alias in idx:
+                        cls, ids = alias, idx[alias]
+                        break
             if not ids:
                 raise ComfyUIError(f"模板中不存在节点 class_type={cls}")
             nid = ids[n] if n < len(ids) else ids[-1]
             node_inputs = wf[nid]["inputs"]
             if field and field not in node_inputs:
+                # value is None = 要求"摘掉这个输入"。节点本来就没有该字段（如 5B 的
+                # Wan22ImageToVideoLatent 没有 end_image）时视为已满足，静默跳过。
+                if value is None:
+                    continue
                 raise ComfyUIError(f"节点 {cls} 无输入字段 {field}（现有: {list(node_inputs)}）")
             if field:
                 if value is None:

@@ -135,6 +135,32 @@ def bible_of(slots) -> dict:
     if not isinstance(slots, dict):
         slots = {}
     clo = _seg_clothing(str(slots.get("clothing") or ""))
+    # 【B1】有服装拆解卡时，六层里的 top/bottom/shoe 三层的**取值**改用卡面部件：
+    # 卡面是拆解阶段逐项确认过的（领型/袖型/鞋各自独立成项），比从一句 clothing 里
+    # 用关键词切出来的更靠得住；`clothing` 仍然保留作兜底与人工可读描述。
+    card = slots.get("costume_card") if isinstance(slots.get("costume_card"), dict) else None
+    if card:
+        try:
+            from .costume_card import card_ok, clause_of  # noqa: F401
+            if card_ok(card):
+                _top = ", ".join(x for x in (
+                    str(card.get("形制") or ""), str(card.get("领型") or ""),
+                    str(card.get("袖型") or ""), str(card.get("材质") or "")) if x)
+                _col = "、".join(x for x in (str(card.get("主色") or ""),
+                                            str(card.get("辅色") or ""),
+                                            str(card.get("纹样") or "")) if x)
+                if _col:
+                    _top = f"{_top}（{_col}）" if _top else _col
+                _bot = str(card.get("下装") or "")
+                _shoe = str(card.get("鞋") or "")
+                if _top:
+                    clo["top"] = _top
+                if _bot:
+                    clo["bottom"] = _bot
+                if _shoe:
+                    clo["shoe"] = _shoe
+        except Exception:
+            pass
     ident = str(slots.get("identity") or "")
     low = ident.lower()
     gender = "woman" if re.search(r"\b(female|woman|girl|lady)\b", low) or "女" in ident \

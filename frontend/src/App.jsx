@@ -2811,6 +2811,9 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
   // 图片顺序 = 镜头顺序，所以缩略图条支持左右调序。
   const [imgRefs, setImgRefs] = useState([])
   const [imgMsg, setImgMsg] = useState('')
+  // #397：分几集（0=自动）+ 画幅适配方式
+  const [imgEp, setImgEp] = useState('0')
+  const [imgFit, setImgFit] = useState('auto')
   const loadOutlineImgs = async () => {
     try {
       const r = await api(`/projects/${project.id}/outline/images`)
@@ -2859,16 +2862,19 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
   const genFromImages = async () => {
     if (!imgRefs.length) return
     setBusy(true)
-    setImgMsg(`正在读图并串分镜（${imgRefs.length} 张）：本地视觉模型逐图取证 → 文本模型串联，进度看底部任务栏`)
+    const prevCount = (episodes || []).length
+    setImgMsg(`正在读图并串分镜（${imgRefs.length} 张）：本地视觉模型逐图取证 → 文本模型分集串联，进度看底部任务栏`)
     try {
       const r = await post(`/projects/${project.id}/outline/from-images`, {
         asset_ids: imgRefs.map(x => x.asset_id), idea, genre: project.genre || '',
+        episodes: Number(imgEp) || 0, fit: imgFit,
       })
       await pollTask(r.task_id, loadEpisodes)
       const list = await api(`/projects/${project.id}/episodes`)
       setEpisodes(list)
       setEpPage(Math.max(0, Math.floor((list.length - 1) / 5)))   // 跳到新集所在末页
-      setImgMsg(`✔ 已生成第 ${list.length} 集分镜：${list[list.length - 1]?.title || ''}（图已直接作首帧，可直接出视频）`)
+      const k = Math.max(1, list.length - prevCount)
+      setImgMsg(`✔ 已生成 ${k > 1 ? `${k} 集` : `第 ${list.length} 集`}分镜：${list[list.length - 1]?.title || ''}（图已直接作首帧，可直接出视频）`)
     } catch (e) { setImgMsg('生成失败：' + e.message) }
     finally { setBusy(false) }
   }
@@ -3241,7 +3247,7 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
             </label>
             <button className="ghost" style={{ padding: '5px 12px', fontSize: 12 }}
               disabled={busy || !imgRefs.length} onClick={genFromImages}
-              title="本地视觉模型逐图取证 → 本地文本模型串成一集分镜；图片直接作为各镜首帧">
+              title="本地视觉模型逐图取证 → 本地文本模型串成分镜（可切多集）；图片直接作为各镜首帧">
               按图生成分镜{imgRefs.length ? `（${imgRefs.length} 张）` : ''}
             </button>
             {!!imgRefs.length && (
@@ -3251,6 +3257,23 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
               </button>
             )}
           </div>
+          {!!imgRefs.length && (
+            <div className="row" style={{ alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
+              <span style={{ fontSize: 12, color: 'var(--dim)' }}>分几集</span>
+              <select value={imgEp} onChange={e => setImgEp(e.target.value)} style={{ fontSize: 12 }}>
+                <option value="0">自动（≤6 张一集，多则每集约 4 图）</option>
+                {[1, 2, 3, 4, 5, 6, 8, 10, 12].map(k => <option key={k} value={k}>{k} 集</option>)}
+              </select>
+              <span style={{ fontSize: 12, color: 'var(--dim)' }}>画幅适配</span>
+              <select value={imgFit} onChange={e => setImgFit(e.target.value)} style={{ fontSize: 12 }}
+                title={`项目画幅 ${project?.aspect_ratio || '9:16'}；比例差 ≤12% 裁切，超过补边`}>
+                <option value="auto">自动（近比例裁切 / 差太多补边）</option>
+                <option value="crop">裁切铺满</option>
+                <option value="pad">保留全图 + 虚化补边</option>
+                <option value="keep">原样（不处理）</option>
+              </select>
+            </div>
+          )}
           {!!imgRefs.length && (
             <div style={{ display: 'flex', gap: 8, overflowX: 'auto', padding: '8px 2px 2px' }}>
               {imgRefs.map((it, i) => (
@@ -3272,7 +3295,9 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
           {imgMsg && <div className="field-hint" style={{ marginTop: 6 }}>{imgMsg}</div>}
           {!!imgRefs.length && (
             <div className="field-hint" style={{ marginTop: 4 }}>
-              一张图对一镜，顺序即镜序；上方「创意」会作为故事走向约束（留空则按图自己判断）。生成后追加为新的最后一集。
+              一张图对一镜，顺序即镜序；上方「创意」会作为故事走向约束（留空则按图自己判断）。
+              「分几集」选自动时：≤6 张串一集，更多按每集约 4 图切并串上前情；生成后追加为新的末几集。
+              「画幅适配」按项目画幅（{project?.aspect_ratio || '9:16'}）处理上传图，避免成片压扁或黑边。
             </div>
           )}
         </div>

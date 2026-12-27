@@ -1257,6 +1257,16 @@ def _wardrobe_prompt(slots: dict, preset: str, outfit_en: str, palette: str, era
         "single figure, plain light grey studio background, soft even lighting",
         "the face is clearly rendered with natural eyes, nose and mouth",
     ]
+    # 【B1】有服装拆解卡就把 11 项部件拼进去：一句 outfit 概述撑不住"领型/袖型/鞋"这三处
+    # 形制漂移高发点，卡面把每一处都写死（同一套衣服才可能两镜长得一样）。
+    try:
+        from .costume_card import clause_of
+        _card = (slots or {}).get("costume_card") or {}
+        _c = clause_of(_card)
+        if _c:
+            parts.insert(4, f"garment spec (must match item by item): {_c}")
+    except Exception:
+        pass
     return ", ".join(x for x in parts if x)
 
 

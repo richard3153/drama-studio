@@ -111,6 +111,11 @@ VIDEO_WF_BY_MODEL = {
     # 模板由 ComfyUI blueprint `image_to_video_ltx_2_3` 简化而来（去掉了需要
     # ltx-2.3-spatial-upscaler 的二阶段上采样，本机没有那份权重）。
     "vid_ltx23_distilled": "video_ltx23_i2v.json",
+    # 【#397】Wan2.2 TI2V-5B + Turbo 4 步 LoRA（lightx2v 蒸馏，hum-ma 转 fp16）：
+    # 5B 单模型、原生 24fps/121 帧=5s、48ch latent（VAE 用 wan2.2_vae）。
+    # 模板的 latent 节点是 Wan22ImageToVideoLatent —— 没有 end_image、也没有
+    # positive/negative 输出，所以它**只能单帧 i2v**，双帧/转场链路不能派给它。
+    "vid_wan22_ti2v5b_4s": "i2v_ti2v5b_4step.json",
 }
 VIDEO_WF = "i2v_wan21_480p.json"
 DEFAULT_VIDEO_MODEL = "vid_h3_turbo"   # 兜底常量；实际以 settings.models.default_video 为准
@@ -133,6 +138,22 @@ REF_VIDEO_MODELS = ("vid_h3_ref2va", "vid_h3_turbo", "vid_h3_turbo8", "vid_wan22
 # 这些档只能做"纯参考图生视频"，不能做首尾帧约束；转场链路遇到它们要改派 turbo。
 _R2V_FAMILY = ("vid_h3_r2v", "vid_h3_ref2va", "vid_h3_ref2va_lora4",
                "vid_h3_ref2va_w6a8", "vid_h3_pika6_r2va")
+
+# 【#397】TI2V-5B 档位常量 + 统一的 fps 口径。
+TI2V5B_MODEL = "vid_wan22_ti2v5b_4s"
+
+
+def _video_fps(model_key: str, family: str) -> int:
+    """各家族原生帧率：LTX 25 / H3 24 / TI2V-5B 24 / 其余 Wan 16。
+
+    之前三处调用点都是硬写 `24 if family == "minimax_h3" else 16`，5B 挂进 wan22 家族
+    后会被当成 16fps —— 24fps 原生帧按 16fps 播就是 1.5 倍慢动作，音画全错。
+    """
+    if family == "ltx":
+        return 25
+    if family == "minimax_h3" or model_key == TI2V5B_MODEL:
+        return 24
+    return 16
 
 
 def default_video_model() -> str:
@@ -9742,7 +9763,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     # 两套模板的采样键名不同：Wan2.2 双模型用两个 KSamplerAdvanced，Wan2.1 单段用 KSampler
     samp_prefix = "KSamplerAdvanced" if wf_name == "i2v_first_last.json" else "KSampler"
 
-    fps = 25 if is_ltx else (24 if is_h3 else 16)
+    fps = _video_fps(model_key, family)
     raw_duration = int(params.get("duration") or shot.duration or 5)
     duration = clamp_duration(raw_duration, family)      # 模型方言层收住时长上限
     # 【#329】接续尾帧提前判定：它要参与 has_end（决定提示词"首尾帧"措辞、
@@ -10108,7 +10129,11 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     else:
         # wan21 480p 4 步在 8G 卡上实测单步近千秒（#118 现场：40 分钟才走完 3/4 步），
         # 写"2-4 分钟/条"会让用户以为卡死。已取消总时长上限，慢就让它慢慢跑。
-        est = "单条 30-60 分钟，低显存换页，无总时长上限"
+        _EST = {
+            "vid_wan22_ti2v5b_4s": "TI2V-5B 4 步 turbo（5B 单模型 24fps；fp16 9.3G 在 8G 卡上靠换页，首条最慢）",
+            "vid_ltx23_distilled": "LTX-2.3 22B distilled（25fps，原生音频 latent）",
+        }
+        est = _EST.get(model_key, "单条 30-60 分钟，低显存换页，无总时长上限")
     update_progress(db, task, 0.3, f"{model_key} 推理中（8G 显存{est}）")
 
     def _vid_progress(value: int, max_step: int):
@@ -10630,7 +10655,7 @@ async def generate_transition_clip(db, task, params: dict) -> dict:
     comfy = ComfyUIAdapter()
     wf = comfy.load_template(wf_name)
 
-    fps = 24 if family == "minimax_h3" else 16
+    fps = _video_fps(model_key, family)
     duration = clamp_duration(max(1, min(2, int(params.get("duration") or 1))), family)
     mech = _TRANSITION_MECHANISM.get(
         (params.get("mechanism") or "").strip().lower(),
@@ -10727,7 +10752,7 @@ async def extend_shot_video(db, task, params: dict) -> dict:
     is_h3 = family == "minimax_h3"
     samp_prefix = "KSamplerAdvanced" if wf_name == "i2v_first_last.json" else "KSampler"
 
-    fps = 24 if is_h3 else 16
+    fps = _video_fps(model_key, family)
     duration = clamp_duration(int(params.get("seconds") or 3), family)
     if is_h3:
         length = _h3_length(duration)

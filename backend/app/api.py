@@ -26,6 +26,7 @@ from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service, cutout_cpu, asr_service, face_restore_service
 from .services import image_story
+from .services import costume_card, orbit_check   # 【B1/B3】服装拆解卡 + 360° 环绕验收
 from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx, video_retake
 from .services import edit_export, edit_scopes
 from .services import craft_rules
@@ -1007,6 +1008,11 @@ async def _run_task(task_id: int):
             "outline": lambda: script_service.generate_outline(db, t, params),
             "continue_outline": lambda: script_service.continue_outline(db, t, params),
             "outline_images": lambda: image_story.outline_from_images(db, t, params),
+            # 【B1/B3】服装拆解卡（纯 LLM）与 360° 环绕验收（Qwen-Edit 逐 45° 转 8 帧）
+            "costume_cards": lambda: asyncio.to_thread(costume_card.ensure_cards, db,
+                                                       int(params.get("project_id") or 0),
+                                                       force=bool(params.get("force"))),
+            "orbit_check": lambda: orbit_check.generate_orbit(db, t, params),
             "script": lambda: script_service.write_episode_script(db, t, params),
             "breakdown": lambda: script_service.breakdown_episode(db, t, params),
             "refine": lambda: script_service.refine_text(db, t, params),
@@ -2780,13 +2786,20 @@ class OutlineFromImagesIn(BaseModel):
     asset_ids: list[int]
     idea: str = ""          # 一句话创意（可空：不给就按图片自己判断故事）
     genre: str = ""         # 题材；空则用项目自己的 genre
+    # #397：0=自动分集（≤6 张一集，≥7 张每集约 4 图）；N=指定集数
+    episodes: int = 0
+    # #397：上传图与项目画幅不一致时的适配方式 auto/crop/pad/keep
+    fit: str = "auto"
 
 
 @router.post("/projects/{pid}/outline/from-images")
 async def outline_from_images(pid: int, body: OutlineFromImagesIn):
-    """把选中的图串成一集分镜（异步任务）。产物 = 1 个 Episode + N 个 Shot（图作首帧）。"""
+    """把选中的图串成 1~N 集分镜（异步任务）。产物 = Episode×k + Shot×N（图作首帧）。"""
     if not body.asset_ids:
         raise HTTPException(400, "请先选择至少 1 张图")
+    fit = (body.fit or "auto").strip().lower()
+    if fit not in ("auto", "crop", "pad", "keep"):
+        raise HTTPException(400, f"不支持的画幅适配方式：{fit}（auto/crop/pad/keep）")
     with SessionLocal() as db:
         proj = db.get(Project, pid)
         if not proj:
@@ -2799,12 +2812,68 @@ async def outline_from_images(pid: int, body: OutlineFromImagesIn):
         ids = [i for i in ids if i in have]
         if not ids:
             raise HTTPException(400, "这些图不属于本项目，请重新上传")
+        eps = max(0, min(int(body.episodes or 0), image_story.EP_MAX))
         params = {"project_id": pid, "asset_ids": ids,
                   "idea": (body.idea or "").strip(),
-                  "genre": (body.genre or "").strip() or (getattr(proj, "genre", "") or "")}
+                  "genre": (body.genre or "").strip() or (getattr(proj, "genre", "") or ""),
+                  "episodes": eps, "fit": fit}
         t = task_queue.create_task(db, "outline_images", params)
     task_queue.spawn_bg(_run_bg(t.id))
-    return {"task_id": t.id, "n_images": len(ids)}
+    return {"task_id": t.id, "n_images": len(ids), "episodes": eps, "fit": fit,
+            "aspect": getattr(proj, "aspect_ratio", "") or "9:16"}
+
+
+class CostumeCardsIn(BaseModel):
+    force: bool = False        # true = 重跑已有卡（换了造型/换了题材才需要）
+
+
+@router.post("/projects/{pid}/characters/costume-cards")
+async def build_costume_cards(pid: int, body: CostumeCardsIn | None = None):
+    """【B1】给项目内每个角色补一张服装拆解卡（11 项部件）。
+
+    只调本地 LLM（`shot` 角色），不占显卡、不烧 token。已有的卡默认跳过（幂等），
+    `force=true` 才重写。卡面落在 `Character.prompt_json["costume_card"]`，
+    随后 `bible_of` 的 top/bottom/shoe 三层与衣柜提示词都会按卡面取值。
+    """
+    force = bool((body or CostumeCardsIn()).force)
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+        res = await asyncio.to_thread(costume_card.ensure_cards, db, pid, force=force)
+        return {**res, "cards": costume_card.cards_summary(db, pid)}
+
+
+@router.get("/projects/{pid}/characters/costume-cards")
+async def list_costume_cards(pid: int):
+    """【B1】查看各角色的服装卡（缺项用 `missing` 标出来，便于人工补）。"""
+    with SessionLocal() as db:
+        return {"cards": costume_card.cards_summary(db, pid)}
+
+
+class OrbitIn(BaseModel):
+    character_id: int
+    views: int = 8            # 4/6/8，默认 8（45° 一档）
+    seed: int | None = None
+
+
+@router.post("/projects/{pid}/characters/{cid}/orbit")
+async def start_orbit_check(pid: int, cid: int, body: OrbitIn):
+    """【B3】360° 环绕验收：45° 递进转 N 帧 + 三指标（脸指纹/体型/配色）。
+
+    产物：`assets/orbit/orbit_{cid}_{ts}.png` 环绕带（出问题的那一帧在标签上打 ✗），
+    返回体里每帧都带 `face_dhash / aspect_drift / color_shift` 与判定，
+    让"这个人换角度还是不是他"变成可核对的三行数字，而不是凭感觉。
+    """
+    with SessionLocal() as db:
+        ch = db.get(Character, cid)
+        if not ch or ch.project_id != pid:
+            raise HTTPException(404, "角色不存在或不属于本项目")
+        params = {"project_id": pid, "character_id": cid,
+                  "views": max(4, min(8, int(body.views or 8))),
+                  "seed": int(body.seed or 0)}
+        t = task_queue.create_task(db, "orbit_check", params)
+    task_queue.spawn_bg(_run_bg(t.id))
+    return {"task_id": t.id, "character_id": cid, "views": params["views"]}
 
 
 class TextEditIn(BaseModel):

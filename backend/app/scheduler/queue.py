@@ -124,6 +124,8 @@ _GPU_TYPES = frozenset({
     "rebuild_slots", "scene_anchor",
     # 【#395】多图串分镜（视觉模型 + 文本模型，都在显卡上）
     "outline_images",
+    # 【B1/B3】服装拆解卡只走 LLM（也算 GPU，Ollama 在显卡上）；环绕验收走 Qwen-Edit
+    "costume_cards", "orbit_check",
     # 首帧 / 质检 / 3D 预演
     "shot_frame", "shot_qc", "episode_qc", "previz3d", "camera_rig",
     # 【#361】合成图（角色+场景+道具 → 一张基准图，首帧的 img2img 底图）
