@@ -5967,6 +5967,55 @@ async def episode_edl_apply_upgrade(eid: int, body: EdlUpgradeIn = None):
         return {"applied": applied, "doc": doc}
 
 
+@router.post("/episodes/{eid}/edl/markers")
+async def episode_edl_marker_add(eid: int, body: dict = Body(...)):
+    """在时间线上打一个标记（借 Premiere 的 marker）：`{t, label, kind}`。
+
+    `t` 是**时间线上的绝对秒**（不是镜号）；`label` 一句话，比如"这里加心跳音效""这段重出"。
+    同一秒（±0.05s）已有标注就覆盖，避免连点堆一串重复标记。
+    标记存在 EDL 的 `markers[]` 里，导出 FCPXML 时落成 PR 标记——审片的批注跟着工程走，
+    不另开表。
+    """
+    try:
+        at = float(body.get("t"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "t 必须是时间线上的秒数")
+    label = str(body.get("label") or "").strip()
+    if not label:
+        raise HTTPException(400, "label 不能为空")
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        doc = edit_edl.load(db, ep.project_id, eid)
+        mk = [m for m in (doc.get("markers") or []) if abs(float(m.get("t") or 0) - at) > 0.05]
+        mk.append({"t": at, "label": label, "kind": str(body.get("kind") or "note")})
+        doc["markers"] = mk
+        doc = edit_edl.save(ep.project_id, eid, doc)
+        doc["_timeline"] = edit_edl.timeline(doc)
+        doc["_upgrades"] = edit_edl.upgrade_report(db, ep.project_id, eid)
+        return doc
+
+
+@router.delete("/episodes/{eid}/edl/markers/{index}")
+async def episode_edl_marker_del(eid: int, index: int):
+    """删掉第 index 个标记（按导出顺序，即按时间先后）。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        doc = edit_edl.load(db, ep.project_id, eid)
+        mk = list(doc.get("markers") or [])
+        if not (0 <= index < len(mk)):
+            raise HTTPException(404, "标记不存在")
+        mk.pop(index)
+        doc["markers"] = mk
+        doc = edit_edl.save(ep.project_id, eid, doc)
+        doc["_timeline"] = edit_edl.timeline(doc)
+        doc["_upgrades"] = edit_edl.upgrade_report(db, ep.project_id, eid)
+        return doc
+
+
 @router.post("/episodes/{eid}/edl/render")
 async def episode_edl_render(eid: int):
     """按剪辑工程渲染成片（两遍 ffmpeg：逐段 conform → 拼接/混音/烧字幕）。"""

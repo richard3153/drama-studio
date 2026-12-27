@@ -685,46 +685,163 @@ def export_jianying(db, t: TaskRecord, params: dict) -> dict:
 
 
 def export_fcpxml(db, t: TaskRecord, params: dict) -> dict:
-    """FCPXML 1.8 资源库版：Premiere / DaVinci / FCPX 可导入。"""
-    eid = params["episode_id"]
-    shots = _collect(db, eid)
-    segs = [s for s in shots if _ok(s.video_path, s.project_id)]
-    if not segs:
-        raise RuntimeError("没有可用镜头视频，先去分镜页生成")
+    """FCPXML 1.8：**直接由剪辑工程（EDL）导出**，Premiere / DaVinci / FCPX 可导入。
+
+    【#393 为什么重写】旧版按「分镜顺序 + 每镜整段」拼，完全不读 EDL。后果是：
+    用户在剪辑页做了入出点、变速、叠化，导进 Premiere 一看——入出点没了、变速没了、
+    叠化没了、画幅还写死 1080×1920（横屏项目也导成竖屏）。剪辑工程和交付工程对不上，
+    等于"给 PR 的工程不是我看到的那条时间线"。
+
+    现在的口径（与 `edit_edl.timeline()` 同一份算法，不另算一套）：
+    - 顺序、入出点、时长、叠化重叠全部按 EDL；
+    - 变速用 `<timeMap>` 表达（时间线上的时长 → 源片段的时长），不再静默丢速；
+    - 画幅取 EDL 的 `canvas`（由项目 aspect_ratio + 长边算出来），格式串跟着改；
+    - **叠化只留标记不留滤镜**：FCPXML 的 `<transition>` 要引用滤镜资源，导坏一次 PR 直接
+      拒绝整份工程；所以在该点打一个 marker 写清"此处叠化 Ns"，落地由人在 PR 里加；
+    - **QC 未过的镜头打红标**：审片时一眼看到哪几镜要重出，不用再翻表格。
+    """
+    from . import edit_edl as ed
+
+    pid = int(params["project_id"])
+    eid = int(params["episode_id"])
+    doc = ed.load(db, pid, eid)
+    rows = ed.timeline(doc)
+
+    shots = {s.idx: s for s in db.scalars(
+        select(Shot).where(Shot.episode_id == eid)).all()}
 
     def ts(sec: float) -> str:
-        return f"{int(round(sec * 100_000_000))}/100000000s"
+        return f"{int(round(float(sec) * 100_000_000))}/100000000s"
 
-    assets, spine = [], []
+    canvas = doc.get("canvas") or {}
+    try:
+        cw, ch = int(canvas.get("w") or 1080), int(canvas.get("h") or 1920)
+    except (TypeError, ValueError):
+        cw, ch = 1080, 1920
+
+    assets, spine, markers = [], [], []
     cursor = 0.0
-    for s in segs:
-        dur = _seg_duration(Path(s.video_path), float(s.duration or 5))
-        assets.append(f'  <asset id="a{s.id}" name="shot_{s.idx}" src="file://{Path(s.video_path).as_posix()}"'
-                      f' start="0s" duration="{ts(dur)}" hasVideo="1" hasAudio="1" format="fmt"/>')
-        spine.append(f'''    <asset-clip ref="a{s.id}" name="s{s.idx}" offset="{ts(cursor)}" start="0s" duration="{ts(dur)}">
-      <note>{(s.dialogue or "").strip()[:120]}</note>
-    </asset-clip>''')
+    kept = skipped = 0
+    for i, c in enumerate(rows):
+        idx = c.get("shot_idx")
+        src = str(c.get("src") or "")
+        s = shots.get(idx)
+        if not src or not Path(src).is_file():
+            skipped += 1
+            continue
+        cin = float(c.get("in") or 0)
+        cout = float(c.get("out") or 0)
+        span = max(0.05, cout - cin)          # 源片段用量
+        dur = max(0.05, float(c.get("dur") or span))   # 时间线上的时长（已含变速）
+        speed = float(c.get("speed") or 1.0)
+        aid = f"a{idx if idx not in (None, '') else i}"
+        # 素材时长按「源文件总长」，不按 out——PR 里还能往后拉
+        assets.append(
+            f'  <asset id="{aid}" name="s{idx}" '
+            f'src="file://{Path(src).as_posix()}" start="0s" '
+            f'duration="{ts(max(float(c.get("src_dur") or span), span))}" '
+            f'hasVideo="1" hasAudio="0" format="fmt"/>')
+        tm = ""
+        if abs(speed - 1.0) > 1e-3:
+            tm = (f'\n      <timeMap>'
+                  f'<timept time="0s" value="0s"/>'
+                  f'<timept time="{ts(dur)}" value="{ts(span)}"/>'
+                  f'</timeMap>')
+        note = ((s.dialogue or "").strip()[:120] if s else "") or ""
+        spine.append(
+            f'    <asset-clip ref="{aid}" name="s{idx}" offset="{ts(cursor)}" '
+            f'start="{ts(cin)}" duration="{ts(dur)}">'
+            + tm + (f'\n      <note>{_xml_escape(note)}</note>' if note else "")
+            + f'\n    </asset-clip>')
+        # 叠化：只在第二镜起、且真的设了重叠时打标
+        xf = float(c.get("xfade") or 0) if i else 0.0
+        if xf > 0.01:
+            markers.append((cursor, f"叠化 {xf:.2f}s（EDL 指定，PR 里手动加 Cross Dissolve）"))
+        # QC 未过：红标，写清失败原因
+        if s is not None and (s.qc_status or "") in ("fail", "failed"):
+            why = (s.qc_note or "").strip().split("；")[0][:80]
+            markers.append((cursor, f"QC 未过 s{idx}：{why}"))
         cursor += dur
+        kept += 1
+    if not kept:
+        raise RuntimeError("剪辑工程里没有可用素材（视频/首帧都不在），先回分镜页生成")
+
+    # EDL 里人手打的标记（#393）：直接按绝对秒落到时间线上
+    for m in (doc.get("markers") or []):
+        try:
+            mt = float(m.get("t") or 0)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= mt <= cursor:
+            markers.append((mt, str(m.get("label") or "").strip() or "标记"))
+
+    marker_xml = "".join(
+        f'\n          <marker start="{ts(pos)}" duration="1/30s" '
+        f'value="{_xml_escape(txt)}"/>' for pos, txt in sorted(markers))
 
     xml = f'''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE fcpxml>
 <fcpxml version="1.8">
   <resources>
-    <format id="fmt" frameDuration="1/30s" width="1080" height="1920"/>
+    <format id="fmt" frameDuration="1/30s" width="{cw}" height="{ch}"/>
 {chr(10).join(assets)}
   </resources>
   <library>
     <event name="Drama Studio">
       <project name="ep{eid}">
-        <spine>
+        <sequence format="fmt" duration="{ts(cursor)}" tcStart="0s" tcFormat="NDF">
+          <spine>{marker_xml}
 {chr(10).join(spine)}
-        </spine>
+          </spine>
+        </sequence>
       </project>
     </event>
   </library>
 </fcpxml>
 '''
-    out = voice_service._proj_dir(params["project_id"]) / "export" / f"ep{eid}.fcpxml"
+    out = voice_service._proj_dir(pid) / "export" / f"ep{eid}.fcpxml"
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(xml, encoding="utf-8")
-    update_progress(db, t, 1.0, f"FCPXML 导出：{len(segs)} 段 / {cursor:.1f}s")
-    return {"file": str(out), "segments": len(segs), "duration_s": round(cursor, 1)}
+    # 自检：良构 + 段数 + 总时长与 EDL 对得上（导坏一份工程比没导更糟）
+    _verify_fcpxml(out, kept, cursor)
+    update_progress(db, t, 1.0,
+                    f"FCPXML 导出（按 EDL）：{kept} 段 / {cursor:.1f}s / "
+                    f"{cw}×{ch} / 标记 {len(markers)} 个"
+                    + (f" / 跳过 {skipped}" if skipped else ""))
+    return {"file": str(out), "segments": kept, "skipped": skipped,
+            "duration_s": round(cursor, 1), "canvas": f"{cw}x{ch}",
+            "markers": len(markers)}
+
+
+def _xml_escape(s: str) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _verify_fcpxml(path: Path, want_clips: int, want_dur: float) -> None:
+    """导完立刻自检三件事，任何一条不对就抛——宁可任务失败，也别让人拿到坏工程。"""
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.parse(str(path)).getroot()
+    except ET.ParseError as e:
+        raise RuntimeError(f"FCPXML 不是良构 XML：{e}") from e
+    clips = [e for e in root.iter() if e.tag in ("asset-clip", "clip")]
+    if len(clips) != want_clips:
+        raise RuntimeError(f"FCPXML 段数对不上：写进 {len(clips)}，应为 {want_clips}")
+
+    def _secs(v: str | None) -> float:
+        if not v:
+            return 0.0
+        v = v.strip()
+        if v.endswith("s") and "/" in v:
+            n, d = v[:-1].split("/")
+            return float(n) / float(d or 1)
+        if v.endswith("s"):
+            return float(v[:-1])
+        return float(v)
+
+    total = sum(_secs(c.get("duration")) for c in clips)
+    if abs(total - want_dur) > 0.5:
+        raise RuntimeError(
+            f"FCPXML 总时长与剪辑工程不一致：{total:.2f}s vs {want_dur:.2f}s")

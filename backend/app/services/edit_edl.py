@@ -200,6 +200,24 @@ def normalize(doc: dict, db=None, pid: int | None = None) -> dict:
         db_ = (b["out"] - b["in"]) / b["speed"]
         clips_out[i]["xfade"] = round(min(clips_out[i]["xfade"], da * 0.5, db_ * 0.5), 3)
     doc["clips"] = clips_out
+    # 【#393】时间线标记（借 Premiere 的 marker 概念）：导演/审片在时间线上打点写一句话，
+    # 导出 FCPXML 时落成 PR 里的标记。存进 EDL 而不是另开表：标记是"这条时间线的批注"，
+    # 和入出点、速度同源；剪辑工程被重置时一起重来也符合直觉。
+    mk = []
+    for m in (doc.get("markers") or []):
+        if not isinstance(m, dict):
+            continue
+        label = str(m.get("label") or "").strip()
+        if not label:
+            continue
+        try:
+            mt = max(0.0, float(m.get("t") or 0))
+        except (TypeError, ValueError):
+            mt = 0.0
+        mk.append({"t": round(mt, 3), "label": label[:80],
+                   "kind": str(m.get("kind") or "note")[:16]})
+    mk.sort(key=lambda x: x["t"])
+    doc["markers"] = mk[:200]        # 200 条上限：这是批注，不是数据库
     doc["version"] = EDIT_VERSION
     doc.setdefault("subtitles", {"burn": True})
     doc["project_id"] = pid
