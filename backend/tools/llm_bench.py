@@ -79,12 +79,15 @@ def _gpu() -> dict:
 
 def _chat(model: str, prompt: str, *, num_ctx: int, num_predict: int,
           temperature: float = 0.3, json_mode: bool = False,
-          timeout: float = 900.0) -> dict:
+          timeout: float = 900.0, extra_options: dict | None = None) -> dict:
+    opts = {"temperature": temperature, "num_ctx": int(num_ctx),
+            "num_predict": int(num_predict)}
+    if extra_options:
+        opts.update(extra_options)
     body = {
         "model": model, "stream": False, "keep_alive": "2m",
         "messages": [{"role": "user", "content": prompt}],
-        "options": {"temperature": temperature, "num_ctx": int(num_ctx),
-                    "num_predict": int(num_predict)},
+        "options": opts,
         "think": False,
     }
     if json_mode:

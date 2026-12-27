@@ -50,7 +50,7 @@ def total_ram_gb() -> float:
 def _rss_mb() -> float:
     """当前 ollama 推理进程常驻内存（MB）。拿不到就返回 0。"""
     total = 0.0
-    for img in ("ollama_llama_server.exe", "ollama.exe"):
+    for img in ("llama-server.exe", "ollama_llama_server.exe", "ollama.exe"):
         try:
             out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {img}", "/FO", "CSV", "/NH"],
                                  capture_output=True, text=True, timeout=10).stdout
@@ -82,8 +82,13 @@ class MemWatch(threading.Thread):
 
 def make_model(gguf: Path, num_ctx: int) -> None:
     mf = gguf.parent / f"{gguf.stem}.Modelfile"
+    # 分片 GGUF（-00001-of-000NN）必须 FROM 所在目录，让引擎自己拼齐其余分片；
+    # 只指第一片会漏掉 engram 表（Qwen4 的第二片就是 PLE 的 n-gram 表）。
+    src = gguf
+    if "-00001-of-" in gguf.name:
+        src = gguf.parent
     mf.write_text(
-        f'FROM "{gguf}"\n'
+        f'FROM "{src}"\n'
         f'PARAMETER num_ctx {num_ctx}\n'
         'PARAMETER temperature 0.4\n'
         'PARAMETER stop "<|im_end|>"\n',
@@ -104,8 +109,12 @@ def main() -> None:
     ap.add_argument("--gguf", required=True)
     ap.add_argument("--num-ctx", type=int, default=8192)
     ap.add_argument("--num-predict", type=int, default=1024)
+    ap.add_argument("--num-gpu", type=int, default=0,
+                    help="默认 0（纯 CPU）：Qwen4 的 PLE/engram 在 8GB 显卡上混合offload 会崩"
+                         "（0xc0000005），量产档也是 num_gpu=0")
     ap.add_argument("--keep", action="store_true", help="跑完不删临时模型")
     a = ap.parse_args()
+    extra = {"num_gpu": a.num_gpu}
 
     gguf = Path(a.gguf)
     if not gguf.exists():
@@ -122,15 +131,18 @@ def main() -> None:
     t0 = time.time()
     try:
         r1 = B._chat(PROBE_NAME, E.T1.format(premise=E.PREMISE), num_ctx=a.num_ctx,
-                     num_predict=a.num_predict, temperature=0.4, json_mode=True, timeout=2400)
+                     num_predict=a.num_predict, temperature=0.4, json_mode=True, timeout=2400,
+                     extra_options=extra)
         s1 = E.score_t1(r1["text"])
         print(f"  T1 大纲 {s1['score']:>3} 分 tps={r1['tps']:>6} {s1['note']}")
         r3 = B._chat(PROBE_NAME, E.T3.format(script=E.FALLBACK_SCRIPT), num_ctx=a.num_ctx,
-                     num_predict=a.num_predict, temperature=0.4, json_mode=True, timeout=2400)
+                     num_predict=a.num_predict, temperature=0.4, json_mode=True, timeout=2400,
+                     extra_options=extra)
         s3 = E.score_t3(r3["text"])
         print(f"  T3 拆解 {s3['score']:>3} 分 tps={r3['tps']:>6} {s3['note']}")
         r2 = B._chat(PROBE_NAME, E.T2.format(logline="陈默上楼，在四楼发现亮着的显示器放着他自己的监控。"),
-                     num_ctx=a.num_ctx, num_predict=a.num_predict, temperature=0.4, timeout=2400)
+                     num_ctx=a.num_ctx, num_predict=a.num_predict, temperature=0.4, timeout=2400,
+                     extra_options=extra)
         s2 = E.score_t2(r2["text"])
         print(f"  T2 剧本 {s2['score']:>3} 分 tps={r2['tps']:>6} {s2['note']}")
     finally:
