@@ -152,7 +152,10 @@ def proportion_guard(grounded: bool = False) -> str:
                 "legs and torso balanced, " + GROUNDED_TAIL)
     return ("seven-and-a-half-head-tall adult figure, correct head-to-body ratio, "
             "legs and torso balanced, both feet planted with real weight, "
-            "the figure keeps life-size height against the counters and shelves around it, "
+            # 【#391】原来写死 "counters and shelves"（便利店 sit-com 语汇）：
+            # P30 废弃阁楼的全景镜因此带着"和柜台货架一样高"的锚，模型会顺手在阁楼里
+            # 添一排柜台/货架。改成场景无关的家具尺度锚。
+            "the figure keeps life-size height against the furniture and walls of the set, "
             "never taller than a person standing next to that furniture")
 
 

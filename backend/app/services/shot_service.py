@@ -3145,6 +3145,23 @@ def _localize_props(db, shot: Shot, text: str) -> str:
             words = [w for w in seg.split() if w.lower() not in
                      ("a", "an", "the", "sleek", "black", "white", "old", "small", "large")]
             rep = " ".join(words[-2:]) if words else ""
+        # 【#391 P30 s1 现场】内置短名是"通用类名"（煤油灯 → kerosene lamp），
+        # 底模对类名的先验是一盏**金属玻璃罩马灯**：项目里明明是陶土灯碗，
+        # 首帧却画成金属马灯（违反"古装不许金属冲压件"口径）。
+        # 道具设定里的 subject 才是唯一权威造型，优先用它（截到 7 个词控 token），
+        # 内置短名只在 subject 为空时兜底。
+        try:
+            _slots = json.loads(p.prompt_json or "{}")
+        except Exception:
+            _slots = {}
+        _seg = str((_slots or {}).get("subject") or "").split(",")[0].strip()
+        if _seg:
+            _w7 = _seg.split()[:7]
+            while _w7 and _w7[-1].lower() in ("with", "and", "of", "in", "on", "the", "a"):
+                _w7.pop()
+            _rep2 = " ".join(_w7).strip()
+            if _rep2:
+                rep = _rep2
         text = text.replace(nm, rep)
     # 清掉替换后可能出现的双冠词（"the a xxx" / "a a xxx"）
     for bad in ("the a ", "a a ", "the the ", "the  "):
@@ -3239,6 +3256,14 @@ _FAM_NEG_2D = ("3d render, cgi, octane render, unreal engine, vray render, "
 _FAM_TAIL_3D = ("single clean stylized 3D CG frame, physically based shading, "
                 "consistent 3D character model, no live-action photo")
 _FAM_NEG_3D = "live-action photograph, real human photo, 2D flat cel shading"
+# 【#391】黏土定格（clay_stopmotion）不能吃上面那组 3D 族锚：`single clean stylized 3D CG
+# frame, physically based shading` 说的是"干净 CG 面"，与"手捏黏土、有指纹和工具痕、小布景"
+# 正好相反——P30 首轮实跑里风格锁只有一句 `clay stop-motion look`，句尾又被这句 CG 锚拉回来，
+# 出图必然往光面 CG 玩具跑。黏土自己有一套媒材锚：手工痕 + 哑光 + 微缩布景光。
+_FAM_TAIL_CLAY = ("hand-sculpted plasticine miniature, matte clay surface with fingerprints "
+                  "and tool marks, practical miniature set lighting, stop-motion frame")
+_FAM_NEG_CLAY = ("live-action photograph, real human photo, photorealistic, smooth plastic, "
+                 "glossy vinyl toy, clean CG render, airbrushed surface")
 
 
 def _fam_anchor(preset: str | None) -> tuple[str, str]:
@@ -3250,6 +3275,9 @@ def _fam_anchor(preset: str | None) -> tuple[str, str]:
     if fam in ("anime", "paint"):
         return _FAM_TAIL_2D, _FAM_NEG_2D
     if fam == "3d":
+        # 【#391】黏土定格走黏土自己的媒材锚（见 `_FAM_TAIL_CLAY` 注释）
+        if str(preset or "") == "clay_stopmotion":
+            return _FAM_TAIL_CLAY, _FAM_NEG_CLAY
         return _FAM_TAIL_3D, _FAM_NEG_3D
     return "", ""
 

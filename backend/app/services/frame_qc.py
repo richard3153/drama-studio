@@ -470,6 +470,20 @@ def expect_style_family(preset: str | None) -> str:
         s = {}
     label = str(s.get("label") or "")
     cat = str(s.get("category") or "")
+    # 【#391 真 bug】原先只认预设 key 里有没有 "3d"、label 里有没有 "3D"，
+    # 其余一律 return "2d"。黏土定格（clay_stopmotion）、盲盒、绒偶、体素、iso_25d
+    # 这些 key 里没有 3d 字样的 3D 族风格全被当成"要 2D 动画"——
+    # P30 实测 s1/s2 首帧明明是标准的黏土定格，QC 却连判两轮
+    # 「要 2D 动画，画面是 3D」，白烧两轮 9 分钟。
+    # 现在先查 style_presets.STYLE_FAMILY（出图侧唯一权威的族表），
+    # 只有查不到（或查表失败）才退回按 key/label 的启发式。
+    try:
+        from ..style_presets import style_family
+        fam = style_family(p)
+    except Exception:
+        fam = ""
+    if fam in ("3d", "photo", "anime", "paint"):
+        return {"3d": "3d", "photo": "photo"}.get(fam, "2d")
     if "3d" in p.lower() or "3D" in label:
         return "3d"
     if cat == "摄影写实" or p in ("photoreal", "cinematic_film"):
@@ -1781,12 +1795,15 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     elif _vl_fam == expect_style:
         items.append({"k": "style", "ok": True,
                       "why": f"画风与风格锁一致（{_vl_style}）"})
-    elif is_empty_shot and expect_style == "live_action":
+    elif is_empty_shot:
         # 【#330 P18 s5 现场】空镜（墓道、烛台、地面）里没有皮肤/织物这些写实参照物，
         # VL 把一张暖光冷调的空景判成"3D"是常态。空镜不再用画风判死，只记提示——
         # 画风锁真正要靠人物镜守（有皮肤、毛孔、布纹可对照）。
+        # 【#391 P30 s7 现场】同上：黏土定格的**道具特写**（一只陶油盏占满画面）
+        # 被 VL 读成"写实"、判"要 3D 渲染"，可这张图恰恰是本片材质的标准答案。
+        # 物件镜一律不做画风判死。
         items.append({"k": "style", "ok": True,
-                      "why": f"空镜不做画风判死（读作 {_vl_style}，期望 {expect_style}）"})
+                      "why": f"空镜/物件镜不做画风判死（读作 {_vl_style}，期望 {expect_style}）"})
     else:
         # 【#347 真 bug】这里原来只往 issues 里写，**没有 append 对应的 item**——
         # 于是"画风跑偏"永远进不了 `fail_cats`、永远不让 verdict 变 fail，

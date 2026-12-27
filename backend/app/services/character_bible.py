@@ -329,7 +329,17 @@ def prop_size_class(text: str) -> tuple[str, float]:
         if dim >= 45:
             return ("rod" if is_rod else "large"), (0.85 if is_rod else 0.55)
         if dim >= 18:
-            return "sheet", 0.30
+            # 【#391 P30 s1 现场】18cm 以上一律判 sheet 是错的：煤油灯按实物锚
+            # 取到 "10-25 cm"，于是被当"双手捧着的纸"，正向句写成
+            # "held in two hands at chest height, 占身高三分之一"——
+            # 模型照着画了一盏得两只手抱的灯，QC 再以"一只手拿不住"判死。
+            # 一手能握的直立小件（灯/壶/瓶/盒）在 18–45cm 这段很常见，
+            # 只有**纸/板/册**这类扁平件才该进 sheet 档。
+            _sheetish = bool(any(w in t for w in _SHEET_WORDS)) or \
+                bool(re.search(r"\bpaper|sheet|card|board|plate|page\b", t))
+            if _sheetish:
+                return "sheet", 0.30
+            return "carry", 0.26
         return "hand", 0.16
     for pat, cls, ratio in _CATEGORY_HINT:
         if re.search(pat, t):
@@ -374,6 +384,12 @@ def prop_scale_clause(subject: str) -> str:
     if cls == "hand":
         return (f"{noun} is a small hand-held object{_dim_txt}, no larger than the palm of one hand, "
                 f"it occupies at most about one sixth of the character's body height")
+    if cls == "carry":
+        # 【#391】18–45cm 的直立小件（灯/壶/瓶/盒）：一只手就该拿得住，
+        # 但不能写成"不超过掌心"，否则模型会把它画成一个太小的摆件。
+        return (f"{noun}{_dim_txt} is a hand-carried object no taller than the character's head, "
+                "gripped in one hand at chest height, one hand is enough to hold it, "
+                "it never needs both arms and never covers the torso")
     if cls == "sheet":
         return (f"{noun} is a sheet{_dim_txt} about the size of a hand-held form, it occupies at most "
                 f"about one third of the character's body height, held in two hands at chest "

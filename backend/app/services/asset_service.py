@@ -12,6 +12,7 @@ from ..config import ASSETS_ROOT
 from ..db import AssetImage, Project, Scene
 from ..scheduler.vram import pick_model, registry
 from ..style_presets import (ANTI_OVER_RENDER_NEG, CHAR_SHEET_NEG, CHAR_VIEW_NEG,
+                             CHAR_VIEW_NEG_BACK,
                              QUALITY_SUFFIX, QUALITY_SUFFIX_ENV, character_view_prompt,
                              char_view_neg_extra,
                              anti_over_render_neg, quality_suffix, style_family,
@@ -978,9 +979,11 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
     for i, view in enumerate(("front", "side", "back")):
         update_progress(db, task, 0.05 + i * 0.25, f"生成 {view} 视角（{i + 1}/3）")
         prompt = character_view_prompt(slots, preset, view, lifelike, full)
+        # 【#391】背视图单独加"脸不许朝镜头"的负向（见 CHAR_VIEW_NEG_BACK）
+        _vn = _view_neg + (f", {CHAR_VIEW_NEG_BACK}" if view == "back" else "")
         overrides = {
             "positive_text": prompt,
-            "negative_text": _view_neg,
+            "negative_text": _vn,
             "EmptyLatentImage.width": w,
             "EmptyLatentImage.height": h,
             "KSampler.seed": seed,
@@ -2603,7 +2606,9 @@ def _board_turnaround_prompt(slots: dict, preset: str, beauty: str = "") -> str:
     return (f"{_bt}, " if _bt else "") + (
         f"character turnaround sheet, three full body views of the SAME {_who} standing "
         f"side by side in a row, evenly spaced: leftmost front view facing the camera, "
-        f"middle side profile view facing left, rightmost back view seen from behind; "
+        f"middle side profile view facing left, rightmost back view seen from behind, "
+        f"in the back view only the back of the head and the back of the body are visible, "
+        f"the face is completely hidden and no facial features show; "
         f"{clip('identity', 8)}, {clip('face', 14)}, {clip('hair', 10)}, {eth}, "
         f"{clip('clothing', 14)}, "
         f"{_prop_line}"

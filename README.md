@@ -370,6 +370,81 @@ cd backend; .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port
 
 ---
 
+## 本轮（#391，2026-12-27）新风格冒烟：黏土定格 `clay_stopmotion` 全链路，12 处修复
+
+换了从没跑过的**黏土定格**做冒烟（P30《冒烟P30-黏土定格》，童话寓言，9:16，25 实镜），
+从大纲一路跑到 25 镜首帧 + 质检。这条风格一进来就把链路里几条**长期潜伏**的问题照出来了——
+它们不是黏土专属，只是前五种风格恰好没踩到。
+
+### 一、最要命的一条：质检的画风族表根本没用上
+
+`frame_qc.expect_style_family()` 原来只做两件事：key 里有 `3d` 就算 3D，label 里有 `3D` 也算 3D，
+**其余一律当成"要 2D 动画"**。`clay_stopmotion` 的 key 里没有 `3d`、label 写的是"黏土定格"，
+于是质检一直拿"要 2D 动画"去比一张 3D 渲染图，s1/s2 连判两轮「画风跑偏」，每轮白烧 9 分钟。
+
+改成**先查 `style_presets.STYLE_FAMILY`**——那是出图侧唯一权威的族表（谁 3D、谁 photo、谁 2D 都写在
+那里），查不到才退回旧启发式。判据和出图用同一张表，这类"两边各有一份口径"的分叉以后不会再长出来。
+
+### 二、道具尺寸档位：18cm 以上不等于"双手捧"
+
+`character_bible.prop_size_class()` 原来是「尺寸 ≥ 18cm 就按 sheet 档（双手捧着的纸）处理」。煤油灯按
+实物锚取到 10–25cm，正向句直接写成 `held in two hands at chest height, 占身高三分之一`，模型照字面
+画了一盏**得两只手抱的灯**，质检再以"一只手拿不住"判死。
+
+新增 `carry` 档：**18–45cm 且不是纸/板/册**（report/document/letter/photo/book/paper/card…）走 carry，
+比例上限 0.26，正向句改成 `no taller than the character's head, gripped in one hand, never needs both arms`。
+只有纸类才继续走 sheet。
+
+### 三、道具名：内置短名表会把造型带跑
+
+`shot_service._localize_props()` 原来优先查内置短名表（煤油灯 → `kerosene lamp`）。这个底模对
+`kerosene lamp` 的先验是**金属玻璃罩马灯**，和道具板上那只陶土灯碗完全不是一件东西，还违反
+「古装一律不许出现金属冲压件」。改成**优先用道具 `prompt_json.subject` 的前 7 个词**，短名表只兜底。
+
+### 四、多人镜：负向在 Qwen 通道是空的，多出来的手只能靠正向拦
+
+s1 首版右下角多了一只比头还大的前景手（一共三只手）。Qwen 通道的负向是 `ConditioningZeroOut`
+（cfg 2.5，等于不做负向），写 `giant hand` 完全无效。补正向构图句时第一版写
+`the foreground stays clear`——**直接把两个人从画面里写没了**，s1 出成空阁楼全景、质检判 0 人。
+定稿写法是 `the {num} figures fill the frame, hands at chest height`：既锁人数，又把手的高度压住。
+
+### 五、定格语汇自带"三头身"先验
+
+黏土定格的人形会被底模按 Aardman 漫画比例画成大头娃（s2 首版三个头身）。在
+`_QUALITY_OVERRIDE["clay_stopmotion"]` 的 human/shot 两态补
+`adult human proportions, head about one seventh of the figure height`。
+
+### 六、物件特写不做画风判死
+
+s7 是一只陶油盏占满画面的道具特写，VL 读成"写实"、判「要 3D 渲染」。原来只对 `live_action` 空镜
+开豁免，现在放宽成**所有空镜/物件镜一律不做画风判死**——没有皮肤、没有布纹，画风本来就无从比对。
+单跑该镜复检 100 分通过。
+
+### 七、口径补丁：景别锚已自带裁剪，就别再灌一遍"腰以上"
+
+`SHOT_SIZE_EN` 里每个景别都写了裁剪锚（中景 `framed from the waist up`、中近景
+`framed from the chest up`、中全景 `from mid-thigh up`）。但"手部尺度守卫"那段只在
+特写/大特写/远景/全景时跳过，于是中景/中近景/中全景被**重复灌一遍**腰以上：P30 s4 的提示词里同时
+写着 `medium close-up` 与 `framed from the waist up`，中近景被拉回半身；s15 更是两句完全同义。
+改成景别已知就一律不再补，只有景别缺字段时才兜底。
+
+### 八、这一轮还踩到的一条硬边界：**首帧实际吃的是 `subject_action`，不是手写的 `image_prompt`**
+
+s4 想把「老陈捧着木偶头、惊恐」改成人物近景，手写 `image_prompt` 连改三版都没用——出图侧仍按
+`subject_action` 里的「双手扣住发条」组装，得到的是**没有头的一只巨手**。必须在同一时刻把
+`subject_action` 也改掉（连同 `props_json`：这一镜既然不拍木偶，就要把木偶从道具期望里撤掉，
+否则质检永远判"道具没入画"）。改完 s4 一次过。这条和 `rebuild-prompts` 不重跑 `_localize_props`
+是同一类坑：**库里有几份能各自独立影响出图的字段，改一张卡要同时改齐。**
+
+### 九、结果与遗留
+
+- 25 镜首帧：**14 镜 pass**（s1 s2 s4 s6 s7 s9 s11 s16 s17 s19 s22 s23 s24 s25），11 镜 fail。
+- 失败分布：画面内容/动作不符 8 镜（s3 s10 s12 s13 s14 s15 s20 s21）、景别 2 镜（s5 s8）、
+  比例 1 镜（s18 人占画高 51%）、道具 1 镜（s14 木偶未入画）、衣柜 1 镜（s3 要米色裙出成灰裙）。
+- 单镜耗时从 9 分钟降到 **141–291 秒**（每镜最多 2 个候选）；合并镜（双人）约 6–7 分钟。
+- 对照图：`docs/img/p30_ep18_frames.png`（25 格，绿 pass / 红 fail）。
+- 视频 / TTS / 字幕 / 成片未开始。老陈三视图背视图仍会把脸转向镜头，负向已加但未重出验证。
+
 ## 本轮（#388-AG，2026-12-27）P27 ep15 s3 定拍法 A：这一镜就是一块水面
 
 s3 原来写的是「急速推进至浑浊水面 + 水中一团模糊黑影 + 沈砚雨衣轮廓照亮」，出成的是「沈砚压在

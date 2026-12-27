@@ -522,8 +522,15 @@ VIEW_SPEC = {
     "back": ("exactly one single view of one person, one figure only, no inset, no collage, "
              "full body photograph, entire body visible from head to feet, wide full-length "
              "framing, (back view:1.5), (seen from behind, back of the head and body:1.3), "
+             "the head faces away from the camera, only the back of the head and the hairline "
+             "show, (facial features not visible:1.3), "
              "standing straight, solid plain light-gray studio backdrop"),
 }
+
+# 【#391】背面必错项：实测 P30 老陈的背视图把脸转了 90° 朝镜头（连续两版），
+# 正面词写"只看见后脑"压不住，必须在负向点名"背视图里出现脸"。
+CHAR_VIEW_NEG_BACK = ("face visible from behind, head turned backward, looking over the "
+                      "shoulder at the camera, profile face in the back view")
 CHAR_VIEW_NEG = ("headshot, portrait crop, bust shot, close-up, upper body only, "
                  "cropped legs, cropped feet, two people, multiple characters, text, watermark, "
                  "clothing cutout collage, flat lay, moodboard, "
@@ -547,6 +554,12 @@ STYLE_NEG_EXTRA = {
     "pixar_3d": ("photograph, film still, DSLR photo, real skin pores"),
     "game_cg": ("live-action photograph, film still, DSLR photo, real skin pores, "
                 "cinematic grade from a real camera, documentary footage"),
+    # 【#391】黏土定格的第一批场景板出成了抛光 3D 渲染：前景"散落玩具残件"被画成
+    # 亮色塑料积木块，墙面是干净的 CG 抹灰。黏土定格的反面必须点名"塑料/光滑塑胶/
+    # 干净 CG 渲染"，否则 3D 族的正面词一推就回去了。
+    "clay_stopmotion": ("glossy plastic toy, brightly colored plastic blocks, vinyl toy finish, "
+                        "smooth airbrushed CG render, clean studio product render, "
+                        "live-action photograph, film still"),
 }
 
 
@@ -925,6 +938,14 @@ _ANTI_POS_BY_FAM = {
     "paint": "consistent light direction, restrained highlights, painterly value structure",
 }
 
+# 【#391】"去过度渲染"正向词里的 "believable specular response / matte-to-glossy"
+# 是往"有高光的干净材质"上引的；黏土定格要的是**哑光、有手印、有实拍灯影**。
+# 预设级覆盖（未列的风格继续吃族兜底）。
+_ANTI_POS_OVERRIDE = {
+    "clay_stopmotion": ("practical miniature lighting, hard small-source shadows, "
+                        "matte surface response with no glossy sheen, real dust in the air"),
+}
+
 _ANTI_NEG_BY_FAM = {
     "photo": ANTI_OVER_RENDER_NEG,
     "3d": ("over-sharpened, hdr halo, oversaturated, airbrushed, beauty filter, "
@@ -956,6 +977,21 @@ _SHOT_QUALITY_BY_FAM = {
 # 所以按"这一画种真实落在什么载体上"给独立尾巴（human / env / shot 三态）。
 # 只覆盖载体确实不对的画种；油画、厚涂、奇幻概念、暗黑、修仙保持族兜底。
 _QUALITY_OVERRIDE: dict[str, dict[str, str]] = {
+    # 【#391】黏土定格吃 3D 族的 "clean CG surface / physically based shading /
+    # subsurface scattering"，那句"干净 CG 表面"与手捏黏土正好相反——P30 首轮
+    # 角色板/道具板上都在往光滑 CG 玩具上跑。三态（人/无人/分镜）全部换成媒材词。
+    "clay_stopmotion": {
+        # 【#391 第二轮】P30 s2 首帧出一颗"大头娃娃"（头顶到脚只有 3 个头高），
+        # 定格语汇天生带 Aardman 式漫画比例先验。人形比例必须写成正向数字约束，
+        # 负向在 Qwen 通道是 ConditioningZeroOut，写 chibi 等于没写。
+        "human": ("hand-sculpted plasticine figure with adult human proportions, "
+                  "head about one seventh of the figure height, matte clay surface with "
+                  "fingerprints and tool marks, practical miniature set lighting"),
+        "env": ("hand-sculpted plasticine miniature set, matte clay surfaces with fingerprints "
+                "and tool marks, practical miniature set lighting, real dust and wear"),
+        "shot": ("adult human proportions, head about one seventh of the figure height, "
+                 "matte plasticine clay surface, visible fingerprints and tool marks"),
+    },
     "flat_vector": {
         "human": "crisp vector edges, flat unmodulated color, clean shapes",
         "env": "crisp vector edges, flat color blocks",
@@ -1213,6 +1249,16 @@ SCENE_PHOTO_LOCK = ("photorealistic environmental photography, wide angle lens, 
 # texture"，出图直接糊成建筑效果图，既不扁平也不矢量。
 # 载体不同的画种在这里给各自的话术；未列的风格继续吃族兜底。
 _CARRIER_TAIL = {
+    # 【#391】3D 族的载体话术（"stylized 3D animation render / toon-shaded 3D
+    # environment / clean stylized geometry / physically based materials"）套在黏土定格上
+    # 会把微缩手工场景拉成光滑 CG 场景。黏土的载体是"手捏的微缩布景 + 实拍灯光"。
+    "clay_stopmotion": {
+        "scene": ("hand-sculpted plasticine miniature set, matte clay surfaces with fingerprints "
+                  "and tool marks, practical miniature set lighting, real dust and wear, "
+                  "everything in the set made of clay, wood and cloth"),
+        "prop": ("hand-sculpted plasticine prop, matte clay surface with fingerprints and tool "
+                 "marks, slightly uneven hand-cut edges, made of clay, wood and cloth"),
+    },
     "flat_vector": {
         "scene": "flat color poster layout, hard graphic edges, no texture grain",
         "prop": "flat vector product illustration, solid fills, no texture grain",
@@ -1342,7 +1388,11 @@ SHOT_STYLE_SHORT = {
     "illustrious": "detailed anime illustration",
     "shonen": "shonen action anime",
     "blind_box": "designer toy 3D render",
-    "clay_stopmotion": "clay stop-motion look",
+    # 【#391】原来只写 "clay stop-motion look"：这一句既没有媒材（黏土/指纹/工具痕），
+    # 也没有"微缩布景"的尺度暗示，底模会按"光滑 3D 玩具"的先验出图，跟贴纸/盲盒族撞车。
+    # 分镜短锁只留定调锚，所以这里把**媒材**压进这十几个 token 里。
+    "clay_stopmotion": ("stop-motion clay animation, hand-sculpted plasticine figures with "
+                        "fingerprints, miniature set"),
     "plush_toy": "plush toy 3D",
     "voxel": "voxel art",
     "iso_25d": "isometric 2.5D render",
@@ -1486,7 +1536,8 @@ def lifelike_tokens(preset_key: str, *, human: bool = True, pose: bool = False,
     parts.append(_carrier_safe(PHYSICAL_LIGHT[fam], preset_key))
     if human and pose and not consistent:
         parts.append(NATURAL_POSE)
-    parts.append(_carrier_safe(_ANTI_POS_BY_FAM[fam], preset_key))
+    parts.append(_carrier_safe(
+        _ANTI_POS_OVERRIDE.get(preset_key) or _ANTI_POS_BY_FAM[fam], preset_key))
     out = ", ".join(parts)
     if beauty:
         from .beauty import quality_fix

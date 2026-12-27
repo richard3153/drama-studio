@@ -671,6 +671,10 @@ def _footwear_fix(p: str, shot=None) -> str:
         return p
     if _SHOE_WORDS_RE.search(p):
         return p
+    # 【#391】空镜没有人，写"脚上穿着配套鞋、不许赤脚"只会往画面里招人
+    # （P30 s22 是阁楼空镜，提示词尾巴上却带着 no bare feet）。
+    if str(getattr(shot, "characters_json", "") or "").strip() in ("", "[]", "null", "None"):
+        return p
     blob = " ".join(str(getattr(shot, k, "") or "") for k in
                     ("subject_action", "composition", "state"))
     if _BAREFOOT_RE.search(blob) or _BAREFOOT_RE.search(p):
@@ -2523,6 +2527,14 @@ def _empty_shot_framing(framing: str, n_people: int, props=None, action: str = "
     """
     if n_people or not framing:
         return framing
+    # 【#391】空镜 + 远景/全景：`_SIZE_ANCHOR["全景"]` 那句"人只占不到三分之一画高、
+    # 从头到脚都要在画内"是给"人在广景里"写的。空镜没有人却照样带着这句 →
+    # 模型只能往画面里凭空塞一个人（P30 s22 是「阁楼全景 + 灯光晕 + 木偶」，提示词里
+    # 却写着 the figure is small…，一跑就是一屋子人）。空镜的广景要讲"空间与陈设占画面"。
+    if re.search(r"establishing|wide shot|long shot", framing, re.I) and "figure" in framing.lower():
+        return ("wide establishing shot of the empty space, no person in frame, "
+                "the set itself fills the frame, full spatial layout readable, "
+                "props and furniture carry the scale, nothing cropped at the edges")
     if re.search(r"\bclose-?up\b|\bmedium\b", framing, re.I):
         _is_close = bool(re.search(r"\bclose-?up\b", framing, re.I))
         if props:
@@ -2852,8 +2864,15 @@ def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "",
                 f"{_tag(looks[0])} in sharp focus in the foreground, "
                 f"{_tag(looks[1])} blurred and shadowed further back in the aisle" + _w)
     groups = [f"{_tag(look)} at {slot}" for look, slot in zip(looks, slots)]
+    # 【#391】多人镜的"多出一只巨手"：P30 s1 是"小满一只手提灯、老陈伸手拦"，
+    # 画面右下角凭空多出一只比头还大的前景手（三只手）。负向在 Qwen 通道
+    # 是 ConditioningZeroOut（cfg 2.5 等于不做负向），写 giant hand 无效，
+    # 只能正向把构图与手的位置说死。
+    # 【#391 二修】第一版写的是 "the foreground stays clear"，实测直接把两个人
+    # 从画面里写没了（s1 出成一张空阁楼全景，QC 判 0 人）。改成"人物填满画面"的正向构图句。
     return (f", only {num} people in frame, no other characters, "
-            + ", ".join(groups) + ", clear gaps between them" + _w)
+            + ", ".join(groups) + ", clear gaps between them"
+            + f", the {num} figures fill the frame, hands at chest height" + _w)
 
 
 async def _chat_json(prompt: str, system: str, *, model: str = "",
@@ -6142,6 +6161,94 @@ def _demote_props_from_cast(all_shots: list[dict], assets: dict,
     return moved
 
 
+def _tidy_shot_text(all_shots: list[dict], assets: dict, prop_notes: dict) -> list[str]:
+    """【#391】拆解产出的三道收口清理：台词归属 / 景别前缀 / 复读语病。
+
+    来自 P30（黏土定格）首轮拆解的三个真实现场：
+    1. **台词挂错人**：s15 的 `characters=['小满']`，动作却是
+       「嘴部微张吐出台词，老陈:(绝望/后退) 滚出去！别碰我的宝贝！」——说话人是老陈，
+       角色卡却挂着小满。这种镜会先被"多人同框"逻辑按一个演员来构图，再让那张脸说别人的台词，
+       表演与口型全错。判据：`名字:(情绪) 台词` 的说话人必须在 cast 里；若动作正文里
+       除了台词之外没再提到原来那个角色，cast 直接换成说话人。
+    2. **景别前缀混进动作句**：「近景老陈死死盯着光」——景别是镜头卡字段，写进动作句会被
+       翻译成 `medium close-up, close-up Lao Chen stares...`，同一句话里两个景别，模型按第一个走。
+    3. **复读 + 截断**：s22 动作句是
+       「……雨丝持续斜落，衣角与发丝被风扯动，画面不，雨丝持续斜落，衣角与发丝被风扯动，画面不」
+       —— LLM 输出被截断后重启，尾巴重复了两遍且停在一个不完整的"画面不"上。
+       判据：连续重复的子句（≥2 段）只留一份；结尾短于 6 字且没有句末标点的残句整段删掉。
+    """
+    pool: set[str] = set()
+    try:
+        for c in assets.get("characters", []) or []:
+            nm = c.get("name") if isinstance(c, dict) else getattr(c, "name", "")
+            if nm:
+                pool.add(str(nm))
+    except Exception:
+        pool = set()
+    for sh in all_shots:
+        pool.update(str(x) for x in (sh.get("characters") or []) if x)
+
+    _size_re = re.compile(r"^(?:大远景|远景|全景|中全景|中景|中近景|近景|特写|大特写|微距)"
+                          r"\s*[，,：:]?\s*")
+    _dlg_re = re.compile(r"([\u4e00-\u9fa5]{2,4})\s*[:：]\s*[（(][^）)]{0,14}[）)]\s*")
+    _tail_ok = ("。", "！", "？", "…", "!", "?", "”")
+
+    notes: list[str] = []
+    for sh in all_shots:
+        act = _get_act(sh)
+        if not act.strip():
+            continue
+        tag = f"s{sh.get('no', sh.get('idx', '?'))}"
+        new = act
+
+        # ① 景别前缀
+        stripped = _size_re.sub("", new, count=1)
+        if stripped and stripped != new and len(stripped) >= 6:
+            notes.append(f"{tag}·去景别前缀「{new[: len(new) - len(stripped)]}」")
+            new = stripped
+
+        # ② 复读 + 截断
+        segs = [x.strip() for x in re.split(r"[，,]", new) if x.strip()]
+        dup_cut = False
+        for k in range(len(segs) // 2, 0, -1):
+            if segs[-k:] == segs[-2 * k:-k]:
+                segs = segs[:-k]
+                dup_cut = True
+                notes.append(f"{tag}·去重复尾巴")
+                break
+        # 残句只在两种签名下删：①同一句刚被去重（截断重启的典型形态）；
+        # ②尾巴停在一个纯虚词上（「画面不」「以及」「将」）。
+        # 不能一律按"短且无句末标点"删——「后退半步」这种合法短句会被误杀（已实测踩过）。
+        if segs and len(segs[-1].rstrip("。！？…!?.”")) <= 5 \
+                and segs[-1][-1] not in _tail_ok \
+                and (dup_cut or segs[-1][-1] in "不的而以及将在把与和就都"):
+            notes.append(f"{tag}·删残句「{segs[-1]}」")
+            segs = segs[:-1]
+        if segs:
+            new = "，".join(segs)
+
+        # ③ 台词归属
+        speakers = [s for s in _dlg_re.findall(new) if s in pool]
+        if speakers:
+            cast = [str(c) for c in (sh.get("characters") or []) if str(c).strip()]
+            body = _dlg_re.sub("", new)
+            body = re.sub(r"[“”\"「」][^”\"」]{0,80}[”\"」]", "", body)
+            others = [c for c in cast if c not in speakers and c in body]
+            if others:
+                final = list(dict.fromkeys(cast + speakers))
+            else:
+                final = list(dict.fromkeys(speakers + [c for c in cast if c in body]))
+            if final and final != cast:
+                notes.append(f"{tag}·台词归属 {cast}→{final}")
+                sh["characters"] = final
+
+        if new != act:
+            _set_act(sh, new)
+    if notes:
+        prop_notes.setdefault("dialogue_or_text_fixed", []).extend(notes)
+    return notes
+
+
 def _enforce_one_beat(all_shots: list[dict], assets: dict,
                       new_props: list[dict], prop_notes: dict) -> None:
     prop_pool = {}
@@ -7227,6 +7334,14 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     # 同镜最多一个入场事件（黑车滑入 + 司机持刀入场挤一镜 → 模型各画一半）。
     _enforce_one_beat(all_shots, assets, new_props, prop_notes)
 
+    # 【#391】台词归属 / 景别前缀 / 复读语病：拆解文本的最后一道收口。
+    # 放在 one-beat 之后——它只改文本与 cast，不参与道具判定，但改完 cast 之后
+    # 后面的"多人同框"与"角色锚"才是按正确的人算的。
+    _tidy = _tidy_shot_text(all_shots, assets, prop_notes)
+    if _tidy:
+        update_progress(db, task, 0.9472,
+                        f"拆解文本收口：{len(_tidy)} 处（台词归属/景别前缀/复读）")
+
     # 【#282b】同一件道具两个名字先归并，再谈"一镜只拿一件"——否则拆分对象本身就是
     # 同一件东西的两份拷贝，拆了也不解决问题。
     _palias = _merge_prop_aliases(all_shots, new_props, prop_notes)
@@ -7489,12 +7604,35 @@ def _mask_names(text: str, names: list) -> tuple:
     return out, mp
 
 
+def _repair_glued_names(text: str, names: list[str]) -> str:
+    """修"人名被粘在下一个词上"的英文（"Lao Chenstares" → "Lao Chen stares"）。
+
+    【#391】根因在 `_unmask_names`：占位符被模型紧贴下一个词写（`@@N0@@stares`），
+    还原后名字与动词连成一个不存在的词。当场已经补空格，但**老译文还在
+    zh→en 缓存里**，rebuild 命中缓存就又读到粘连版。所以读缓存时也过一道。
+    """
+    if not text:
+        return text
+    for nm in sorted({n for n in names if n and len(n) >= 3}, key=len, reverse=True):
+        text = re.sub(re.escape(nm) + r"(?=[a-z])", nm + " ", text)
+    return text
+
+
 def _unmask_names(text: str, idx2name: dict, name_en: dict) -> str:
     if not text:
         return text
     def _rep(m):
         n = idx2name.get(int(m.group(1)))
-        return (name_en.get(n) or n or m.group(0)) if n else m.group(0)
+        if not n:
+            return m.group(0)
+        nm = name_en.get(n) or n
+        # 【#391】占位符被模型直接粘在下一个词上（`@@N0@@stares`）时，还原后是
+        # "Lao Chenstares fixedly"——一个不存在的词，模型按字母去理解这句动作。
+        # 还原时若右侧紧跟字母/数字，补一个空格。
+        tail = text[m.end():m.end() + 1]
+        if tail and (tail.isalnum() or tail in "_'"):
+            return nm + " "
+        return nm
     return _NAME_PH_RE.sub(_rep, text)
 
 
@@ -7658,7 +7796,9 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
                     continue
             k = _zh2en_key(v)
             if cache.get(k):
-                sh.setdefault("_en", {})[f] = cache[k]
+                # 【#391】缓存里的老译文可能带着"人名粘连"（见 _repair_glued_names）
+                sh.setdefault("_en", {})[f] = _repair_glued_names(
+                    cache[k], list(name_en.values()))
             else:
                 items[f"{i}|{f}"] = mv
                 masked[f"{i}|{f}"] = idx2name
@@ -7736,6 +7876,7 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
                     v2 = _strip_cn_glue(v2)
                 # 【#355】占位符还原成固定英文名（见 _mask_names）
                 v2 = _unmask_names(v2, masked.get(k) or {}, name_en)
+                v2 = _repair_glued_names(v2, list(name_en.values()))
                 if v2 and not _has_cn(v2) and len(v2.split()) >= 2:
                     shots[int(i_s)].setdefault("_en", {})[f] = v2
                     cache[_zh2en_key(orig.get(k) or zh)] = v2
@@ -7864,8 +8005,12 @@ _CLOUD_NEG = (", overcast night sky with heavy low cloud, the sky dark and storm
 # 并补一句"内景是亮的、能看清结构"——s7/s9 两镜因为只有冷蓝主光，整个帐内被压成纯黑。
 _INTERIOR_CLOSE = (", the space is fully enclosed by walls and a roof, the sky is not visible, "
                    "only one narrow doorway closed by a felt curtain, no landscape inside the "
-                   "room, the interior is lit and readable, warm bronze oil lamps, carved "
-                   "beams and draped fabric clearly visible")
+                   "room, the interior is lit and readable, the set dressing clearly visible")
+# 【#391】原来这句尾巴写死了仙侠陈设：「warm bronze oil lamps, carved beams and draped
+# fabric clearly visible」。它对军帐成立，套到**现代/古装民居/阁楼**上就是凭空加料——
+# P30 废弃阁楼 25 镜全带着"雕梁 + 垂幔 + 青铜油灯"，模型照着画帷幔和青铜灯，
+# 而这一场的唯一光源是道具「陶土油灯」。内景守卫只管"有墙有顶、有光可读"，
+# 陈设交给场景概念，不在这里替导演加家具。
 _LOW_GROUND_RE = re.compile(r"废|荒|野|战场|山道|林间|村|镇|墓|洞|谷底")
 
 
@@ -8390,7 +8535,14 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             vars_ff["action"] = ", ".join(x for x in (
                 vars_ff.get("action") or "",
                 "looking down at the ground") if x)
-        if (not any(k in _sz_cn for k in ("特写", "大特写", "远景", "全景"))
+        # 【#396】`SHOT_SIZE_EN` 里每个景别都已经自带裁剪锚（中景 "framed from the
+        # waist up"、中近景 "framed from the chest up"、近景 "chest and face fill"、
+        # 中全景 "from mid-thigh up"）。原来只在特写/大特写/远景/全景时跳过，中景/
+        # 中近景/中全景就会**重复灌一遍**腰以上——P30 s4 同时写着 "medium close-up"
+        # 与 "framed from the waist up"，中近景被拉回半身；s15 中景里两句完全同义。
+        # 景别锚与裁剪锚只能留一个：已知景别一律不再补，只有景别缺字段时才兜底。
+        if (not SHOT_SIZE_EN.get(_sz_cn)
+                and not any(k in _sz_cn for k in ("特写", "大特写", "远景", "全景"))
                 and not _prop_out   # 道具出画镜不写"腰以上"（会和中全景打架）
                 and not _handish   # 已退回中全景时不能再写"腰以上"，两句会打架
                 # 【#306】远景/全景更不能写"腰以上"：S1 提示词里同时有
@@ -9259,7 +9411,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             v["action"] = ", ".join(x for x in (
                 v.get("action") or "",
                 "looking down at the ground") if x)
-        if (not any(k in (r.shot_size or "") for k in ("特写", "大特写", "远景", "全景"))
+        # 【#396】同拆解路径：景别锚已自带裁剪时不再补"腰以上"（P30 s15 中景重复）
+        if (not SHOT_SIZE_EN.get(str(r.shot_size or "").strip())
+                and not any(k in (r.shot_size or "") for k in ("特写", "大特写", "远景", "全景"))
                 and not _prop_out2
                 and not _handish2   # 已退回中全景时不能再写"腰以上"
                 # 【#325】空镜别写"腰以上"（同拆解路径，P18 S6 现场）
