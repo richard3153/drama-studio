@@ -1,5 +1,33 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **Ollama 模型库清理：11 → 7 个，删掉 4 个程序永远不会选的（2026-12-28）**
+
+  先按"路由到底会不会选它"过了一遍代码：`llm_router` 只认 `/api/tags` 里真实存在的模型，
+  五个角色（script / breakdown / plan / qc / repair）的 `prior` + `prefer` 链能落到 5 个档上
+  （`gemma4:e4b` / `qwen3.5:4b` / `gemma4:e2b` / `qwen3.5:2b` / `qwen3-vl:2b`），
+  `settings.py` 又把 `qc_model` 钉在 `qwen3-vl:2b`、`ollama_model` 钉在 `qwen3.5:4b`。
+  剩下 4 个是历史评测遗留：
+
+  | 删掉 | 体积 | 依据 |
+  |---|---|---|
+  | `qwen3-vl:8b` | 6.2GB | 8G 卡 + ComfyUI 常驻下 prefill 0.56 t/s、一张图 10 分钟；`qc_model` 已钉 2b，它只是 vision `prior` 的第三个 |
+  | `deepseek-r1:8b` | 5.2GB | `CHAT_BROKEN`：`/api/chat` 180s 零 token（GGUF 模板坏），代码里明确"永久排除" |
+  | `qwen3:8b` | 5.2GB | 只出现在"16G 以上可改成 qwen3:8b 再试"的注释里，本机永远选不到 |
+  | `qwen35-8k` | 3.3GB | 评测用的 8k ctx 变体（Qwen3.5 4B + num_ctx 8192），代码零引用 |
+
+  `qwen4:35b-a3b-iq2xs`（24GB）**没删**：它只做过探针、A/B/C 接法还没拍板，且 GGUF
+  22.8GB 仍留在 `D:\WFMJ\models\qwen4-35b-a3b`，删了要重导。要清就用
+  `ollama rm qwen4:35b-a3b-iq2xs`。
+
+  **删完的验证**（不是"看着没报错"）：① `llm_router.report()` 里五个角色仍各自选到
+  `gemma4:e4b` / `gemma4:e4b` / `gemma4:e4b` / `qwen3-vl:2b` / `gemma4:e2b`，`chat_broken` 变空；
+  ② 三个真跑：`gemma4:e4b` 9.7s / `qwen3.5:4b` 8.7s 正常出字；`qwen3-vl:2b` 按程序的
+  `/no_think` + `format:"json"` 口径读 P29 立绘 3.3s，回 `{"people":1,"shot":"全景"}`（正确）。
+  顺带复核一个口径：`qwen3-vl:2b` 用**纯文本** prompt 时思考通道会把 200 token 预算吃光、
+  返回空串——这不是模型坏了，是 `frame_qc` 早就记下的那条坑（必须 `/no_think` + JSON 约束）。
+
+  README 的"装完拉模型"清单同步成这 5 个，并补了一张"谁在用"的表。
+
 - **B3 改口径：斜角彻底不合成，改「六帧表」；270° 用独立 left 立绘替掉 side 镜像（2026-12-28）**
 
   用户两条要求：① 斜角**彻底不合成**，直接改成「取斜角实拍帧 + 三视图」的六帧表，做到

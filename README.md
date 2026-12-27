@@ -316,11 +316,29 @@ POST 到 `/prompt`，再轮询 `/history` 取产物。所以「装好它 + 让�
 # 装好后默认就在 127.0.0.1:11434；确认活着
 curl http://127.0.0.1:11434/api/tags
 
-ollama pull qwen3.5:4b    # 大纲 / 剧本 / 续写（8G 卡默认档）
+ollama pull gemma4:e4b    # 大纲 / 本集剧本 / 结构化拆解（当前默认档，53~87 tok/s）
+ollama pull qwen3.5:4b    # 备选档 + `ollama_model` 回退 + 续写/短调用（代码里硬编码）
 ollama pull qwen3-vl:2b   # 首帧质检的视觉模型（对照镜头卡看画面）
-ollama pull gemma4:e2b    # 拆解 / 切镜 / JSON 修补：长 JSON 不漏镜，8G 卡上 163 tok/s（推荐）
+ollama pull gemma4:e2b    # JSON 修补 / 短字段回填 / 质检的文本兜底
+ollama pull qwen3.5:2b    # 极短任务兜底（repair 第三顺位）
 # 16G 以上显存可再拉 ollama pull qwen3:8b，并把 ollama_model 换成它
 ```
+
+**当前实装的 5 个（2026-12-28 清理后）**——程序只认 `/api/tags` 里真实存在的模型，
+`prior` 链里写了但没装的会被自动跳过，所以清单保持"少而够用"：
+
+| 模型 | 体积 | 谁在用 |
+|---|---|---|
+| `gemma4:e4b` | 6.6GB | script / breakdown / plan 三角色的默认档 |
+| `qwen3.5:4b` | 3.3GB | 三角色的备选、`ollama_model` 回退、续写 |
+| `gemma4:e2b` | 4.6GB | repair 默认档、vision 的文本兜底 |
+| `qwen3.5:2b` | 2.7GB | repair 第三顺位 |
+| `qwen3-vl:2b` | 1.9GB | 首帧质检（唯一视觉档） |
+
+已清掉的 4 个（都不在路由候选里，或有实测硬伤）：`qwen3-vl:8b`（8G 卡上一张图 10 分钟，
+`qc_model` 已钉 2b）、`deepseek-r1:8b`（chat 模板坏、180s 零输出，代码里已标 `CHAT_BROKEN`）、
+`qwen3:8b`（只在"16G 卡再试"的注释里出现）、`qwen35-8k`（评测用的 8k ctx 变体，代码零引用）。
+`qwen4:35b-a3b-iq2xs`（24GB）保留待定——它只做过探针、没接路由，见 `docs/qwen4_35b_a3b_eval.md`。
 
 > 关于「本地跑 Gemini」：Gemini **没有开源权重**，本地能跑的 Google 系只有 Gemma，
 > `gemma4` 就是它的新一代（见 `docs/local-llm.md`）。DeepSeek 系在 8G 卡上不划算——
