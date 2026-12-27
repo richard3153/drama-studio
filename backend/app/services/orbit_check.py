@@ -41,12 +41,14 @@ EDIT_PROMPT = ("rotate the same person to {angle} degrees around the vertical ax
                "keep the face, hairstyle, garment cut, colours, fabric and props exactly "
                "identical to the input image; no change of clothing, no change of background")
 
-NEG = ("different person, changed face, new hairstyle, different clothes, different colours, "
+NEG = ("ghosting, double exposure, translucent duplicate, semi-transparent silhouette, "
+       "motion blur echo, outline echo, two overlapping copies of the same person, "
+       "different person, changed face, new hairstyle, different clothes, different colours, "
        "extra limbs, distorted body, cropped feet, cut head, watermark, text")
 
 # 判据阈值（改动要同步 docs/costume_and_orbit.md）
 TH_DHASH = 14      # 脸部指纹汉明距离上限
-TH_ASPECT = 0.18   # 包围盒宽高比偏移上限
+TH_ASPECT = 0.18   # 体型读数参考线（仅作提示，不参与判定，理由见 verdict_of）
 TH_COLOR = 38.0    # 服装平均色 RGB 距离上限
 
 
@@ -69,9 +71,14 @@ def _ham(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
 
 
-def _bbox(im, tol: int = 22):
-    """主体包围盒：找与四角背景色差异大于 tol 的像素范围。"""
-    from PIL import Image
+def _bbox(im, tol: int = 55):
+    """主体包围盒：找与四角背景色差异大于 tol 的像素范围。
+
+    tol 取 55（不是 22）：实测 P29 定妆照背景是带渐变的灰，tol=22 会把整张图都判成
+    "主体"，宽高比恒等于 1.0，于是 `aspect_drift` 恒为 0 —— 指标看着有值其实没信息量。
+    tol=55 时包围盒落到真人身形上（ar 0.42、覆盖率 0.35）。覆盖率 >92% 视为没分出
+    主体，直接返回 None，让上游把这一帧的体型指标标成"不可用"而不是给个 0。
+    """
     g = im.convert("RGB").resize((160, 160))
     w, h = g.size
     px = g.load()
@@ -86,7 +93,9 @@ def _bbox(im, tol: int = 22):
                 ys.append(y)
     if not xs:
         return None
-    return (min(xs), min(ys), max(xs), max(ys))
+    bb = (min(xs), min(ys), max(xs), max(ys))
+    cover = ((bb[2] - bb[0]) / w) * ((bb[3] - bb[1]) / h)
+    return None if cover > 0.92 else bb
 
 
 def _face_crop(im):
@@ -114,8 +123,12 @@ def _garment_mean(im):
     return tuple(round(v, 1) for v in ImageStat.Stat(crop).mean)
 
 
-def measure(base_path: str, path: str) -> dict:
-    """算一帧相对基准帧的三个指标。"""
+def measure(base_path: str, path: str, skip_face: bool = False) -> dict:
+    """算一帧相对基准帧的三个指标。
+
+    `skip_face=True`（背面帧）：脸那一栏返回 None —— 背面根本没有脸，硬算出来的
+    dHash 是头发的指纹，会给一个"通过"的假安心。宁可标"不适用"。
+    """
     from PIL import Image
     import math
     with Image.open(base_path) as b0, Image.open(path) as p0:
@@ -127,18 +140,25 @@ def measure(base_path: str, path: str) -> dict:
         a1 = (bb1[2] - bb1[0]) / max(1, bb1[3] - bb1[1]) if bb1 else 0
         c0, c1 = _garment_mean(b), _garment_mean(p)
     return {
-        "face_dhash": _ham(d0, d1),
-        "aspect_drift": round(abs(a1 - a0) / a0, 3) if a0 else None,
+        "face_dhash": None if skip_face else _ham(d0, d1),
+        "aspect_drift": round(abs(a1 - a0) / a0, 3) if (a0 and a1) else None,
         "color_shift": round(math.dist(c0, c1), 1),
+        "face_na": bool(skip_face),
+        "aspect_na": not (a0 and a1),
     }
 
 
 def verdict_of(m: dict) -> tuple[bool, str]:
+    """判定只用两个指标：脸指纹、服装配色。
+
+    `aspect_drift` **不参与判定**，只作读数。原因（P29 真跑 8 帧后发现）：人是转的，
+    侧脸的投影宽度天然比正面窄 30% 左右 —— 90°/270° 帧的"体型偏移 34%"是**对的角度
+    效应**，不是"被改胖改瘦"。拿它当判据会把正确结果判成缺陷。要真判体型必须同角度
+    比对参考，本工具没有那个参考，所以它只显示数字、不进结论。
+    """
     bad = []
-    if m.get("face_dhash", 0) > TH_DHASH:
+    if m.get("face_dhash") is not None and m["face_dhash"] > TH_DHASH:
         bad.append(f"脸 {m['face_dhash']}>{TH_DHASH}")
-    if m.get("aspect_drift") is not None and m["aspect_drift"] > TH_ASPECT:
-        bad.append(f"体型 {m['aspect_drift']:.0%}>{TH_ASPECT:.0%}")
     if m.get("color_shift", 0) > TH_COLOR:
         bad.append(f"配色 {m['color_shift']}>{TH_COLOR:.0f}")
     return (not bad), "；".join(bad)
@@ -147,7 +167,12 @@ def verdict_of(m: dict) -> tuple[bool, str]:
 # ---------------------------------------------------------------- 底图解析
 
 def front_view_of(db, ch: Character) -> str | None:
-    """取该角色的正面全身立绘：先查 `_view_index.json`，再退回资产目录里最新的 view_front。"""
+    """取该角色的正面全身立绘：先查 `_view_index.json`，再退回资产目录里最新的 view_front。
+
+    坑（P29 真跑暴露）：索引里的 `front` 只有文件名（`p29_view_front_00005_.png`），
+    早先直接 `Path(p).is_file()` 判存在 —— 相对路径按**进程 CWD** 解析，永远不存在，
+    于是三个角色全部掉进 glob 兜底，拿到同一张"最新"立绘。必须补 `root / p`。
+    """
     root = ASSETS_ROOT / str(ch.project_id) / "assets"
     idx = root / "_view_index.json"
     if idx.exists():
@@ -155,8 +180,12 @@ def front_view_of(db, ch: Character) -> str | None:
             d = json.loads(idx.read_text(encoding="utf-8"))
             ent = d.get(str(ch.id)) or {}
             p = ent.get("front")
-            if p and Path(p).is_file():
-                return p
+            if p:
+                cand = Path(p)
+                if not cand.is_absolute():
+                    cand = root / p
+                if cand.is_file():
+                    return str(cand)
         except Exception:
             pass
     cands = sorted(root.glob(f"p{ch.project_id}_view_front_*.png"), key=lambda x: -x.stat().st_mtime)
@@ -171,7 +200,34 @@ def front_view_of(db, ch: Character) -> str | None:
     return cands[0].as_posix() if cands else None
 
 
-# ---------------------------------------------------------------- 主流程
+# ---------------------------------------------------------------- 环绕带
+
+_CJK_FONTS = ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhl.ttc",
+              "C:/Windows/Fonts/simhei.ttf", "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc")
+
+
+def _font(size: int = 15):
+    """取一个能渲染中文的字体；一个都取不到时返回 (默认字体, False)。
+
+    踩过的坑：直接用 `ImageDraw.text` 默认位图字体写「45° 右前 45°」，
+    中文全渲染成方块（▮▮），而且角度数字被重复了一次（`{angle}° {ANGLE_CN}` 里
+    ANGLE_CN 自带「45°」）。没有中文字体时退化成纯 ASCII 标签 `045 R45`。
+    """
+    from PIL import ImageFont
+    for p in _CJK_FONTS:
+        try:
+            if Path(p).exists():
+                return ImageFont.truetype(p, size), True
+        except Exception:
+            continue
+    return ImageFont.load_default(), False
+
+
+def _label(angle: int, ok: bool, cjk: bool) -> str:
+    cn = ANGLE_CN.get(angle, "")
+    short = {0: "F", 45: "FR", 90: "R", 135: "BR", 180: "B", 225: "BL", 270: "L", 315: "FL"}.get(angle, "")
+    txt = f"{angle:03d} {short}" if not cjk else f"{angle:03d}° {cn}"
+    return txt if ok else txt + " ✗"
 
 async def generate_orbit(db, task, params: dict) -> dict:
     """按 45° 递进转 8 帧（可配 `views`），拼环绕带 + 三指标报告。
@@ -180,7 +236,7 @@ async def generate_orbit(db, task, params: dict) -> dict:
     """
     from PIL import Image, ImageDraw
     from . import asset_service as A
-    from .llm_router import pick_model
+    from ..scheduler.vram import pick_model
     from ..adapters.comfyui_adapter import ComfyUIAdapter
 
     cid = int(params.get("character_id") or 0)
@@ -219,30 +275,29 @@ async def generate_orbit(db, task, params: dict) -> dict:
                                    f"drama_studio/p{ch.project_id}_orbit_{cid}_{ang:03d}")
         frames.append({"angle": ang, "path": str(p), "reused": False})
 
-    # 逐帧度量（基准 = 正面帧）
+    # 逐帧度量（基准 = 正面帧）；背面帧不参与脸部判定
     for f in frames:
         if f["reused"]:
             f.update({"face_dhash": 0, "aspect_drift": 0.0, "color_shift": 0.0,
-                      "ok": True, "bad": ""})
+                      "face_na": False, "aspect_na": False, "ok": True, "bad": ""})
             continue
-        m = measure(base, f["path"])
+        m = measure(base, f["path"], skip_face=(f["angle"] == 180))
         ok, bad = verdict_of(m)
         f.update({**m, "ok": ok, "bad": bad})
 
-    # 拼环绕带（8 帧一行 + 角度标签）
+    # 拼环绕带（N 帧一行 + 角度标签；有中文字体才写中文，否则退 ASCII 缩写）
     try:
         with Image.open(base) as im0:
             tw = 260
             th = int(im0.height * tw / max(1, im0.width))
-        sheet = Image.new("RGB", (tw * len(frames), th + 26), (246, 246, 246))
+        sheet = Image.new("RGB", (tw * len(frames), th + 28), (246, 246, 246))
         dr = ImageDraw.Draw(sheet)
+        font, cjk = _font(15)
         for i, f in enumerate(frames):
             with Image.open(f["path"]) as im:
-                sheet.paste(im.convert("RGB").resize((tw, th)), (i * tw, 26))
-            lab = f"{f['angle']}° {ANGLE_CN.get(f['angle'], '')}"
-            if not f["ok"]:
-                lab += " ✗"
-            dr.text((i * tw + 6, 6), lab, fill=(20, 20, 20) if f["ok"] else (190, 30, 30))
+                sheet.paste(im.convert("RGB").resize((tw, th)), (i * tw, 28))
+            dr.text((i * tw + 6, 5), _label(f["angle"], f["ok"], cjk), font=font,
+                    fill=(20, 20, 20) if f["ok"] else (190, 30, 30))
         strip = out_dir / f"orbit_{cid}_{stamp}.png"
         sheet.save(strip)
     except Exception as e:
@@ -254,6 +309,13 @@ async def generate_orbit(db, task, params: dict) -> dict:
     note = f"环绕 {len(frames)} 帧，一致 {len(frames) - len(bad_frames)} 帧（{score} 分）"
     if bad_frames:
         note += "；" + "，".join(f"{f['angle']}° {f['bad']}" for f in bad_frames)
+    _na = [f for f in frames if f.get("face_na") or f.get("aspect_na")]
+    if _na:
+        note += "；" + "，".join(
+            f"{f['angle']}° " + "/".join(x for x in (
+                "背面不计脸" if f.get("face_na") else "",
+                "体型指标不可用（未分出主体轮廓）" if f.get("aspect_na") else "") if x)
+            for f in _na)
     return {"character_id": cid, "name": ch.name, "base": base,
             "frames": frames, "strip": str(strip) if strip else "",
             "score": score, "note": note,

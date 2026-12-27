@@ -155,6 +155,62 @@ def neg_of(card: dict) -> str:
     return ", ".join(dict.fromkeys([*items, *en]))
 
 
+# 只问"看到的"，不许它推测朝代——朝代/制式由文本卡负责
+LOOK_PROMPT = """看这张角色全身照，只描述**你看到的这套衣服**，输出 JSON：
+{"形制":"","主色":"","辅色":"","鞋":"","材质":"","袖型":"","配饰":""}
+每项一个短语（≤8 字），看不见的留空字符串。不要推测朝代、不要写"可能"。"""
+
+# 这几项以「照片里看到的」为准：它们是像素事实，文本设定容易与已出的图脱节
+LOOK_WINS = ("主色", "辅色", "鞋", "材质", "配饰", "袖型")
+
+
+async def read_look(path: str, model: str = "", timeout: float = 180.0) -> dict:
+    """读定妆照里的实际着装（视觉模型）。
+
+    为什么必须做这一步：文本卡是按"设定"写的，出的图却可能早就不一样了。P29 真跑
+    就撞上：沈拾画的是蓝灰立领短衫 + 麻编凉鞋，文本卡写的是"深黑主色、布鞋"——卡面
+    与画面矛盾，再拿这张卡去约束出图，只会把画面往设定拽，等于自己制造漂移。
+    所以主色/辅色/鞋/材质/配饰/袖型以图片读数为准，文本值留档在 `_text` 里备查。
+    """
+    from pathlib import Path
+    try:
+        from .image_story import _ask, _img_b64, _vision_model
+    except Exception as e:      # 视觉通道不可用不该阻断建卡
+        logger.info("[B1] 视觉通道不可用，跳过读图：%s", e)
+        return {}
+    if not path or not Path(path).exists():
+        return {}
+    mdl = model or _vision_model()
+    b64 = _img_b64(path)
+    if not b64:
+        return {}
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        got = await _ask(client, mdl, b64, LOOK_PROMPT)
+    return {k: str(v or "").strip()[:40] for k, v in (got or {}).items() if str(v or "").strip()}
+
+
+def merge_look(card: dict, look: dict) -> dict:
+    """把"看到的"并进卡面：可见项以图为凖，冲突记进 `_conflict`。"""
+    if not look:
+        return card
+    card = dict(card)
+    text = {k: card.get(k, "") for k in LOOK_WINS}
+    conflict = []
+    for k in LOOK_WINS:
+        v = (look.get(k) or "").strip()
+        if not v:
+            continue
+        old = (card.get(k) or "").strip()
+        if old and old != v and v not in old and old not in v:
+            conflict.append(f"{k}: 设定「{old}」→ 图中「{v}」")
+        card[k] = v
+    card["_look"] = {k: look[k] for k in LOOK_WINS if look.get(k)}
+    card["_text"] = {k: v for k, v in text.items() if v}
+    if conflict:
+        card["_conflict"] = conflict
+    return card
+
+
 async def build_card(name: str, desc: str, era: str, preset: str,
                      model: str, timeout: float = 300.0) -> dict | None:
     """问一次模型拿卡面。JSON 坏掉重试一次，仍坏就返回 None（不写空卡）。"""
@@ -241,12 +297,25 @@ def ensure_cards(db: Session, project_id: int, *, force: bool = False,
             failed += 1
             detail.append({"id": c.id, "name": c.name, "ok": False})
             continue
+        # 有定妆照就先读图：可见项以画面为准（见 read_look 的注释）
+        front = ""
+        try:
+            from .orbit_check import front_view_of
+            front = front_view_of(db, c) or ""
+        except Exception as e:
+            logger.info("[B1] 取正面立绘失败：%s", e)
+        look = _run_sync(read_look(front)) if front else {}
+        card = merge_look(card, look)
         # 形制漂移高发项：记录是"谁按卡生成"，也记模型名，便于回溯
         card["_model"] = mdl
+        if look:
+            card["_from_image"] = front
         slots["costume_card"] = card
         _save_slots(c, slots)
         created += 1
-        detail.append({"id": c.id, "name": c.name, "ok": True})
+        detail.append({"id": c.id, "name": c.name, "ok": True,
+                       "from_image": bool(look),
+                       "conflict": card.get("_conflict") or []})
     db.commit()
     return {"created": created, "skipped": skipped, "failed": failed, "detail": detail}
 
