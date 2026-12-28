@@ -1409,6 +1409,21 @@ def ensure_paper_slots(name: str, slots: dict, cast: list[str] | None = None) ->
     """
     if not isinstance(slots, dict) or not slots:
         return slots
+    # 【#412 Q2 现场】纸艺造型物不是"带字的纸"：剪纸 / 窗花 / 纸人 / 纸扎 / 折纸 这一类，
+    # 纸上**不该写字**。原判据只看 `is_flat_prop()`（扁的纸），于是「剪纸」被当成"扁平道具"
+    # 走完整套 paper_spec，道具板上出现「正面·内容参照（模型按此书写）：剪纸」，
+    # 出图真的把"剪纸"两个字刻进了团花中心（P43 prop2 实拍）。
+    # 判据用 script_service 的同一份名单，保证与拆解侧的 #403 一口径。
+    try:
+        from .script_service import _NOT_TEXT_PAPER_WORDS as _NTP
+        _nm = str(name or "")
+        if any(w in _nm for w in _NTP) or any(w in _nm.lower() for w in _NTP):
+            out = dict(slots)
+            out.pop("text_content", None)
+            out.pop("paper_spec", None)
+            return out
+    except Exception:
+        pass
     try:
         from ..style_presets import is_flat_prop, is_card_prop
     except Exception:

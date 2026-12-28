@@ -1,3 +1,44 @@
+## 2026-12-28 冒烟 Q2（水墨国风 · 种田 · 3 集）
+
+风格：`guofeng_ink`（paint）+ `zhongtian`，9:16，项目 43。
+本轮把 3 集文字三段（大纲 / 剧本 / 拆解）全部走完，资产板 18 张出图，边跑边修入口缺陷。
+
+### 修掉的缺陷
+- **#402 外观锚回填后提示词不重算**：`shot_service.refresh_prompts_after_looks()` 新增，
+  `generate_shot_frame` 回填后重拼整集提示词（原来只写 `char_looks_json`，`image_prompt` 是旧快照）。
+- **#403「剪纸」被当带字纸**：`script_service._NOT_TEXT_PAPER_WORDS` + `_is_text_paper_prop` **最先**判排除；
+  剪纸/窗花/纸人/纸马/折纸…不再被要求"写 3-5 行可读文字"。
+- **#404 集体名词进角色候选**：`_GROUP_NOUN_NAMES` 在拆解收口剔除（工作组/工作队/村民/众人…），
+  写 `prop_notes.group_candidates_dropped`；`shot_service.CHAR_ROLE_LABELS` 同步补词，preflight 只警告不阻断。
+- **#405 空道具镜残留"尺寸锚"**：`_prop_scale_guard(..., n_props)`，`props=[]` 时整句删掉并压掉 `, ,`。
+- **#412 纸艺造型物又被资产层当文书**：`design_board.ensure_paper_slots()` 同口径排除，pop `text_content`/`paper_spec`。
+- 新工具 `backend/tools/patch_breakdown_candidates.py`：修补已拆完的旧候选（剔代词/集体名词、清纸艺文字槽）。
+- 新驱动 `backend/tools/smoke_newstyle.py`：三段式（text/assets/produce）冒烟脚本。
+
+### 留档未修
+- #406 英文 `subject_action` 默认 `his`（`_restage_action` 的 genders 表没覆盖拆解组装路径）。
+- #407 角色名被拼音化（`何阿婆→HeA Po`）。
+- #408 空镜特写模板残留 `nothing of the room appears on the glass`。
+- #409「剪纸」与「剪好的窗花」是否同一道具需拍板。
+- #410 `_char_short()` 按字符数硬切，留下 `long,` 这种半截槽位（应按逗号边界截）。
+- #411 `bible_looks()` 用 `-` 连槽位（`loose hemp top-simple dark trousers`）。
+- #413 纸艺造型物正反面口径未按"正反不得相同"落地（背面写成"仅一枚骑缝章"）。
+- #414 场景 `era` 槽位被补成"古代中国"，与 IDEA 的八十年代冲突（作坊长出彩色纸盒货架）。
+
+### 首帧段落（ep1 实跑，接上条）
+- **#415 白天镜被写成"夜空心"**：`_sky_guard()` 给近地外景补的天空串写死了夜
+  （`overcast night sky … storm-lit`），与镜头卡的 `day` 自相矛盾；s1 白天的校门口被拍成深夜，
+  还拉出一根现代 LED 路灯杆。修法：`_cloud_neg_for()` 按卡片昼夜线索选串（白天补阴天亮平光）。
+- **#417 头身比误判**：2B 目测 `body_h` 与姿态实测 `occ` 差 >15 点时判为编数、比例不判
+  （s2 正常七头身被报成 2.6 头身）。
+- **#418 质检被出图饿死**：8G 卡上 ComfyUI 占满显存，Ollama VL 被换出，逐镜质检返回
+  `error: 一句话都没答出来`；建议批量 QC 挪到整批出图之后统一跑。
+- **#416/#420 拆解卡片口径（改提示词，对新拆的集生效）**：禁止把内心活动/视线写成 subject_action；
+  同一句不许并列两个动作（'推眼镜，指着校舍' 只能命中一个 → content fail）。
+- **#419 双人合成视线不交叉**（留档）：两张单人图各朝画面边缘看，合成后没有对视。
+
+详见 `docs/smoke_q2_guofeng_ink.md`。
+
 - **Q2 冒烟（水墨国风 · 3 集）：候选口径三修 + 提示词快照重算（2026-12-28）**
 
   换了此前没冒烟过的画法：`guofeng_ink`（水墨国风，family=paint，不在 STYLE_HIDDEN），

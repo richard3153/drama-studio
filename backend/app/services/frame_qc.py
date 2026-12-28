@@ -1717,6 +1717,8 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         _bh = float(q7.get("body_h"))
     except Exception:
         _hh = _bh = -1.0
+    # 【#417】姿态检测实测的人物占画高（像素级），用来给 VL 自报的 body_h 做可信性校验
+    _occ_m = float(_body.get("occ") or -1.0) if isinstance(_body, dict) else -1.0
     # 【#274】近景/特写一律不判头身比。2B 视觉模型不会老实填 -1，它会给一个瞎估的
     # body_h（P12 s1 实测 head 0.5 / body 0.7 → 判 2.4 头身），把本来正确的裁切帧判死、
     # 触发换种子重跑白烧显卡。景别本身是特写就不可能拍到全身，这项判据在这里没有意义。
@@ -1733,7 +1735,21 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         # 可信性校验：先用 head/body 比把"瞎估的数"筛掉（#305 的教训：2B 会编 body_h）
         _hr_chk = (_hh / max(0.02, _hh + _bh)) if (_hh > 0 and _bh > 0) else -1.0
         _trust = 0.055 <= _hr_chk <= 0.30
-        if _bh <= 0 or _bh > 1.2 or _hh <= 0:
+        # 【#417 Q2 现场】P43 ep1 s2（全景·贩子站在村口广场）：人物实测只有画高 39%，
+        # 2B 目测报了 head=0.19 / body=0.50，于是判"2.6 头身、头大得离谱"——
+        # 打开图看，人就是正常的七头身，是把'头+肩胛'当成头、'半身'当成全身量出来的。
+        # 口径：VL 自报的 body_h 与姿态检测**实测**占高差超过 15 个点，就认定是编数，不判比例。
+        if _trust and _occ_m > 0 and abs(_bh - _occ_m) > 0.15:
+            _trust = False
+            _bh_note = (f"VL 报身高占画高 {_bh:.0%}，姿态实测 {_occ_m:.0%}，"
+                        f"差 {abs(_bh - _occ_m):.0%}，判为模型瞎估")
+            items.append({"k": "anatomy", "ok": True, "st": "unknown",
+                          "why": f"{_name_cn}头身比未取证：{_bh_note}，需人工看这一帧"})
+            _unverified.append("anatomy")
+            _trust = None
+        if _trust is None:
+            pass
+        elif _bh <= 0 or _bh > 1.2 or _hh <= 0:
             items.append({"k": "anatomy", "ok": True, "st": "unknown",
                           "why": f"{_name_cn}该拍到全身，但头/身占画高没取到证"
                                  f"（head={_hh}, body={_bh}），人是否太小无法核对，需人工看这一帧"})
@@ -1764,6 +1780,15 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
                           "why": f"{_name_cn}头/身 = {_hh}/{_bh}（{_hr_chk:.0%}）不像正常头身比，"
                                  "判定为模型瞎估，比例不判"})
             _unverified.append("anatomy")
+    elif _occ_m > 0 and _bh > 0 and abs(_bh - _occ_m) > 0.15:
+        # 【#417 Q2 现场】中景全身帧（P43 ep1 s2）：姿态实测人只占画高 46%，
+        # 2B 报 body=0.80/head=0.30 → 判"2.6 头身、头大得离谱"，图上看是正常七头身。
+        # 差 34 个点说明这是编数，比例不判，交人工看。
+        items.append({"k": "anatomy", "ok": True, "st": "unknown",
+                      "why": f"{shot_size}头身比未取证：VL 报身高占画高 {_bh:.0%}，"
+                             f"姿态实测 {_occ_m:.0%}，差 {abs(_bh - _occ_m):.0%}，"
+                             f"判为模型瞎估，需人工看这一帧"})
+        _unverified.append("anatomy")
     elif _hh <= 0 or _bh <= 0 or _hh > 0.95 or _bh > 1.2 or _bh < 0.78:
         # 【#305】_bh 抬到 0.78：这一项要判"全身"，人物必须真的占满画高（≥78%）。
         # 0.45 的老阈值放过了两例瞎估——P12 s1（head 0.5 / body 0.7）和 P14 s5

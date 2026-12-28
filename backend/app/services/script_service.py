@@ -4533,6 +4533,16 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "- subject_action 必须写到身体部位级（谁+身体部位+做什么+朝向），"
         "如 '她死死攥住钢笔，指节发白，眼睛盯住合同'；"
         "禁止整段氛围式描写；表情写微表情状态不写形容词\n"
+        # 【#416 Q2 现场】s1 的 subject_action 写成了"禾禾的目光扫视着周围的工作组成员"——
+        # "目光扫视"没有任何可拍的身体动作，首帧只能拍成"两人对看"，
+        # 视觉质检随即判 content fail（卡写扫视一群组员、画面是两人对视）。
+        # 内心活动不是镜头内容：要么写成身体动作，要么把心理活动挪到 beat。
+        "- 禁止把内心活动写成 subject_action："
+        "'目光/眼神扫视'→'转头看向…'、'打量着'→'上下看…'、'意识到/想起/暗自/心中…'"
+        "一律改写成能拍到的身体动作（转头/低头/后退半步/抓紧某物），"
+        "心理活动只写进 beat，不要写进 subject_action；"
+        "'眼睛锁定/凝视/注视/盯住某人'这类视线镜也要落到身体动作上"
+        "（写成'转头面向某人'或'与某人面对面站着'），否则两个人各看一边就判不符\n"
         "- 打斗/追逐镜头的 subject_action 必须写成可执行的动作分解："
         "谁用什么部位/武器打向谁哪里、对方如何格挡或受击（如 '他挥右拳砸向对方面门，"
         "对方抬起前臂格挡'）；"
@@ -4603,6 +4613,11 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "宁可某镜少写一个可选字段，也绝不能把 JSON 写断（写断=整次拆解作废，实测一次要跑 9 分钟）\n"
         "- **一镜一件事（2026-12-09 硬规则）**：一个镜头里只允许**一个**人物动作回合 + "
         "**一个**入场事件。不要把「车滑进站」和「司机持刀上车」写进同一句 subject_action。"
+        # 【#420 Q2 现场】s7 卡片写"推眼镜，指着校舍方向"（两个微动作），首帧只能命中一个，
+        # 质检看到"男子指向前方"就判 content fail；s6 同形态（握拳 + 身体颤抖）。
+        # 单帧是一个瞬间，"甲、又乙"必有一个拍不到——第二个动作要么删，要么另起一镜。
+        "**同一句里不许并列两个不同动作**（'推眼镜，指着校舍方向'/'握拳，身体颤抖'都算违例）："
+        "一个动作只能是一件事，第二个动作请另起一镜（宁可多拆一镜，也不要把两个动作压进一张卡）"
         "本镜动作里真的出现（拿着/摊开/指着/看着/被用上）的道具，**必须**写进 props，"
         "否则下游拿不到道具参考图；没出现的道具一个都不要写\n"
         "- 只输出 JSON"
@@ -8120,8 +8135,27 @@ _UMBRELLA_OPEN_CN = ("撑开雨伞", "撑伞", "撑开伞", "打开伞", "举伞
 # 仙侠风格锁里剔过 "sea of clouds"，但剔词只是"不再说"，模型仍会按题材先验自己补上：
 # s1（同一场）是夜雨泥地，s2 变成云海明月——同一场戏的光与天光都不连续。
 # 所以对这类近地外景补一句否定，把天空压回"阴沉/夜色"。
-_CLOUD_NEG = (", overcast night sky with heavy low cloud, the sky dark and storm-lit, "
-              "no sea of clouds, no floating peaks in the distance, no moon")
+# 【#415 Q2 现场】这串天空否定原来写死"夜"，套到**白天**的近地外景上就自相矛盾：
+# s1 提示词里同时出现 `day, side light natural light` 和 `overcast night sky … storm-lit`，
+# 出图直接把白天的校门口拍成深夜，还顺手拉出一根 LED 路灯杆（年代也对不上）。
+# 口径：天空否定只负责"压掉云海仙山明月"，昼夜由镜头卡自己说——卡片是白天就给白天的天。
+_CLOUD_NEG_NIGHT = (", overcast night sky with heavy low cloud, the sky dark and storm-lit, "
+                    "no sea of clouds, no floating peaks in the distance, no moon")
+_CLOUD_NEG_DAY = (", overcast pale grey sky with heavy low cloud, flat diffuse daylight, "
+                  "no sea of clouds, no floating peaks in the distance, no moon, no sun disc")
+_CLOUD_NEG = _CLOUD_NEG_NIGHT
+_DAY_CUE_RE = re.compile(r"\b(day|daylight|daytime|morning|noon|afternoon|sunny)\b", re.I)
+_NIGHT_CUE_RE = re.compile(r"\b(night|nightfall|dusk|midnight|evening|dawn)\b", re.I)
+
+
+def _cloud_neg_for(prompt: str) -> str:
+    """【#415】按镜头卡已有的昼夜线索挑天空否定串；说不清时按夜（原口径）。"""
+    p = str(prompt or "")
+    if _NIGHT_CUE_RE.search(p):
+        return _CLOUD_NEG_NIGHT
+    if _DAY_CUE_RE.search(p):
+        return _CLOUD_NEG_DAY
+    return _CLOUD_NEG_NIGHT
 # 【#359k P23 s8/s10 现场】内景（军帐）反过来漏天：帐后敞开着一大片雪山云海。
 # 场景概念里没有"封闭"这句（那句话只写在场景板模板里），分镜提示词就只剩"帐内+夜"，
 # 模型按仙侠先验把后墙去掉。内景必须写死"有墙有顶、天空不可见、只一个门帘"，
@@ -8166,7 +8200,8 @@ def _sky_guard(prompt: str, scene_text: str, int_ext: str) -> str:
             return p
         if not _LOW_GROUND_RE.search(str(scene_text or "")):
             return p
-        return p + _CLOUD_NEG
+        # 【#415】昼夜由镜头卡决定：白天补白天的天，别再一律写"夜"
+        return p + _cloud_neg_for(p)
     if _ie == "内":
         if "fully enclosed by walls" in p:
             return p
