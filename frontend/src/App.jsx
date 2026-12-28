@@ -6068,6 +6068,23 @@ function SettingsModal({ open, onClose }) {
                     : <input className="cfg-input" value={cfg.server?.ollama_model || ''}
                         onChange={e => set('server', 'ollama_model', e.target.value)} />}
                 </CfgField>
+                <CfgField label="剧本模型" hint="分集大纲 / 本集剧本单独钉一档；留空＝按链路默认 gemma4:e4b">
+                  {(data.ollama_models || []).length
+                    ? <select className="cfg-select" value={cfg.llm?.script_model || ''}
+                        onChange={e => set('llm', 'script_model', e.target.value)}>
+                        <option value="">默认（gemma4:e4b → qwen3.5:4b → qwen4 35B）</option>
+                        {!!cfg.llm?.script_model && !(data.ollama_models || []).includes(cfg.llm.script_model) &&
+                          <option value={cfg.llm.script_model}>{cfg.llm.script_model}（未安装）</option>}
+                        {data.ollama_models.map(m => <option key={m} value={m}>{m}</option>)}
+                      </select>
+                    : <input className="cfg-input" value={cfg.llm?.script_model || ''}
+                        onChange={e => set('llm', 'script_model', e.target.value)} />}
+                </CfgField>
+                <CfgField label="钉 qwen4 的代价" hint="qwen4:35b-a3b-iq2xs 纯 CPU 档：剧本 1400 字约 98s（gemma 约 10s 级），大纲 6 集约 120s">
+                  <div style={{ fontSize: 12, color: 'var(--muted, #8a93a6)', lineHeight: 1.5 }}>
+                    只在"想写得更像人"的一集手动切过去；日常留空走 gemma，拆解链路不受影响
+                  </div>
+                </CfgField>
               </div>
             </div>
 

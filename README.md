@@ -324,7 +324,7 @@ ollama pull qwen3.5:2b    # 极短任务兜底（repair 第三顺位）
 # 16G 以上显存可再拉 ollama pull qwen3:8b，并把 ollama_model 换成它
 ```
 
-**当前实装的 5 个（2026-12-28 清理后）**——程序只认 `/api/tags` 里真实存在的模型，
+**当前实装的 6 个（2026-12-28 清理 4 个、新增 qwen4 一档）**——程序只认 `/api/tags` 里真实存在的模型，
 `prior` 链里写了但没装的会被自动跳过，所以清单保持"少而够用"：
 
 | 模型 | 体积 | 谁在用 |
@@ -334,11 +334,16 @@ ollama pull qwen3.5:2b    # 极短任务兜底（repair 第三顺位）
 | `gemma4:e2b` | 4.6GB | repair 默认档、vision 的文本兜底 |
 | `qwen3.5:2b` | 2.7GB | repair 第三顺位 |
 | `qwen3-vl:2b` | 1.9GB | 首帧质检（唯一视觉档） |
+| `qwen4:35b-a3b-iq2xs` | 24GB | **script 第三档**（手动钉才用，见下） |
+
+`qwen4:35b-a3b-iq2xs` 只在「分集大纲 / 本集剧本」这条链的尾巴上（`prefer` 第三位），
+默认仍走 `gemma4:e4b`；要"写得像人一点"就在配置页「剧本模型」下拉里钉死它，写完再切回默认。
+代价（纯 CPU 档实测）：剧本 1400 字约 98s（gemma 10s 级）、大纲 6 集约 120s。
+**拆解 / 切镜故意不加它**——同一套题它要 3306s，gemma 832s（3.97 倍）。详见 `docs/qwen4_35b_a3b_eval.md`。
 
 已清掉的 4 个（都不在路由候选里，或有实测硬伤）：`qwen3-vl:8b`（8G 卡上一张图 10 分钟，
 `qc_model` 已钉 2b）、`deepseek-r1:8b`（chat 模板坏、180s 零输出，代码里已标 `CHAT_BROKEN`）、
 `qwen3:8b`（只在"16G 卡再试"的注释里出现）、`qwen35-8k`（评测用的 8k ctx 变体，代码零引用）。
-`qwen4:35b-a3b-iq2xs`（24GB）保留待定——它只做过探针、没接路由，见 `docs/qwen4_35b_a3b_eval.md`。
 
 > 关于「本地跑 Gemini」：Gemini **没有开源权重**，本地能跑的 Google 系只有 Gemma，
 > `gemma4` 就是它的新一代（见 `docs/local-llm.md`）。DeepSeek 系在 8G 卡上不划算——

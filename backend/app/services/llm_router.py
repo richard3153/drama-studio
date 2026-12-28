@@ -53,7 +53,13 @@ ROLE_SPEC: dict[str, dict[str, Any]] = {
         # 依据 `data/llm_role_eval.json`：三道生产题（大纲/剧本/拆解）gemma4:e4b 合计 93 分、
         # decode 53~87 tok/s；qwen3.5:4b 85 分、11~13 tok/s（T2 剧本只写 422 字就自己收尾）。
         # 路由仍不自动按分切换文笔角色，只按这条**固定优先链**走，保证"今天写的和昨天一样"。
-        "prefer": ["gemma4:e4b", "qwen3.5:4b"],
+        # 【用户口径 2026-12-28】第三档挂 qwen4:35b-a3b-iq2xs（方案 A，只挂 script，不碰拆解）：
+        # 想写得更像人时在面板 `llm.script_model` 钉死它，日常仍走 gemma。
+        # 代价（`docs/qwen4_35b_a3b_eval.md` 实测，纯 CPU 档）：本集剧本 1407 字 97.6s，
+        # gemma 旧记录 10s 级 ⇒ 每次剧本多等约 80s；大纲 6 集 120s（约 7 倍）；
+        # 拆解 5 场 24 镜要 3306s（3.97 倍）——所以拆解/切镜的链**故意不加它**。
+        # 链尾的位置含义：只有在 gemma 与 qwen3.5 都没装时才会自动落到它，平时必须手动钉。
+        "prefer": ["gemma4:e4b", "qwen3.5:4b", "qwen4:35b-a3b-iq2xs"],
         "auto": False,
         "setting": "script_model",
         "fallback": "ollama_model",
@@ -121,6 +127,11 @@ FAMILY_PRIOR = {
     "qwen3": {"json": 0.74, "prose": 0.66, "ctx": 40960},
     "qwen3-vl": {"json": 0.70, "prose": 0.40, "ctx": 262144, "vision": True},
     "deepseek-r1": {"json": 0.62, "prose": 0.74, "ctx": 131072, "think": True},
+    # qwen4 目前只装了 35B-A3B 的 IQ2_XS（22.8GB 两片，纯 CPU 档 decode 14.4 tok/s）。
+    # json 给 0.80：T1 大纲 / T3 十镜拆解都 100 分，12 镜长 JSON 12/12 合法，比 gemma4 略高；
+    # prose 给 0.86：T2 剧本 rubric 67~80（gemma 79），但人眼读着更像人写的——
+    # 文笔本来不可自动评分，这条先验只用于面板排序，真选型靠 prefer 链或面板钉死。
+    "qwen4": {"json": 0.80, "prose": 0.86, "ctx": 262144},
 }
 
 # 实测「装了但 chat 通道挂死」的模型：自动选型必须排除，否则整条链路会卡死在请求里。

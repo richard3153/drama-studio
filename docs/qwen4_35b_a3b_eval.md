@@ -131,8 +131,14 @@ gemma 的同题大纲更像"每集一个独立灵异桥段"，缺这种跨集咬
 我的判断：**走 A**。它赢的地方（跨集咬合、长文质感、更长更稳的大纲）只在"大纲和剧本"上值钱；
 拆解那一步实测同分同镜数、gemma 快 4 倍，换过去只买到等待。
 
-模型已经在本地装好、命名规整（`qwen4:35b-a3b-iq2xs`），要接只是在 `llm_router.ROLE_SPEC` 的
-`prefer` 链尾部加一个名字，不接就 `ollama rm qwen4:35b-a3b-iq2xs` 收回 24.5 GB。
+> **2026-12-28 已按 A 落地**：`llm_router.ROLE_SPEC["script"]["prefer"]` 尾部加了
+> `qwen4:35b-a3b-iq2xs`，`FAMILY_PRIOR` 补 `qwen4` 家族先验，配置页「服务与路径 → 剧本模型」
+> 下拉可直接钉死 / 切回默认（`llm.script_model`，留空＝走链路）。验收：默认仍选
+> `gemma4:e4b`；钉死后 `pick('script')` 返回 `qwen4:35b-a3b-iq2xs`（num_ctx 6144，其余四角色不动）；
+> 走适配器真跑一句 29 字镜头 13.5s（≈14 tok/s，与探针一致）；切回留空恢复 gemma。
+
+模型已经在本地装好、命名规整（`qwen4:35b-a3b-iq2xs`），要退回只是在 `prefer` 链里删掉这个名字，
+或者 `ollama rm qwen4:35b-a3b-iq2xs` 收回 24.5 GB。
 
 ## 9. 复现 / 回滚
 
