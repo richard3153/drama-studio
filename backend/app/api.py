@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select, func, or_
@@ -2602,7 +2602,17 @@ def project_assets(pid: int):
                                                    and not json.loads(i.meta_json or "{}").get("mpfb_body")), None),
                             "mpfb_mesh_id": next((i.id for i in sorted(img_by_entity.get(("character", c.id, "white_mesh"), []), key=lambda x: x.id, reverse=True)
                                                    if json.loads(i.meta_json or "{}").get("mpfb_body")), None),
-                            "render_count": _render_count(img_by_entity.get(("character", c.id, "base_look"), []))}
+                            "render_count": _render_count(img_by_entity.get(("character", c.id, "base_look"), [])),
+                            # 【#422】角色锚点 = face_lock_path（分镜参考优先级最高那档）
+                            "anchor_path": (getattr(c, "face_lock_path", "") or ""),
+                            "anchor_image_id": next((i.id for i in imgs
+                                                     if i.file_path == (getattr(c, "face_lock_path", "") or "")),
+                                                    None),
+                            "upload_ids": [i.id for i in imgs
+                                           if i.kind == "char_upload"
+                                           or (json.loads(i.meta_json or "{}").get("entity_type") == "character"
+                                               and int(json.loads(i.meta_json or "{}").get("entity_id") or 0) == c.id
+                                               and json.loads(i.meta_json or "{}").get("manual_upload"))]}
                            for c in chars],
             "scenes": [{"id": s.id, "name": s.name, "description": s.description,
                         "base_prompt": s.base_prompt,
@@ -2611,10 +2621,16 @@ def project_assets(pid: int):
                         # #187：锚图若指向别的项目目录，出口就置空（不给前端一个别人的地址）
                         "anchor_path": ("" if project_scope.owns_path(pid, getattr(s, "anchor_path", "") or "") is False
                                         else (getattr(s, "anchor_path", "") or "")),
-                        "anchor_image_id": next((i.id for i in img_by_entity.get(("scene", s.id, "scene"), [])
+                        "anchor_image_id": next((i.id for i in imgs
                                                  if i.file_path == getattr(s, "anchor_path", "")), None),
                         "image_ids": [i.id for i in img_by_entity.get(("scene", s.id, "scene"), [])],
                         "cover_image_id": _cover_image_id(img_by_entity.get(("scene", s.id, "scene"), [])),
+                        # 【#422】手动上传的场景设计图（可一键设为锚点）
+                        "upload_ids": [i.id for i in imgs
+                                       if i.kind == "scene_upload"
+                                       or (json.loads(i.meta_json or "{}").get("entity_type") == "scene"
+                                           and int(json.loads(i.meta_json or "{}").get("entity_id") or 0) == s.id
+                                           and json.loads(i.meta_json or "{}").get("manual_upload"))],
                         # 同一物理空间的机位组（同组共享外观锚 + 同 seed + 同锚图）
                         "set_key": getattr(s, "set_key", "") or "",
                         "set_canon": getattr(s, "set_canon", "") or "",
@@ -2626,10 +2642,239 @@ def project_assets(pid: int):
                        "has_prompt": bool((p.base_prompt or "").strip()) or bool(json.loads(p.prompt_json or "{}")),
                        "image_ids": [i.id for i in img_by_entity.get(("prop", p.id, "prop"), [])],
                        "cover_image_id": _cover_image_id(img_by_entity.get(("prop", p.id, "prop"), [])),
+                       # 【#422】道具锚点（手动上传/指定的设计图），空=按命名约定自动取 main 图
+                       "anchor_path": getattr(p, "anchor_path", "") or "",
+                       "anchor_image_id": next((i.id for i in imgs
+                                                if i.file_path == (getattr(p, "anchor_path", "") or "")),
+                                               None),
+                       "upload_ids": [i.id for i in imgs
+                                      if i.kind == "prop_upload"
+                                      or (json.loads(i.meta_json or "{}").get("entity_type") == "prop"
+                                          and int(json.loads(i.meta_json or "{}").get("entity_id") or 0) == p.id
+                                          and json.loads(i.meta_json or "{}").get("manual_upload"))],
                        "render_count": _render_count(img_by_entity.get(("prop", p.id, "prop"), []))}
                       for p in props],
             "total_images": len(imgs),
         }
+
+
+# ---------- #422 手动上传设计图 + 手动锚点 ----------
+# 用户口径：「三类资产要能自己上传角色/场景/道具设计图，并把这些上传的图手动设成锚点，
+# 作为后面分镜生成的参考」。锚点不新造机制，接的都是分镜链路**已经在读**的字段：
+#   角色 → characters.face_lock_path（`_char_ref_paths` 里优先级最高的一档）
+#   场景 → scenes.anchor_path（首帧 init + 环境锁）
+#   道具 → props.anchor_path（#422 新增列，`_prop_anchor / _prop_main_ref / _prop_init_image` 优先读）
+_UPLOAD_KIND = {"character": "char_upload", "scene": "scene_upload", "prop": "prop_upload"}
+_UPLOAD_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+
+
+def _asset_entity(db, etype: str, eid: int):
+    if etype == "character":
+        return db.get(Character, eid)
+    if etype == "scene":
+        return db.get(Scene, eid)
+    if etype == "prop":
+        return db.get(Prop, eid)
+    return None
+
+
+def _anchor_path_of(etype: str, obj) -> str:
+    return (getattr(obj, "face_lock_path", "") or "") if etype == "character" \
+        else (getattr(obj, "anchor_path", "") or "")
+
+
+def _set_anchor_path(etype: str, obj, path: str):
+    if etype == "character":
+        obj.face_lock_path = path
+    else:
+        obj.anchor_path = path
+
+
+def _entity_image_rows(db, pid: int, etype: str, eid: int):
+    """某实体名下的全部图（生成图 + 手动上传图），按 id 升序。"""
+    rows = db.scalars(select(AssetImage).where(AssetImage.project_id == pid)
+                      .order_by(AssetImage.id)).all()
+    out = []
+    for r in rows:
+        try:
+            meta = json.loads(r.meta_json or "{}")
+        except Exception:
+            meta = {}
+        hit = False
+        if etype == "character":
+            hit = (r.character_id == eid) or (
+                meta.get("entity_type") == "character" and int(meta.get("entity_id") or 0) == eid)
+        else:
+            hit = (meta.get("entity_type") == etype and int(meta.get("entity_id") or 0) == eid)
+        if hit:
+            out.append((r, meta))
+    return out
+
+
+class EntityAnchorIn(BaseModel):
+    asset_image_id: int | None = None
+    path: str | None = None
+
+
+@router.get("/entities/{etype}/{eid}/anchor")
+def get_entity_anchor(etype: str, eid: int):
+    """锚点面板数据：当前锚点 + 这个实体名下所有可选图（生成图 / 上传图）。"""
+    if etype not in _UPLOAD_KIND:
+        raise HTTPException(400, f"不支持的资产类型：{etype}")
+    with SessionLocal() as db:
+        obj = _asset_entity(db, etype, eid)
+        if not obj:
+            raise HTTPException(404, "资产不存在")
+        pid = int(obj.project_id)
+        cur = _anchor_path_of(etype, obj)
+        imgs, cur_id = [], None
+        for r, meta in _entity_image_rows(db, pid, etype, eid):
+            if not Path(r.file_path).is_file():
+                continue
+            uploaded = (r.kind == _UPLOAD_KIND[etype]) or bool(meta.get("manual_upload"))
+            if cur and r.file_path == cur:
+                cur_id = r.id
+            imgs.append({"id": r.id, "kind": r.kind, "uploaded": uploaded,
+                         "name": meta.get("name") or Path(r.file_path).name,
+                         "url": f"/api/assets/{r.id}/file?p={pid}"})
+        return {"entity_type": etype, "entity_id": eid, "project_id": pid,
+                "name": obj.name, "anchor_path": cur if Path(cur).is_file() else "",
+                "anchor_image_id": cur_id, "images": imgs}
+
+
+@router.post("/projects/{pid}/assets/upload")
+async def upload_asset_images(pid: int,
+                              files: list[UploadFile] = File(...),
+                              entity_type: str = Form(...),
+                              entity_id: int = Form(...)):
+    """手动上传设计图 → 落盘 + 登记成该实体名下的资产图（只落盘，不烧 GPU）。"""
+    if entity_type not in _UPLOAD_KIND:
+        raise HTTPException(400, f"不支持的资产类型：{entity_type}")
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+        obj = _asset_entity(db, entity_type, entity_id)
+        if not obj or int(obj.project_id) != pid:
+            raise HTTPException(404, "资产不存在或不属于该项目")
+        ename = obj.name
+    d = ASSETS_ROOT / str(pid) / "uploads"
+    d.mkdir(parents=True, exist_ok=True)
+    out = []
+    for f in files:
+        suffix = Path(f.filename or "").suffix.lower()
+        if suffix not in _UPLOAD_EXT:
+            raise HTTPException(400, f"不支持的图片格式：{suffix or '未知'}（{f.filename}）")
+        data = await f.read()
+        if not data:
+            raise HTTPException(400, f"空文件：{f.filename}")
+        if len(data) > 24 * 1024 * 1024:
+            raise HTTPException(400, f"图片过大（> 24MB）：{f.filename}")
+        name = (f.filename or f"upload{suffix}")[:120]
+        p = d / f"p{pid}_{entity_type}{entity_id}_{time.time_ns()}{suffix}"
+        p.write_bytes(data)
+        with SessionLocal() as db:
+            img = AssetImage(project_id=pid,
+                             character_id=entity_id if entity_type == "character" else None,
+                             kind=_UPLOAD_KIND[entity_type], file_path=str(p),
+                             prompt=f"手动上传设计图（{ename}）",
+                             meta_json=json.dumps({"entity_type": entity_type,
+                                                   "entity_id": entity_id,
+                                                   "source": "manual_upload",
+                                                   "manual_upload": True,
+                                                   "name": name}, ensure_ascii=False))
+            db.add(img)
+            db.commit()
+            db.refresh(img)
+            out.append({"ok": True, "asset_id": img.id, "name": name,
+                        "path": str(p), "url": f"/api/assets/{img.id}/file?p={pid}"})
+    return {"ok": True, "images": out}
+
+
+@router.post("/entities/{etype}/{eid}/set-anchor")
+def set_entity_anchor(etype: str, eid: int, body: EntityAnchorIn):
+    """把某张图设成该实体的锚点：之后分镜首帧一律优先引用它。"""
+    if etype not in _UPLOAD_KIND:
+        raise HTTPException(400, f"不支持的资产类型：{etype}")
+    warn = ""
+    with SessionLocal() as db:
+        obj = _asset_entity(db, etype, eid)
+        if not obj:
+            raise HTTPException(404, "资产不存在")
+        pid = int(obj.project_id)
+        if body.asset_image_id:
+            img = db.get(AssetImage, body.asset_image_id)
+            if not img or not Path(img.file_path).is_file():
+                raise HTTPException(404, "参考图不存在")
+            if int(img.project_id) != pid:
+                raise HTTPException(400, "参考图不属于该项目")
+            path = img.file_path
+        elif body.path and Path(body.path).exists():
+            path = body.path
+        else:
+            raise HTTPException(400, "需要 asset_image_id 或有效 path")
+        _set_anchor_path(etype, obj, path)
+        db.commit()
+        # 角色锚点最终喂给 IPAdapter 当"这张脸是谁"，多人的图会把版式一起学走
+        if etype == "character":
+            try:
+                from .services import face_sim
+                if face_sim.available():
+                    import cv2
+                    import numpy as np
+                    from PIL import Image
+                    im = Image.open(path).convert("RGB")
+                    dets = face_sim.detect(cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR))
+                    if len(dets) > 1:
+                        warn = (f"这张图里检测到 {len(dets)} 张脸，角色锚点建议用单人正脸图；"
+                                "多人的图当参考会把版式一起带进首帧")
+            except Exception:
+                pass
+        return {"ok": True, "anchor_path": path,
+                "anchor_image_id": body.asset_image_id, "warning": warn}
+
+
+@router.post("/entities/{etype}/{eid}/clear-anchor")
+def clear_entity_anchor(etype: str, eid: int):
+    if etype not in _UPLOAD_KIND:
+        raise HTTPException(400, f"不支持的资产类型：{etype}")
+    with SessionLocal() as db:
+        obj = _asset_entity(db, etype, eid)
+        if not obj:
+            raise HTTPException(404, "资产不存在")
+        _set_anchor_path(etype, obj, "")
+        db.commit()
+        return {"ok": True, "anchor_path": ""}
+
+
+@router.delete("/assets/{aid}")
+def delete_asset_image(aid: int):
+    """删单张图（上传错了重来 / 清掉旧版本）。锚点指到它时一并解除，不留下死链。"""
+    with SessionLocal() as db:
+        img = db.get(AssetImage, aid)
+        if not img:
+            raise HTTPException(404, "图片不存在")
+        pid = int(img.project_id)
+        try:
+            meta = json.loads(img.meta_json or "{}")
+        except Exception:
+            meta = {}
+        etype = meta.get("entity_type") or ("character" if img.character_id else "")
+        eid = int(meta.get("entity_id") or img.character_id or 0)
+        cleared = False
+        if etype in _UPLOAD_KIND and eid:
+            obj = _asset_entity(db, etype, eid)
+            if obj and _anchor_path_of(etype, obj) == img.file_path:
+                _set_anchor_path(etype, obj, "")
+                cleared = True
+        fp = Path(img.file_path)
+        db.delete(img)
+        db.commit()
+        try:
+            if fp.is_file() and (ASSETS_ROOT / str(pid)) in fp.parents:
+                fp.unlink()
+        except Exception as e:
+            print(f"[#422] 删图失败：{fp} — {e}", flush=True)
+        return {"ok": True, "deleted": aid, "anchor_cleared": cleared}
 
 
 # ---------- 无限画布（#122）：项目级自由编排画布 ----------

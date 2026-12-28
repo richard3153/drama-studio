@@ -1847,32 +1847,37 @@ def _prop_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path 
                 continue          # 只对纸面类道具做 init（别的道具主图是分隔板，不适合）
             if not _prop_in_action(str(slots.get("subject") or ""), low) and n not in low:
                 continue
-            imgs = db.scalars(select(AssetImage).where(
-                AssetImage.project_id == shot.project_id,
-                AssetImage.kind == "prop").order_by(AssetImage.id.desc())).all()
-            src = None
-            fallback = None
-            for r in imgs:
-                try:
-                    meta = json.loads(r.meta_json or "{}")
-                except Exception:
-                    meta = {}
-                if meta.get("entity_id") != p.id:
-                    continue
-                if not Path(r.file_path).exists():
-                    continue
-                # 【2026-12-09 实测定】只认**主视角纯净单图**（拼版时另外落的那张，
-                # meta.prop_main / plain_view = True）。旧资产没有这个标记，
-                # 早期设计板（带「设计图 / 俯视平铺 / 配色」标注）也会被当成主图——
-                # 拿它当 init 等于让首帧学版式，实测直接出一整张带标注的拼版图。
-                if meta.get("prop_main") or meta.get("plain_view"):
-                    if not _is_design_image(db, r):
-                        src = r.file_path
-                        break
-                    fallback = fallback or r.file_path
-                elif fallback is None and "_main_" in Path(r.file_path).name:
-                    fallback = r.file_path
-            src = src or fallback
+            # 【#422】手动锚点优先：用户上传/指定的设计图直接当 init，不再去猜"哪张是主视图"
+            _anc = str(getattr(p, "anchor_path", "") or "")
+            if _anc and Path(_anc).is_file():
+                src = _anc
+            else:
+                imgs = db.scalars(select(AssetImage).where(
+                    AssetImage.project_id == shot.project_id,
+                    AssetImage.kind == "prop").order_by(AssetImage.id.desc())).all()
+                src = None
+                fallback = None
+                for r in imgs:
+                    try:
+                        meta = json.loads(r.meta_json or "{}")
+                    except Exception:
+                        meta = {}
+                    if meta.get("entity_id") != p.id:
+                        continue
+                    if not Path(r.file_path).exists():
+                        continue
+                    # 【2026-12-09 实测定】只认**主视角纯净单图**（拼版时另外落的那张，
+                    # meta.prop_main / plain_view = True）。旧资产没有这个标记，
+                    # 早期设计板（带「设计图 / 俯视平铺 / 配色」标注）也会被当成主图——
+                    # 拿它当 init 等于让首帧学版式，实测直接出一整张带标注的拼版图。
+                    if meta.get("prop_main") or meta.get("plain_view"):
+                        if not _is_design_image(db, r):
+                            src = r.file_path
+                            break
+                        fallback = fallback or r.file_path
+                    elif fallback is None and "_main_" in Path(r.file_path).name:
+                        fallback = r.file_path
+                src = src or fallback
             if not src:
                 continue
             out = Path(save_root) / f"p{shot.project_id}_s{shot.idx}_propinit.png"
@@ -2272,6 +2277,11 @@ def _prop_anchor(db, shot: Shot, save_root: Path) -> str | None:
             p = by_name.get(n)
             if not p:
                 continue
+            # 【#422】手动锚点优先：设过锚点的道具直接用那张图（整张当参考，不裁中心）
+            _anc = str(getattr(p, "anchor_path", "") or "")
+            if _anc and Path(_anc).is_file() and _in_project(shot.project_id, _anc):
+                pick, pick_whole = _anc, True
+                break
             plain_hit = board_hit = None
             for r in rows:
                 try:
@@ -5116,15 +5126,24 @@ def _prop_main_ref(db, shot: Shot, limit: int = 1) -> list[str]:
             names = [n for n in names if "伞" not in n]
         if not names:
             return []
+        # 【#422】手动锚点优先：资产页「⚓ 设为锚点」钉过的图（用户上传的设计图或指定版本），
+        # 这一镜就只认它——不再按 p{pid}_prop{eid}_main_*.png 的命名约定去猜最新一张。
+        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
+        by_name = {p.name: p for p in rows}
+        out: list[str] = []
+        for n in names:
+            obj = by_name.get(n) or _find_prop(rows, n)
+            anc = str(getattr(obj, "anchor_path", "") or "") if obj is not None else ""
+            if anc and Path(anc).is_file() and anc not in out:
+                out.append(anc)
+        if out:
+            return out
         ff = str(getattr(shot, "first_frame_path", "") or "")
         if not ff:
             return []
         ads = Path(ff).parent.parent / "assets"
         if not ads.is_dir():
             return []
-        rows = db.scalars(select(Prop).where(Prop.project_id == shot.project_id)).all()
-        by_name = {p.name: p for p in rows}
-        out: list[str] = []
         for n in names:
             obj = by_name.get(n) or _find_prop(rows, n)
             if obj is None:

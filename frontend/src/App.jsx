@@ -4536,6 +4536,7 @@ function AssetsPage({ project, refreshTasks, setStage }) {
   const [textEdit, setTextEdit] = useState(null)   // 正在「📝 改字」的道具（含最新 image_id）
   const [wardrobeFor, setWardrobeFor] = useState(null)   // 正在看衣橱的角色
   const [libraryFor, setLibraryFor] = useState(null)     // 正在看锚点库的角色（#381）
+  const [anchorFor, setAnchorFor] = useState(null)       // 正在配锚点/上传设计图的资产（#422）
 
   // 串行号防串页：切项目时上一条请求可能后到，把旧项目的角色/场景盖到新项目页上
   // （点了立刻切走 → 页面标题是项目 B、卡片却是项目 A 的）。
@@ -4693,6 +4694,12 @@ function AssetsPage({ project, refreshTasks, setStage }) {
                 <button className="small ghost" title="角色锚点库：习惯动作 / 常用表情 / 随身道具配饰 各 8 项（同一张脸只换姿势·表情·随身物）。分镜页「参考溯源」里点一项即对本镜生效"
                   style={{ position: 'absolute', top: 8, left: 68 }}
                   onClick={e => { e.stopPropagation(); setLibraryFor(a) }}>🎭 锚点</button>}
+              {/* 【#422】三类都能上传自己的设计图并钉成锚点（角色脸锁 / 场景锚图 / 道具参考） */}
+              <button className="small ghost" title="上传自己的角色/场景/道具设计图，或把某张图钉成锚点：设完之后该资产在分镜首帧里优先引用它"
+                style={{ position: 'absolute', bottom: 8, left: 8 }}
+                onClick={e => { e.stopPropagation(); setAnchorFor({ ...a, _etype: etype }) }}>
+                {a.anchor_path ? '⚓ 已设锚点' : '⚓ 锚点/上传'}
+              </button>
               {a.image_ids.length > 0 &&
                 <button className="small" title={etype === 'scene'
                   ? '在最新一张场景设计图上框住门额/牌匾/招牌文字局部重绘：框外墙面/光影不动，不耗 token、不调云端'
@@ -4711,6 +4718,8 @@ function AssetsPage({ project, refreshTasks, setStage }) {
                 {etype === 'scene' && a.set_key &&
                   <span className="tag" title="同一物理空间组：组内共享外观锚文本 + 同一个 seed + 同一张锚图，换机位也不会变成另一辆车">🔗 {a.set_key}</span>}
                 {a.image_ids.length > 1 && <span className="tag" title="含微调/超分等衍生图">{a.image_ids.length} 图</span>}
+                {a.anchor_path && <span className="tag" title={`锚点：${a.anchor_path}（分镜首帧优先引用这张）`}>⚓ 锚点</span>}
+                {(a.upload_ids || []).length > 0 && <span className="tag" title="手动上传的设计图（点卡片左下「⚓ 锚点/上传」管理）">⬆ 上传 {a.upload_ids.length}</span>}
               </div>
               <div className="desc">{a.description}</div>
             </div>
@@ -4738,6 +4747,9 @@ function AssetsPage({ project, refreshTasks, setStage }) {
         onClose={() => { setWardrobeFor(null); load() }} />}
       {libraryFor && <LibraryModal character={libraryFor} pid={project.id} refreshTasks={refreshTasks}
         onClose={() => { setLibraryFor(null); load() }} />}
+      {anchorFor && <AnchorModal entity={anchorFor} etype={anchorFor._etype} pid={project.id}
+        onChanged={load}
+        onClose={() => { setAnchorFor(null); load() }} />}
       {editing && <AssetEditor asset={editing} models={models} refreshTasks={refreshTasks}
         onDeleted={load}
         onTextEdit={a => { const et = editing._etype; setEditing(null); openTextEdit(a, et) }}
@@ -4748,6 +4760,125 @@ function AssetsPage({ project, refreshTasks, setStage }) {
       {styleLib && <StyleLibraryModal project={project} onClose={() => setStyleLib(false)}
         onApplied={() => load()} />}
       <WizardBar stage="assets" setStage={setStage || (() => {})} nextLabel="下一步：分镜镜头卡 →" />
+    </div>
+  )
+}
+
+/* ---------- #422 锚点面板：手动上传设计图 / 把某张图钉成锚点 ----------
+   角色锚点落在 characters.face_lock_path（分镜参考第一优先），场景落在 scenes.anchor_path，
+   道具落在 props.anchor_path —— 都是分镜链路已经在读的字段，设完立刻对后面的首帧生效。 */
+function AnchorModal({ entity, etype, pid, onClose, onChanged }) {
+  const [data, setData] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [pick, setPick] = useState(null)      // 正在预览的大图（未设锚点时只是看）
+  const fileRef = useRef(null)
+  const label = ENTITY_LABEL[etype] || etype
+
+  const load = () => get(`/entities/${etype}/${entity.id}/anchor`)
+    .then(d => setData(d))
+    .catch(e => setMsg(`读取失败：${e.message}`))
+  useEffect(() => { load() }, [entity.id])
+
+  const upload = async (ev) => {
+    const fs = Array.from(ev.target.files || [])
+    ev.target.value = ''
+    if (!fs.length) return
+    setBusy(true); setMsg(`上传中… 0/${fs.length}`)
+    try {
+      const fd = new FormData()
+      fs.forEach(f => fd.append('files', f))
+      fd.append('entity_type', etype)
+      fd.append('entity_id', String(entity.id))
+      const r = await fetch(`${API}/projects/${pid}/assets/upload`, { method: 'POST', body: fd })
+      if (!r.ok) throw new Error((await r.text()).slice(0, 200))
+      const j = await r.json()
+      setMsg(`已上传 ${j.images.length} 张 —— 点缩略图即把它设为锚点`)
+      await load(); onChanged && onChanged()
+    } catch (e) { setMsg(`上传失败：${e.message}`) } finally { setBusy(false) }
+  }
+
+  const applyAnchor = async (img) => {
+    setBusy(true)
+    try {
+      const r = await post(`/entities/${etype}/${entity.id}/set-anchor`, { asset_image_id: img.id })
+      setMsg(r.warning ? `已设为锚点，但注意：${r.warning}` : `已把「${img.name}」设为${label}锚点`)
+      await load(); onChanged && onChanged()
+    } catch (e) { setMsg(`设置失败：${e.message}`) } finally { setBusy(false) }
+  }
+
+  const clearAnchor = async () => {
+    setBusy(true)
+    try {
+      await post(`/entities/${etype}/${entity.id}/clear-anchor`, {})
+      setMsg('已解除锚点，回到自动择优（最新渲染的那张）')
+      await load(); onChanged && onChanged()
+    } catch (e) { setMsg(`解除失败：${e.message}`) } finally { setBusy(false) }
+  }
+
+  const delImg = async (img) => {
+    if (!confirm(`删除这张图？${img.id === data?.anchor_image_id ? '（它正被锚点引用，会一并解除）' : ''}此操作不可恢复。`)) return
+    try { await api(`/assets/${img.id}`, { method: 'DELETE' }); await load(); onChanged && onChanged() }
+    catch (e) { setMsg(`删除失败：${e.message}`) }
+  }
+
+  const hint = {
+    character: '建议用单人正脸/半身图（会被当作"这张脸是谁"的参考）；多人的图会把版式一起带进首帧',
+    scene: '整张环境图即可：设成锚点后，该场景所有镜头首帧优先以它为环境底（全景/中景走 img2img）',
+    prop: '建议用干净的主视图（不带标注栏）；物件镜会优先拿它当参考与 init',
+  }[etype] || ''
+
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="modal" style={{ width: 'min(980px, 94vw)' }} onClick={e => e.stopPropagation()}>
+        <div className="modal-head">
+          <div className="page-title">⚓ 锚点 · {label}「{entity.name}」</div>
+          <button className="modal-x" onClick={onClose}>✕</button>
+        </div>
+        <div className="page-sub" style={{ marginBottom: 10 }}>{hint}</div>
+        <div className="row" style={{ gap: 8 }}>
+          <button onClick={() => fileRef.current && fileRef.current.click()} disabled={busy}>
+            ⬆ 上传设计图（可多选 png/jpg/webp）
+          </button>
+          <input ref={fileRef} type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={upload} />
+          {data && data.anchor_image_id
+            ? <button className="ghost" onClick={clearAnchor} disabled={busy}>解除锚点</button>
+            : <span className="page-sub" style={{ fontSize: 11.5 }}>
+                当前未设锚点，分镜按自动择优取图{data && data.anchor_path ? `（库里已存：${data.anchor_path.split(/[\\/]/).pop()}，文件已不在）` : ''}
+              </span>}
+          <span className="page-sub" style={{ fontSize: 11.5, marginLeft: 'auto' }}>{msg}</span>
+        </div>
+        {pick && (
+          <div style={{ marginTop: 12, textAlign: 'center' }}>
+            <img src={pick.url} style={{ maxHeight: 300, maxWidth: '100%', borderRadius: 10, border: '1px solid var(--border)' }} />
+          </div>
+        )}
+        <div className="anchor-grid">
+          {(data?.images || []).map(im => {
+            const on = data && im.id === data.anchor_image_id
+            return (
+              <div key={im.id} className={`anchor-cell ${on ? 'on' : ''}`}
+                title={on ? '当前锚点' : '点击设为锚点（点图先看大图，点按钮设锚点）'}
+                onClick={() => setPick(im)}>
+                <img src={im.url} />
+                {on && <span className="anchor-badge">⚓ 锚点</span>}
+                <button className="anchor-del" title="删除这张图" onClick={e => { e.stopPropagation(); delImg(im) }}>删</button>
+                <div className="cap">
+                  <b>{im.uploaded ? '上传' : '生成'}</b>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{im.name}</span>
+                </div>
+                <div style={{ padding: '0 8px 8px' }}>
+                  <button className="small" disabled={busy || on} onClick={e => { e.stopPropagation(); applyAnchor(im) }}>
+                    {on ? '已是锚点' : '设为锚点'}
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+        {data && !(data.images || []).length &&
+          <div className="page-sub" style={{ marginTop: 12 }}>这个{label}还没有任何图：先上传一张设计图，或先渲染一版。</div>}
+      </div>
     </div>
   )
 }

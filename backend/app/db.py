@@ -91,6 +91,9 @@ class Prop(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     base_prompt: Mapped[str] = mapped_column(Text, default="")
     prompt_json: Mapped[str] = mapped_column(Text, default="{}")   # 槽位 {subject,purpose,era,details,material}
+    # 【#422】道具锚点：手动上传的设计图 / 手动指定的某张资产图，分镜生成时优先当参考。
+    # 与场景 anchor_path 同构（空=按命名约定自动取 p{pid}_prop{eid}_main_*.png）。
+    anchor_path: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
@@ -414,7 +417,8 @@ def _migrate():
                    ("anchor_path", "TEXT DEFAULT ''"),
                    ("set_key", "VARCHAR(80) DEFAULT ''"),
                    ("set_canon", "TEXT DEFAULT ''")],
-        "props": [("prompt_json", "TEXT DEFAULT '{}'")],
+        "props": [("prompt_json", "TEXT DEFAULT '{}'"),
+                  ("anchor_path", "TEXT DEFAULT ''")],   # 【#422】道具锚点（手动上传/指定）
         "tasks": [("project_id", "INTEGER")],
         "shots": [
             ("action_beats_json", "TEXT DEFAULT '[]'"),

@@ -1,3 +1,28 @@
+## 2026-12-28 资产页：手动上传设计图 + 手动锚点（#422）
+
+用户口径：「三类资产要能自己上传角色/场景/道具设计图，并把这些上传的图手动设成锚点，作为后面分镜生成的参考」。
+
+新增能力（不新造参考机制，接的都是分镜链路已经在读的字段）：
+
+- `POST /api/projects/{pid}/assets/upload`（multipart，多图 + `entity_type`/`entity_id`）：
+  落到 `projects/<pid>/uploads/`，登记成 `char_upload / scene_upload / prop_upload`，
+  带 `meta.entity_type/entity_id/manual_upload`（**不烧 GPU**）。
+- `GET /api/entities/{etype}/{eid}/anchor`：当前锚点 + 该实体名下全部可选图（生成图 + 上传图）。
+- `POST /api/entities/{etype}/{eid}/set-anchor`（`asset_image_id` 或 `path`）：
+  角色 → `characters.face_lock_path`；场景 → `scenes.anchor_path`；道具 → **新增** `props.anchor_path`。
+  角色设锚点时用 SCRFD 数脸，检出 >1 张脸会回 `warning`（多人图会把版式带进首帧）。
+- `POST /api/entities/{etype}/{eid}/clear-anchor`、`DELETE /api/assets/{aid}`（删图若被锚点引用会自动解链）。
+- `props.anchor_path` 接入三处生成侧：`_prop_main_ref` / `_prop_anchor` / `_prop_init_image` 一律先读锚点，
+  没设才回落到 `p{pid}_prop{eid}_main_*.png` 的命名约定。
+- `GET /projects/{pid}/assets` 三类都补 `anchor_path` / `anchor_image_id` / `upload_ids`；
+  场景的 `anchor_image_id` 以前只在 `kind=scene` 里找，锚到上传图时会丢，改成全量比对。
+- 前端资产卡左下「⚓ 锚点/上传」→ `AnchorModal`：上传（多选）、缩略图区（标出「生成/上传」与「⚓ 锚点」）、
+  一键设为锚点 / 解除 / 删错图；卡面加「⚓ 锚点」「⬆ 上传 N」标签。
+
+实测（项目 43，2026-12-28）：三类各上传一张 → 设锚点 → 库里字段正确落点；
+`_prop_main_ref` / `_prop_anchor` 对「剪好的窗花」返回锚点图而非最新 main 图（对照组清锚后回落 main）；
+UI 上传链路（FormData → 入库 → 卡面「⬆ 上传 1」）跑通，测试数据已全部删除、原有锚点已还原。
+
 ## 2026-12-28 冒烟 Q2（水墨国风 · 种田 · 3 集）
 
 风格：`guofeng_ink`（paint）+ `zhongtian`，9:16，项目 43。
