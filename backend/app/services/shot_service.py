@@ -8324,6 +8324,13 @@ def backfill_char_looks(db, episode_id: int) -> int:
 CHAR_ROLE_LABELS = {
     "反派", "反派头目", "大反派", "主角", "男主", "女主", "男二", "女二", "男配", "女配",
     "配角", "群演", "路人", "众人", "旁白", "画外音", "未知角色", "面具人",
+    # 【#404 Q2 现场】集体名词也是"画不出脸"的一类：拆解把「工作组」写进 characters，
+    # 于是资产清单里多出一个叫「工作组」的角色候选（一张立绘、进 IPA 参考池），
+    # 而镜头里要的只是"几名穿工装的成员"。按职能占位词处理：本镜警告、不拦整集。
+    "工作组", "工作队", "检查组", "施工队", "剧组", "军队", "官兵", "士兵", "士兵们",
+    "村民", "村民们", "乡亲", "群众", "群众们", "人群", "工人们", "工友", "伙计们",
+    "学生们", "学生", "孩子们", "宾客", "宾客们", "记者", "记者们", "保安", "保镖们",
+    "仆人", "仆人们", "侍女", "侍从", "家丁", "护卫", "守卫", "衙役", "族人", "族人们",
 }
 
 
@@ -8494,6 +8501,36 @@ def preflight_episode(db, episode_id: int) -> dict:
             "looks_filled": looks_filled, "characters": sorted(used_chars)}
 
 
+def refresh_prompts_after_looks(db, episode_id: int) -> int:
+    """外观锚回填之后，立刻把本集提示词重算一遍（#402）。
+
+    【现场 Q2 水墨冒烟】`backfill_char_looks` 只写 `char_looks_json`，而 `image_prompt`
+    是拆解那一刻拼死的快照字符串，出图读的是快照 —— 回填等于白做。首帧提示词里于是留着
+    `girl, simple cotton tunic-style top, warm skin, long,`（发/鞋整段丢失）和
+    `elderly woman, loose hemp top-simple dark trousers-worn cloth, short,`，
+    还带出 `He He takes a cut paper from his bosom` 这种性别错——禾禾是 14 岁女孩。
+
+    P31 报告第五节第 2 条把这件事记成"回填后必须手动再点一次重建提示词"，
+    本轮把它自动化：纯本地拼串（零 LLM、秒级），在出图前跑一次。
+    """
+    from ..db import Project as _P
+    from . import script_service as _ss
+    try:
+        shots = db.scalars(select(Shot).where(Shot.episode_id == episode_id)).all()
+        if not shots:
+            return 0
+        proj = db.get(_P, shots[0].project_id)
+        preset = (getattr(proj, "style_preset", "") or "anime_2d")
+        n = _ss.reassemble_episode_prompts(
+            db, episode_id, shots[0].project_id, preset,
+            bool(getattr(proj, "lifelike", 1)), bool(getattr(proj, "lifelike_full", 0)))
+        print(f"[#402] 外观回填后重算提示词：ep{episode_id} {n} 镜", flush=True)
+        return n
+    except Exception as e:
+        print(f"[#402] 重算提示词失败（不影响出图）：{e}", flush=True)
+        return 0
+
+
 async def generate_shot_frame(db, task, params: dict) -> dict:
     """params: shot_id, frame_type=first|end
 
@@ -8515,7 +8552,11 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
     # 改成鳞甲蛇妖）时，库里那份拆解快照不会自己更新，首帧就会照着旧外观出图。
     try:
         if backfill_char_looks(db, shot.episode_id):
-            db.refresh(shot)
+            # 【#402】只改库里那份 char_looks 不够：image_prompt 是拆解时的快照，
+            # 不重算就还是半截外观。这里顺手把本集提示词就地重组装（零 LLM）。
+            refresh_prompts_after_looks(db, shot.episode_id)
+            db.expire_all()
+            shot = db.get(Shot, params["shot_id"])
     except Exception as e:
         print(f"[#359f] 外观刷新跳过: {e}", flush=True)
     # 【#185】道具定格镜：首帧就是道具静态图（程序画的真中文），不过模型。

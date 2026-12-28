@@ -3977,6 +3977,16 @@ def _uniq_names(names) -> list[str]:
 
 _PRONOUN_NAMES = {"她", "他", "它", "ta", "TA", "Ta", "她/他", "他/她", "此人", "对方"}
 
+# 【#404】集体/职能名词：画不出一张脸，不该占一个角色资产槽位。
+# 与 shot_service.CHAR_ROLE_LABELS 的群像词保持同一口径（那边用于 preflight 警告）。
+_GROUP_NOUN_NAMES = {
+    "工作组", "工作队", "检查组", "施工队", "剧组", "军队", "官兵", "士兵", "士兵们",
+    "村民", "村民们", "乡亲", "乡亲们", "群众", "群众们", "人群", "工人们", "工友",
+    "伙计们", "学生们", "学生", "孩子们", "宾客", "宾客们", "记者", "记者们",
+    "保安", "保镖们", "仆人", "仆人们", "侍女", "侍从", "家丁", "护卫", "守卫",
+    "衙役", "族人", "族人们", "众人", "路人", "群演",
+}
+
 
 def _resolve_character_pronouns(shots: list[dict]) -> tuple[list[dict], int]:
     """把 `characters` 里的代词落成真实人名（P31 现场）。
@@ -5775,6 +5785,17 @@ def _held_in_action(all_shots: list[dict], name: str) -> bool:
     return False
 
 
+# 【#403 Q2 水墨冒烟现场】"纸"这个兜底词把**纸艺造型物**也吞了：
+# 本剧关键道具是「剪纸」「剪好的窗花」，命中兜底后按"带字纸"处理 —— 要求 text_content
+# 给 3-5 行可读文字，出图就会在一朵窗花上写满伪汉字，道具卡还会被当成"纸质文本道具"。
+# 判据：这些是"剪纸/纸扎/折纸"这类**用纸做的造型**，纸上不该有字；带字的是文书类。
+_NOT_TEXT_PAPER_WORDS = (
+    "剪纸", "窗花", "纸人", "纸马", "纸钱", "纸扎", "纸灯", "纸伞", "纸花",
+    "折纸", "纸鹤", "纸船", "纸飞机", "纸片人", "纸雕", "纸牌", "纸风车",
+    "paper cut", "paper-cut", "papercut", "origami", "paper lantern",
+)
+
+
 def _is_text_paper_prop(name: str) -> bool:
     """这个道具名是不是"带字的纸"（名单/车票/信/合同…）。
 
@@ -5785,11 +5806,16 @@ def _is_text_paper_prop(name: str) -> bool:
     n = (name or "").strip()
     if not n:
         return False
+    nl = n.lower()
+    # 【#403】纸艺造型物优先排除：窗花上不能写字，纸人不该有台词牌
+    if any(w in n for w in _NOT_TEXT_PAPER_WORDS) or \
+            any(w in nl for w in _NOT_TEXT_PAPER_WORDS):
+        return False
     if any(w in n for w in _TEXT_PAPER_WORDS):
         return True
     if any("a" <= ch.lower() <= "z" for ch in n):
         import re as _re
-        words = {w.rstrip("s") for w in _re.findall(r"[a-z]+", n.lower())}
+        words = {w.rstrip("s") for w in _re.findall(r"[a-z]+", nl)}
         return bool(words & {w.rstrip("s") for w in _TEXT_PAPER_EN})
     return False
 
@@ -7513,6 +7539,18 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                      if str(c.get("name") or "").strip() not in _PRONOUN_NAMES]
         prop_notes.setdefault("pronoun_candidates_dropped",
                               []).append("、".join(str(x) for x in _pron_cand))
+    # 【#404 Q2 现场】集体名词同样不许变成角色资产：拆解把「工作组」写进 s1–s8 的
+    # characters，`_promote_unknown` 于是把它当新角色报上来 —— 点「确认候选」
+    # 会凭空建一个叫「工作组」的角色（一张立绘、一组 IPA 参考图），
+    # 而镜头要的只是"几名穿工装的成员"。镜头侧的名单保留（那是群像站位），
+    # 只把候选剔掉，并在 prop_notes 里留痕。
+    _grp_cand = [c.get("name") for c in (new_chars or [])
+                 if str(c.get("name") or "").strip() in _GROUP_NOUN_NAMES]
+    if _grp_cand:
+        new_chars = [c for c in (new_chars or [])
+                     if str(c.get("name") or "").strip() not in _GROUP_NOUN_NAMES]
+        prop_notes.setdefault("group_candidates_dropped",
+                              []).append("、".join(str(x) for x in _grp_cand))
     return {
         "style_preset": preset,
         "scenes": [{"no": s["no"], "name": s["name"], "int_ext": s["int_ext"],
@@ -8018,7 +8056,7 @@ _RAIN_TOKEN_RE = re.compile(r"\b(rain|rainy|rainfall|downpour|drizzle|shower|rai
                             re.I)
 
 
-def _prop_scale_guard(prompt: str, framing: str, n_cast: int) -> str:
+def _prop_scale_guard(prompt: str, framing: str, n_cast: int, n_props: int = -1) -> str:
     """【#357】"揭示镜"的道具语汇不能在中/全景里当主角用。
 
     现场（P22 s5）：镜头卡是「阿俊冲进唱片行，柜台上的双卡收录机」，
@@ -8032,6 +8070,21 @@ def _prop_scale_guard(prompt: str, framing: str, n_cast: int) -> str:
     p = str(prompt or "")
     if not p or "key object centered" not in p:
         return p
+    # 【#405 Q2 现场】这一镜压根没有道具（`props=[]`），模板却照样吐了
+    # `key object centered` —— s9「阿婆与禾禾对谈」的首帧提示词里于是出现
+    # "the key object keeps its true real-world size …, measured against the person"，
+    # 模型只能自己发明一个物件摆在两人之间（水墨冒烟首帧果然多出一件东西）。
+    # 没有道具就把这半句整段删掉，而不是换成"按真实尺寸摆"。
+    if n_props == 0:
+        for _clause in ("key object centered, sharp detail",
+                        "the key object keeps its true real-world size in the scene, "
+                        "measured against the architecture around it and the person "
+                        "standing beside it, occupying only a small part of the frame"):
+            p = p.replace(f"{_clause}, ", "").replace(f", {_clause}", "").replace(_clause, "")
+        p = re.sub(r"\s{2,}", " ", p)
+        p = re.sub(r"\s*,\s*(?=,)", "", p)      # ", ," → ","
+        p = re.sub(r",\s*,", ",", p)            # 兜底再压一次
+        return p.strip(" ,")
     if n_cast <= 0:
         return p
     from . import director_pass as _dp
@@ -8773,10 +8826,12 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             slots_en.get("framing_start") or shot.get("shot_size", ""),
             n_cast=len(shot.get("characters") or []))
         # 【#357】揭示镜的道具语汇：中/全景里有人时不能把道具当主角（P22 s5 巨型收录机）
+        # 【#405】`n_props` 让"这一镜没有道具"时整段删掉 key object 语汇
         shot["image_prompt"] = _prop_scale_guard(
             shot.get("image_prompt", ""),
             slots_en.get("framing_start") or shot.get("shot_size", ""),
-            len(shot.get("characters") or []))
+            len(shot.get("characters") or []),
+            n_props=len(shot.get("props") or []))
 
         # 【#342】天气持续性守卫：整集在暴雨里的戏，室外镜不许"雨停了"。
         # P21 ep9 现场：1-1/1-2 两场 12 个外景镜里 s1–s4、s9 提示词只有场景锚的
@@ -9568,7 +9623,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         # 【#357】重组装路径同样过道具尺度守卫（与拆解组装同一口径）
         r.image_prompt = _prop_scale_guard(
             r.image_prompt, r.framing_start or r.shot_size or "",
-            len(d.get("characters") or []))
+            len(d.get("characters") or []),
+            n_props=len(_plist or []))
         # 【#342】重组装路径同样要过天气持续性守卫（与拆解路径同一判据），
         # 否则「重组装提示词」点一次就把补上的降雨词弄丢。
         r.image_prompt = _weather_guard(
