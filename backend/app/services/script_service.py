@@ -2551,7 +2551,8 @@ def _empty_shot_framing(framing: str, n_people: int, props=None, action: str = "
         # 空镜的"特写"必须落在**那块地面**上，并且明确禁止广角街景。
         if _SUBSTANCE_ACT_RE.search(str(action or "")):
             return ("extreme close-up on the patch of ground where the motion happens, the stirred "
-                    "substance and the flying particles fill most of the frame at arm's length, the "
+                    "substance and the flying particles fill the whole frame, no hands, no arms, "
+                    "no person in the frame, the "
                     "wet surface texture fills the lower half edge to edge, the background dissolves "
                     "into a soft out-of-focus wall, no wide street view, no readable architecture")
         # 【#342】空镜特写的主体是**电子屏**时，必须点名"那块屏"本身。
@@ -2568,9 +2569,14 @@ def _empty_shot_framing(framing: str, n_people: int, props=None, action: str = "
         # "the place itself is the subject"——P21 s24 是「电子屏数字跳变·特写」，
         # 那句话把它画成了室内全景（QC：要特写、画面接近全景）。
         # 空镜说"特写"必须是**承载这个 beat 的那块表面**，空间只能虚着暗示。
-        return ("extreme close-up on the detail that carries this beat, that detail fills most of "
-                "the frame at arm's length, its surface is legible edge to edge, the space behind "
-                "it dissolves into soft out-of-focus depth, no wide view of the room, "
+        # 【#401 P31 s12/s14/s16 现场】旧句写 `fills most of the frame at arm's length`——
+        # "臂长距离"被底模读成"有人在举着它"，于是空镜特写里长出一只巨手/一条手臂
+        # （QC：本镜是空镜，画面却有 1 人；手部尺度失真：左手比正常大两倍以上）。
+        # 空镜应该只承诺"这块表面自己占满画面"，并显式把人和手排除在画面外。
+        return ("extreme close-up on the detail that carries this beat, that detail fills the "
+                "whole frame edge to edge, its surface is legible, no hands, no arms, no fingers, "
+                "no person in the frame, the space behind it dissolves into soft out-of-focus "
+                "depth, no wide view of the room, "
                 "no readable architecture beyond the immediate foreground")
     return framing
 
@@ -3967,6 +3973,60 @@ def _uniq_names(names) -> list[str]:
         seen.add(k)
         out.append(k)
     return out
+
+
+_PRONOUN_NAMES = {"她", "他", "它", "ta", "TA", "Ta", "她/他", "他/她", "此人", "对方"}
+
+
+def _resolve_character_pronouns(shots: list[dict]) -> tuple[list[dict], int]:
+    """把 `characters` 里的代词落成真实人名（P31 现场）。
+
+    拆镜模型偶尔把人写成"她"：P31 的 s13 `characters=["她"]`、s15 `["阿沅","她"]`。
+    代词进不了资产清单——preflight 报"缺角色"、IPA 参考图少一个槽、这个人的外观词
+    一个字也进不了提示词（等于把"阿沅湿透的杂役服"这一镜写成无脸替身）。
+
+    【为什么不用性别猜】中文"她/他"在拆解产出里经常与资产名对不上（有时整段都是"她"），
+    猜性别会把名字张冠李戴。所以只走三条确定性规则：
+      ① 全集只出现一个人名 → 代词一律指它（P31 正是这种：只有阿沅、师兄、师姐三人，
+         而 s13/s15 所在场次只有阿沅一人）；
+      ② 本镜已有真人名 → 代词并入第一个真人名（`["阿沅","她"]` → `["阿沅"]`）；
+      ③ 取**上一镜**最近出现的真人名；再取不到就删掉该代词（宁可少一个槽，也不要假名）。
+    """
+    real = []
+    for sh in shots:
+        for n in (sh.get("characters") or []):
+            k = str(n or "").strip()
+            if k and k not in _PRONOUN_NAMES and k not in real:
+                real.append(k)
+    fixed = 0
+    last = ""
+    for sh in shots:
+        names = [str(n or "").strip() for n in (sh.get("characters") or [])]
+        names = [n for n in names if n]
+        if not any(n in _PRONOUN_NAMES for n in names):
+            last = names[-1] if names else last
+            continue
+        own = [n for n in names if n not in _PRONOUN_NAMES]
+        target = ""
+        if own:
+            target = own[0]
+        elif len(real) == 1:
+            target = real[0]
+        elif last:
+            target = last
+        out = []
+        for n in names:
+            if n in _PRONOUN_NAMES:
+                fixed += 1
+                if target and target not in out:
+                    out.append(target)
+            elif n not in out:
+                out.append(n)
+        sh["characters"] = out
+        last = out[-1] if out else last
+    if fixed:
+        print(f"[#397] characters 里的代词已落成真名 {fixed} 处：" + "、".join(real), flush=True)
+    return shots, fixed
 
 
 def _hp(shot: dict) -> tuple[int, str]:
@@ -7443,6 +7503,16 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     ep.status = "broken_down"
     db.commit()
     prop_notes = {k: sorted(set(v)) for k, v in prop_notes.items()}
+    # 【#397】候选里也不许出现代词：P31 现场拆解把"她"既写进了 s13 的 characters，
+    # 又当成新角色候选塞进来 →「确认候选」会凭空建一个叫"她"的角色资产，
+    # 占一张立绘、还会进 IPA 参考图池。镜头侧已在 persist_shots 归名，这里把候选剔掉。
+    _pron_cand = [c.get("name") for c in (new_chars or [])
+                  if str(c.get("name") or "").strip() in _PRONOUN_NAMES]
+    if _pron_cand:
+        new_chars = [c for c in (new_chars or [])
+                     if str(c.get("name") or "").strip() not in _PRONOUN_NAMES]
+        prop_notes.setdefault("pronoun_candidates_dropped",
+                              []).append("、".join(str(x) for x in _pron_cand))
     return {
         "style_preset": preset,
         "scenes": [{"no": s["no"], "name": s["name"], "int_ext": s["int_ext"],
@@ -8004,8 +8074,12 @@ _CLOUD_NEG = (", overcast night sky with heavy low cloud, the sky dark and storm
 # 模型按仙侠先验把后墙去掉。内景必须写死"有墙有顶、天空不可见、只一个门帘"，
 # 并补一句"内景是亮的、能看清结构"——s7/s9 两镜因为只有冷蓝主光，整个帐内被压成纯黑。
 _INTERIOR_CLOSE = (", the space is fully enclosed by walls and a roof, the sky is not visible, "
-                   "only one narrow doorway closed by a felt curtain, no landscape inside the "
+                   "only one narrow doorway and no window, no landscape inside the "
                    "room, the interior is lit and readable, the set dressing clearly visible")
+# 【#406 P31 s16 现场】原来这句写死「doorway closed by a felt curtain」（毡帘门）——
+# 它本来是给军帐写的，套到**崖洞深处**这类派生内景上，模型就在岩壁上挂了一幅垂帘、
+# 还给洞口加了门槛，铜镜特写被画成"殿内挂帘的屋子"。内景守卫只该管"有墙有顶、
+# 没有窗、有光可读"，门是什么门交给场景概念本身。
 # 【#391】原来这句尾巴写死了仙侠陈设：「warm bronze oil lamps, carved beams and draped
 # fabric clearly visible」。它对军帐成立，套到**现代/古装民居/阁楼**上就是凭空加料——
 # P30 废弃阁楼 25 镜全带着"雕梁 + 垂幔 + 青铜油灯"，模型照着画帷幔和青铜灯，
@@ -8911,6 +8985,12 @@ def _deps_global(raw, base: int, n_local: int, self_local: int) -> list[int]:
 def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
     """镜头卡落库（故事板数据层）：重建本集 shots（重拆即覆盖，保留已生成首尾帧路径）。"""
     from ..db import Shot
+    # 【#397】代词先落成人名：`characters` 里留着"她"，资产清单就匹配不上，
+    # 这一镜会变成"有台词却没脸的替身"（提示词里没有该角色外观）。
+    try:
+        shots, _pron = _resolve_character_pronouns(shots)
+    except Exception as e:
+        print(f"[#397] 代词归名失败（原样落库）：{e}", flush=True)
     # 【#186】真实场景逻辑闸门：拆解是 LLM 写的，它只顺着语气编，不管物理与生活常识。
     # 凡是有唯一正确答案的矛盾（室内下雨、室内写露天、夜戏写正午烈日、说"只有一个人"
     # 却有两个角色、单镜 9 秒）在这里直接改；需要人判断的只记问题不擅自动。
@@ -9819,15 +9899,23 @@ def link_sub_scenes(items: list, all_names: list | None = None) -> list:
         if not parent:
             continue
         space = str(slots.get("space") or "").strip()
-        if space and "same room" in space.lower():
+        # 【#399】幂等判据要同时认新旧两种锚句：老行写的是 "same room as"，新行写
+        # "same location as"。只认旧句会让重出/重跑把锚句再叠一遍，出图提示词里
+        # 出现「同一间屋…same window…interior slice of the same location…」两套说法。
+        _low = space.lower()
+        if space and ("same room as" in _low or "same location as" in _low):
             continue
-        slots["space"] = (f"interior of the same room as 「{parent}」, "
-                          f"strictly indoors, same walls, same window, same floor, "
+        slots["space"] = (f"interior slice of the same location as 「{parent}」, "
+                          f"strictly indoors, same architecture and materials, "
                           f"{space}" if space else
-                          f"interior of the same room as 「{parent}」, strictly indoors")
+                          f"interior slice of the same location as 「{parent}」, strictly indoors")
         el = str(slots.get("elements") or "").strip()
-        _add = (f"identical architecture to 「{parent}」, camera is inside that room looking "
-                f"at one part of it, continuous space with the established location")
+        # 【#399 P31 现场】旧锚句写的是 "same walls, same window, same floor"——
+        # 对后山崖洞这种本来没有窗、没有地板的露天岩洞，这句等于命令模型给洞
+        # 凿一扇窗、铺一层石砖地板：P31「崖洞深处」因此出成带窗棂/宫灯的殿内。
+        # 母场景锚只能承诺"结构、材质、光线连续"，不能替它添加具体构件。
+        _add = (f"identical architecture and materials to 「{parent}」, camera is inside "
+                f"that location looking at one part of it, continuous space")
         slots["elements"] = (el + "; " + _add) if el and "identical architecture" not in el else (el or _add)
         slots["_parent_scene"] = parent
     return items
@@ -9848,6 +9936,25 @@ def sanitize_asset_slots(etype: str, slots: dict, evidence: str = "") -> dict:
     if not isinstance(slots, dict):
         return slots or {}
     out = dict(slots)
+
+    # 【#400 P31 s13/s14 现场】模型把"没有内容"写成 JSON null，落库后成了字符串 "null"，
+    # 于是 `_paper_text_seg` 组装出 `the paper reads "null" written in neat handwriting`
+    # —— 首帧真的在纸上画了 "null" 五个字母（P31 s14）。空值词在槽位里一律清成空串。
+    _NULLISH = {"null", "none", "undefined", "nil", "n/a", "na", "nan", "false", "-"}
+    _NULLISH_ZH = {"无", "空", "没有", "暂无", "未知"}
+    for _k, _v in list(out.items()):
+        if isinstance(_v, str):
+            _s = _v.strip()
+            if _s.lower() in _NULLISH or _s in _NULLISH_ZH:
+                out[_k] = ""
+    # 【#400】`a round, ancient bronze mirror ...` 这类"冠词+形容词, 名词"的逗号切法，
+    # 被 `_clip_words` 按逗号段截断后只剩 `a round`——首帧提示词里出现"一个圆的"
+    # 这种没名词的碎片（P31 s11~s21 全部命中）。把冠词后的逗号并成空格，保住名词。
+    for _k in ("subject", "details"):
+        _v = out.get(_k)
+        if isinstance(_v, str) and _v:
+            out[_k] = re.sub(r"^(a|an|the)\s+([A-Za-z][A-Za-z\-]*),\s+", r"\1 \2 ", _v.strip())
+
     if etype == "character":
         # 【#325 P18 现场】年龄写法归一：剧本写「12 岁哑巴徒弟」，补全模型照 40s 的模子
         # 写成 `female, 12s, apprentice`——底模把 `12s` 当成年复数，三视图出成 20+ 岁

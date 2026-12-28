@@ -172,7 +172,15 @@ def _parse_lines(dialogue: str) -> list[tuple[str, str, str]]:
         m = re.match(r"^[（(]?\s*([^\u4e00-\u9fa5\w（(]{0,4})([\u4e00-\u9fa5\w]{1,8})\s*"
                      r"(?:[（(]\s*([^）)]{1,8})\s*[）)])?\s*[）)]?\s*[:：]\s*(.+)$", line)
         if m and len(m.group(2)) <= 6:
-            out.append((m.group(2), (m.group(3) or "").strip(), m.group(4).strip()))
+            _tone = (m.group(3) or "").strip()
+            # #402（P31 冒烟）：剧本写「山神(O.S.): …」——O.S./V.O. 是画外音标注，
+            # 不是语气。旧逻辑把「山神」当真人说话人，配音阶段硬报"山神还没锁定音色"，
+            # 而这个说话人压根没有角色行，用户无处可锁，整集配音直接卡死。
+            # 画外音按既有口径走旁白音色。
+            if _norm_tone(_tone) in _OFFSCREEN_TONES:
+                out.append(("", _tone, m.group(4).strip()))
+            else:
+                out.append((m.group(2), _tone, m.group(4).strip()))
         else:
             # 无冒号的行归旁白，但开头的「（画外音）（低沉地）」是标注、不是台词，
             # 不剥掉 TTS 会把括号内容念出来（P9 s22 就是"（画外音）欢迎回家，陈默。"）。
@@ -199,6 +207,16 @@ TONE_MAP = {
 # 前置方括号标注（【字幕】【旁白】【画外音】【OS】…）：解析台词前先剥掉
 _MARK_PREFIX = re.compile(r"^\s*(?:[【\[][^】\]]{0,10}[】\]]\s*)+")
 
+# 画外音/旁白类**语气位标注**：#402 P31 现场剧本写「山神(O.S.): …」，括号里是 O.S.
+# （off-screen）而不是语气，旧逻辑把它当普通语气、把「山神」当真人说话人 → 配音硬报
+# "山神还没锁定音色"，而项目里根本没有这个角色行，用户无路可锁。
+_OFFSCREEN_TONES = {"os", "o.s", "o.s.", "vo", "v.o", "v.o.", "画外音", "旁白",
+                    "内心", "内心独白", "os画外音", "offscreen", "o.s.画外音"}
+
+
+def _norm_tone(tone: str) -> str:
+    return re.sub(r"[\s·・]+", "", (tone or "").lower())
+
 # 非人声源 → 走旁白音色。"广播（女声）：…" 这类不该逼用户去建一个叫"广播"的角色资产；
 # 真正的角色名缺音色仍然硬报错（音色必须锁死，这条口径不变）。
 VOICE_ALIAS = {
@@ -209,8 +227,57 @@ VOICE_ALIAS = {
 }
 
 
+def _dialogue_jobs(dialogue: str) -> list[tuple[str, str, str]]:
+    """台词 → 真正要配音/上字幕的行（TTS 与成片共用这一份口径）。
+
+    #405（P31 冒烟）：TTS 先按「跳过（无）标注行」筛过一遍，成片却仍按 `_parse_lines`
+    的原始行数去要 `vo{j}.mp3`，于是 s21 的「阿沅（无）」被跳过之后，成片直接报
+    "缺少配音文件：s21#vo0"。两处必须共用同一份口径，序号才不会错位。
+    """
+    out: list[tuple[str, str, str]] = []
+    for who, tone, text in _parse_lines(dialogue or ""):
+        if who == "旁白" or who in VOICE_ALIAS:   # 旁白前缀行/非人声源 → 旁白音色
+            who = ""
+        if _NO_LINE.search(text or ""):           # 「阿沅（无）」这类无台词标注
+            continue
+        text = (text or "").strip()
+        if not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", text):
+            continue
+        out.append((who, tone, text))
+    return out
+
+
 def _tone_params(tone: str) -> tuple[str, str]:
-    return TONE_MAP.get((tone or "").strip(), ("+0%", "+0Hz"))
+    t = (tone or "").strip()
+    if t in TONE_MAP:
+        return TONE_MAP[t]
+    # #404（P31 冒烟）：拆解产出的语气位大量是**动作/神态描述**而不是语气词——
+    # "居高临下""语气森寒""冷笑""低头，声音颤抖""向前一步，逼近" 全部落默认档，
+    # 于是 9 条台词念得一模一样。这里按关键词归类兜底，命中即用该组语速/音调。
+    for kw, key in _TONE_HINTS:
+        if kw in t:
+            return TONE_MAP[key]
+    return ("+0%", "+0Hz")
+
+
+# 语气关键词 → TONE_MAP 里的代表词（顺序即优先级：越具体的越靠前）
+_TONE_HINTS = [
+    ("冷笑", "嘲讽"), ("讥", "嘲讽"), ("嘲", "嘲讽"), ("嗤", "嘲讽"),
+    ("寒", "冷峻"), ("冷", "冷峻"), ("冰", "冷峻"), ("森", "冷峻"),
+    ("居高临下", "冷峻"), ("俯视", "冷峻"), ("睥睨", "冷峻"), ("蔑", "嘲讽"),
+    ("怒", "愤怒"), ("喝", "愤怒"), ("吼", "愤怒"), ("厉", "愤怒"),
+    ("颤", "紧张"), ("抖", "紧张"), ("紧张", "紧张"), ("慌", "慌乱"),
+    ("急促", "急促"), ("急", "急促"), ("逼", "紧张"), ("顿", "迟疑"),
+    ("低语", "低语"), ("轻声", "低语"), ("喃喃", "低语"), ("耳语", "低语"),
+    ("悲", "悲伤"), ("泣", "悲伤"), ("哭", "悲伤"), ("哽", "悲伤"),
+    ("惊", "惊恐"), ("惧", "恐惧"), ("恐", "恐惧"), ("怕", "恐惧"),
+    ("虚弱", "虚弱"), ("无力", "虚弱"), ("虚弱地", "虚弱"),
+    ("温柔", "温柔"), ("柔", "温柔"), ("笑", "惊喜"), ("喜", "惊喜"),
+    ("兴奋", "兴奋"), ("激动", "兴奋"), ("大声", "兴奋"),
+]
+
+# 「阿沅（无）」这类"无台词"标注不该被念出来（P31 s21 现场：旁白把"阿沅（无）"念了一遍）
+_NO_LINE = re.compile(r"[（(]\s*(无|无台词|无对白|沉默|静默|无语|不语|冷汗|NA|N/?A)\s*[）)]", re.I)
 
 
 async def _tts_one(text: str, voice: str, out_path: Path, rate: str = "+0%",
@@ -227,8 +294,18 @@ async def _tts_one(text: str, voice: str, out_path: Path, rate: str = "+0%",
     if voice_sources.provider_for(voice) == "local":
         await _tts_local(text, voice, out_path)
         return
-    c = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-    await c.save(str(out_path))
+    # #403（P31 冒烟）：edge-tts 偶发 NoAudioReceived（网络抖动/服务端限流），
+    # 旧逻辑一次失败就整集配音 fail（4 条已出的 mp3 变成孤儿）。改成 3 次退避重试。
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(out_path))
+            return
+        except Exception as e:          # noqa: BLE001
+            last = e
+            if attempt < 2:
+                await asyncio.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"edge-tts 连续 3 次没拿到音频（voice={voice}，text={text[:24]}）：{last}")
 
 
 def _kitten_on() -> bool:
@@ -348,9 +425,7 @@ async def tts_episode(db, t: TaskRecord, params: dict) -> dict:
     for sh in shots:
         if not (sh.dialogue or "").strip():
             continue
-        for seq, (who, tone, text) in enumerate(_parse_lines(sh.dialogue)):
-            if who == "旁白" or who in VOICE_ALIAS:   # 旁白前缀行/非人声源 → narrator_voice
-                who = ""
+        for seq, (who, tone, text) in enumerate(_dialogue_jobs(sh.dialogue)):
             v = voices.get(who) if who else None
             if not v and who:
                 missing.append(who)
@@ -362,7 +437,8 @@ async def tts_episode(db, t: TaskRecord, params: dict) -> dict:
             jobs.append((sh, seq, tone, text, v or project.narrator_voice))
     if missing:
         raise RuntimeError("以下说话人还没有锁定音色，请先试听并选择：" +
-                           "、".join(sorted(set(missing))))
+                           "、".join(sorted(set(missing))) +
+                           "（若该行其实是画外音，台词写成「角色(O.S.)：…」即自动走旁白音色）")
 
     # 性别冲突防护（2026-12-11 P9 事故）：音色「锁死」不等于「锁对」——拆解占位行没有
     # 性别信息时曾被一律锁成男声（林晚 = 25 岁女性，却被锁了「云希 · 男主常用」）。
@@ -704,7 +780,7 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
                          "dur": _ffprobe_duration(Path(sh.video_path)),
                          "scene": sh.scene_name or "",
                          "first_frame": sh.first_frame_path or "",
-                         "lines": _parse_lines(sh.dialogue or "")})
+                         "lines": _dialogue_jobs(sh.dialogue or "")})
         elif sh.first_frame_path and Path(sh.first_frame_path).is_file():
             # 还没出视频但有首帧：补一段静图，保证成片覆盖到这一镜
             dur = max(float(sh.duration or 0) or SEG_STILL_DEFAULT, 1.0)
@@ -718,7 +794,7 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
                              "dur": _ffprobe_duration(made) or dur,
                              "scene": sh.scene_name or "",
                              "first_frame": sh.first_frame_path,
-                             "lines": _parse_lines(sh.dialogue or "")})
+                             "lines": _dialogue_jobs(sh.dialogue or "")})
                 stills += 1
             else:
                 skipped.append(sh.idx)
