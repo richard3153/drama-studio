@@ -1046,6 +1046,8 @@ async def _run_task(task_id: int):
             "asset_board": lambda: asset_service.generate_portrait_board(db, t, params),
             "character_wardrobe": lambda: asset_service.generate_character_wardrobe(db, t, params),
             "character_library": lambda: asset_service.generate_character_library(db, t, params),
+            # 【#424】资产批量生成之后顺带补齐衣橱/锚点库（内部再逐个调上面两条）
+            "asset_extras": lambda: asset_service.run_asset_extras(db, t, params),
             # 【B3-②】单独补一张左视（270°）立绘，替掉 side 镜像
             "character_left_view": lambda: asset_service.generate_left_view(db, t, params),
             "rebuild_slots": lambda: script_service.rebuild_slots(db, t, params),
@@ -1929,6 +1931,10 @@ class ConfirmIn(BaseModel):
     props: list[CandidateList] = []
     generate_images: bool = True
     prefer_tier: str | None = None
+    # 【#424】资产出完之后顺带补齐衣橱/锚点库（默认关：每角色多烧 5–12 分钟）
+    fill_extras: bool = False
+    extras_wardrobe: bool = True                 # 补齐范围：衣橱 8 套
+    extras_libs: list[str] | None = None         # 补齐范围：锚点库三类，默认全上
 
 
 def _portrait_dims(mode: str | None) -> tuple[int, int]:
@@ -2434,6 +2440,27 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
     # 全部入队后再统一启动（heavy 锁保证串行）
     for tid in created["task_ids"]:
         task_queue.spawn_bg(_run_bg(tid))
+    # 【#424】「顺带补齐衣橱 / 锚点库」——必须排在资产任务之后入队：
+    # 衣橱/锚点库要读刚出好的正面全身立绘 + 脸锁，而此刻它们还在队列里；
+    # 任务按入队顺序抢 GPU 串行锁，所以这一条天然在资产图出完之后才跑。
+    if body.fill_extras and created["character_ids"]:
+        with SessionLocal() as dbx:
+            # 【#424 修】不能写 `or [三类]`：前端"一个都不勾（只补衣橱）"传的是 []，
+            # 用 `or` 会被当成没传 → 反而三类全补，白烧 9–12 分钟/角色。
+            _want = body.extras_libs if body.extras_libs is not None else ["action", "expression", "accessory"]
+            _libs = [x for x in _want if x in ("action", "expression", "accessory")]
+            _ex = task_queue.create_task(dbx, "asset_extras", {
+                "project_id": pid,
+                "character_ids": list(created["character_ids"]),
+                "wardrobe": bool(body.extras_wardrobe),
+                "libs": _libs,
+            })
+            dbx.commit()
+            created["extras_task_id"] = _ex.id
+        print(f"[#424] 顺带补齐已排队：task {created['extras_task_id']}，"
+              f"角色 {len(created['character_ids'])} 个，衣橱={body.extras_wardrobe}，锚点={_libs}",
+              flush=True)
+        task_queue.spawn_bg(_run_bg(created["extras_task_id"]))
     # 【#306 现场·写实玄幻 P14】资产入库后必须重算一遍分镜提示词。
     # 拆解发生在资产之前，`shots.image_prompt` 组装时 chars/props/scenes 三张字典
     # 还是空的 → 提示词里没有服装、没有道具外观、没有场景短句，只剩「动作 + 肤色 +
@@ -3125,6 +3152,44 @@ async def outline_from_images(pid: int, body: OutlineFromImagesIn):
 
 class CostumeCardsIn(BaseModel):
     force: bool = False        # true = 重跑已有卡（换了造型/换了题材才需要）
+
+
+class AssetExtrasIn(BaseModel):
+    """【#424】手动触发一次「顺带补齐」（也用于确认候选时勾选失败后的重试）。"""
+    character_ids: list[int] | None = None    # 不填 = 全项目角色
+    wardrobe: bool = True
+    libs: list[str] | None = None             # action / expression / accessory
+
+
+@router.post("/projects/{pid}/assets/extras")
+async def queue_asset_extras(pid: int, body: AssetExtrasIn | None = None):
+    """给项目里的角色补齐衣橱 8 套 + 锚点库三类各 8 项（只补缺，幂等）。
+
+    与 `confirm-candidates` 的 `fill_extras` 是同一条任务（`asset_extras`），
+    差别只是这里可以随时手动补：修好某个角色的立绘之后不必重跑整批资产。
+    """
+    b = body or AssetExtrasIn()
+    with SessionLocal() as db:
+        if not db.get(Project, pid):
+            raise HTTPException(404, "项目不存在")
+        if b.character_ids:
+            cids = [int(x) for x in b.character_ids]
+        else:
+            cids = [c.id for c in db.scalars(
+                select(Character).where(Character.project_id == pid)).all()]
+        if not cids:
+            raise HTTPException(400, "这个项目还没有角色")
+        libs = [x for x in (b.libs if b.libs is not None
+                            else ["action", "expression", "accessory"])
+                if x in ("action", "expression", "accessory")]
+        t = task_queue.create_task(db, "asset_extras", {
+            "project_id": pid, "character_ids": cids,
+            "wardrobe": bool(b.wardrobe), "libs": libs})
+        db.commit()
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "asset_extras",
+            "characters": len(cids), "wardrobe": bool(b.wardrobe), "libs": libs}
 
 
 @router.post("/projects/{pid}/characters/costume-cards")

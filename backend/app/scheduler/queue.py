@@ -138,6 +138,8 @@ _GPU_TYPES = frozenset({
     "shot_video", "shot_talk", "shot_chain", "shot_extend", "grid9", "tts",
     # 批量编排（内部还要再派发上面这些）
     "batch_frames", "batch_transitions", "batch_videos", "rechain_from", "full_pipeline",
+    # 【#424】资产批量生成后的顺带补齐（衣橱 + 锚点库，内部逐个调上卡函数）
+    "asset_extras",
 })
 
 

@@ -206,6 +206,24 @@ def merge_look(card: dict, look: dict) -> dict:
         card[k] = v
     card["_look"] = {k: look[k] for k in LOOK_WINS if look.get(k)}
     card["_text"] = {k: v for k, v in text.items() if v}
+    # 【#423 实测】视觉模型会把「鞋」原样写进「配饰」（禾禾卡面出过 配饰=麻绳鞋、
+    # 鞋=草编凉鞋，等于给提示词塞了一件不存在的配饰，还会被 clause_of 拼进正句）。
+    # 重复项一律丢弃，回落到文本设定；没有再留空。
+    acc = (card.get("配饰") or "").strip()
+    if acc:
+        _dup = False
+        for other in ("鞋", "下装", "形制"):
+            ov = (card.get(other) or "").strip()
+            if ov and (acc == ov or acc in ov or ov in acc):
+                _dup = True
+                break
+        # 同义重复也要拦：读数把鞋写进配饰时用词不一定一样（禾禾 = 配饰「麻绳鞋」/ 鞋「草编凉鞋」），
+        # 只要配饰以 鞋/靴/履/屐 结尾且「鞋」这一项非空，就按重复处理。
+        if not _dup and (card.get("鞋") or "").strip() and re.search(r"(鞋|靴|履|屐)$", acc):
+            _dup = True
+        if _dup:
+            card["配饰"] = (text.get("配饰") or "").strip()
+            conflict.append(f"配饰: 读数「{acc}」与鞋/下装重复，已丢弃")
     if conflict:
         card["_conflict"] = conflict
     return card

@@ -9,7 +9,7 @@ from pathlib import Path
 from ..adapters.comfyui_adapter import ComfyUIAdapter
 from ..aspect import asset_dims
 from ..config import ASSETS_ROOT
-from ..db import AssetImage, Project, Scene
+from ..db import AssetImage, Character, Project, Scene
 from ..scheduler.vram import pick_model, registry
 from ..style_presets import (ANTI_OVER_RENDER_NEG, CHAR_SHEET_NEG, CHAR_VIEW_NEG,
                              CHAR_VIEW_NEG_BACK,
@@ -4386,3 +4386,90 @@ async def auto_scene_anchors(db, task, params: dict) -> dict:
     update_progress(db, task, 1.0,
                     f"场景锚图完成：{len(anchored)} 个设锚，{len(skipped)} 个已有/跳过")
     return {"anchored": anchored, "skipped": skipped}
+
+
+async def run_asset_extras(db, task, params: dict) -> dict:
+    """【#424】资产批量生成之后的「顺带补齐」：衣橱 8 套 + 锚点库三类各 8 项。
+
+    为什么做成一条独立任务而不是在 confirm-candidates 里直接跑：衣橱/锚点库都要读
+    角色刚出好的正面全身立绘 + 脸锁，而确认候选那一刻它们还在 ComfyUI 队列里排着。
+    任务按入队顺序抢 GPU 串行锁，所以把这条排在资产任务之后就等于"资产出完再补"。
+
+    params: project_id / character_ids(list[int]) / wardrobe(bool) / libs(list[str])
+    返回逐角色明细（补了几套 / 几项 / 为什么跳过），前端原样显示。
+    """
+    from ..db import AssetImage  # noqa: F401  (保持与同文件其它入口一致的导入习惯)
+    from ..scheduler.queue import update_progress
+    from .shot_service import _latest_front_board
+
+    pid = int(params["project_id"])
+    cids = [int(x) for x in (params.get("character_ids") or [])]
+    do_wardrobe = bool(params.get("wardrobe", True))
+    # 【#424 修】`or` 会把显式传的空列表当成"没传"→ 只勾衣橱不勾锚点库时反而三类全补。
+    # 必须用"键是否存在"判断：传了 [] 就是一项都不补。
+    _libs = params.get("libs", None)
+    if _libs is None:
+        _libs = ["action", "expression", "accessory"]
+    libs = [str(x) for x in _libs if str(x) in ("action", "expression", "accessory")]
+    report = {"wardrobe": {}, "library": {}, "skipped": []}
+    n = max(1, len(cids))
+    for idx, cid in enumerate(cids):
+        try:
+            db.refresh(task)
+            if str(getattr(task, "status", "") or "") in ("cancelled", "failed"):
+                return {**report, "cancelled": True}
+        except Exception:
+            pass
+        ch = db.get(Character, cid)
+        if ch is None:
+            report["skipped"].append(f"角色 {cid} 不存在")
+            continue
+        face = getattr(ch, "face_lock_path", "") or ""
+        front = _latest_front_board(db, cid) or ""
+        if not front or not Path(front).exists():
+            report["skipped"].append(f"{ch.name}：还没有正面全身立绘（资产图没出成，先修资产再补）")
+            continue
+        update_progress(db, task, (idx + 0.05) / n, f"顺带补齐 {idx + 1}/{n}：{ch.name}")
+
+        if do_wardrobe:
+            have = {x.get("key") for x in wardrobe_of(db, cid)}
+            allk = [k for k, _, _ in WARDROBE_ANCIENT]
+            todo = [k for k in allk if k not in have]
+            if not todo:
+                report["wardrobe"][ch.name] = "已齐，跳过"
+            else:
+                try:
+                    r = await generate_character_wardrobe(
+                        db, task, {"project_id": pid, "character_id": cid,
+                                   "keys": todo, "redo": False})
+                    # 【#424 修】衣橱返回的键叫 outfits、锚点库叫 items，都不是 saved；
+                    # 写死 saved 会让报告恒为「补 0/8 套」，和图已经落盘的事实相反。
+                    _n = len(r.get("outfits") or r.get("saved") or [])
+                    report["wardrobe"][ch.name] = f"补 {_n}/{len(todo)} 套"
+                except Exception as e:
+                    report["wardrobe"][ch.name] = f"失败：{type(e).__name__}: {e}"
+
+        for lib in libs:
+            have = {x.get("key") for x in library_of(db, cid, lib)}
+            tbl = _LIB_TABLES.get(lib) or ([], [])
+            # 古今两张表的 key 相同、只有英文词不同；两张合起来取 key，避免漏补
+            _seen_k: list[str] = []
+            for _kk, _, _ in list(tbl[0]) + list(tbl[1]):
+                if _kk not in _seen_k:
+                    _seen_k.append(_kk)
+            todo = [k for k in _seen_k if k not in have]
+            key = f"{ch.name}·{lib}"
+            if not todo:
+                report["library"][key] = "已齐，跳过"
+                continue
+            try:
+                r = await generate_character_library(
+                    db, task, {"project_id": pid, "character_id": cid,
+                               "lib": lib, "keys": todo, "redo": False})
+                _n = len(r.get("items") or r.get("saved") or [])
+                report["library"][key] = f"补 {_n}/{len(todo)} 项"
+            except Exception as e:
+                report["library"][key] = f"失败：{type(e).__name__}: {e}"
+    update_progress(db, task, 1.0,
+                    f"顺带补齐完成：衣橱 {len(report['wardrobe'])} 人 / 锚点库 {len(report['library'])} 组")
+    return report

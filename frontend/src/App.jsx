@@ -2661,6 +2661,10 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
   const [epPage, setEpPage] = useState(0)
   const [script, setScript] = useState('')
   const [breakdown, setBreakdown] = useState(null)
+  // 【#424】确认候选时是否顺带补齐衣橱/锚点库：默认关——每个角色多烧 5–12 分钟，
+  // 只在「这一集要真出片、角色外观要定死」时才勾。
+  const [fillExtras, setFillExtras] = useState(false)
+  const [extrasLibs, setExtrasLibs] = useState({ action: true, expression: true, accessory: true })
   const [checks, setChecks] = useState({})
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
@@ -2962,11 +2966,15 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
         scenes: pickItems(cands.scenes, 's', 'scene'),
         props: pickItems(cands.props, 'p', 'prop'),
         generate_images: true,
+        fill_extras: fillExtras,
+        extras_wardrobe: true,
+        extras_libs: Object.keys(extrasLibs).filter(k => extrasLibs[k]),
       })
       setMsg(`已创建：角色 ${r.character_ids.length}、场景 ${r.scene_ids.length}、道具 ${r.prop_ids.length}；图片任务 ${r.task_ids.length} 个排队中。`
         + (r.filled_slots?.length ? `（自动补全槽位 ${r.filled_slots.length} 个：${r.filled_slots.join('、')}）` : '')
         + (r.skipped_empty?.length ? `（提示词仍为空、未派任务：${r.skipped_empty.join('、')} —— 请到资产页「🪄 从描述重铸槽位」后再渲染）` : '')
-        + (r.skipped_dup?.length ? `（同名跳过：${r.skipped_dup.join('、')} —— 脸不变原则，服饰变化请在资产页用角色板重新渲染）` : ''))
+        + (r.skipped_dup?.length ? `（同名跳过：${r.skipped_dup.join('、')} —— 脸不变原则，服饰变化请在资产页用角色板重新渲染）` : '')
+        + (r.extras_task_id ? `｜顺带补齐已排队（任务 #${r.extras_task_id}）：资产图出完后按角色补衣橱/锚点库，排队里能看到进度` : ''))
       refreshTasks()
     } finally { setBusy(false) }
   }
@@ -3411,6 +3419,28 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
           {['characters', 'scenes', 'props'].map(candTable)}
           {notesText && <div className="page-sub" style={{ fontSize: 12, margin: '4px 0' }}>{notesText}</div>}
           {shotsTable()}
+          {/* 【#424】顺带补齐：默认关。资产图出完（拿到正面立绘 + 脸锁）之后再由队列接着跑，
+              排序靠"后入队"天然保证；不勾就什么都不多跑。 */}
+          <div className="row" style={{ gap: 10, alignItems: 'center', margin: '6px 0', fontSize: 12 }}>
+            <label style={{ display: 'flex', gap: 6, alignItems: 'center', cursor: 'pointer' }}>
+              <input type="checkbox" checked={fillExtras} onChange={e => setFillExtras(e.target.checked)} />
+              顺带补齐<b>衣橱 8 套 + 锚点库</b>（默认关；实测衣橱约 6 分钟/角色，锚点库每项约 4 分钟 → 三类全补约 1.5 小时/角色，走同一条出图队列）
+            </label>
+            {fillExtras && (
+              <span style={{ display: 'flex', gap: 10, alignItems: 'center', color: 'var(--dim)' }}>
+                补哪几类：
+                {['action', 'expression', 'accessory'].map(k => (
+                  <label key={k} style={{ display: 'flex', gap: 4, alignItems: 'center', cursor: 'pointer' }}>
+                    <input type="checkbox" checked={!!extrasLibs[k]}
+                      onChange={e => setExtrasLibs(x => ({ ...x, [k]: e.target.checked }))} />
+                    {{ action: '习惯动作', expression: '常用表情', accessory: '道具配饰' }[k]}
+                    <span style={{ color: 'var(--dim)', fontSize: 11 }}>≈30 分</span>
+                  </label>
+                ))}
+                {!Object.values(extrasLibs).some(Boolean) && <span style={{ color: '#f5a623' }}>（一个都没勾，只补衣橱）</span>}
+              </span>
+            )}
+          </div>
           <div className="row">
             <button className="ghost small" onClick={reBreakdown} disabled={busy}>↺ 重新拆解（回退）</button>
             <button onClick={confirmCandidates} disabled={busy}>✔ 确认并批量生成参考图</button>
@@ -4537,6 +4567,7 @@ function AssetsPage({ project, refreshTasks, setStage }) {
   const [wardrobeFor, setWardrobeFor] = useState(null)   // 正在看衣橱的角色
   const [libraryFor, setLibraryFor] = useState(null)     // 正在看锚点库的角色（#381）
   const [anchorFor, setAnchorFor] = useState(null)       // 正在配锚点/上传设计图的资产（#422）
+  const [costumeOpen, setCostumeOpen] = useState(false)   // 服装拆解卡面板（#423-①）
 
   // 串行号防串页：切项目时上一条请求可能后到，把旧项目的角色/场景盖到新项目页上
   // （点了立刻切走 → 页面标题是项目 B、卡片却是项目 A 的）。
@@ -4663,6 +4694,9 @@ function AssetsPage({ project, refreshTasks, setStage }) {
       <div className="section-head">
         <h3>{ENTITY_LABEL[etype]}<em>（{list.length}）</em></h3>
         <span className="section-hint">点击卡片可编辑提示词 / 换模型 / 重新渲染</span>
+        {etype === 'character' &&
+          <button className="small ghost" style={{ marginLeft: 'auto' }} title="服装拆解卡（B1）：把「形制」从一句 free-text 拆成 11 个必满足部件（形制/领型/袖型/下装/鞋/材质/主色/辅色/纹样/配饰/禁止）。只调本地 LLM、不占出图队列，约 10–40 秒一个角色（暖机快、冷启动慢）；有正面立绘时会读图校正可见项"
+            onClick={() => setCostumeOpen(true)}>🧵 服装拆解卡</button>}
         {etype === 'scene' &&
           <button className="small ghost" style={{ marginLeft: 'auto' }} title="无锚场景自动生成 45° iso 等距剖面布局全景图并设为锚点（缩略图法）：分镜首帧注入此图锁定环境布局一致性；已有锚图的场景跳过"
             onClick={autoAnchors}>⚓ 补齐场景锚图</button>}
@@ -4754,6 +4788,8 @@ function AssetsPage({ project, refreshTasks, setStage }) {
       {anchorFor && <AnchorModal entity={anchorFor} etype={anchorFor._etype} pid={project.id}
         onChanged={load}
         onClose={() => { setAnchorFor(null); load() }} />}
+      {costumeOpen && <CostumeCardsModal pid={project.id} projectName={project.name}
+        onClose={() => setCostumeOpen(false)} />}
       {editing && <AssetEditor asset={editing} models={models} refreshTasks={refreshTasks}
         onDeleted={load}
         onTextEdit={a => { const et = editing._etype; setEditing(null); openTextEdit(a, et) }}
@@ -4764,6 +4800,111 @@ function AssetsPage({ project, refreshTasks, setStage }) {
       {styleLib && <StyleLibraryModal project={project} onClose={() => setStyleLib(false)}
         onApplied={() => load()} />}
       <WizardBar stage="assets" setStage={setStage || (() => {})} nextLabel="下一步：分镜镜头卡 →" />
+    </div>
+  )
+}
+
+/* ---------- #423-① 服装拆解卡：把「形制」从一句 free-text 拆成 11 个必满足部件 ----------
+   后端 B1 早就有了（`costume_card.ensure_cards`），但一直只有 API、没有前端入口，
+   于是所有项目实际都在走「clothing: 浅灰长衫」这一句话的老口径，领型/袖型/鞋子每镜重新设计。
+   这里只调本地 LLM（有立绘时顺带读一次图校正可见项），不占出图队列，实测约 10–40 秒一个角色。 */
+const CARD_KEYS_UI = [
+  ['形制', '整体廓形 + 朝代/年代制式'], ['领型', '交领右衽 / 立领盘扣 / 圆领…'],
+  ['袖型', '宽袖 / 窄袖 / 挽袖'], ['下装', '裙 / 裤 / 袍摆'],
+  ['鞋', '布履 / 皂靴 / 木屐…'], ['材质', '棉 / 麻 / 绸 / 缎'],
+  ['主色', '一句话主色'], ['辅色', '配色'], ['纹样', '有无、什么纹'],
+  ['配饰', '腰带 / 玉佩 / 簪'], ['禁止', '时代错位清单（拉链/印花/运动鞋…）'],
+]
+
+function CostumeCardsModal({ pid, projectName, onClose }) {
+  const [cards, setCards] = useState([])
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [openId, setOpenId] = useState(null)
+  const load = () => get(`/projects/${pid}/characters/costume-cards`)
+    .then(r => setCards(r.cards || []))
+    .catch(e => setMsg(`读取失败：${e.message}`))
+  useEffect(() => { load() }, [pid])
+
+  const build = async (force) => {
+    if (force && !confirm('重写全部角色的服装卡？已有人工核对过的卡也会被覆盖（卡面存 Character.prompt_json.costume_card）。')) return
+    setBusy(true); setMsg(force ? '重写全部卡面（本地 LLM，每角色约几秒）…' : '补齐缺卡（已有的跳过）…')
+    try {
+      const r = await post(`/projects/${pid}/characters/costume-cards`, { force })
+      const bad = (r.detail || []).filter(d => !d.ok).map(d => d.name)
+      const conflicts = (r.detail || []).flatMap(d => (d.conflict || []).map(c => `${d.name}:${c}`))
+      setMsg(`已建 ${r.created} 张、跳过 ${r.skipped} 张` + (r.failed ? `、失败 ${r.failed} 张（${bad.join('、')}）` : '')
+        + (conflicts.length ? `｜与立绘冲突：${conflicts.slice(0, 4).join('；')}` : ''))
+      setCards(r.cards || [])
+    } catch (e) { setMsg(`生成失败：${e.message}`) } finally { setBusy(false) }
+  }
+
+  const has = cards.filter(c => c.has_card).length
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="modal" style={{ width: 'min(1060px, 95vw)' }} onClick={e => e.stopPropagation()}>
+        <div className="modal-head">
+          <div className="page-title">🧵 服装拆解卡 · {projectName}</div>
+          <button className="modal-x" onClick={onClose}>✕</button>
+        </div>
+        <div className="page-sub" style={{ marginBottom: 8 }}>
+          把角色的「服装」从一句自由文本拆成 <b>11 个部件</b>（形制/领型/袖型/下装/鞋/材质/主色/辅色/纹样/配饰/禁止）。
+          有卡之后：提示词拿「部件拼接句」而不是一句概述、负面词带上这张卡的时代错位清单、验收能写「袖型=窄袖，卡面要求宽袖 → 不符」。
+          卡面存 <code>Character.prompt_json.costume_card</code>，老项目没卡时一切照旧。
+        </div>
+        <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+          <button onClick={() => build(false)} disabled={busy}>✨ 补齐缺卡（{has}/{cards.length} 已有）</button>
+          <button className="ghost" onClick={() => build(true)} disabled={busy}>🔁 全部重写</button>
+          <button className="ghost" onClick={load} disabled={busy}>↻ 刷新</button>
+          <span className="page-sub" style={{ fontSize: 11.5, marginLeft: 'auto' }}>{msg}</span>
+        </div>
+        <div className="anchor-tip" style={{ marginTop: 10 }}>
+          💡 只调本地 LLM、不进出图队列（约 10–40 秒/角色，暖机后更快）；角色已有正面立绘时会读一次图，可见项（形制/领型/袖型/主色/纹样/配饰）以画面为准。
+          改完卡面要对已写的镜头生效，去分镜页点「重算提示词」；下次拆解新集会自动带上。
+        </div>
+        <div style={{ marginTop: 12, maxHeight: '58vh', overflow: 'auto' }}>
+          {cards.map(c => {
+            const on = openId === c.id
+            const card = c.card || {}
+            return (
+              <div key={c.id} className="card" style={{ marginBottom: 8, padding: '8px 12px' }}>
+                <div className="row" style={{ gap: 8, cursor: 'pointer' }} onClick={() => setOpenId(on ? null : c.id)}>
+                  <b>{on ? '▾' : '▸'} {c.name}</b>
+                  {c.has_card
+                    ? <span className="tag" style={{ color: 'var(--ok)' }}>已建卡</span>
+                    : <span className="tag" style={{ color: '#f5a623' }}>无卡 · 走老口径</span>}
+                  {c.has_card && c.missing.length > 0 &&
+                    <span className="tag" style={{ color: '#f5a623' }}>缺 {c.missing.length} 项：{c.missing.join('/')}</span>}
+                  {card._from_image && <span className="tag" title={card._from_image}>已读立绘校正</span>}
+                  {card._model && <span className="page-sub" style={{ fontSize: 11 }}>{card._model}</span>}
+                </div>
+                {on && (
+                  <table className="cand-table" style={{ marginTop: 6 }}>
+                    <tbody>
+                      {CARD_KEYS_UI.map(([k, hint]) => {
+                        const v = card[k] || ''
+                        const miss = c.has_card && c.missing.includes(k)
+                        return (
+                          <tr key={k}>
+                            <td style={{ width: 74, fontWeight: 600 }}>{k}</td>
+                            <td style={{ width: 210, color: 'var(--dim)', fontSize: 11 }}>{hint}</td>
+                            <td style={{ color: miss ? '#f5a623' : (v ? 'inherit' : 'var(--dim)') }}>
+                              {v || (miss ? '— 缺（补齐时会重问）' : '—')}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                )}
+                {on && (card._conflict || []).length > 0 &&
+                  <div className="anchor-warn" style={{ marginTop: 6 }}>⚠ 与立绘不一致：{(card._conflict || []).join('；')}（卡面按文本写，图上是另一套 —— 先改描述再重写这张卡）</div>}
+              </div>
+            )
+          })}
+          {!cards.length && <div className="page-sub">这个项目还没有角色。</div>}
+        </div>
+      </div>
     </div>
   )
 }
