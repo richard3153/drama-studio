@@ -136,17 +136,38 @@ function ProjectsPage({ projects, reload, selectProject }) {
   const [desc, setDesc] = useState('')
   const [confirmDel, setConfirmDel] = useState(null)  // 待确认删除的项目 {id,name}
   const [delMsg, setDelMsg] = useState('')
+  const [delErr, setDelErr] = useState('')            // 删除失败的原文：必须留在弹窗里，不能只写页脚
+  const [delBusy, setDelBusy] = useState(false)
   const doDelete = async () => {
-    if (!confirmDel) return
+    if (!confirmDel || delBusy) return
+    const target = confirmDel
+    setDelBusy(true); setDelErr('')
     try {
-      const r = await del(`/projects/${confirmDel.id}`)
-      const extra = r && r.tasks_removed ? `，清理任务记录 ${r.tasks_removed} 条` : ''
-      setDelMsg(`已删除项目「${confirmDel.name}」（含剧集、镜头与全部图片/视频产物${extra}）` +
+      const r = await del(`/projects/${target.id}`)
+      // 复核：删完立刻回读列表，确认这一条真的没了。
+      // 「点了永久删除、刷新一下又回来」这种反馈，靠返回值判断不了——必须看列表本身。
+      let still = false
+      try {
+        const list = await get('/projects')
+        still = Array.isArray(list) && list.some(p => p.id === target.id)
+      } catch (e2) { /* 回读失败不当作删除失败，下面照常提示 */ }
+      const bits = []
+      if (r && r.tasks_removed) bits.push(`任务记录 ${r.tasks_removed} 条`)
+      if (r && r.states_removed) bits.push(`状态/账本 ${r.states_removed} 条`)
+      const extra = bits.length ? `，清理 ${bits.join('、')}` : ''
+      setDelMsg(`已删除项目「${target.name}」（含剧集、镜头与全部图片/视频产物${extra}）` +
         (r && r.warning ? ` ⚠ ${r.warning}` : ''))
+      if (still) {
+        // 后端说成功、列表里却还在：多半是被别的进程/备份还原盖回去了，这种必须喊出来
+        setDelErr('后端返回成功，但项目仍在列表里（可能被备份还原或另一实例覆盖）。请查后端日志后再试。')
+        return
+      }
       setConfirmDel(null)
       reload()
     } catch (e) {
-      setDelMsg(`删除失败：${e.message}`)
+      setDelErr(`删除失败：${e.message}`)
+    } finally {
+      setDelBusy(false)
     }
   }
   const doCreate = async () => {
@@ -192,15 +213,22 @@ function ProjectsPage({ projects, reload, selectProject }) {
       </div>
       {confirmDel && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 99 }}
-          onClick={() => setConfirmDel(null)}>
+          onClick={() => { if (!delBusy) setConfirmDel(null) }}>
           <div className="card" style={{ minWidth: 340, maxWidth: 460 }} onClick={e => e.stopPropagation()}>
             <label style={{ color: '#c0392b' }}>确认删除项目</label>
             <div style={{ margin: '10px 0', fontSize: 13 }}>
               将永久删除「{confirmDel.name}」的全部数据：剧集、剧本、镜头、角色/场景/道具、暂存候选、任务记录，以及所有已生成的图片和视频文件。<b>该操作不可恢复。</b>
             </div>
+            {delErr &&
+              <div style={{ margin: '0 0 10px', padding: '8px 10px', fontSize: 13, borderRadius: 6,
+                            background: 'rgba(192,57,43,.12)', border: '1px solid #c0392b', color: '#ff8a80' }}>
+                {delErr}
+              </div>}
             <div className="row" style={{ justifyContent: 'flex-end' }}>
-              <button className="ghost" onClick={() => setConfirmDel(null)}>取消</button>
-              <button style={{ background: '#c0392b', borderColor: '#c0392b' }} onClick={doDelete}>永久删除</button>
+              <button className="ghost" disabled={delBusy} onClick={() => setConfirmDel(null)}>取消</button>
+              <button style={{ background: '#c0392b', borderColor: '#c0392b' }} disabled={delBusy} onClick={doDelete}>
+                {delBusy ? '删除中…' : '永久删除'}
+              </button>
             </div>
           </div>
         </div>

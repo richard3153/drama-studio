@@ -853,7 +853,8 @@ def delete_project(pid: int):
         for model in (AssetImage, CharacterAppearance, StashCandidate, PromptTemplate):
             for row in db.scalars(select(model).where(model.project_id == pid)).all():
                 db.delete(row)
-        # shots → episodes
+        # shots → episodes（先记下 episode id：镜头账本按 episode 存，删完就查不到了）
+        ep_ids = [e.id for e in db.scalars(select(Episode).where(Episode.project_id == pid)).all()]
         for s in db.scalars(select(Shot).where(Shot.project_id == pid)).all():
             db.delete(s)
         for e in db.scalars(select(Episode).where(Episode.project_id == pid)).all():
@@ -862,6 +863,57 @@ def delete_project(pid: int):
         for model in (Character, Scene, Prop):
             for row in db.scalars(select(model).where(model.project_id == pid)).all():
                 db.delete(row)
+
+        # 这个库里 SessionLocal 是 autoflush=False：不显式 flush，后面任何 select/原生 SQL
+        # 都还看得见"自己刚删掉的行"——兜底扫尾会据此误报"漏了表"，purge 也会在旧状态上判断。
+        db.flush()
+
+        # ---------- 没有 ORM 模型的原生 SQL 表：项目删了它们不会跟着走 ----------
+        # entity_states（角色/道具的连续性状态）与 shot_ledger（镜头账本）都是服务模块里
+        # `CREATE TABLE IF NOT EXISTS` 建的裸表，不在这份模型清单里。漏掉它们的后果不是报错，
+        # 而是"删了项目、库里还留着这个项目的角色状态"——实测 P11/P13/P18/P21 删完仍有 10 条
+        # 残留（正是 `data/projects` 里那些已经不存在的项目号）。id 被 SQLite 复用时，新项目
+        # 会捡到旧项目的状态，就是 #187 那类"新项目冒出旧画面"的温床。
+        removed_states = 0
+        try:
+            from sqlalchemy import text as _sql_text
+
+            def _has_table(_db, name: str) -> bool:
+                """裸表是按需 `CREATE TABLE IF NOT EXISTS` 建的，首次用到之前根本不存在。"""
+                return bool(_db.execute(
+                    _sql_text("SELECT 1 FROM sqlite_master WHERE type='table' AND name=:n"),
+                    {"n": name}).first())
+
+            if _has_table(db, "entity_states"):
+                removed_states += db.execute(
+                    _sql_text("DELETE FROM entity_states WHERE project_id = :p"), {"p": pid}).rowcount or 0
+            if _has_table(db, "shot_ledger") and ep_ids:
+                marks = ",".join(str(int(i)) for i in ep_ids)
+                removed_states += db.execute(
+                    _sql_text(f"DELETE FROM shot_ledger WHERE episode_id IN ({marks})")).rowcount or 0
+        except Exception as e:      # 清残留失败不该阻断整个人为的删除动作
+            print(f"[delete_project] 清 entity_states/shot_ledger 失败（不阻断）：{e}")
+
+        # 兜底：任何"以后新加的、带 project_id 的表"都自动清一遍。
+        # 上面是显式清单（删得干净、顺序可控），这里是防"新表忘了加进清单"的兜底——
+        # 少一张表就多一类幽灵数据，而这在界面上完全看不出来。
+        swept = 0
+        try:
+            from .db import Base
+            for mapper in Base.registry.mappers:
+                model = mapper.class_
+                if model is Project or not hasattr(model, "project_id"):
+                    continue
+                rows = db.scalars(select(model).where(model.project_id == pid)).all()
+                if rows:
+                    # 走到这里说明"显式清单"漏了这张表——名字必须打出来，否则永远没人知道
+                    print(f"[delete_project] 兜底扫尾：{model.__name__} 还剩 {len(rows)} 条（项目 {pid}）")
+                for row in rows:
+                    db.delete(row)
+                    swept += 1
+        except Exception as e:
+            print(f"[delete_project] 兜底扫尾失败（不阻断）：{e}")
+        db.flush()
         # #187：先把"别的项目里指着本项目的引用"清掉，再删项目。
         # 不清的话，项目 id 被 SQLite 复用后这些路径会指向新项目同名文件——
         # 就是"删了旧项目、新建项目，新项目里冒出旧画面"的来源之一。
@@ -891,7 +943,8 @@ def delete_project(pid: int):
         else:
             removed = 1
     return {"deleted": pid, "assets_dir_removed": removed,
-            "tasks_removed": removed_tasks, "warning": warning}
+            "tasks_removed": removed_tasks, "states_removed": removed_states,
+            "swept": swept, "warning": warning}
 
 
 # ---------- 角色 + 定妆照 ----------
