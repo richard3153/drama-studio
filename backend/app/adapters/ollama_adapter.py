@@ -78,7 +78,7 @@ def effective_model(role: str = "script", chars: int = 0) -> str:
     【#394】以前就是"后台配置里那一个 ollama_model"，所有角色共用一个模型。
     现在交给 `llm_router.pick(role)`：按角色（剧本/拆解/切镜/质检/修补）+ 当前显存
     + 本机实测分来挑，面板里 `llm.<role>_model` 写了就钉死。
-    Ollama 没起/一个模型都没装时，仍然回落到 `server.ollama_model`（默认 qwen3.5:4b），
+    Ollama 没起/一个模型都没装时，仍然回落到 `server.ollama_model`（默认 gemma4:e4b），
     行为与旧版一致，不会因为路由器自身出错把剧本环节拖死。
     """
     try:
@@ -88,7 +88,7 @@ def effective_model(role: str = "script", chars: int = 0) -> str:
             return model
     except Exception:
         pass
-    return (app_settings.get("server", "ollama_model") or "").strip() or "qwen3.5:4b"
+    return (app_settings.get("server", "ollama_model") or "").strip() or "gemma4:e4b"
 
 
 def ctx_for(model: str, chars: int = 0, want: int = 8192) -> int:

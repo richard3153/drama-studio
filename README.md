@@ -316,38 +316,41 @@ POST 到 `/prompt`，再轮询 `/history` 取产物。所以「装好它 + 让�
 # 装好后默认就在 127.0.0.1:11434；确认活着
 curl http://127.0.0.1:11434/api/tags
 
-ollama pull gemma4:e4b    # 大纲 / 本集剧本 / 结构化拆解（当前默认档，53~87 tok/s）
-ollama pull qwen3.5:4b    # 备选档 + `ollama_model` 回退 + 续写/短调用（代码里硬编码）
+ollama pull gemma4:e4b    # 唯一文本档：大纲 / 本集剧本 / 结构化拆解 / 切镜 / 短翻译（30~87 tok/s）
 ollama pull qwen3-vl:2b   # 首帧质检的视觉模型（对照镜头卡看画面）
-ollama pull gemma4:e2b    # JSON 修补 / 短字段回填 / 质检的文本兜底
-ollama pull qwen3.5:2b    # 极短任务兜底（repair 第三顺位）
-# 16G 以上显存可再拉 ollama pull qwen3:8b，并把 ollama_model 换成它
+# qwen4:35b-a3b-iq2xs 不在这里 pull——它是 GGUF 手动导入的可选档，见 docs/qwen4_35b_a3b_eval.md
 ```
 
-**当前实装的 6 个（2026-12-28 清理 4 个、新增 qwen4 一档）**——程序只认 `/api/tags` 里真实存在的模型，
+**当前只留 3 个（2026-12-28 第二次收敛，从 7 个砍到 3 个）**——程序只认 `/api/tags` 里真实存在的模型，
 `prior` 链里写了但没装的会被自动跳过，所以清单保持"少而够用"：
 
 | 模型 | 体积 | 谁在用 |
 |---|---|---|
-| `gemma4:e4b` | 6.6GB | script / breakdown / plan 三角色的默认档 |
-| `qwen3.5:4b` | 3.3GB | 三角色的备选、`ollama_model` 回退、续写 |
-| `gemma4:e2b` | 4.6GB | repair 默认档、vision 的文本兜底 |
-| `qwen3.5:2b` | 2.7GB | repair 第三顺位 |
-| `qwen3-vl:2b` | 1.9GB | 首帧质检（唯一视觉档） |
-| `qwen4:35b-a3b-iq2xs` | 24GB | **script 第三档**（手动钉才用，见下） |
+| `gemma4:e4b` | 6.6GB | **唯一文本档**：script / breakdown / plan 三角色 + repair（JSON 修补、中文动作句→英文合成指令） |
+| `qwen3-vl:2b` | 1.9GB | 首帧质检 + 图片分镜取证（唯一视觉档） |
+| `qwen4:35b-a3b-iq2xs` | 24GB | **script 第二档**（手动钉才用，见下） |
 
-`qwen4:35b-a3b-iq2xs` 只在「分集大纲 / 本集剧本」这条链的尾巴上（`prefer` 第三位），
+`qwen4:35b-a3b-iq2xs` 只在「分集大纲 / 本集剧本」这条链的尾巴上，
 默认仍走 `gemma4:e4b`；要"写得像人一点"就在配置页「剧本模型」下拉里钉死它，写完再切回默认。
 代价（纯 CPU 档实测）：剧本 1400 字约 98s（gemma 10s 级）、大纲 6 集约 120s。
 **拆解 / 切镜故意不加它**——同一套题它要 3306s，gemma 832s（3.97 倍）。详见 `docs/qwen4_35b_a3b_eval.md`。
 
-已清掉的 4 个（都不在路由候选里，或有实测硬伤）：`qwen3-vl:8b`（8G 卡上一张图 10 分钟，
-`qc_model` 已钉 2b）、`deepseek-r1:8b`（chat 模板坏、180s 零输出，代码里已标 `CHAT_BROKEN`）、
-`qwen3:8b`（只在"16G 卡再试"的注释里出现）、`qwen35-8k`（评测用的 8k ctx 变体，代码零引用）。
+已清掉的 8 个：
+
+| 删掉 | 体积 | 依据 |
+|---|---|---|
+| `qwen3-vl:8b` | 6.2GB | 8G 卡上一张图 10 分钟，`qc_model` 已钉 2b |
+| `deepseek-r1:8b` | 5.2GB | chat 模板坏、180s 零输出，代码里已标 `CHAT_BROKEN` |
+| `qwen3:8b` | 5.2GB | 只出现在"16G 卡再试"的注释里 |
+| `qwen35-8k` | 3.3GB | 评测用的 8k ctx 变体，代码零引用 |
+| `deepseek-r1:7b` | 4.7GB | 4.17 tok/s、12 镜长 JSON 跑不完，任何链路都不会选它 |
+| `qwen3.5:2b` | 2.7GB | repair 第三顺位，前面已装就永远轮不到 |
+| `gemma4:e2b` | 4.6GB | 唯一职责是 repair 档（**这个角色从来没有调用点**）；qc 换它会系统性误杀，已在 2026-12-28 收敛时移除 |
+| `qwen3.5:4b` | 3.3GB | 只剩 `_zh_to_en` 一处硬编码依赖，实测 gemma4:e4b 翻译更好（热态 0.3~0.4s/条），改走 repair 档后移除 |
 
 > 关于「本地跑 Gemini」：Gemini **没有开源权重**，本地能跑的 Google 系只有 Gemma，
 > `gemma4` 就是它的新一代（见 `docs/local-llm.md`）。DeepSeek 系在 8G 卡上不划算——
-> `deepseek-r1:8b` 的 chat 模板在本机 Ollama 下直接挂死，`7b` 能跑但只有 4 tok/s，只作离线备用。
+> `deepseek-r1:8b` 的 chat 模板在本机 Ollama 下直接挂死，`7b` 能跑但只有 4 tok/s，两档都已删除。
 
 **2. 怎么和程序关联**
 
@@ -864,6 +867,61 @@ CLI 只有 `open` / `cut add` / `film render` / `film look` / `media get` / `can
   出图观感接近写实电影。加不加"非照片的媒材锚"是产品取向，未擅自改。
 - A 轮遗留：排班表人名仍全空（拆解没给名单，需从剧本回填 `text_content`）、`uncovered_beats` 12 条、
   「桌子」被当核心道具、警徽质感偏通用别针；C 轮孩童 A 的草鞋出成现代皮质凉鞋。
+
+---
+
+## 本轮（#397–#401，2026-12-28）P31 3D国风冒烟：五个真缺陷、全界面截图
+
+新跑一集 3D国风仙侠（`guofeng_3d`，9:16，24 镜：22 内容镜 + 片头/片尾卡），从建项目一路走到成片。
+完整报告：[`docs/smoke_p31_guofeng3d.md`](docs/smoke_p31_guofeng3d.md)；驱动脚本 `backend/tools/smoke_guofeng3d.py`（`--resume` 可复用）。
+
+| 编号 | 现场症状 | 根因 | 修法 |
+|---|---|---|---|
+| #397 | s13/s15 的 `characters` 里是「她」 | 拆解把代词当人名落库 | `_resolve_character_pronouns()` 三条确定性规则归名；候选里也剔除代词名 |
+| #398 | 后端日志被 404 刷屏（整集 400+ 条） | ComfyUI 没带 `--preview-method`，前端仍每 2.5 秒取一次 | 连续 3 次拿不到就停轮询 |
+| #399 | 「崖洞深处」出成带木窗、宫灯的殿内 | 分景锚句写死 `same walls, same window, same floor`，替露天岩洞"承诺"了窗和地板 | 锚句只承诺结构/材质/光线连续；幂等判据同时认新旧两种写法 |
+| #400 | 首帧在纸上写了 `null`；铜镜提示词只剩 `a round` | 模型把空值写成 JSON `null` 落成字符串；`a round, ancient bronze mirror` 被按逗号段截断 | 槽位空值词统一清空；冠词后的逗号并成空格，保住名词 |
+| #401 | 空镜特写里长出一只巨手 | 模板句 `fills most of the frame at arm's length` 被读成"有人举着它" | 改成"这块表面自己占满画面 + no hands/arms/fingers/person" |
+
+### 最该记的一条：同一个 bug 有三个出口
+
+代词「她」不只污染了镜头字段：它同时进了资产清单匹配、preflight 门禁、以及**拆解候选**
+（`candidates.characters` 里真有一个叫「她」的角色，点「确认候选」会凭空多出第 4 个角色资产）。
+修 `characters_json` 只堵住一个出口——凡是"LLM 产出的实体名"，镜头表、候选表、资产表三处都要过同一道闸。
+
+### 三张图看懂修了什么
+
+- 崖洞深处：`docs/img/p41_scene3_before_after.png`（左：木窗宫灯地砖；右：岩壁苔痕灵光）
+- 首帧 `null`：`docs/img/p41_s14_null_bug.png`
+- 首帧风格与角色板：`docs/img/p31_01_assets.png`（师兄/阿沅/师姐三视图）
+
+### 界面截图（全部 11 张在 `docs/img/p31_*.png`）
+
+| 界面 | 文件 |
+|---|---|
+| 项目中心 | `p31_08_projects.png` |
+| 剧本 | `p31_03_script.png` |
+| 资产库（角色/场景/道具设计图） | `p31_01_assets.png` |
+| 分镜镜头卡（24 镜时间轴） | `p31_02_storyboard.png` |
+| 画布 | `p31_04_canvas.png` |
+| 配音 | `p31_05_voice.png` |
+| 剪辑 | `p31_06_edit.png` |
+| 成片 | `p31_07_final.png` |
+| 配置 · 模型档位 | `p31_09_cfg_models.png` |
+| 配置 · 服务与路径 | `p31_10_cfg_services.png` |
+| 配置 · 任务队列 | `p31_11_cfg_queue.png` |
+
+![资产库](docs/img/p31_01_assets.png)
+![分镜镜头卡](docs/img/p31_02_storyboard.png)
+
+### 没修完 / 等你拍板的（P31 现场捞出来的）
+
+- **服装与年龄漂移**：师兄立绘是朴素绿袍+黑布靴，首帧变成青绿纱袍+玉坠+青靴；阿沅立绘 12–13 岁，首帧被画成 8 岁大眼萌娃。
+  根因是首帧外观注入被 `_clip_words` 预算截断（下装与鞋整段丢掉），加上阿沅 `identity` 写成 `woman / large round eyes`。
+- **char_looks 16 镜为空**，靠 preflight 从角色圣经回填；回填后必须再点一次「重建提示词」，否则首帧拿不到外观锚。
+- **跨场光线串味**：3-1 崖洞深处的 9 镜仍是 `Faint stove fire light`（第 1 场灶房火塘光）。
+- **9 连镜同拍一件铜镜**：一个 beat 被拆成 9 个镜面特写，观众看到的是同一张图重复 9 次（拆解判据问题，不是出图问题）。
+- **资产页 `base_prompt` 与槽位不同步**：改过 `prompt_json` 后卡片仍显示旧锚句（`base_prompt` 是建行时的快照）。
 
 ---
 

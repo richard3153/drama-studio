@@ -5714,14 +5714,24 @@ def _zh_to_en(text: str, timeout: float = 25.0) -> str:
     try:
         import httpx
         from ..config import OLLAMA_URL
-        payload = {"model": "qwen3.5:4b", "stream": False, "think": False,
+        # 【2026-12-28】原来是写死的 `qwen3.5:4b`，那档已从本机移除；改走 `repair` 角色
+        # （短小任务档，现在由 gemma4:e4b 兼）。实测译文更好，热态 0.3~0.4s/条。
+        # 不改成 qwen3-vl:2b 的理由：它对纯文本 prompt 会被思考通道吃光预算，实测 4/4 返回空串。
+        try:
+            from . import llm_router
+            model = llm_router.pick("repair", len(t))[0] or "gemma4:e4b"
+        except Exception:
+            model = "gemma4:e4b"
+        payload = {"model": model, "stream": False, "think": False,
                    "messages": [{"role": "system", "content":
                                  "You translate Chinese shot descriptions into one short English "
                                  "sentence. Keep character names as-is (Chinese characters are "
                                  "fine). Keep concrete body parts, directions and props. "
                                  "No explanation, output the sentence only."},
                                 {"role": "user", "content": t}],
-                   "options": {"temperature": 0, "num_predict": 120}}
+                   # num_ctx 显式给 4096：不写就按模型默认上下文分配 KV，gemma4:e4b 在 8G 卡上
+                   # 会和 ComfyUI 抢显存；翻译只要 120 token 输出，4096 足够。
+                   "options": {"temperature": 0, "num_predict": 120, "num_ctx": 4096}}
         with httpx.Client(timeout=timeout) as c:
             r = c.post(f"{OLLAMA_URL.rstrip('/')}/api/chat", json=payload)
             r.raise_for_status()

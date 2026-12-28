@@ -5127,6 +5127,11 @@ function LivePreview({ running }) {
   useEffect(() => {
     if (!running) { setSrc(null); setErr(false); return }
     let alive = true
+    // 【#398 P31 现场】ComfyUI 不带 --preview-method 启动时这个接口必然 404，
+    // 而旧代码 2.5 秒一次、整集出图能刷出 400+ 条 404（日志被淹、DevTools 一片红）。
+    // 前端拿不到预览是常态，不是故障：连续 3 次拿不到就停轮询，等下一个任务再试。
+    let fails = 0
+    let id = null
     const tick = async () => {
       const url = `/api/preview/latest?t=${Date.now()}`
       try {
@@ -5137,14 +5142,22 @@ function LivePreview({ running }) {
           if (!alive) return
           setSrc(URL.createObjectURL(blob))
           setErr(false)
+          fails = 0
         } else {
           setErr(true)
+          fails += 1
+          if (fails >= 3 && id) { clearInterval(id); id = null }
         }
-      } catch { if (alive) setErr(true) }
+      } catch {
+        if (!alive) return
+        setErr(true)
+        fails += 1
+        if (fails >= 3 && id) { clearInterval(id); id = null }
+      }
     }
     tick()
-    const id = setInterval(tick, 2500)
-    return () => { alive = false; clearInterval(id) }
+    id = setInterval(tick, 2500)
+    return () => { alive = false; if (id) clearInterval(id) }
   }, [running])
   if (!running) return null
   return (
@@ -6072,7 +6085,7 @@ function SettingsModal({ open, onClose }) {
                   {(data.ollama_models || []).length
                     ? <select className="cfg-select" value={cfg.llm?.script_model || ''}
                         onChange={e => set('llm', 'script_model', e.target.value)}>
-                        <option value="">默认（gemma4:e4b → qwen3.5:4b → qwen4 35B）</option>
+                        <option value="">默认（gemma4:e4b → qwen4 35B）</option>
                         {!!cfg.llm?.script_model && !(data.ollama_models || []).includes(cfg.llm.script_model) &&
                           <option value={cfg.llm.script_model}>{cfg.llm.script_model}（未安装）</option>}
                         {data.ollama_models.map(m => <option key={m} value={m}>{m}</option>)}

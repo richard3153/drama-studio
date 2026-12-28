@@ -27,7 +27,7 @@ DEFAULTS: dict[str, Any] = {
         "comfyui_dir": r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI",
         "extra_model_paths": r"D:\Comfy-Desktop\extra_paths.yaml",
         "ollama_url": "http://127.0.0.1:11434",
-        "ollama_model": "qwen3.5:4b",
+        "ollama_model": "gemma4:e4b",
         # 【#322】给 Ollama 的 num_gpu（同时上几张卡的层）。留空 = 不指定（Ollama 自己决定）。
         # 现场：Ollama 0.40.23 在 621.47 驱动上拉起 llama-server 直接崩
         # `CUDA error: device kernel image is invalid`（GPU 路径不可用），

@@ -1,5 +1,53 @@
 > 本文件记录 Drama Studio 逐版本改动细节（含踩坑与实测数据），从 README 迁出以保持主文档可读。
 
+- **模型库第二次收敛：7 → 3 个；`qwen3.5:4b` / `gemma4:e2b` 均被 `gemma4:e4b` 接管（2026-12-28）**
+
+  用户口径：`gemma4:e2b` 与 `qwen3.5:4b` 能不能被别人替代，能就把它们连同
+  `deepseek-r1:7b`、`qwen3.5:2b` 一起清掉。逐个查过依赖后答案是**能**：
+
+  | 要删的 | 它原本唯一的活 | 谁接管 | 依据 |
+  |---|---|---|---|
+  | `gemma4:e2b` | `repair` 角色默认档 | `gemma4:e4b` | **`pick("repair")` 全仓没有任何调用点**——这个角色一直是死代码；e2b 另外只作 qc/plan 的家族顺位，而 qc 用它会系统性误杀 |
+  | `qwen3.5:4b` | `shot_service._zh_to_en` 硬编码（中文动作句→英文合成指令） | `repair` 档 → `gemma4:e4b` | 实测同一句译得更好：`"抓住手腕用力拉扯"` → `Grab the wrist and pull hard.`；热态 0.3~0.4s/条，译文继续进 `zh2en_cache.json`（已有 3209 条） |
+  | `deepseek-r1:7b` | 无（离线备用） | — | 4.17 tok/s、12 镜长 JSON 跑不完，bench 里早有 note |
+  | `qwen3.5:2b` | repair 第三顺位 | — | 前面装着就永远轮不到 |
+
+  **关键排除项**：`qwen3-vl:2b` 顶不了翻译那个位置——同一个 prompt 下它 4/4 返回空串
+  （思考通道把 120 token 预算吃光，`think:false` 也压不住，这是 `frame_qc` 早就记下的坑）。
+  所以视觉档只干看图的活，文本短任务全部回到 `gemma4:e4b`。
+
+  代码改动：
+  - `llm_router`：script `prefer` → `["gemma4:e4b", "qwen4:35b-a3b-iq2xs"]`；
+    breakdown / plan / repair 的 `prefer` → `["gemma4:e4b"]`；qc `prior` → `["qwen3-vl:2b", "qwen3-vl"]`；
+    两处"全局档兜底"字面量 `qwen3.5:4b` → `gemma4:e4b`；补回 repair 的 `prior`（第一版改漏了，
+    接口直接 500 `KeyError: 'prior'`，重启后当场复现并修掉）。
+  - `shot_service._zh_to_en`：写死的模型名改成 `llm_router.pick("repair")`，并显式给 `num_ctx 4096`
+    （原来不写 ctx，gemma4:e4b 会按默认上下文分配 KV，8G 卡上和 ComfyUI 抢显存）。
+  - `settings.py` 的 `ollama_model` 默认值、`ollama_adapter` 的兜底字面量、运行中
+    `data/settings.yaml` 的 `ollama_model` 全部 → `gemma4:e4b`；配置页「剧本模型」提示同步成
+    「默认（gemma4:e4b → qwen4 35B）」。
+
+  验收：`ollama list` 只剩 `gemma4:e4b` / `qwen3-vl:2b` / `qwen4:35b-a3b-iq2xs`（32.5GB，回收 15.3GB）；
+  五角色全部落到已装模型（script/breakdown/plan/repair → gemma4:e4b，qc → qwen3-vl:2b）；
+  `unusable` 为空；`_zh_to_en` 真跑两句都出正确英文（2.2s / 2.4s，含冷加载）。
+
+- **P31 3D国风冒烟：五个真缺陷（#397–#401）（2026-12-28）**
+
+  一集 3D国风仙侠（`guofeng_3d`，9:16，24 镜）从头走到成片，报告见
+  [`docs/smoke_p31_guofeng3d.md`](docs/smoke_p31_guofeng3d.md)。五处都改在**入口**，不是改出图函数。
+
+  | 编号 | 现场 | 修点 |
+  |---|---|---|
+  | #397 | s13/s15 的 `characters_json` 是「她」 | `_resolve_character_pronouns()`（`script_service.py`）：全集唯一人名→指它；本镜已有真人名→并入；否则取上一镜最近真人名。**候选里同名出口一并剔除**（否则「确认候选」会凭空建第 4 个角色） |
+  | #398 | 整集出图刷 400+ 条 `/api/preview/latest` 404 | `App.jsx` 的 `LivePreview`：连续 3 次拿不到就 stop，等下一个任务再试 |
+  | #399 | 「崖洞深处」出成带木门/窗棂的殿内 | `_bind_sub_scenes` 锚句从 `same walls, same window, same floor` 改成只承诺 `same architecture and materials`；幂等判据同时认 `same room as` 与 `same location as`（只认旧句会让重出把锚句叠两遍） |
+  | #400 | 首帧在纸上写 `null`；铜镜提示词只剩 `a round` | `sanitize_asset_slots()` 把 `null/none/undefined/nil/n/a/nan/-/无/暂无` 清成空串；`a round, ancient bronze mirror` → `a round ancient bronze mirror`（冠词后逗号并空格，保住名词） |
+  | #401 | 空镜特写长出巨手（QC：空镜却有人 + 手部尺度失真） | 空镜特写模板 `fills most of the frame at arm's length` → `fills the whole frame … no hands, no arms, no fingers, no person in the frame`（"臂长"会被读成"有人举着"） |
+
+  数据点：首帧 22 镜 95 分钟（2.3–4 min/镜，多人镜 solo→merge 翻倍）；QC 24 镜 14 pass / 10 fail，
+  失败集中在这三类：内容与动作不符 7、空镜有人 3、手部畸形或尺度 2。
+  未修的四条（服装/年龄漂移、`char_looks` 16 镜空、跨场光线串味、9 连镜同拍铜镜）记在报告第五节。
+
 - **qwen4:35b-a3b-iq2xs 挂上 script 第三档（方案 A，只碰剧本不碰拆解）（2026-12-28）**
 
   `ROLE_SPEC["script"]["prefer"]` 变成 `["gemma4:e4b", "qwen3.5:4b", "qwen4:35b-a3b-iq2xs"]`。

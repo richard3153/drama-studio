@@ -59,7 +59,11 @@ ROLE_SPEC: dict[str, dict[str, Any]] = {
         # gemma 旧记录 10s 级 ⇒ 每次剧本多等约 80s；大纲 6 集 120s（约 7 倍）；
         # 拆解 5 场 24 镜要 3306s（3.97 倍）——所以拆解/切镜的链**故意不加它**。
         # 链尾的位置含义：只有在 gemma 与 qwen3.5 都没装时才会自动落到它，平时必须手动钉。
-        "prefer": ["gemma4:e4b", "qwen3.5:4b", "qwen4:35b-a3b-iq2xs"],
+        # 【用户口径 2026-12-28（第二次收敛）】本机只留两档文本模型：gemma4:e4b + qwen4 手动档。
+        # qwen3.5:4b 已连同 qwen3.5:2b / gemma4:e2b / deepseek-r1:7b 一起移除——它原本唯一
+        # 不可替代的位置是 `shot_service._zh_to_en`（中文动作句→英文合成指令），实测
+        # gemma4:e4b 翻译质量更好、热态每条 0.3~0.4s（首条含加载 11s），已改走 `repair` 角色。
+        "prefer": ["gemma4:e4b", "qwen4:35b-a3b-iq2xs"],
         "auto": False,
         "setting": "script_model",
         "fallback": "ollama_model",
@@ -72,9 +76,9 @@ ROLE_SPEC: dict[str, dict[str, Any]] = {
         # 拆解是"4k 字提示词 + 12~25 镜输出"，prefill 权重给足（差 8 倍实测见 _score）
         "prefill_w": 0.01,
         "prior": ["gemma4", "qwen3.5", "gemma3", "qwen3", "deepseek-r1"],
-        # 同上：结构化拆解默认 gemma4:e4b，qwen3.5:4b 备选（两者 T3 都是 100 分，
-        # 但 gemma 的 prefill 快 8 倍，4k 字提示词下就是 30s 与 4 分钟的差别）
-        "prefer": ["gemma4:e4b", "qwen3.5:4b"],
+        # 同上：结构化拆解默认 gemma4:e4b（T3 100 分，prefill 241 tok/s 是 qwen3.5 的 1.5 倍）。
+        # 2026-12-28 起本机不再留备选文本档（qwen3.5:4b 已移除），所以链上只剩它一个。
+        "prefer": ["gemma4:e4b"],
         "setting": "breakdown_model",
         "fallback": "breakdown_plan_model",
     },
@@ -84,12 +88,12 @@ ROLE_SPEC: dict[str, dict[str, Any]] = {
         "need_vision": False,
         "chars": 1600,
         "prefill_w": 0.008,
-        "prior": ["gemma4:e2b", "qwen3.5:4b", "qwen3.5:2b", "gemma4", "qwen3", "deepseek-r1"],
+        "prior": ["gemma4", "qwen3.5", "gemma3", "qwen3", "deepseek-r1"],
         # `breakdown_mode=pipeline` 时，**场次→镜头这张主表就是这一层出的**，
-        # 所以"结构化拆解默认 gemma4:e4b"必须落到这里，否则拆解实际还是 e2b。
-        # 代价是这一层从 e2b（163 tok/s）换成 e4b（66 tok/s），一张 1800 token 的镜头表
-        # 约 24s → 60s。要速度回退，在面板 `llm.plan_model` 钉 `gemma4:e2b` 即可。
-        "prefer": ["gemma4:e4b", "qwen3.5:4b"],
+        # 所以"结构化拆解默认 gemma4:e4b"必须落到这里。
+        # 原来还能钉 `gemma4:e2b` 换速度（163 tok/s），e2b 移除后这一层只有 e4b 一档；
+        # 真要快，只能靠 `llm.plan_model` 钉 qwen4 之外的现有档——目前没有更快的文本档。
+        "prefer": ["gemma4:e4b"],
         "setting": "plan_model",
         "fallback": "breakdown_plan_model",
     },
@@ -99,7 +103,9 @@ ROLE_SPEC: dict[str, dict[str, Any]] = {
         "need_vision": True,
         "chars": 900,
         # 视觉档：8GB 卡上只有 2b 级能全上 GPU；8b 是"能跑但一张图十分钟"。
-        "prior": ["qwen3-vl:2b", "gemma4:e2b", "qwen3-vl:8b"],
+        # gemma4:e2b 已移除（它当年只作 qc 的第二顺位，且实测跑质检会系统性误杀），
+        # 现在视觉档就 qwen3-vl:2b 一个，prior 只留同族名字。
+        "prior": ["qwen3-vl:2b", "qwen3-vl"],
         # 质检是"已经在跑的判据"，换模型比对错更危险 → 家族信任权重给到最大，
         # 且排序不看文本速度分（见 _score 里 vision_rank 分支）
         "rank_weight": 22,
@@ -108,11 +114,17 @@ ROLE_SPEC: dict[str, dict[str, Any]] = {
         "fallback": "qc_model",
     },
     "repair": {
-        "label": "JSON 修补/短字段回填",
+        "label": "JSON 修补/短字段回填/短翻译",
         "need_json": True,
         "need_vision": False,
         "chars": 700,
-        "prior": ["qwen3.5:2b", "gemma4:e2b", "qwen3.5:4b", "gemma4", "qwen3"],
+        # 【2026-12-28】这是"短小任务"档：JSON 修补、字段回填，以及
+        # `shot_service._zh_to_en`（中文动作句→英文合成指令）都走它。
+        # 原来挂 gemma4:e2b（163 tok/s），e2b 移除后由 gemma4:e4b 兼——实测翻译质量更好，
+        # 热态每条 0.3~0.4s（首条含加载 11s），且译文进 `data/zh2en_cache.json` 3209 条缓存。
+        # 注意：`qwen3-vl:2b` 顶不了这个位置——纯文本 prompt 会被思考通道吃光预算，返回空串（实测 4/4 空）。
+        "prior": ["gemma4", "qwen3.5", "qwen4"],
+        "prefer": ["gemma4:e4b"],
         "setting": "repair_model",
         "fallback": "",
     },
@@ -455,7 +467,7 @@ def pick(role: str, chars: int = 0) -> tuple[str, int, str]:
 
     # 2) 不自动切的角色（script）：文笔没法自动评分，沿用全局档，路由只给推荐
     if not spec.get("auto", True):
-        base = (app_settings.get("server", "ollama_model") or "").strip() or "qwen3.5:4b"
+        base = (app_settings.get("server", "ollama_model") or "").strip() or "gemma4:e4b"
         ctx = fit_ctx(base, need_ctx(chars or spec["chars"]))
         rec = rows[0]["model"] if rows else "—"
         return base, ctx, (f"{spec['label']}：默认沿用全局档 {base}"
@@ -476,7 +488,7 @@ def pick(role: str, chars: int = 0) -> tuple[str, int, str]:
     # 3) 全局默认档兜底（配置里那个名字）
     base = (app_settings.get("server", spec["fallback"]) or "").strip() \
         if spec["fallback"] else ""
-    base = base or (app_settings.get("server", "ollama_model") or "").strip() or "qwen3.5:4b"
+    base = base or (app_settings.get("server", "ollama_model") or "").strip() or "gemma4:e4b"
     return base, max(MIN_CTX, min(MAX_CTX, need_ctx(chars or spec["chars"]))), \
         f"没有可用候选，回落全局档 {base}"
 
