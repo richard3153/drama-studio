@@ -37,6 +37,21 @@
   同一句不许并列两个动作（'推眼镜，指着校舍' 只能命中一个 → content fail）。
 - **#419 双人合成视线不交叉**（留档）：两张单人图各朝画面边缘看，合成后没有对视。
 
+### 资产层：#421「面部特写」出成半身像
+
+人物板第一格本该是肩膀以上的头部特写，实出头只占四成、领口上胸全在画里。两层原因：
+`_bust_crop()` 按 `整身格高 ÷ 1.7` 框（≈4.4 个头高必然带胸）+ 提示词写 `upper chest in frame`；
+且脸锁是「从胸像再裁 0.62 宽正方形」（边长 406px < 头高 → 下巴被切）。
+
+- `_bust_crop()` 改**先量脸**：`face_sim.detect()` 取脸框，`crop_h = 2.2 × 脸高`、`top = 脸顶 − 0.40 × 脸高`；
+  检不到脸才退回 `BUST_HEAD_RATIO`（1.7 → **3.2**）。实测 k=2.5 带胸、k=2.0 切下巴，2.2 正好。
+- `_bust_prompt()` 改 `head-and-shoulders close-up … head occupies most of the frame … framed from
+  just below the shoulders`；`_BUST_NEG` 补 `half body / chest visible / upper chest / torso in frame` 等。
+- 新增 `_face_lock_crop()`：**回正面立绘按脸框**裁 512 正方形（2.0 × 脸高，`top = 脸顶 − 0.55 × 脸高`），
+  在 `_compose_turn21()` 之后覆盖脸锁，不再从胸像里二次裁。
+- 项目 43 五角色（任务 62–66）全部重出验收：脸锁 512×512、下巴完整、无胸像感。
+  更早项目的历史资产仍是旧口径，要用需在该项目里重出角色。
+
 详见 `docs/smoke_q2_guofeng_ink.md`。
 
 - **Q2 冒烟（水墨国风 · 3 集）：候选口径三修 + 提示词快照重算（2026-12-28）**

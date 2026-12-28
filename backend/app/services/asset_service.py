@@ -1077,6 +1077,12 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
         eth_label = ETHNICITY_PRESETS.get(eth_v, (eth_v, ""))[0]
     sheet_path, face_path = _compose_turn21(files[:3], face_bust, proj_id, eid, seed,
                                             name, eth_label)
+    # 【#421】脸锁不再从"胸像里再裁一个正方形"（那一步会在下巴处切断），
+    # 直接回正面立绘、按 SCRFD 的人脸框裁 512×512 —— 脸锁要的是"一张能认出是谁的脸"。
+    try:
+        _face_lock_crop(files[0], face_path)
+    except Exception as e:
+        print(f"[#421] face_lock crop failed: {e}", flush=True)
     # 【#362】把"这个角色的正/侧/背是哪三张"落账：立绘文件名里**没有版本 hash**，
     # 脸锁与立绘只能靠生成时记下的这份索引关联（否则全景"优先喂立绘"永远查不到图）。
     if eid is not None and len(files) >= 3:
@@ -2260,31 +2266,69 @@ def _subject_bbox(im, tol: int = 26):
     return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
 
 
-BUST_HEAD_RATIO = 1.7      # 特写里的头高 = 三视图整身格头高的倍数
+BUST_HEAD_RATIO = 3.2      # 特写里的头高 = 三视图整身格头高的倍数（3.2 ≈ 头+颈肩，不是一个胸像）
 BUST_DENOISE = 0.38        # 胸像重绘去噪：只补纹理，不改脸型/发型/领口
 
 
 def _bust_crop(im, aspect: float):
-    """从正面整身图裁胸像：裁切高度 = 整身格高 / 1.7。
+    """从正面整身图裁"头肩特写"：裁切高度 = 整身格高 / 3.2（≈ 头 + 颈 + 肩）。
 
-    为什么是 1.7：整身图里一颗头约占画面 1/7.5，特写格与整身格同高，
-    那么"头放大 1.7 倍"正好对应裁掉 58% 的画面高度 —— 出来是胸像（头+肩+上胸），
-    而不是"一张脸糊满整格"。用户说的"三视图和正脸特写比例不一致"就是这个倍数
-    失控（旧版 0.42 高的裁切 = 头放大 2.4 倍，且贴进比三视图宽 3 倍的格子）。
+    【#421 2026-12-28 用户现场】这一格叫"面部特写"，但出来是**半身像**：
+    头只占格子 40%，肩膀、锁骨、衣领全在画面里，脸没有成为主体。
+    原因是裁切高度 = 整身格高 / 1.7 —— 那是 4.4 个头高，等于把胸口也框进来。
+    口径：既然这一格要当全片脸锁（face_ref），就必须是**肩线以上的头肩特写**，
+    头占格子 2/3 左右；裁切高度按 3.2 个头高（头 1 + 颈 0.3 + 肩胸 1.9 收边）。
+    三视图与特写的"头大小倍率"仍由同一个倍数控制，不会一边大一边小。
     """
     W, H = im.size
     box = _subject_bbox(im)
     x0, y0, x1, y1 = box if box else (int(W * 0.28), 0, int(W * 0.72), H)
-    crop_h = int(round(H / BUST_HEAD_RATIO))
-    crop_w = min(W, max(64, int(round(crop_h * aspect))))
-    cx = (x0 + x1) // 2
+    # 【#421 二修】先按人脸框定，再退回"人高反推"：
+    # 立绘不是标准的七头身（重绘风格里常见 5.5~6 头身），拿 H/7.5 当"一个头"会系统性裁大，
+    # 于是又变成半身像。这里直接用本机 SCRFD（models/face/det_10g.onnx，CPU）量出真脸框，
+    # 往上一截头发、往下一截肩线，取景和真人证件照口径一致。
+    face_h = 0
+    face_cx = (x0 + x1) // 2
+    face_top = 0
+    try:
+        from . import face_sim
+        if face_sim.available():
+            import cv2
+            import numpy as _np
+            dets = face_sim.detect(cv2.cvtColor(_np.asarray(im), cv2.COLOR_RGB2BGR))
+            if dets:
+                fb = dets[0][0]
+                fx1, fy1, fx2, fy2 = [float(v) for v in fb]
+                face_h = max(1.0, fy2 - fy1)
+                face_cx = int(round((fx1 + fx2) / 2))
+                face_top = fy1
+    except Exception as e:
+        print(f"[#421] face detect skip: {e}")
+    if face_h >= 24:
+        # 2.2 = 脸 1 + 额发 0.40 + 颈与肩线 0.8；实测这一档脸占格子约 6 成，
+        # 肩线正好落在底边（k=2.5 还会带一截胸，k=2.0 会把下巴顶到画外）
+        crop_h = int(round(face_h * 2.2))
+        top = int(round(face_top - face_h * 0.40))
+        crop_h = max(96, min(H, crop_h))
+        top = max(0, min(H - crop_h, top))
+        crop_w = min(W, max(64, int(round(crop_h * aspect))))
+        cx = face_cx
+    else:
+        crop_h = int(round(H / BUST_HEAD_RATIO))
+        crop_w = min(W, max(64, int(round(crop_h * aspect))))
+        cx = (x0 + x1) // 2
+        top = max(0, min(H - crop_h, y0 - int(crop_h * 0.02)))
     left = max(0, min(W - crop_w, cx - crop_w // 2))
-    top = max(0, min(H - crop_h, y0 - int(crop_h * 0.06)))
     return im.crop((left, top, left + crop_w, top + crop_h))
 
 
 def _bust_prompt(slots: dict, preset: str, beauty: str = "") -> str:
-    """胸像特写的提示词：正脸、平静、无手持物，肩与上胸入画。"""
+    """面部特写的提示词：正脸、平静、无手持物，取景到肩线以上。
+
+    【#421】原来写的是 `chest-up portrait … upper chest in frame`，模型照字面把胸口、
+    衣领、锁骨都画进来，一格子全是衣裳 —— 出来的"面部特写"其实是半身像。
+    改成 head-and-shoulders close-up：脸占格子主体，肩膀作为底边收口。
+    """
     from ..style_presets import ethnicity_token, get_style, quality_suffix
     s = get_style(preset)
     eth = ethnicity_token(slots)
@@ -2295,19 +2339,23 @@ def _bust_prompt(slots: dict, preset: str, beauty: str = "") -> str:
     _bt = _beauty_block(beauty, slots)
     return ", ".join(x for x in (
         _bt, clip("identity", 10), clip("face", 14), clip("hair", 10), eth,
-        "chest-up portrait of exactly one adult person, head and shoulders and upper "
-        "chest in frame, head centered in the upper part of the frame",
+        "head-and-shoulders close-up portrait of exactly one adult person, "
+        "the head occupies most of the frame, face centered, "
+        "framed from just below the shoulders so the shoulder line sits at the bottom edge",
         "adult facial proportions, normal realistic eye size, looking straight into "
         "the camera, neutral calm expression, relaxed mouth, no smiling",
         clip("clothing", 10),
-        "plain light-gray studio backdrop, soft even studio light, clean head-and-shoulders "
-        "studio portrait",
+        "plain light-gray studio backdrop, soft even studio light, "
+        "clean face-focused studio portrait",
         s["style_lock"], quality_suffix(preset, human=True, beauty=beauty)) if x)
 
 
 _BUST_NEG = ("holding object, holding prop, props in hands, hands raised, "
              "exaggerated expression, smiling, open mouth, teeth showing, laughing, "
              "collage, multiple people, two people, inset, panel grid, "
+             # 【#421】把"半身像/全身"这类取景从面部特写里剔掉
+             "half body, half-body shot, chest visible, upper chest, waist visible, "
+             "torso in frame, full upper body, wide framing, standing figure, "
              "crop above the eyes, cut off top of head, extreme close-up of one eye, "
              "child, kid, teenager, chibi, oversized head, bobblehead, "
              "huge eyes, doll eyes, staring wide eyes, text, letters, watermark")
@@ -2346,6 +2394,47 @@ async def _bust_closeup(comfy, front_path, save_root: Path, seed: int, pid, slot
     out = await comfy.run(wf, filename_prefix=f"drama_studio/p{pid}_bust",
                           save_root=save_root, timeout=600)
     return out[0] if out else init_path
+
+
+def _face_lock_crop(front_path, out_path, size: int = 512):
+    """【#421】按人脸框从正面立绘裁一张正方形脸锁。
+
+    为什么不再从胸像里裁：胸像是 656×896，旧代码取"0.62 宽的正方形、顶部留 3%"，
+    正方形边长 406px < 头高，于是下巴以下全被切掉（实测新胸像上 512 的脸被切在鼻子）。
+    这里直接用 SCRFD 量脸：边长 = 2.0 × 脸高（脸 + 额头 + 一点下巴），中心对齐脸中线，
+    盖不到时退回"顶部居中的 0.5 人宽"。
+    """
+    from PIL import Image
+    im = Image.open(front_path).convert("RGB")
+    W, H = im.size
+    side = 0
+    cx = W // 2
+    top = int(H * 0.06)
+    try:
+        from . import face_sim
+        if face_sim.available():
+            import cv2
+            import numpy as np
+            dets = face_sim.detect(cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR))
+            if dets:
+                fx1, fy1, fx2, fy2 = [float(v) for v in dets[0][0]]
+                fh = max(1.0, fy2 - fy1)
+                side = int(round(fh * 2.0))
+                cx = int(round((fx1 + fx2) / 2))
+                top = int(round(fy1 - fh * 0.55))
+    except Exception as e:
+        print(f"[#421] face lock detect skip: {e}")
+    if side < 32:
+        bx0, by0, bx1, by1 = _subject_bbox(im)
+        side = int(round((bx1 - bx0) * 0.5)) or int(W * 0.5)
+        cx = (bx0 + bx1) // 2
+        top = by0
+    side = max(32, min(side, min(W, H)))
+    left = max(0, min(W - side, cx - side // 2))
+    top = max(0, min(H - side, top))
+    im.crop((left, top, left + side, top + side)).resize((size, size),
+                                                         Image.LANCZOS).save(out_path)
+    return out_path
 
 
 def _compose_turn21(views: list, face_im, pid, eid, seed: int, name: str, eth_label: str):

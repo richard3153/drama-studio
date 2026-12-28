@@ -234,9 +234,47 @@ gradients, flying white brushwork, vast negative space`）在资产板上确实�
 外观槽位（`prompt_json`）由 LLM 自动补全，实测质量可用：
 `girl, 14, student, average height, slender build, youthful appearance, long, dark brown, simple braid,
 simple cotton tunic-style top, dark indigo trousers, woven straw sandals, faint curiosity`
-## 五、代码改动清单
 
 ——年龄、体型、发型、上下装、鞋、神态都在，这正是 #402 能救回"半截外观锚"的前提。
+
+### #421「面部特写」拍成了半身像（本轮修，已按 5 个角色验收）
+
+现象：人物板第一格本该是"肩膀以上"的面部特写，实出半身像——头只占约四成，领口、锁骨、上胸全在画面里
+（`p43_portrait4_face_921384502.png`）。
+
+两层根因：
+
+1. **裁切框按"整身格高 ÷ 1.7"算**：`_bust_crop()` 的 `BUST_HEAD_RATIO=1.7` 相当于框进 4.4 个头高，
+   胸口必然入画；提示词又写着 `upper chest in frame`，模型照字面把衣裳画全。
+2. **脸锁是从胸像里再裁一个正方形**：`_compose_turn21()` 取"0.62 宽、顶部留 3%"，边长 406px < 头高，
+   于是即使胸像收紧了，脸锁也会在下巴处被切断（实测第一版 512×512 的脸锁切在鼻子）。
+
+修法（`backend/app/services/asset_service.py`）：
+
+- `_bust_crop()` 改为**先用本机 SCRFD 人脸框定位**（`face_sim.detect()`），`crop_h = 2.2 × 脸高`、
+  `top = 脸顶 − 0.40 × 脸高`；检不到脸才退回 `BUST_HEAD_RATIO`（1.7 → **3.2**）按人高反推。
+  实测三档：k=2.5 仍带一截胸、k=2.0 下巴顶出画，**k=2.2/0.40 脸占约六成、肩线落底边**，采用。
+- `_bust_prompt()` 改 `head-and-shoulders close-up portrait … the head occupies most of the frame,
+  face centered, framed from just below the shoulders`；`_BUST_NEG` 补
+  `half body / half-body shot / chest visible / upper chest / waist visible / torso in frame / full upper body`。
+- 新增 `_face_lock_crop()`：**回正面立绘、按 SCRFD 脸框**裁正方形（边长 2.0 × 脸高，中心对齐脸中线，
+  `top = 脸顶 − 0.55 × 脸高`），在 `_compose_turn21()` 之后覆盖脸锁文件；检不到脸退回"顶部居中的 0.5 人宽"。
+
+验收：项目 43 的 5 个角色全部按新口径重出（任务 62–66，串行走 GPU 锁，单角色 ≈ 3–5 min），
+脸锁均为 512×512 的头部特写、下巴完整、无胸像感：
+
+| 角色 | 脸锁文件 | 取景 |
+| --- | --- | --- |
+| 禾禾（4） | `p43_portrait4_face_1227466508.png` | 头占满画面，肩线落在底边 |
+| 工作组领导（5） | `p43_portrait5_face_1002977846.png` | 同上 |
+| 阿婆（6） | `p43_portrait6_face_953829545.png` | 同上 |
+| 镇上贩子（7） | `p43_portrait7_face_477692925.png` | 同上 |
+| 老木匠（8） | `p43_portrait8_face_974574052.png` | 同上 |
+
+注意：项目 41/42 及更早项目里的历史资产仍是旧口径（半身像 + 被切的脸锁），
+要对哪个项目用，得在那个项目里重出对应角色（`POST /api/regenerate`，`entity_type=character`）。
+
+## 五、代码改动清单
 
 | 文件 | 改动 | 状态 |
 | --- | --- | --- |
@@ -244,6 +282,7 @@ simple cotton tunic-style top, dark indigo trousers, woven straw sandals, faint 
 | `backend/app/services/script_service.py` | `_NOT_TEXT_PAPER_WORDS` + `_is_text_paper_prop` 前置排除（#403）；`_GROUP_NOUN_NAMES` + 候选剔除（#404）；`_prop_scale_guard(..., n_props)`（#405） | 同上 |
 | `backend/tools/patch_breakdown_candidates.py` | 旧拆解结果的候选口径修补工具（新增） | 已实跑，项目 43 ep1/ep2 已修 |
 | `backend/tools/smoke_newstyle.py` | 三集冒烟驱动（新增） | 已跑 text 段 |
+| `backend/app/services/asset_service.py` | `_bust_crop` 改 SCRFD 脸框定位（2.2 × 脸高）、`BUST_HEAD_RATIO` 1.7→3.2、`_bust_prompt` 改头肩特写措辞、`_BUST_NEG` 补半身否定、新增 `_face_lock_crop`（#421） | py_compile 通过、已重启生效，5 角色重出验收 |
 
 ## 六、首帧与质检（ep1 实跑）
 
