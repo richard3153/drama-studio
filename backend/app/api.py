@@ -1229,7 +1229,10 @@ def get_wardrobe(cid: int):
         ch = db.get(Character, cid)
         if not ch:
             raise HTTPException(404, "角色不存在")
+        # project_id 必须返回：前端 img 走 /api/asset-file-by-path?...&p=<pid>，
+        # 缺 pid 会拼成 p=undefined → 422 → 整排裂图（2026-12-29 修）
         return {"character_id": cid, "name": ch.name,
+                "project_id": ch.project_id,
                 "outfits": asset_service.wardrobe_of(db, cid)}
 
 

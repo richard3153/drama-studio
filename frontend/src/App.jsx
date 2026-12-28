@@ -4781,7 +4781,7 @@ function AssetsPage({ project, refreshTasks, setStage }) {
       {wall(data.characters, 'character')}
       {wall(data.scenes, 'scene', true)}
       {wall(data.props, 'prop')}
-      {wardrobeFor && <WardrobeModal character={wardrobeFor} refreshTasks={refreshTasks}
+      {wardrobeFor && <WardrobeModal character={wardrobeFor} pid={project.id} refreshTasks={refreshTasks}
         onClose={() => { setWardrobeFor(null); load() }} />}
       {libraryFor && <LibraryModal character={libraryFor} pid={project.id} refreshTasks={refreshTasks}
         onClose={() => { setLibraryFor(null); load() }} />}
@@ -5046,14 +5046,18 @@ function AnchorModal({ entity, etype, pid, onClose, onChanged }) {
 }
 
 /* ---------- 角色衣橱：8 套换装（#362） ---------- */
-function WardrobeModal({ character, refreshTasks, onClose }) {
+function WardrobeModal({ character, pid, refreshTasks, onClose }) {
   const [items, setItems] = useState([])
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
   const [tick, setTick] = useState(0)
-  const pid = character.project_id
+  const [pidRemote, setPidRemote] = useState(null)
+  // pid 由调用方传 project.id：/api/characters 只回 id/name/voice，取不到 character.project_id
+  // （缺了就拼成 p=undefined → 422 → 整排裂图，2026-12-29 修）
   const loadW = () => get(`/characters/${character.id}/wardrobe`)
-    .then(r => setItems(r.outfits || [])).catch(e => setMsg(`读取失败：${e.message}`))
+    .then(r => { setItems(r.outfits || []); if (r.project_id) setPidRemote(r.project_id) })
+    .catch(e => setMsg(`读取失败：${e.message}`))
+  const effPid = pid || pidRemote
   useEffect(() => { loadW() }, [character.id])
   // 生成本身是一条 GPU 任务（8 张 ≈ 5–7 分钟）：轮询到结束再刷新列表
   const gen = async (redo = false) => {
@@ -5096,9 +5100,9 @@ function WardrobeModal({ character, refreshTasks, onClose }) {
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           {items.map(x => (
             <div key={x.key || x.path} title={x.label}>
-              <img src={`/api/asset-file-by-path?path=${encodeURIComponent(x.path)}&p=${pid}`}
+              <img src={effPid ? `/api/asset-file-by-path?path=${encodeURIComponent(x.path)}&p=${effPid}` : ''}
                 style={{ width: 108, height: 158, objectFit: 'cover', borderRadius: 4, border: '1px solid var(--border-strong)', cursor: 'zoom-in' }}
-                onClick={() => window.open(`/api/asset-file-by-path?path=${encodeURIComponent(x.path)}&p=${pid}`)} />
+                onClick={() => window.open(`/api/asset-file-by-path?path=${encodeURIComponent(x.path)}&p=${effPid}`)} />
               <div style={{ fontSize: 10, textAlign: 'center', color: 'var(--dim)' }}>{x.label}</div>
             </div>
           ))}

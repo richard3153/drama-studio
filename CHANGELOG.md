@@ -1,3 +1,17 @@
+## 2026-12-29 修：角色衣橱弹窗整排裂图（p=undefined）
+
+用户报「服装图显示问题」：`👗 禾禾 · 角色衣橱` 里 8 张服装图全是裂图，标签（日常常服/战斗劲装/…）正常。
+
+**根因**：`WardrobeModal` 用 `character.project_id` 拼图片地址，而 `GET /api/characters?project_id=` 只回
+`id/name/voice` 等字段，**没有 `project_id`** → 拼成 `p=undefined` → `/api/asset-file-by-path` 返回 422 → 全部裂图。
+（同一坑在 `LibraryModal` 早前已绕过：注释写着「pid 由调用方传 project.id」，衣橱弹窗漏改。）
+
+修法（两端都补，防再犯）：
+
+- 后端 `GET /api/characters/{cid}/wardrobe` 返回体加 `project_id`（`ch.project_id`）。
+- 前端 `WardrobeModal` 改为由调用方传 `pid={project.id}`，并用 `effPid = pid || pidRemote` 兜底（pid 缺失时不发请求，避免再拼出 `p=undefined`）。
+
+实测：项目 43 禾禾 8/8、阿婆 7/8 均可正常显示（页面内 `img` `naturalWidth` 全部 > 0）。
 ## 2026-12-29 服装拆解卡前端入口 + 资产批量生成处「顺带补齐衣橱/锚点库」（#423-① / #424）
 
 用户口径：「① 给服装拆解卡补一个前端入口（只调本地 LLM、不占显卡，先把"形制漂移"的地基补上）；
@@ -3120,3 +3134,4 @@ EADME 迁出以保持主文档可读。
   **实测（P23 · ep11 · shot 142 · 3s · seed 12345 · 960×544 · 73 帧）**：`vid_h3_turbo` 90.8s（4 步 + VAE 解码）/ `vid_h3_pi2` **53.8s（1.69×）** / `vid_h3_pi4` 76.0s（1.19×）。注意本仓库 turbo 本来就是 4 步，所以官方口径「25→2」的倍率不成立，省下的主要是一次全片 VAE 解码加一半步数；4 步 DWD 反而不比 turbo 划算。画质（`docs/pi_h3_compare.png`）：三档都会把首帧雨夜往「大月亮 + 更亮天光」推（提示词本就含 moonlight，是 H3 通病），但 pi2/pi4 额外把袍色变浅、断剑拉成细长尖刺、pi4 还凭空加了发光球；**turbo 仍最贴首帧**。结论：pi 档定位「快稿/预演」，默认档保持 `vid_h3_turbo`。
   **顺手修的两处状态脏数据**：① `POST /api/tasks/{id}/cancel` 对 `pending` 任务只改 DB 状态，但「已派发在等 GPU 锁」的任务状态也是 pending，协程拿到锁照跑，跑完把 status 覆写成 done 而 error 还留着「手动取消」（实测 task 2390「已完成 + 手动取消」自相矛盾）→ 现在 pending/paused 分支也调 `cancel_running()`；② `run_task` 成功收尾时清空 `error`，失败后点「继续」重跑成功不再挂着旧报错。
   **文档**：新增 `docs/pi_h3_pi_flow.md`（含义、安装、fxai 根因、实测表、限制），对比图 `docs/pi_h3_compare.png`。
+
