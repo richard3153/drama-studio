@@ -262,6 +262,15 @@ button:focus-visible, .stage-item:focus-visible { outline: none; box-shadow: var
   opacity: 0; transition: opacity .15s;
 }
 .anchor-cell:hover .anchor-del { opacity: 1; }
+/* 取图建议 / 风险提示：紧贴上传按钮与缩略图区，别让它跑到面板外 */
+.anchor-tip {
+  margin: 8px 0 0; padding: 7px 10px; border-radius: 8px; font-size: 11.5px; line-height: 1.6;
+  color: #cfd6e2; background: rgba(70, 110, 170, .12); border-left: 3px solid rgba(90, 140, 210, .7);
+}
+.anchor-warn {
+  margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.6;
+  color: #ffd7a1; background: rgba(245, 166, 35, .13); border-left: 3px solid #f5a623;
+}
 .media-empty {
   display: grid; place-items: center; text-align: center; padding: 16px;
   color: var(--dim); font-size: 12.5px; aspect-ratio: 3/4;

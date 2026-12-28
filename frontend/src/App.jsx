@@ -4695,7 +4695,11 @@ function AssetsPage({ project, refreshTasks, setStage }) {
                   style={{ position: 'absolute', top: 8, left: 68 }}
                   onClick={e => { e.stopPropagation(); setLibraryFor(a) }}>🎭 锚点</button>}
               {/* 【#422】三类都能上传自己的设计图并钉成锚点（角色脸锁 / 场景锚图 / 道具参考） */}
-              <button className="small ghost" title="上传自己的角色/场景/道具设计图，或把某张图钉成锚点：设完之后该资产在分镜首帧里优先引用它"
+              <button className="small ghost" title={etype === 'character'
+                  ? '上传自己的角色设计图，或把某张图钉成锚点：建议单人正脸/半身（多人的图会把版式带进首帧）；设完该角色所有镜头统一用这张脸'
+                  : etype === 'scene'
+                    ? '上传自己的场景设计图，或把某张图钉成锚点：建议整张环境图（带标注栏的设计板会把版式带进首帧）；设完该场景所有镜头首帧以它为环境底'
+                    : '上传自己的道具设计图，或把某张图钉成锚点：建议干净主视图（不带标注栏/色卡）；设完该道具镜优先以它为参考与 init'}
                 style={{ position: 'absolute', bottom: 8, left: 8 }}
                 onClick={e => { e.stopPropagation(); setAnchorFor({ ...a, _etype: etype }) }}>
                 {a.anchor_path ? '⚓ 已设锚点' : '⚓ 锚点/上传'}
@@ -4772,6 +4776,7 @@ function AnchorModal({ entity, etype, pid, onClose, onChanged }) {
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
   const [pick, setPick] = useState(null)      // 正在预览的大图（未设锚点时只是看）
+  const [warn, setWarn] = useState('')        // 设锚点后被后端判出来的风险（如多张脸），要显眼地留在面板里
   const fileRef = useRef(null)
   const label = ENTITY_LABEL[etype] || etype
 
@@ -4802,7 +4807,8 @@ function AnchorModal({ entity, etype, pid, onClose, onChanged }) {
     setBusy(true)
     try {
       const r = await post(`/entities/${etype}/${entity.id}/set-anchor`, { asset_image_id: img.id })
-      setMsg(r.warning ? `已设为锚点，但注意：${r.warning}` : `已把「${img.name}」设为${label}锚点`)
+      setWarn(r.warning || '')
+      setMsg(r.warning ? `已设为锚点（有风险，见下方提示）` : `已把「${img.name}」设为${label}锚点`)
       await load(); onChanged && onChanged()
     } catch (e) { setMsg(`设置失败：${e.message}`) } finally { setBusy(false) }
   }
@@ -4811,6 +4817,7 @@ function AnchorModal({ entity, etype, pid, onClose, onChanged }) {
     setBusy(true)
     try {
       await post(`/entities/${etype}/${entity.id}/clear-anchor`, {})
+      setWarn('')
       setMsg('已解除锚点，回到自动择优（最新渲染的那张）')
       await load(); onChanged && onChanged()
     } catch (e) { setMsg(`解除失败：${e.message}`) } finally { setBusy(false) }
@@ -4822,11 +4829,22 @@ function AnchorModal({ entity, etype, pid, onClose, onChanged }) {
     catch (e) { setMsg(`删除失败：${e.message}`) }
   }
 
-  const hint = {
-    character: '建议用单人正脸/半身图（会被当作"这张脸是谁"的参考）；多人的图会把版式一起带进首帧',
-    scene: '整张环境图即可：设成锚点后，该场景所有镜头首帧优先以它为环境底（全景/中景走 img2img）',
-    prop: '建议用干净的主视图（不带标注栏）；物件镜会优先拿它当参考与 init',
-  }[etype] || ''
+  // 取图建议 + 设成锚点后的实际影响：贴在「⬆ 上传设计图」正下方，
+  // 因为用户是在这里挑图，提醒放远了等于没写（三类口径各不相同，写错一张会连着污染整集首帧）。
+  const tip = {
+    character: {
+      pick: '建议单人正脸或半身、一张脸、无拼版标注；多人的图会把版式一起带进首帧（后端会数脸并提示）',
+      effect: '设成锚点后：该角色所有镜头统一用这张脸（IPAdapter 第一参考，压过自动择优）',
+    },
+    scene: {
+      pick: '建议整张环境图（45° iso 全景最好）；带标注栏/格子线的设计板会把版式和文字一起带进首帧',
+      effect: '设成锚点后：该场景所有镜头首帧以它为环境底（全景/中景走 img2img，denoise 0.85–0.92）',
+    },
+    prop: {
+      pick: '建议干净主视图：不要标注栏、色卡、尺寸线，否则首帧会照着版式画一整张拼版',
+      effect: '设成锚点后：该道具出现过的镜头优先拿它当参考图，物件镜还会拿它当 img2img 的 init',
+    },
+  }[etype] || { pick: '', effect: '' }
 
   return (
     <div className="modal-mask" onClick={onClose}>
@@ -4835,7 +4853,7 @@ function AnchorModal({ entity, etype, pid, onClose, onChanged }) {
           <div className="page-title">⚓ 锚点 · {label}「{entity.name}」</div>
           <button className="modal-x" onClick={onClose}>✕</button>
         </div>
-        <div className="page-sub" style={{ marginBottom: 10 }}>{hint}</div>
+        <div className="page-sub" style={{ marginBottom: 10 }}>{tip.effect}</div>
         <div className="row" style={{ gap: 8 }}>
           <button onClick={() => fileRef.current && fileRef.current.click()} disabled={busy}>
             ⬆ 上传设计图（可多选 png/jpg/webp）
@@ -4848,6 +4866,9 @@ function AnchorModal({ entity, etype, pid, onClose, onChanged }) {
               </span>}
           <span className="page-sub" style={{ fontSize: 11.5, marginLeft: 'auto' }}>{msg}</span>
         </div>
+        {/* 取图建议贴在按钮正下方的原因：用户就在这里选图，换图前扫一眼比事后补救便宜 */}
+        {tip.pick && <div className="anchor-tip">💡 取图建议：{tip.pick}</div>}
+        {warn && <div className="anchor-warn">⚠ {warn}</div>}
         {pick && (
           <div style={{ marginTop: 12, textAlign: 'center' }}>
             <img src={pick.url} style={{ maxHeight: 300, maxWidth: '100%', borderRadius: 10, border: '1px solid var(--border)' }} />
