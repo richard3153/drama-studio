@@ -530,6 +530,13 @@ def harmonize(slots: dict, text: str = "", key: str = "",
                 # 描述已经很长（五官形状/皮肤/眉毛都写了）但没骨相：不要整段推翻，
                 # 把原型的前四段结构（脸型/颧骨/鼻梁/眼型）插到最前面。
                 out["face"] = ", ".join([_structural_part(base)] + segs)
+            # `face_visual` 是 qwen3-vl 从**旧的那张角色板**反读出来的五官描述
+            # （见 shot_service._vl_face_visual、character_bible 第 338 行），
+            # 旧板是平均脸，它写的就是"square jaw face"这类与之匹配的词。脸换了
+            # 却留着旧的反读描述，会在提示词里直接打架（长窄脸 vs 方下颌）。
+            # 删掉即可：下次出图/出镜时 VL 会按新板重新反读。
+            if out.pop("face_visual", None):
+                pass
     return out, tpl["key"]
 
 

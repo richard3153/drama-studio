@@ -101,6 +101,11 @@ elder = {"identity": "male, late sixties, ferryman grandfather",
          "face": "angular face, deep-set eyes, subtle lines of age"}
 out7, k7 = ct.harmonize(elder, "沈鹤年 老船夫 古装")
 check("长辈年龄痕迹被保留", "lines of age" in out7["face"].lower(), out7["face"])
+stale = {"identity": "male, young adult, sword repairer",
+         "face": "oval face, sharp features, faint scar on cheek",
+         "face_visual": "medium narrow eyes, square jaw face, narrow mouth"}
+out9, _ = ct.harmonize(stale, "沈砚 修剑人 古装")
+check("换脸后旧的反读 face_visual 被清掉", "face_visual" not in out9, out9.get("face_visual"))
 noinfo = {"identity": "", "face": ""}
 out8, k8 = ct.harmonize(noinfo, "")
 check("判不出性别时不动", k8 == "" and out8.get("face", "") == "", k8)
