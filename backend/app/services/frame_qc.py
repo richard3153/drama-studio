@@ -1390,13 +1390,33 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # 口径与 #203（音效不驱动画面）一致：把声音片段从卡里剔掉，剩下的视觉核太短
     # 就记 unknown（不计满分、进待复核），不判死。
     _SOUND_ONLY = re.compile(r"尖啸|嘶鸣|嘶吼|嚎叫|惨叫|长鸣|低吟|呜咽|作响|响起|轰响|"
-                             r"发出.{0,8}(声|响|鸣|吼|啸)|(声|响)(响|起)")
+                             r"发出.{0,8}(声|响|鸣|吼|啸)|(声|响)(响|起)|"
+                             # 【P45 实测】拆解产出的动作句是**英文**，中文词表一条都命中不了
+                             # （ep1 s1 的卡就是 "Shui Gui emits a sharp hiss like water friction"）。
+                             r"hiss|shriek|screech|scream|roar|howl|wail|groan|moan|mutter|"
+                             r"whisper|murmur|rumble|clang|thud|splash|echo|creak|"
+                             r"\bsounds? of\b|\bthe sound\b|\bnoise\b", re.I)
     _want_visual = ""
     if want:
-        _segs = [s for s in re.split(r"[，,；;。、]", want) if s.strip()]
-        _vis = [s for s in _segs if not _SOUND_ONLY.search(s)]
+        # 【P45 s1 二次未过】先按「发出……声/响/鸣」整段剔，再分段过滤。
+        # 原实现只按标点切段，"发出尖锐的、如同水流摩擦的嘶鸣声"被切在逗号上，
+        # 前半段「水鬼发出尖锐的」不含声音字、被当成视觉内容留下，长度又够，门限形同失效。
+        # 注意结尾必须是 声/响/鸣/吼/啸 —— 不能连"发出光/发出幽蓝微光"一起剔掉（那是画面）。
+        _core = re.sub(r"发出[^；;。]{0,24}?(声|响|鸣|吼|啸)", "", want)
+        _core = re.sub(r"\b(emits?|lets? out|gives?)\b[^；;。.]{0,40}?\b(hiss|shriek|screech|scream|"
+                       r"roar|howl|wail|groan|moan|rumble|clang|thud|creak)\w*", "", _core, flags=re.I)
+        _segs = [s for s in re.split(r"[，,；;。、]", _core) if s.strip()]
+        _vis = [s for s in _segs if not _SOUND_ONLY.search(s)
+                and not re.fullmatch(r".{0,3}[声响]", s.strip())]
         _want_visual = "，".join(_vis).strip()
-    _sound_only = bool(want) and bool(_SOUND_ONLY.search(want)) and len(_want_visual) < 6
+    # 视觉核长度：中文按字（阈值 10），英文按词（阈值 6）。s1 剔掉声音后只剩
+    # 「古老灯塔矗立」6 字，卡在原来的 6 字门限上没过，重判依旧 content fail。
+    # 声音节拍镜的视觉核通常只剩一句"某物在哪儿"，这个长度上的东西单帧根本无从取证。
+    _vis_core = re.sub(r"[\s，,；;。、!?！？]", "", _want_visual)
+    _vis_len = len(_vis_core) if re.search(r"[\u4e00-\u9fff]", _vis_core) else \
+        len(_want_visual.split())
+    _vis_thr = 10 if re.search(r"[\u4e00-\u9fff]", _vis_core) else 6
+    _sound_only = bool(want) and bool(_SOUND_ONLY.search(want)) and _vis_len < _vis_thr
     if is_empty_shot and (_empty_desc or len(seen_action) < 8):
         items.append({"k": "content", "ok": True,
                       "why": "空镜：VL 未描述画面内容（问的是人物动作），内容判据不适用"})
