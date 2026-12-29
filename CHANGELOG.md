@@ -1,3 +1,35 @@
+## 2026-12-29 多人站位法落地：从「站成一排」到「安排观众的眼睛」
+
+用户口径：学习 7 张《AI 短剧站位指南》的站位方法与提示词，并集成进程序。
+
+**① 新模块 `backend/app/services/staging.py`（纯字符串，零模型调用）**
+
+- `PATTERNS`：11 种站位——并排 / 面对面 / 一前一后 / 前景+后景 / 背靠背 / 斜侧护卫 /
+  三角错落 / 半圆围合 / 前坐后站 / 横向并排错肩 / 中轴群像，各自带间距与适用场景。
+- `_RULES`：镜头卡关键词 → 站位（对峙质问→面对面、跟随带路→一前一后、观望注视→前景+后景、
+  围坐围炉→半圆、家宴→前坐后站、典礼会场→中轴、背靠背→警戒…），并做人数兜底：
+  两人不许落进多人位、三人不许落进二人关系位。
+- `GAZE_CUES`：视线跟情绪走（低头/看远/仰视/逼视），与「对望」互斥时自动让路。
+- `clause()` 出正向整句、`neg_for()` 出负向、`note_zh()` 出一行中文说明（日志用）。
+
+**② 接线：`script_service._multi_layout_hint`（拆解 + 重组装提示词共用）**
+
+- 病灶：只会输出 `male at left, female at right`，同一平面左右排——正是指南点名的
+  「三个人挤成一排 / 班级合影」。
+- 现在先按人数与文本挑站位，再按「数量→左右→前后→面朝→动作→视线→占比」拼句；
+  三人及以上默认三角错落，禁止平排；保留原有的 `only N people in frame` 人数硬约束、
+  影子配角分支、武器归属、`hands at chest height` 防巨手那几句。
+
+**③ 接线：首帧负向（`shot_service`，≥2 人才加）**
+
+- `characters lined up in a flat row, line-up photo, class photo composition,
+  all characters on the same depth plane, identical standing poses, figures overlapping,
+  all characters looking at the camera`。
+
+**④ 实跑**：项目 44 ep1 用 `POST /api/episodes/5/rebuild-prompts`（零 LLM）重组装 24 镜，
+10 个多人镜全部换装：面对面 6 / 一前一后 1 / 前景+后景 2；单人镜与空镜不动。
+已知边界：判站位只读文本关键词，不做遮挡推理，遮挡仍走 Blender previz。
+
 ## 2026-12-29 P44 3D国风玄幻喜剧 60 集冒烟：性别判定从模型手里夺回归剧本
 
 用户口径：3D 国风 + 玄幻仙侠 + 搞笑，60 集 × 1 分钟，原创无版权风险，跑链路查问题并修。

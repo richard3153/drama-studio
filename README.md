@@ -591,6 +591,45 @@ s2 的镜头卡是「陆小满的头部向下倾斜，目光朝地面」，出�
 - **发型漂移**：角色板是束发，首帧是散落的短碎发（hair 槽写了 `tied back`，底模没照做）。
 - 60 集标题仍偏「地点 + 物件」模板（11–56 集）；逐集人工审读版权未做。
 
+### 十一、多人站位法：把「站成一排」换成「谁在前、谁看谁、谁占多大」
+
+用户给的 7 张《AI 短剧站位指南》被蒸馏成程序零件，落在新模块
+`backend/app/services/staging.py`（纯字符串，零模型调用、零显存）。
+
+**学到的口径**（原文摘要）
+
+| 组别 | 站位 | 间距 | 适用 |
+| --- | --- | --- | --- |
+| 双人 | 并排 / 一前一后 / 一左一右 / 前景+后景 | 0.6 / 纵 1.2·横 0.5 / 1.2–1.8 / 近大远小 | 聊天同行 / 主从跟随 / 对峙谈判 / 观察悬念 |
+| 双人 | 面对面 / 背靠背 / 斜侧护卫 | 1.2–1.8 / 0.2–0.3 / 约 1 | 张力 / 警戒 / 保护 |
+| 三人 | 三角错落（一人前、两人后偏左右）/ 半圆围合 | 0.8–1 / 0.6–0.8 | 交谈围观 / 围坐讨论 |
+| 4–6 人 | 横向并排错肩 / 前坐后站 / 中轴群像 | 0.9 / 同列 0.9·前后 1 / 纵横 1.2–1.5 + 通道 | 集体闲聊 / 家宴 / 典礼会场 |
+| 视线 | 对话面向彼此、视线在中间交汇；别都看同一侧、别都看镜头；思考看下、质问直视、惊诧看上、悲伤低垂 | — | — |
+
+写作顺序照原文照抄进代码注释：**数量 → 左右 → 前后 → 面朝 → 动作 → 视线 → 占比**。
+
+**接进流水线的两个点**
+
+1. `script_service._multi_layout_hint`（正向，拆解与「重组装提示词」共用）：
+   原来只会输出 `male at left, female at right`——正是图里点名的「站成一条线」。
+   现在按 `staging.pick()` 从文本挑站位（关键词：对峙/质问/跟随/并肩/围坐/背靠背/典礼…），
+   产出带纵深、带朝向、带间距、带视线的整句；三人及以上默认三角，不允许平排。
+   视线与情绪冲突时自动让路：卡里写「低头/目光朝地面」，就不再写「eyes meeting in the gap」。
+2. `shot_service` 首帧负向（≥2 人才加）：`characters lined up in a flat row, line-up photo,
+   class photo composition, all characters on the same depth plane, identical standing poses,
+   figures overlapping, all characters looking at the camera`。
+
+**实跑验证**（项目 44 ep1，25 个镜头）
+
+`POST /api/episodes/5/rebuild-prompts` 走零 LLM 重组装，10 个多人镜全部换装：
+面对面 6（对峙/施压）· 一前一后 1（跟随）· 前景+后景 2（暗中注视），其余单人镜/空镜不加（加了反而伤构图）。
+例：s3 从 `male at left, female at right` 变成
+`the male on frame left and the female on frame right, open space between them about 1.2 metres,
+both turned inward in three-quarter view facing each other, eyes meeting in the gap, neither looking at the camera`。
+
+**边界（明说）**：判站位只看镜头卡文本关键词，不做 3D 遮挡推理；真要「谁挡住谁」仍走 Blender previz。
+ep2/ep3 的镜头卡还是旧口径，点一次「重组装提示词」即可整集换装。
+
 ---
 
 ## 本轮（#396，2026-12-27）剪辑侧 9 项补齐：从 PR / AE 借来的最后一段

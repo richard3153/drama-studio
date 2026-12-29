@@ -2876,8 +2876,20 @@ def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "",
     # 只能正向把构图与手的位置说死。
     # 【#391 二修】第一版写的是 "the foreground stays clear"，实测直接把两个人
     # 从画面里写没了（s1 出成一张空阁楼全景，QC 判 0 人）。改成"人物填满画面"的正向构图句。
-    return (f", only {num} people in frame, no other characters, "
-            + ", ".join(groups) + ", clear gaps between them"
+    # 【2026-12-29 站位法】上面那套 `male at left / female at right` 是**同一平面**的左右排布，
+    # 正好是站位指南点名的"站成一条线 / 班级合影"。改成按人数+剧情挑一个真站位
+    # （双人：并排/面对面/一前一后/前景后景/背靠背/斜侧；三人：三角错落，不许挤成一排；
+    # 4 人以上：双层/半圆/中轴对称），带纵深、带朝向、带间距、带视线。
+    from .staging import clause as _stg_clause, note_zh as _stg_note
+    _stg_text = f"{blocking or ''} {action or ''}"
+    _stg = _stg_clause([_tag(l) for l in looks], n, _stg_text,
+                       tail="clear gaps between them, no one hiding another")
+    try:
+        print(f"[站位] {_stg_note(n, _stg_text)}", flush=True)
+    except Exception:
+        pass
+    return (f", only {num} people in frame, no other characters"
+            + (_stg or ", " + ", ".join(groups) + ", clear gaps between them")
             + f", the {num} figures fill the frame, hands at chest height" + _w)
 
 

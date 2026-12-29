@@ -1245,6 +1245,20 @@ def _indoor_shot(shot) -> bool | None:
     return None
 
 
+def _people_count(shot) -> int:
+    """这一镜有几个人（读 characters_json；解析不了按 0 算，宁可不加多人负向）。"""
+    raw = str(getattr(shot, "characters_json", "") or "").strip()
+    if not raw:
+        return 0
+    try:
+        v = json.loads(raw)
+    except Exception:
+        return 0
+    if isinstance(v, list):
+        return len([x for x in v if str(x).strip()])
+    return 1 if v else 0
+
+
 def _gaze_down(shot, prompt: str = "") -> bool:
     """这一镜要不要把视线钉在画面下方（低头 / 垂眼 / 看地面 / 盯手上的东西）。
 
@@ -6886,6 +6900,14 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
         neg = (neg + _bare_neg) if neg else _bare_neg.lstrip(", ")
     if _ext_neg and not _no_hands:
         neg = (neg + ", " + ", ".join(_ext_neg)) if neg else ", ".join(_ext_neg)
+    # 【2026-12-29 站位法】多人镜：正向已经按站位库给了纵深/朝向/间距，
+    # 负向再挡一次"平排合影 / 集体看镜头"——这是这套图里被点名最多的废片形态。
+    _nch = _people_count(shot)
+    if _nch >= 2 and not _no_hands:
+        from .staging import neg_for as _stg_neg
+        _stg_txt = " ".join(str(getattr(shot, k, "") or "")
+                            for k in ("action", "image_prompt", "blocking"))
+        neg = (neg + ", " + _stg_neg(_nch, _stg_txt)) if neg else _stg_neg(_nch, _stg_txt)
     aneg = _action_tokens(shot, "negative")
     if aneg:
         neg += f", {aneg}"
