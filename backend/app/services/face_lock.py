@@ -83,7 +83,12 @@ def _detector():
 
 
 def detect_faces(image_path: str | Path) -> list[tuple[int, int, int, int]]:
-    """返回人脸框列表 [(x, y, w, h)]；没有检测器/没检出都返回空列表（调用方跳过即可）。"""
+    """返回人脸框列表 [(x, y, w, h)]；没有检测器/没检出都返回空列表（调用方跳过即可）。
+
+    【#403l】yuNet 在"书页/卷轴/扫帚"这类强纹理上会给出假脸，`score` 被一并取出并按
+    面积做一次归并：比最大脸小 60% 以上的一律当误检丢掉，否则单人镜会被判成"多人镜"
+    （P44 s1 `00024` 就这样被跳过过一次，画面里只有一个人）。
+    """
     model = _detector()
     if model is None:
         print("[facelock] 找不到 yuNet 模型，跳过", flush=True)
@@ -98,11 +103,18 @@ def detect_faces(image_path: str | Path) -> list[tuple[int, int, int, int]]:
         _, faces = det.detect(bgr)
     if faces is None:
         return []
-    out = []
+    boxes = []
     for row in faces:
         x, y, w, h = [float(v) for v in row[:4]]
-        out.append((int(x), int(y), int(w), int(h)))
-    return out
+        score = float(row[-1]) if len(row) >= 15 else 1.0
+        if score < 0.55 or w <= 2 or h <= 2:
+            continue
+        boxes.append((int(x), int(y), int(w), int(h), w * h))
+    if not boxes:
+        return []
+    boxes.sort(key=lambda b: -b[4])
+    biggest = boxes[0][4]
+    return [(x, y, w, h) for x, y, w, h, a in boxes if a >= biggest * 0.4]
 
 
 def _square_crop(img: Image.Image, box, factor: float = FACE_CROP_FACTOR):
