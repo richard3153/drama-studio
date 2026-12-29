@@ -3024,6 +3024,25 @@ def _face_marks(slots: dict) -> str:
         s = re.search(r"(small scar[^,]*)", face, re.I)
         if s and not any("scar" in x.lower() for x in out):
             out.append(s.group(1).strip())
+        # 【P44·2026-12-29】泥点/雀斑这类"脏脸标记"和痣/疤同性质：都是**跨镜识别锚**，
+        # 而它们恰好写在 `face` 槽的**最后一段**（"square rounded face, thick straight
+        # eyebrows, plain honest features, dirt smudges on both cheeks"），
+        # 被词数预算整段砍掉。资产板上两颊有泥、首帧干干净净——用户说的"细节还是有差异"
+        # 有一半来自这里。所以和痣/疤一样单独成句，永不参与预算。
+        _dirt = re.search(r"((?:dirt|mud|smudge|grime)[^,;]*)", face, re.I)
+        if _dirt:
+            # 【P44·2026-12-29 二次】只写 "dirt smudges on both cheeks" 时，出图是
+            # **几乎看不见的一点脏**——底模把"泥点"理解成"轻微瑕疵"而不是设定。
+            # 加 "clearly visible" 是让它变成一条可见的画面事实，不是氛围描述。
+            _d = _dirt.group(1).strip()
+            if _d and not any(_d.lower() in x.lower() for x in out):
+                out.append(f"{_d}, clearly visible")
+        _fr = re.search(r"((?:freckles|pockmarks|burn mark|scratch on the cheek)[^,;]*)",
+                        face, re.I)
+        if _fr:
+            _f = _fr.group(1).strip()
+            if _f and not any(_f.lower() in x.lower() for x in out):
+                out.append(_f)
         # 肤色：从 makeup / appearance 推，缺省给一个中性值，保证全片同一色温词
         skin = ""
         make = str((slots or {}).get("makeup") or "").lower()
@@ -3047,6 +3066,14 @@ _COLOR_WORDS = ("black", "white", "grey", "gray", "brown", "tan", "khaki", "oliv
 _HAIR_STYLE_WORDS = ("bun", "topknot", "tied", "braid", "ponytail", "updo", "bob",
                      "short", "long", "shaved", "buzz", "curly", "wavy", "straight",
                      "loose", "parted", "bangs", "fringe", "crew cut", "pigtail")
+
+# 【P44·2026-12-29】"认人用的"标记词：泥点/痣/疤/雀斑/额角碎发/刘海，以及鞋。
+# 它们在槽位里几乎总是写在最后一段，而最后一段正是词数预算最先砍掉的那段。
+# 这些词少一句，画面就换一个人；代价只有 2–6 词，所以一律绕过预算强行补回。
+_MARK_SEG_RE = re.compile(
+    r"(dirt|mud|smudge|grime|mole|scar|freckle|pockmark|burn mark|strands?|"
+    r"bangs|fringe|parted|侧边碎发)", re.I)
+_SHOE_SEG_WORDS = ("sandal", "shoe", "boot", "slipper", "clog", "草鞋", "布鞋")
 
 
 def _palette_color(slots: dict) -> str:
@@ -3075,7 +3102,7 @@ def _has_any(text: str, words) -> bool:
     return any(w in low for w in words)
 
 
-def _look_tokens(db, shot: Shot, max_chars: int = 700, subject_text: str = "") -> str:
+def _look_tokens(db, shot: Shot, max_chars: int = 860, subject_text: str = "") -> str:
     """从角色资产的九段式槽位里取「外形锚词」注入镜头提示词。
 
     2026-12-06 用户现场：资产库里的陈默（浓眉、短脸、灰色工装衬衫）和分镜首帧里的陈默
@@ -3129,6 +3156,18 @@ def _look_tokens(db, shot: Shot, max_chars: int = 700, subject_text: str = "") -
             # （P10 s3 首帧里老陈的"灰白乱发"整段没进提示词，看着像二十几岁）。
             _keys = (("clothing",) if face_hidden else
                      (("hair", "clothing") if len(names) > 1 else ("hair", "face", "clothing")))
+            # 【P44·2026-12-29 用户现场】"返修后人物细节还是有差异"。逐段对完资产板，
+            # 差的不是脸，是**每个槽位的最后一段**，而它们正是这个角色最好认的东西：
+            #   face 末段 "dirt smudges on both cheeks"（两颊泥点）
+            #   hair 末段 "a few loose strands at the temples"（额角碎发）
+            #   clothing 末段 "straw sandals"（草鞋）
+            # 旧口径 4 段 / 12 词：face 3+3+3=9，第 4 段正好超；hair 7+2+7=16 超；
+            # clothing 5+3+4=14 超。三段**全部**被整段丢弃，于是首帧白净脸、油头、
+            # 深色布鞋——都不是"模型不听话"，是那句话根本没发出去。
+            # 单人镜放宽到 5 段 / 18 词；多人镜保持 4 / 14（两人份有 token 压力）。
+            _single = len(names) == 1
+            _SEG_CAP = 5 if _single else 4
+            _WORD_CAP = 18 if _single else 14
             for key in _keys:
                 raw = str(slots.get(key) or "")
                 # 【2026-12-07 冒烟实测】这里原先只取 `split(",")[0]`，即**每个槽位
@@ -3139,7 +3178,7 @@ def _look_tokens(db, shot: Shot, max_chars: int = 700, subject_text: str = "") -
                 # 资产里的林默不是一个脸"在提示词层的直接原因（参考图只是辅助）。
                 # 现在取前 3 段、最多 12 词：够描述眼型/眉型/脸型，又不至于把
                 # 景别/风格词挤掉。
-                segs = [s.strip() for s in raw.split(",") if s.strip()][:4]
+                segs = [s.strip() for s in raw.split(",") if s.strip()][:_SEG_CAP]
                 if not segs:
                     continue
                 # 【#295 真 bug】原来是 `" ".join(segs).split()[:12]` —— 按**词数**硬切，
@@ -3151,10 +3190,19 @@ def _look_tokens(db, shot: Shot, max_chars: int = 700, subject_text: str = "") -
                 seg, _used = [], 0
                 for _s in segs:
                     _w = len(_s.split())
-                    if _used + _w > 12:
+                    if _used + _w > _WORD_CAP:
                         break
                     seg.append(_s)
                     _used += _w
+                # 被预算挤掉、但属于"身份关键标记"的段落（泥点/痣/疤/草鞋/碎发/刘海）
+                # 单独补回来：这类词是**认人**用的，少一句就换一个人；
+                # 它们代价也就 2–6 词，挤掉的只是形容词，不吃构图。
+                for _s in segs:
+                    if _s in seg:
+                        continue
+                    if _MARK_SEG_RE.search(_s) or _has_any(_s, _SHOE_SEG_WORDS):
+                        seg.append(_s)
+                        print(f"[P44] {c.name} {key} 关键尾段补回：{_s}", flush=True)
                 seg = ", ".join(seg)
                 # 【P44·2026-12-29】槽位缺"颜色/形制"时补合成最低限度，不让模型自由发挥：
                 # ① 服装段没有颜色词 → 用 palette 的主色打头（褐色粗麻 → brown ...）；
@@ -3215,11 +3263,32 @@ def _look_tokens(db, shot: Shot, max_chars: int = 700, subject_text: str = "") -
                     _g = "woman" if "female" in _low else ("man" if "male" in _low else "")
                     _m = _re2.search(r"\b(\d{1,2})\b", _idn)
                     _eth = str(slots.get("ethnicity") or "").strip().lower()
+                    # 【P44·2026-12-29】identity 里没写数字年龄时（"male, young adult,
+                    # outer disciple servant"），`who` 只剩 "chinese man"，年龄锚整段丢失，
+                    # 十九岁的杂役被画成十二三岁的小孩。文字年龄也要认。
+                    _agew = ""
+                    for _k, _en in (("young adult", "young adult"), ("teen", "teenage"),
+                                    ("middle-aged", "middle-aged"), ("elderly", "elderly"),
+                                    ("child", "child")):
+                        if _k in _low:
+                            _agew = _en
+                            break
                     who = " ".join(x for x in (
-                        f"{_m.group(1)}-year-old" if _m else "", _eth, _g) if x).strip()
+                        f"{_m.group(1)}-year-old" if _m else _agew, _eth, _g)
+                        if x).strip()
                     if len(names) == 1:
-                        tie = (f"the same {'person' if not who else who} as image_1 and image_2, "
-                               "same face and same hair, detailed expressive eyes")
+                        # 【P44·2026-12-29】单人镜的身份句从"same face and same hair"升级成
+                        # **逐项复刻式**：只写"同一张脸"时，模型理解成"同风格的脸"，
+                        # 于是把脸画圆一点、眼画大一点、皮肤磨白一点，仍然算"遵从"。
+                        # 逐项点名（比例/眼型/眉/下颌/肤色）才是能对得上资产板的指令。
+                        # 同时删掉原来的 "detailed expressive eyes" —— 那句话是**美化**
+                        # 指令，正是"眼睛比资产板大一圈"的来源。
+                        tie = (f"the same {'person' if not who else who} as image_1 and "
+                               "image_2, identical person, the face is copied from the "
+                               "reference images without any redesign: identical facial "
+                               "proportions, identical eye shape and size, identical "
+                               "eyebrows, identical jawline, identical skin tone, "
+                               "identical hairline")
                     else:
                         tie = (f"person {names.index(n) + 1} is the "
                                f"{'person' if not who else who} in image_{names.index(n) + 1}, "
@@ -4421,6 +4490,12 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 各补一小段，总量仍压在 40 词内，避免"压太宽 → 画面发灰变木"。
     neg = _neg_add_kind(neg, shot, prompt)
 
+    # 【P44·2026-12-29】角色圣经反向：肤色/鞋/面料/束发/儿童比例。
+    # 放在镜型负向之后、机位变体之前——机位词是正向的，负面这里只做"堵路"。
+    _bn = _bible_neg_for_shot(db, shot)
+    if _bn:
+        neg = (neg + ", " + _bn) if neg else _bn
+
     # 【#294b】单人正脸特写：补机位变体与干净表情词（破"同图脸"）
     _fv = _face_variety_clause(shot, prompt or "")
     if _fv and _fv.split(",")[0] not in (prompt or ""):
@@ -4437,6 +4512,26 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             prompt = (prompt or "").rstrip(" ,.") + ", " + _fv
         else:
             prompt = ", ".join(_pl[:_at] + [_fv] + _pl[_at:])
+
+    # 【P44·2026-12-29】首帧也上景别硬约束（与合成图的 `_plate_prompt` 同一口径，
+    # 头尾各钉一次）。此前只有合成图走 `_plate_size_clause`，首帧的中景靠镜头卡的
+    # "medium shot" 一个词，9:16 竖幅下被场景空间词一路拉成全景——
+    # 用户看到的"人物细节对不上"，有一半是**人只剩三成画高、脸只有几十像素**，
+    # 根本没法比对。景别不对，身份返修就无从验收。
+    try:
+        _szc, _szn = _plate_size_clause(shot)
+    except Exception:
+        _szc, _szn = "", []
+    if _szc and _szc[:24].lower() not in (prompt or "").lower():
+        _pp = [x.strip() for x in (prompt or "").split(",") if x.strip()]
+        if len(_pp) >= 3:
+            prompt = ", ".join(_pp[:2] + [_szc] + _pp[2:])
+        else:
+            prompt = (prompt or "") + ", " + _szc
+        prompt = prompt.rstrip(" ,.") + ", " + _szc
+        print(f"[P44] s{shot.idx} 首帧景别硬约束：{_szc[:48]}…", flush=True)
+    if _szn:
+        neg = (neg + ", " + ", ".join(_szn)) if neg else ", ".join(_szn)
 
     # 【#294】纯物件特写把 NAG 电压抬高：Qwen 在 768×1344 竖幅上的默认先验就是
     # "竖构图画一张脸"，`object only, no person in frame` 这句正向压不住它
@@ -5563,6 +5658,44 @@ def _age_clause_of(db, shot: Shot, name: str) -> str:
             return ""
         return cbible.bible_of(slots).get("age") or ""
     except Exception:
+        return ""
+
+
+def _bible_neg_for_shot(db, shot: Shot, names: list[str] | None = None) -> str:
+    """按角色圣经六层反推负面（肤色 / 鞋 / 面料 / 束发 / 儿童比例）。
+
+    【P44·2026-12-29 用户现场】正向写了两遍 `sun-tanned skin`，首帧还是白净脸——
+    因为底模先验就是"磨皮干净的 3D 少年"，而负面里一条肤色词都没有，等于给它留了路。
+    `bible_neg()` 把每层的对立形列出来（麦色↔瓷白、草鞋↔布鞋、粗麻↔绸缎），
+    这里只负责把本镜出场的前两个人拼起来。
+    """
+    try:
+        if names is None:
+            raw = shot.characters_json or "[]"
+            names = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        names = [str(x).strip() for x in names if str(x).strip()][:2]
+        if not names:
+            return ""
+        chars = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id)).all()
+        by_name = {c.name: c for c in chars}
+        out: list[str] = []
+        for n in names:
+            c = by_name.get(n)
+            if c is None:
+                continue
+            try:
+                slots = json.loads(c.prompt_json or "{}")
+            except Exception:
+                slots = {}
+            txt = cbible.bible_neg(cbible.bible_of(slots))
+            if txt:
+                out.append(txt)
+        if out:
+            print(f"[P44] s{shot.idx} 圣经负面 {len(out)} 人", flush=True)
+        return ", ".join(out)
+    except Exception as e:
+        print(f"[P44] 圣经负面生成失败 {e}", flush=True)
         return ""
 
 
@@ -8036,9 +8169,17 @@ def _plate_size_clause(shot: Shot) -> tuple[str, list[str]]:
                  "cropped legs", "tight framing", "medium shot", "half body",
                  "upper body only", "zoomed in"])
     if any(k in s for k in ("中景", "medium")):
-        return ("medium shot framed from the knees up, the figure occupies about half of "
-                "the frame height, the location still readable around the character",
-                ["close-up", "large face", "figure filling the frame"])
+        # 【P44·2026-12-29】原来只写 "framed from the knees up, about half of the frame
+        # height"，9:16 竖幅实测给出的是**整间藏经阁 + 一个不足三成画高的小人**。
+        # 但也不能写 "head close to the top edge"——那样模型会把人物挤到画幅下角
+        # （00014 实测：人物缩在左下，占高不到 1/4，比不写还差）。站位词必须
+        # **位置中性**：居中 + 占满竖向 + 膝上裁切，只给占高，不给坐标。
+        return ("medium shot, the character is centred in the frame and fills most of the "
+                "vertical frame, cropped between the waist and the knees, medium camera "
+                "distance, the location still readable behind the character",
+                ["wide shot", "long shot", "full body in frame", "full-length view",
+                 "distant tiny figure", "the entire room visible", "close-up", "large face",
+                 "figure pushed into the corner of the frame"])
     if any(k in s for k in ("近景", "close")):
         return ("medium close-up framed from the chest up, the figure occupies about two "
                 "thirds of the frame height, the location visible behind the character",

@@ -130,6 +130,52 @@ def age_neg(bible: dict) -> str:
     return ""
 
 
+# ── 圣经负面：正面每层写了什么，就挡掉"另一套画法" ───────────────────────────
+# 【P44·2026-12-29 用户现场】资产板是麦色皮肤 + 两颊泥点的杂役，返修后的首帧仍然
+# 白净、圆眼、深色布鞋。查下来正向其实写了两遍 "sun-tanned skin"，没用——底模先验
+# 就是"磨皮干净的 3D 少年"，而负面里既没有肤色、也没有布鞋/绸缎这类替代路径，
+# 等于放任模型走先验。这里按六层各写一条对立形，与 `bible_prompt` 的分层正面一一对应。
+_SKIN_TAN_WORDS = ("tanned", "sun-tanned", "bronze", "olive", "weathered", "dusky",
+                   "dark skin", "tan skin")
+
+
+def bible_neg(bible: dict) -> str:
+    """六层反向词（肤色 / 鞋 / 面料 / 束发 / 年龄体态）。空值不编造。"""
+    if not bible:
+        return ""
+    out: list[str] = []
+    face = str(bible.get("face") or "").lower()
+    hair = str(bible.get("hair") or "").lower()
+    top = str(bible.get("top") or "").lower()
+    shoe = str(bible.get("shoe") or "").lower()
+    if any(k in face for k in _SKIN_TAN_WORDS):
+        out.append("pale porcelain skin, fair white skin, translucent glowing skin, "
+                   "airbrushed flawless face, beauty filter")
+    # 【P44·2026-12-29 第三轮】脸型/眉型也会被"美型先验"顶掉：资产板是方宽脸 + 平直粗眉，
+    # 首帧出的是**尖下巴 + 上扬怒眉**（同一套行头，但一眼是另一个人）。这两句是负向，
+    # 成本为零，且只在槽位真的写了方脸/平眉时生效。
+    if any(k in face for k in ("square", "round face", "square rounded", "wide jaw")):
+        out.append("sharp pointed chin, narrow triangular face, long thin face, "
+                   "V-shaped jawline")
+    if any(k in face for k in ("straight eyebrow", "straight thick eyebrow", "flat eyebrow")):
+        out.append("slanted angry eyebrows, arched thin eyebrows, raised one eyebrow")
+    if "sandal" in shoe:
+        out.append("closed leather shoes, cloth slippers, modern sneakers, tall boots")
+    if any(k in top for k in ("hemp", "coarse", "patch", "worn", "linen", "cotton")):
+        out.append("silk brocade robe, glossy satin, shiny synthetic fabric, "
+                   "plastic costume")
+    if any(k in hair for k in ("bun", "topknot", "tied", "updo")):
+        out.append("loose hair hanging over the eyes, shaggy unkempt hair")
+    # 年轻角色反向：挡住"儿童比例"这条最常见的漂移路径（P44 陆小满十九岁被画成小孩）
+    who = str(bible.get("who") or "").lower()
+    m = re.search(r"\b(\d{1,2})-year-old\b", who)
+    young = bool(m and 14 <= int(m.group(1)) < 30) or "young adult" in who
+    if young:
+        out.append("child proportions, oversized head, toddler body, little kid, "
+                   "schoolboy")
+    return ", ".join(out)
+
+
 def bible_of(slots) -> dict:
     """槽位字典 → 六层圣经。槽位缺项就留空，绝不编造。"""
     if not isinstance(slots, dict):
@@ -169,14 +215,30 @@ def bible_of(slots) -> dict:
     m = re.search(r"\b(\d{1,2})\b", ident)
     if m:
         age = m.group(1)
+    # 【P44·2026-12-29】identity 常常只写文字年龄（"male, young adult, outer disciple
+    # servant"），没有数字。旧代码只认数字，`who` 就退化成 "chinese man"，
+    # 年龄锚整段消失 —— 十九岁的杂役被画成十二三岁的小孩，`bible_neg` 里的
+    # "儿童比例"负面也因此从不生效。文字年龄也要进 `who`。
+    _agew = ""
+    if not age:
+        for _k, _en in (("young adult", "young adult"), ("teen", "teenage"),
+                        ("middle-aged", "middle-aged"), ("elderly", "elderly"),
+                        ("child", "child")):
+            if _k in low:
+                _agew = _en
+                break
     return {
         "who": " ".join(x for x in (
-            f"{age}-year-old" if age else "",
+            f"{age}-year-old" if age else _agew,
             str(slots.get("ethnicity") or "").strip().lower(),
             gender) if x),
         "age": _age_clause(age, gender, _split_cn(slots.get("appearance"), 2)),
-        "face": " ".join(x for x in (_split_cn(slots.get("face_visual"), 3),
-                                     _split_cn(slots.get("face"), 2)) if x),
+        # 【P44·2026-12-29】`face_visual` 取 4 段：肤色常写在第 4 段
+        # （"square rounded face, thick straight eyebrows, narrow brown eyes,
+        # sun-tanned skin, small plain mouth"），取 3 段就把肤色丢了，
+        # 于是 `bible_neg` 判不出"麦色"，白净脸的负面一条都不生效。
+        "face": " ".join(x for x in (_split_cn(slots.get("face_visual"), 4),
+                                     _split_cn(slots.get("face"), 3)) if x),
         "hair": _split_cn(slots.get("hair"), 3),
         "top": clo["top"],
         "bottom": clo["bottom"],

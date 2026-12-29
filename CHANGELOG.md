@@ -1,3 +1,60 @@
+## 2026-12-29 P44 身份返修第二轮：槽位尾段被词数预算整段丢弃（"返修后细节还是有差异"）
+
+用户看过第一轮返修（`18_identity_fix.png`：资产板 / 旧 s1 / 返修 s1 三联）后说
+「返修后，人物细节还是有差异」。逐段对完资产板，差的不是脸，是**每个槽位的最后一段**，
+而它们恰好是这个角色最好认的三样东西：
+
+| 槽位 | 末段（设定原文） | 旧口径 4 段 / 12 词 | 结果 |
+|---|---|---|---|
+| `face` | `dirt smudges on both cheeks` | `square rounded face`(3) + `thick straight eyebrows`(3) + `plain honest features`(3) = 9，第 4 段 **6 词超预算** | 两颊泥点整段丢弃 → 白净脸 |
+| `hair` | `a few loose strands at the temples` | `black hair tied into a small topknot bun`(7) + `short sides`(2) + 末段(7) = 16 | 额角碎发丢弃 → 油头 |
+| `clothing` | `straw sandals` | `brown coarse-hemp …tunic`(5) + `brown cloth sash`(3) + `…trousers`(4) + 末段(2) = 14 | 草鞋丢弃 → 深色布鞋 |
+
+三段**全部**被整段砍掉。所以这不是"模型不听话"，是那三句话根本没发出去——
+`_look_tokens` 的历史注释里写着"取前 3 段、最多 12 词"，那个 12 是为了 77 token 的 SDXL
+时代定的，Qwen 通道早就用不上了。
+
+**改动（都在提示词层，不碰模型、不碰显存）**
+
+1. `shot_service._look_tokens`：预算改按人数——**单人 5 段 / 18 词**，多人 4 段 / 14 词；
+   另外加一条"关键标记段绕过预算"规则（`_MARK_SEG_RE` + `_SHOE_SEG_WORDS`）：
+   泥点/痣/疤/雀斑/碎发/刘海/草鞋这类**认人用**的词，即使超出预算也补回来（每条 2–6 词）。
+   `max_chars` 700 → 860（新身份句更长，700 会在半句处截断）。
+2. `shot_service._face_marks`：把 `dirt/mud/smudge/grime` 与 `freckles/pockmarks` 提成
+   固定标记（原来只认痣和疤），输出带 `clearly visible`——只写 "dirt smudges" 时出图是
+   "几乎看不见的一点脏"，加这两个词才变成一条可见的画面事实。
+3. `_look_tokens` 单人身份句升级：`same face and same hair, detailed expressive eyes`
+   → `identical person, the face is copied from the reference images without any redesign:
+   identical facial proportions, identical eye shape and size, identical eyebrows,
+   identical jawline, identical skin tone, identical hairline`。原句里
+   **`detailed expressive eyes` 是美化指令**，正是"眼睛比资产板大一圈"的来源，已删。
+4. `character_bible.bible_of`：`identity` 只写文字年龄（`male, young adult, outer disciple
+   servant`）时 `who` 只剩 `chinese man`，年龄锚整段丢失 → 文字年龄也进 `who`；
+   `face` 取 `face_visual` 前 4 段（肤色常写在第 4 段）。
+5. 新增 `character_bible.bible_neg()`：按六层反推负面——麦色↔`pale porcelain skin, airbrushed
+   flawless face`；草鞋↔`closed leather shoes, cloth slippers, sneakers`；粗麻↔`silk brocade,
+   glossy satin`；束发↔`loose hair over the eyes`；方宽脸↔`sharp pointed chin, V-shaped
+   jawline`；平直粗眉↔`slanted angry eyebrows`；年轻角色↔`child proportions, oversized head`。
+   接线 `shot_service._bible_neg_for_shot()`，进 `_qwen_frame` 的 neg（多人镜的 neg 同源传递）。
+6. **首帧也上景别硬约束**（此前只有合成图走 `_plate_size_clause`）：中景在 9:16 竖幅里
+   被场景空间词拉成"整间藏经阁 + 三成画高的小人"，脸只有几十像素，身份返修根本没法验收。
+   现在头尾各钉一次，并把「wide shot / full body in frame / distant tiny figure」压进负向。
+   中景句改成**位置中性**（`centred in the frame and fills most of the vertical frame,
+   cropped between the waist and the knees`）——写 "head close to the top edge" 会把人物
+   挤到画幅下角（00014 实测，人占高不到 1/4，比不写还差）。
+
+**实跑（P44 s1，同一镜连续多版）**
+
+`00009`（第一轮返修，QC 仅判景别）→ `00012`（补尾段后：发髻/碎发/麻衫/褐裤/草鞋全到位，
+但景别仍是全景）→ `00013`（加景别硬约束：中景成立）→ `00014`（景别句写"头顶靠上边缘"
+反而把人挤到左下角）→ `00016`（位置中性句，居中占满）→ `00018`（再加脸型/眉型负面）：
+**发髻 + 额角碎发 + 粗平眉 + 圆方脸 + 麦色 + 两颊泥点 + 褐色粗麻交领短衫 + 褐灯笼裤 +
+草鞋**，与资产板同一套行头、同一张脸。对照图 `docs/screenshots/p44/19_identity_fix2.png`。
+
+**残留（据实说）**：泥点在放大图里偏"大块脏斑"，板上是细碎泥点；脸仍比资产板年轻一点点；
+眼睛比板上略细长。这三项属于"同一角色的可接受渲染差"，不是换人；再压需要换更强的
+脸型约束（IPA/锁脸），当前 Qwen 通道没有这条路。
+
 ## 2026-12-29 文本上限自动续写：输出续写 / 输入分段 / 生图提示词续段（三处一起）
 
 用户口径原话：「增加如遇到模型提示词文本上限，在新的里面自动续写功能」。追问后确认指"全部"，
