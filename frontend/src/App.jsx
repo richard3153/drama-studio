@@ -3502,6 +3502,28 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
   const [sixNote, setSixNote] = useState('')
   const [leftBusy, setLeftBusy] = useState(false)
   const [leftMsg, setLeftMsg] = useState('')
+  // 【2026-12-30 角色原型库】短剧高频人设（霸总/白月光/仙尊…）的骨相+妆造词表
+  const [castTpls, setCastTpls] = useState([])
+  const [castKey, setCastKey] = useState('')
+  const [castMsg, setCastMsg] = useState('')
+  const [castBusy, setCastBusy] = useState(false)
+  useEffect(() => {
+    if (asset._etype !== 'character' || castTpls.length) return
+    get('/cast-templates').then(r => setCastTpls(r.templates || [])).catch(() => {})
+  }, [])
+  const applyCast = async (force) => {
+    if (!castKey) { setCastMsg('先选一个角色原型'); return }
+    setCastBusy(true); setCastMsg('')
+    try {
+      const r = await post(`/characters/${asset.id}/cast-template`, { key: castKey, force })
+      setSlots(r.slots || {})
+      setPrompt(r.base_prompt || '')
+      const nm = (castTpls.find(t => t.key === r.key) || {}).zh || r.key
+      setCastMsg(`已套用「${nm}」：骨相/五官/妆造已写进槽位${force ? '（覆盖模式）' : '（只补空缺，已写死的不动）'}。点 💾 保存或 🎨 重新渲染即可出图。`)
+    } catch (e) {
+      setCastMsg('套用失败：' + (e.message || e))
+    } finally { setCastBusy(false) }
+  }
   const img = id => `${API}/assets/${id}/file${asset.project_id ? `?p=${asset.project_id}` : ''}`
 
   // 【B3】一致性六帧表：三视图 3~4 格 + 斜角实拍 3 格，全是现成图，零合成、零显卡
@@ -3904,6 +3926,25 @@ function AssetEditor({ asset, models, onClose, refreshTasks, onDeleted, onTextEd
             {asset._etype === 'character' && (
               <div style={{ marginTop: 8, fontSize: 11.5, color: 'var(--muted)' }}>
                 👕 着衣白模 = MPFB 素体 + MPFB 衣库（衬衫/裤/鞋/发型，按角色槽位自动匹配，每件独立节点可显隐）；🧬 MPFB 人体 = 干净四边面人体 + 137 骨标准骨架，可拖关节摆姿势；🗿 全身白模 = 按设计板重建的带衣体块，适合查机位/站位。SAM3D 素体通道已下线。
+              </div>
+            )}
+            {asset._etype === 'character' && (
+              <div style={{ marginTop: 10, padding: '8px 10px', border: '1px dashed var(--line)', borderRadius: 8 }}>
+                <div style={{ fontSize: 12, fontWeight: 600 }}>🎭 角色原型库（短剧高频人设）</div>
+                <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2, lineHeight: 1.5 }}>
+                  生成的角色"太普通"是因为槽位里只写了 oval face / black eyes 这种平均脸。
+                  选一个原型套用，会把<b>骨相（颧骨/下颌线/鼻梁/眼型）+ 妆造 + 发丝层次 + 记忆点</b>写进槽位；
+                  默认只补空缺、只升级平均脸，剧本里已经写死的设定不会被盖掉。
+                </div>
+                <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <select value={castKey} onChange={e => setCastKey(e.target.value)} style={{ minWidth: 220 }}>
+                    <option value="">— 选择角色原型 —</option>
+                    {castTpls.map(t => <option key={t.key} value={t.key}>{t.zh}（{t.era === 'modern' ? '现代' : '古装'}·{t.sex === 'male' ? '男' : t.sex === 'female' ? '女' : '童'}）</option>)}
+                  </select>
+                  <button className="small ghost" disabled={castBusy || !castKey} onClick={() => applyCast(false)} title="只补空槽、只把没有骨相词的平均脸升级成设计过的脸；已有具体设定保留">✨ 套用（保底）</button>
+                  <button className="small ghost" disabled={castBusy || !castKey} onClick={() => applyCast(true)} title="用原型覆盖同名槽位（脸/妆/发/服装会全部按原型重写），适合角色完全没设计过时">⚡ 覆盖套用</button>
+                </div>
+                {castMsg && <div style={{ marginTop: 6, fontSize: 11.5, color: 'var(--accent-strong)' }}>{castMsg}</div>}
               </div>
             )}
             {meshMsg && <div style={{ marginTop: 8, fontSize: 12, color: 'var(--accent-strong)' }}>{meshMsg}</div>}

@@ -1004,6 +1004,35 @@ def _soften_looks(level: str, looks: list) -> list:
         return looks
 
 
+_ORD_FIGURE = ("the first figure", "the second figure",
+               "the third figure", "the fourth figure")
+
+
+def _labeled_cast_looks(looks: list[str]) -> list[str]:
+    """多人镜：给每个角色的外观短句加一句序数归属标签。
+
+    【P45·2026-12-30】`rebuild-prompts` 走的是这条组装链（`reassemble_episode_prompts`），
+    和 `shot_service._look_tokens` 是**两条并行的提示词通道**。上一轮只修了后者，
+    于是代码改了、`POST /api/episodes/65/rebuild-prompts` 跑完 s2/s3 仍然没有标签
+    ——提示词长这样：
+
+        medium close-up, Shen Yan 's lips move, refined elegant form, luminous detail,
+        clear highlights, male, simple dark robe, warm skin, short, non-human, ageless,
+        sea spirit, amorphous …
+
+    前半截是沈砚（人类男性），后半截是水鬼（非人海灵），中间没有归属标记，
+    `male / warm skin / short` 被读成水鬼的外观。标签只用序数，不加角色名
+    （底模不认中文名，英文名又会和动作句里的人名重复占预算）。
+    """
+    looks = list(looks or [])
+    if len(looks) < 2:
+        return looks
+    out = []
+    for i, x in enumerate(looks):
+        out.append(f"{_ORD_FIGURE[i]}: {x}" if i < len(_ORD_FIGURE) else x)
+    return out
+
+
 def _beauty_short_for(level: str, names: list, chars: dict) -> str:
     """【#307】颜值层短词（分镜首帧用）：单人镜按该角色性别取，多人/未知取通用。
 
@@ -1023,6 +1052,15 @@ def _beauty_short_for(level: str, names: list, chars: dict) -> str:
         if re.search(r"monster|creature|faceless|no face|no facial|undead|corpse|"
                      r"claw|bony|pale skin|灰色皮肤|怪物|灰人|无脸|无五官|骨爪|无皮|非人", _txt):
             return ""
+        # 【P45·2026-12-30】多人镜的 slots 是空 dict（只按"第一个人"取性别就不成立了），
+        # 于是 `subject_tokens(level, {}, short=True)` 退回**通用人类**美颜词
+        # "refined elegant form, luminous detail, clear highlights"。这一镜里只要有一个
+        # 非人（水鬼/妖/灵体），这句就会把整帧往"俊美活人"方向拉——ep1 s2/s3 的水鬼
+        # 画成人形男子，一半账要记在这里。口径：多人镜里有非人 → 不给美颜短词。
+        if len(names) > 1:
+            from ..beauty import is_nonhuman as _is_nh
+            if any(_is_nh(chars.get(n) or {}) for n in names):
+                return ""
         return subject_tokens(level, slots, short=True)
     except Exception:
         return ""
@@ -8724,9 +8762,16 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         if str(shot.get("contact_kind") or "") == "prop_out":
             _props = ""
         # 短版变量（分镜走 77-token 一块，见 prompt_templates.shot_first_frame）
-        _cs = [_char_short(chars.get(n, {}), _char_budget(len(shot["characters"])))
-               for n in shot["characters"]]
-        _cs = [x for x in _cs if x]
+        # 【P45·2026-12-30】拆两件事做：
+        #   `_cs_raw` —— 每个角色一条，**不过滤空串、不带标签**，按 characters 顺序落库
+        #                （`_char_looks` 要与名单对齐，合成/单人链路按索引取自己的外观）
+        #   `_cs`     —— 进提示词的那串：空串剔除 + 多人加序数标签
+        # 旧写法 `_cs = [x for x in _cs if x]` 之后再 `[beauty] + _cs`，把这两件事
+        # 揉在一个 list 里：既因为过滤空串错位，又把美颜词塞成"第一个人的外观"，
+        # 于是 `_look_map[names[0]]` 取到的是美颜词，第二个角色取到第一个人的衣服。
+        _cs_raw = [_char_short(chars.get(n, {}), _char_budget(len(shot["characters"])))
+                   for n in shot["characters"]]
+        _cs = _labeled_cast_looks([x for x in _cs_raw if x])
         # 【#307】颜值层短词：只给人物镜，且只加一次（多人镜不按人数叠加）。
         _beauty_short = _beauty_short_for(_beauty, shot["characters"], chars)
         if _beauty_short:
@@ -8750,8 +8795,9 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
         # "male, short black hair, ..."），而单人图正是合成时唯一的同脸依据。
         _cs_map = {n: _char_short(chars.get(n, {}), 30) for n in shot["characters"]}
         # 每人外观短句按 characters 顺序落库，供"先出单人再合成"重建单人提示词
-        # （从拼好的整句里无法回推哪一段属于谁）
-        shot["_char_looks"] = _cs
+        # （从拼好的整句里无法回推哪一段属于谁）。这里必须用**未过滤、无标签**的
+        # `_cs_raw`：落库串要一人一条且与名单同序，标签只属于整句提示词。
+        shot["_char_looks"] = _cs_raw
         _char_short_join = ", ".join(_cs)
         # 承接锚：上一镜结束时的人在哪、在做什么（state 可视就用 state，否则用 blocking）
         _pv_state, _pv_blk, _pv_n, _pv_names = _state_by_idx.get(
@@ -9664,9 +9710,12 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         _props = single_moment(_prop_tokens_for(_plist, props_db))
         if str(d.get("contact_kind") or "") == "prop_out":   # 同上：拆分出的人物镜不写道具槽
             _props = ""
-        _cs = [_char_short(chars.get(n, {}), _char_budget(len(d["characters"])))
-               for n in d["characters"]]
-        _cs = [x for x in _cs if x]
+        # 【P45·2026-12-30】同一套：raw 落库对齐名单，进提示词的加序数标签。
+        # rebuild-prompts 走的就是这一段——上一轮只改 shot_service 时这里没动，
+        # 所以"标签"永远进不了落库提示词。
+        _cs_raw = [_char_short(chars.get(n, {}), _char_budget(len(d["characters"])))
+                   for n in d["characters"]]
+        _cs = _labeled_cast_looks([x for x in _cs_raw if x])
         # 【#307】颜值层短词（与拆解组装同一套规则）
         _beauty_short = _beauty_short_for(_beauty, d["characters"], chars)
         if _beauty_short:
@@ -10154,9 +10203,15 @@ SLOT_GUIDE = {
                   "chinese/korean/japanese/american/european/african/indian/southeast asian/"
                   "middle eastern/latin/russian，如韩国财阀→korean、印度程序员→indian；"
                   "appearance=身高参照,体型,年龄感"
-                  "（要具体，如接近180cm/比同龄人矮半个头）；face=脸型+五官+记忆点（痣/疤/耳洞等区分标志）；"
-                  "hair=发型发色；clothing=按上身-下装-鞋三段描述（基础着装要具体到款式，如风衣/制服/机能服/军靴）；"
-                  "makeup=妆造；accessories=1-2个标志性配件（宁缺勿多，配件是辨识度关键）；expression=常见表情"
+                  "（要具体，如接近180cm/比同龄人矮半个头）；face=脸型+**骨相**+五官+记忆点："
+                  "必须写到 cheekbones(颧骨支撑) / jawline(下颌线) / nose bridge(鼻梁) / 眼型"
+                  "（phoenix eye 丹凤 / almond eye 杏眼）/ 唇形，再给 1 个记忆点（痣/疤/耳洞/卧蚕）；"
+                  "**只写 oval face, black eyes, straight nose 这种平均脸等于没写**——"
+                  "底模只会交一张记不住的路人脸（2026-12-30 用户现场：角色都太普通）；"
+                  "hair=发型发色+发丝层次（face-framing strands / loose strands at temples）；"
+                  "clothing=按上身-下装-鞋三段描述（基础着装要具体到款式，如风衣/制服/机能服/军靴）；"
+                  "makeup=妆造，**不许留空**（清透底妆+眉形+唇色三段即可）；"
+                  "accessories=1-2个标志性配件（宁缺勿多，配件是辨识度关键）；expression=常见表情"
                   "（写成五官动作：嘴角微翘/眉头微皱/眼神冷淡，禁止抽象词如帅气/冷酷）；pose=常态姿态（双手插兜/抱臂/"
                   "站姿笔直）；chibi=Q版形象特点；palette=主色+辅助色（如黑金/白蓝）。"
                   "信息聚焦：每个角色保留1-2个核心设计重点；抽象形容词一律转成可视觉化的五官或服饰符号。"
@@ -10461,6 +10516,18 @@ def sanitize_asset_slots(etype: str, slots: dict, evidence: str = "") -> dict:
                             "no readout")
             if keep:
                 out[k] = ", ".join(keep)
+    # 【2026-12-30 用户现场】「生成的角色都太普通了，不符合人类审美」。
+    # 槽位清洗是**所有角色槽位唯一的收口**（拆解确认、槽位重铸、资产补全都过这里），
+    # 所以短剧角色原型库（cast_templates）并进来的位置就在这里：
+    # 只补空槽、只升级"没有骨相词"的平均脸，已有的具体设定一律不覆盖。
+    if etype == "character":
+        try:
+            from .cast_templates import harmonize as _ct_harmonize
+            out, _ct_key = _ct_harmonize(out, str(evidence or ""))
+            if _ct_key:
+                print(f"[cast_tpl] 命中角色原型：{_ct_key}", flush=True)
+        except Exception as _e:
+            print(f"[cast_tpl] 原型合并失败：{_e}", flush=True)
     return out
 
 
@@ -10749,6 +10816,14 @@ async def rebuild_slots(db, task, params: dict):
               f"填写规则：{SLOT_GUIDE[etype]}\n"
               f"额外要求：{_PREFILL_RULES.get(etype, '')}\n\n"
               f"输出 JSON：\n{{\n  \"slots\": {{\n{schema}\n  }}\n}}")
+    if etype == "character":
+        # 【2026-12-30】原型库提示：把"别写平均脸、要写骨相"这条硬要求随任务带进去，
+        # 否则 4B 本地模型永远回 `oval face, black eyes, straight nose`。
+        try:
+            from .cast_templates import guide_line as _ct_guide
+            prompt += f"\n{_ct_guide()}\n"
+        except Exception:
+            pass
 
     # 【槽位重铸增强】描述是占位文案（拆解自动发现的候选）时，自动从项目剧本正文
     # 抽取该实体出场的动作行/对白行作为上下文喂给 LLM——否则占位描述反推不出
@@ -10802,6 +10877,19 @@ async def rebuild_slots(db, task, params: dict):
     if etype == "character":
         slots = _nonhuman_slots_fix(slots, params["name"],
                                     _entity_script_excerpt(db, row.project_id, params["name"]))
+        # 【2026-12-30】短剧角色原型库：反推出来的槽位往往还是"平均脸"
+        # （oval face, black eyes），这里按名字/描述命中一个原型，只补空、只升级空洞。
+        try:
+            from .cast_templates import harmonize as _ct_harmonize, guide_line as _ct_guide
+            _ct_text = f"{params['name']} {params.get('description') or ''}"
+            slots, _ct_key = _ct_harmonize(slots, _ct_text)
+            if _ct_key:
+                update_progress(db, task, 0.75, f"按角色原型「{_ct_key}」补骨相与妆造")
+            else:
+                print(f"[cast_tpl] 未命中原型（{params['name']}），仅按骨相规则清洗", flush=True)
+            slots = sanitize_asset_slots("character", slots, evidence=_ct_text)
+        except Exception as _e:
+            print(f"[cast_tpl] 重铸期原型合并失败：{_e}", flush=True)
 
     row.prompt_json = json.dumps(slots, ensure_ascii=False)
     lifelike = bool(project.lifelike) if project else True

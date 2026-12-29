@@ -1180,7 +1180,73 @@ def list_characters(project_id: int):
                 for c in rows]
 
 
+@router.get("/cast-templates")
+def list_cast_templates():
+    """短剧常用角色原型库（只读，给资产页/角色卡当"模板"用）。
+
+    2026-12-30 用户现场：「现在生成的角色都太普通了，不符合人类审美」。
+    原型库给的是**骨相+五官+妆造+发丝**的具体英文短语，不是 handsome/beautiful。
+    """
+    from .services import cast_templates as ct
+    return {"templates": ct.all_templates(), "negative_extra": ct.negative_extra()}
+
+
+class CastTemplateIn(BaseModel):
+    key: str = ""            # 空串=按名字/描述自动匹配
+    force: bool = False      # true=用原型覆盖已有槽位（默认只补空/只升级平均脸）
+    rebuild_prompt: bool = True
+
+
+@router.post("/characters/{cid}/cast-template")
+def apply_cast_template(cid: int, body: CastTemplateIn):
+    """把一个角色原型并进该角色的槽位，并（默认）重算 base_prompt。
+
+    默认 `force=False`：只补空槽、只把"没有骨相词"的平均脸升级成设计过的脸；
+    剧本里已有的具体设定（痣/疤/服装形制）不会被原型覆盖。
+    """
+    from .services import cast_templates as ct
+    from .style_presets import assemble_character_design_prompt
+    with SessionLocal() as db:
+        ch = db.get(Character, cid)
+        if not ch:
+            raise HTTPException(404, "角色不存在")
+        try:
+            slots = json.loads(ch.prompt_json or "{}")
+        except Exception:
+            slots = {}
+        text = f"{ch.name} {ch.description or ''}"
+        if body.force and body.key:
+            tpl = ct.get(body.key)
+            if not tpl:
+                raise HTTPException(400, "原型不存在")
+            for k, v in tpl["slots"].items():
+                if str(v or "").strip():
+                    slots[k] = v
+            key = body.key
+        else:
+            slots, key = ct.harmonize(slots, text, key=body.key)
+        if not key:
+            raise HTTPException(400, "没匹配到角色原型：请显式指定 key")
+        ch.prompt_json = json.dumps(slots, ensure_ascii=False)
+        p = db.get(Project, ch.project_id)
+        preset = (p.style_preset if p else "anime_2d") or "anime_2d"
+        if body.rebuild_prompt:
+            _d = (ch.description or "").strip()
+            if not _d or "拆解自动发现" in _d or "需补全槽位" in _d:
+                _fbt = ch.name
+            else:
+                _fbt = f"{ch.name}，{_d}"[:60]
+            ch.base_prompt = assemble_character_design_prompt(
+                slots, preset, bool(getattr(p, "lifelike", 1)) if p else True,
+                fallback_subject=_fbt,
+                beauty=_blev(p) if p else "")
+        db.commit()
+        return {"ok": True, "key": key, "name": ch.name, "slots": slots,
+                "base_prompt": ch.base_prompt}
+
+
 @router.get("/characters/{cid}")
+
 def get_character(cid: int):
     with SessionLocal() as db:
         ch = db.get(Character, cid)

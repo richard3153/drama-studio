@@ -10,7 +10,137 @@
 
 ---
 
-## 本轮（#P44-续四，2026-12-29）三条拍板落地：0.65 档 / 锁脸默认开 / 多人镜归属 + 服装色
+## 本轮（#327，2026-12-30）角色"太普通"：短剧角色原型库（18 原型 + 结构基线）
+
+用户现场：**「帮我找一些短剧常用角色的提示词模板，整合进程序的角色模板库里。现在生成的角色都太普通了，不符合人类审美。」**
+
+### 一、先定位：不是底模的问题，是喂进去的词的问题
+
+翻了落库的槽位，典型的角色卡长这样：
+
+```text
+face : oval face, black eyes, straight nose
+hair : black hair, tied back
+makeup : （空）
+```
+
+底模拿到这种词只能按先验画一张**平均脸**——它没有"错"，是信息量为零。
+人类觉得好看，靠的是**具体结构**：颧骨有没有支撑、下颌线走向、鼻梁高度、眼型开合、
+唇峰形状，再加 1 个记忆点（痣/疤/耳洞/卧蚕）。`handsome` / `beautiful` 这类形容词
+只会把脸继续往平均值拉，所以本模块**一个形容词都不写**。
+
+### 二、调研：两条线交叉出词表
+
+- **短剧角色原型**（中国作家网 / 上游新闻 / 红网文艺 / 澎湃 / 腾讯新闻的题材盘点）：
+  男频赘婿、战神、异能、重生；女频霸总、甜宠、马甲、后妈、萌宝；迭代出"大女主+马甲""清醒淡漠女主"
+  "腹黑冷骚太子爷""桀骜深情西装暴徒"；女性原型四类：报恩仙女、贤妻良母、薄命红颜、女性英雄。
+- **写实人像提示词套路**（ronasai / imagebaker / pixocto / bananapro 等公开教程）：
+  窄长鹅蛋脸、颧骨有支撑不过度外扩、下颌线清晰柔和、中庭饱满、直鼻/窄鼻梁/小巧鼻头、
+  杏眼/凤眼（内眼角略尖、外眼角微上挑）、清晰卧蚕与窗户状眼神光、瓷感底妆+眼尾加深+豆沙/玫瑰唇、
+  发丝层次与碎发、明确"非幼态、非西化、非网红脸"。
+
+### 三、落地：一个新模块 `cast_templates.py`
+
+18 个原型，覆盖 现代男 4 / 现代女 6 / 古装男 4 / 古装女 4：
+
+| 年代 | 原型（key · 中文） |
+| --- | --- |
+| 现代 · 男 | `ba_zong` 霸总 · `jie_ao_tai_zi` 桀骜太子爷 · `zhui_xu` 赘婿 · `zhan_shen` 战神 |
+| 现代 · 女 | `bai_yue_guang` 白月光 · `da_nv_zhu` 清醒大女主 · `e_du_nv_pei` 恶毒女配 · `hou_ma` 后妈 · `hui_gu_niang` 灰姑娘 · `meng_bao` 萌宝 |
+| 古装 · 男 | `xian_zun` 仙尊 · `mo_zun` 魔尊 · `di_jun` 帝君 · `jiang_jun` 少年将军 |
+| 古装 · 女 | `xian_zi` 仙子 · `xiao_shi_mei` 小师妹 · `mo_nv` 魔女 · `tai_hou` 太后 |
+
+每个原型给的是**可直接进提示词的英文短语**，例：
+
+```text
+ba_zong.face      = long narrow face, high cheekbones with subtle support, straight nose bridge,
+                    deep-set phoenix eyes, thin firm lips, defined jawline, faint shave shadow
+bai_yue_guang.face= narrow oval face, soft high cheekbones, phoenix eyes with upturned outer corners,
+                    straight slender nose, small rounded chin, faint dimple on left cheek
+```
+
+### 四、四种情况，四种处理（合并策略是这里的关键）
+
+`harmonize(slots, text)` 的口径是**只补空缺、只升级空洞、不覆盖已有具体设定**：
+
+| 情况 | 处理 |
+| --- | --- |
+| 槽位为空 | 直接用原型词补 |
+| `face` 是平均脸（**一个骨相锚词都没有**） | 换成原型的结构脸，**原有痣/疤/酒窝/年龄痕迹接回去** |
+| `face` 已经很长但没骨相 | 不推翻，只把原型的脸型/颧骨/鼻梁/眼型四段插到最前面 |
+| 非人角色（水鬼/妖/灵体） | `beauty.is_nonhuman` 命中 → 整块跳过，不套人类原型 |
+
+判"平均脸"的判据这轮改过一次，值得记：旧判据是「段数 ≤2 且无骨相词」，
+**`oval face, black eyes, straight nose` 正好三段，完美跳过判据**，于是原型库对它什么都不做——
+这就是用户说"还是太普通"的直接原因。现在改成：**只要一个骨相锚词都没有就算平均脸**。
+
+### 五、没有别名可命中的角色，另一条兜底：结构基线
+
+实测项目 45 三个角色，一个原型都命中不了（沈砚是"修剑人"、沈鹤年是"老船夫"、水鬼是非人），
+而沈砚的脸写的是 `oval face, sharp features, faint scar on cheek` —— 照样是平均脸。
+所以加了 男/女 × 古装/现代 四条**只讲结构**的基线（脸型走向、颧骨、鼻梁、眼型、唇形、下颌线），
+另外只补 `makeup` 与 `hair` 的层次；判不出性别就**不动**（宁可不改）。基线命中的 key 形如
+`baseline_male_ancient`。
+
+### 六、接进链路（四处，一次全接）
+
+| 位置 | 作用 |
+| --- | --- |
+| `script_service.sanitize_asset_slots(character)` 收尾 | 所有角色槽位**唯一的收口**（拆解确认/重铸/补全都过这里），原型在这里合并 |
+| `script_service.rebuild_slots` | 反推槽位后按名字+描述命中原型，再走一次 `sanitize_asset_slots` 收敛 |
+| `SLOT_GUIDE["character"]` + 重铸提示词尾部 | 直接告诉本地 LLM「必须写 cheekbones/jawline/nose bridge/眼型/唇形，禁止 oval face 平均脸」 |
+| `negative_lib.pack`（`kind` 为 face/closeup 时） | 负向补 `generic influencer face, plastic surgery look, infantile child face, no bone structure` |
+
+API：`GET /api/cast-templates`（只读列表）、`POST /api/characters/{cid}/cast-template`
+（`{key, force, rebuild_prompt}`，`force=false` 是保底模式，`true` 才覆盖重写）。
+
+前端：角色卡底部新增 **🎭 角色原型库（短剧高频人设）** 面板——下拉选原型 + 「✨ 套用（保底）」/「⚡ 覆盖套用」，
+套完直接在槽位表单里看到改了什么，点保存或重新渲染即可出图。
+
+![角色原型库面板](docs/screenshots/p46/01_cast_template_panel.png)
+
+### 七、验证（都是本机实跑，零显卡成本）
+
+`backend/scripts/test_cast_templates.py`（纯函数体检，62 项断言全过）：
+
+```text
+① 18 个原型 key 唯一、face/hair/makeup/clothing 非空
+② 每个原型 face 都带骨相锚词、≤14 段
+③ 别名命中：顾总→霸总、贺庭洲→桀骜太子爷、苏晚→白月光、林薇薇→恶毒女配、
+   沈砚→仙尊、小师妹、五岁萌宝、太后娘娘  8/8
+④ 只补空：已写的棕麻袍/剃度疤不被原型覆盖
+⑤ 平均脸被升级；已设计过的脸原样保留
+⑥ 记忆点（scar on chin）保留
+⑦ 水鬼不套人类原型
+⑧ 无别名角色走基线：baseline_male_ancient，骨相补齐、服装不动、疤保留、
+   长辈的 lines of age 保留、判不出性别不动、allow_baseline=False 时不兜底
+⑨ guide 含骨相要求 + 负向挡网红脸
+```
+
+`backend/scripts/probe_cast_on_db.py 45`（对真实库只读）：
+
+```text
+#12 沈砚   → baseline_male_ancient   face 前: oval face, sharp features, faint scar on cheek
+                                     face 后: long narrow face, high cheekbones..., faint scar on cheek
+#13 沈鹤年 → baseline_male_ancient   变动槽位: face, makeup（服装/发型/配色不动）
+#14 水鬼   → （无）                   非人，跳过
+```
+
+`backend/scripts/probe_cast_api.py 13`（打真接口，改库前快照、跑完还原）：`HTTP 200`，
+返回 `key=baseline_male_ancient`，`makeup` 由空补成 `clean matte base, straight brows...`，
+`base_prompt` 正常重算。
+
+### 八、边界（照实写）
+
+- 原型库只解决"脸/妆/发"的结构问题，**不替代服装设定**：服装是剧本的事，已写死的一律不动；
+- 生成脸好不好看最终仍由底模决定，本模块只是把"信息量"补够；老设备上仍可能出平均脸，
+  但至少提示词不再自相矛盾；
+- 演示时在 UI 上对沈鹤年套用过一次「仙尊」（保底模式，验证按钮链路），已按原槽位字节数（405）还原，
+  P45 现有资产未被改动。
+
+---
+
+## 上轮（#P44-续四，2026-12-29）三条拍板落地：0.65 档 / 锁脸默认开 / 多人镜归属 + 服装色
 
 用户看完 d0.70 的前后对照后一次性拍了三条：**① 默认档换 0.65；②「顺带锁脸」批量默认勾选；
 ③ 多人镜的人脸↔角色归属要做**；顺带指出 **s1 上衣偏米白、不是棕麻色**，这条也要改。

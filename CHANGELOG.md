@@ -1,3 +1,53 @@
+## 2026-12-30 角色"太普通"：短剧角色原型库（18 原型 + 结构基线）
+
+用户现场：「帮我找一些短剧常用角色的提示词模板，整合进程序的角色模板库里。现在生成的角色都太普通了，
+不符合人类审美。」
+
+### 一、根因（不是底模）
+
+落库槽位典型是 `face: oval face, black eyes, straight nose` + `makeup: 空`。
+形容词（handsome/beautiful）只会把脸往平均值拉；人类觉得好看靠**骨相 + 五官 + 妆造 + 发丝层次 + 1 个记忆点**。
+
+### 二、新增模块 `backend/app/services/cast_templates.py`
+
+| 内容 | 说明 |
+|---|---|
+| `TEMPLATES` | 18 个短剧高频原型：现代男 4（霸总/桀骜太子爷/赘婿/战神）、现代女 6（白月光/清醒大女主/恶毒女配/后妈/灰姑娘/萌宝）、古装男 4（仙尊/魔尊/帝君/少年将军）、古装女 4（仙子/小师妹/魔女/太后） |
+| `_BASELINE` | 男/女 × 古装/现代 四条**只讲结构**的兜底基线（没有别名可命中的角色，如"修剑人""老船夫"） |
+| `harmonize()` | 显式 key → 别名命中 → 基线；**只补空、只升级空洞、不覆盖已有具体设定**；非人角色整体跳过 |
+| `is_plain_face()` | 判据改为「**一个骨相锚词都没有**」。旧判据（段数≤2 且无锚词）会放过 `oval face, black eyes, straight nose` 这种三段平均脸——这正是"还是太普通"的直接原因 |
+| `guide_line()` / `negative_extra()` | 给 LLM 的硬要求 / 给负向的挡词（网红脸、塑料感、幼态、无骨相） |
+
+记忆点与年龄痕迹（痣/疤/雀斑/酒窝/耳洞/wrinkle/lines of age/beard/grey）在换脸时**逐段接回**。
+
+### 三、接入四处
+
+| 位置 | 改动 |
+|---|---|
+| `script_service.sanitize_asset_slots`（character 收尾） | 角色槽位唯一收口，原型在此合并（异常只打日志不中断） |
+| `script_service.rebuild_slots` | 反推后按名字+描述命中，再走一次 `sanitize_asset_slots` 收敛；进度文案显示命中原型 |
+| `SLOT_GUIDE["character"]` / 重铸提示词 | 要求写 cheekbones/jawline/nose bridge/眼型/唇形 + 记忆点；`makeup` 不许留空；禁止平均脸 |
+| `negative_lib.pack`（kind=face/closeup） | 追加上文负向（object/scene 镜不加，省预算） |
+
+API：`GET /api/cast-templates`、`POST /api/characters/{cid}/cast-template`（`force=false` 保底 / `true` 覆盖）。
+前端：角色卡底部「🎭 角色原型库（短剧高频人设）」面板，下拉 + 套用/覆盖套用，回执写清改了什么。
+
+### 四、验证（本机实跑，零显卡）
+
+- `scripts/test_cast_templates.py`：62 项断言全过（完整性 / 骨相锚词 / 8 组别名 / 只补空 / 平均脸升级 /
+  记忆点保留 / 非人不套 / 基线兜底 7 例 / guide 与负向）。
+- `scripts/probe_cast_on_db.py 45`（只读）：沈砚、沈鹤年均落 `baseline_male_ancient`，face 前→后可见骨相补齐，
+  服装/发型/配色不动，水鬼跳过。
+- `scripts/probe_cast_api.py 13`：真接口 200，`makeup` 由空补齐，`base_prompt` 正常重算；改库前快照、跑完还原。
+- 负向接线抽查：`pack(kind="face")` 36 词含 influencer，`pack(kind="object")` 28 词不含。
+
+### 五、边界
+
+原型库只补"脸/妆/发"的结构，不替代服装设定；出图质量最终仍取决于底模。
+UI 演示时对沈鹤年套用过一次「仙尊」（保底模式），已按原 `prompt_json` 字节数（405）还原，P45 资产未改动。
+
+---
+
 ## 2026-12-29 三条拍板落地：默认 0.65 /「顺带锁脸」默认开 / 多人镜归属 + 服装色
 
 用户看完 d0.70 对照后拍三条：默认档换 **0.65**、「顺带锁脸」批量**默认勾选**、

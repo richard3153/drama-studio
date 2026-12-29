@@ -114,6 +114,14 @@ def pack(kind: str = "", family: str = "anime", extra: str = "",
         words += _split(KIND[kind])
     if extra:
         words += _split(extra)
+    # 【2026-12-30】角色原型库配套负向：把脸往"平均值"拉的词（网红脸/塑料脸/幼态）。
+    # 只在会出人脸的镜型上加，物件/空景镜加这些词纯属浪费预算。
+    if kind in ("face", "closeup"):
+        try:
+            from .cast_templates import negative_extra as _ct_neg
+            words += _split(_ct_neg())
+        except Exception:
+            pass
     words = _dedup(words)
     if allow_text:
         low = {w.lower() for w in TEXT_WORDS}
