@@ -151,6 +151,16 @@ DEFAULTS: dict[str, Any] = {
         "qc_model": "",          # 首帧质检：必须 vision
         "repair_model": "",      # JSON 修补：小模型够用
         "ban": "",               # 黑名单（逗号分隔），比如某版模型复读就写进来
+        # 【P44·2026-12-29】撞上限后的自动续写 / 超长输入的自动分段（用户"全部"口径）。
+        # auto_continue：模型 `done_reason=length`（输出被 num_predict 砍断）时，
+        #   把已写内容末尾接上，再发一次"从断点继续、不要重复"的请求并拼接，
+        #   最多 continue_rounds 轮。拆解这类长 JSON 同样生效（续段不强加 JSON 外壳）。
+        # auto_chunk：输入本身就超过 num_ctx 时，把最长的那一段材料切成 2–4 块分别处理，
+        #   再合并成一份结果（map-reduce）。input_budget_ratio 是触发线。
+        "auto_continue": "on",
+        "continue_rounds": 3,
+        "auto_chunk": "on",
+        "input_budget_ratio": 0.78,
     },
     # 元素特效（fx_engine）——**#197 起默认不再生成画面内容**。
     # 历史：原来出片后逐帧合成雨雪雷电，理由是"让模型自己画雨，雨丝逐帧变形闪烁，
@@ -212,6 +222,14 @@ DEFAULTS: dict[str, Any] = {
     # 抠图 / 音轨识别不占显卡，但都吃 CPU 核；并发太高会互相抢核反而变慢
     # （实测 1 条 CPU 抠图约 0.5 s，3 条同时跑并没有更快，还让进度条疯狂抖）。
     # 默认 1；机器核心多时可以调到 2–4，改完下一条任务派出即生效。
+    # 【P44·2026-12-29】生图提示词的文本上限（Qwen-Image 文本编码器内部截断，超出静默丢）。
+    # prompt_token_budget：单个编码器能吃的大致 token 数（估算法见 app/prompt_budget.py）。
+    # prompt_tail_concat：超预算时把续段用第 2 个编码器 + ConditioningConcat 拼进去；
+    #   off 时只做"切到预算内"（续段丢弃，日志会写丢了多少）。
+    "img": {
+        "prompt_token_budget": 512,
+        "prompt_tail_concat": "on",
+    },
     "queue": {
         "light_concurrency": 1,
     },
@@ -240,7 +258,9 @@ _ALLOWED = {
            "flare_enabled", "flare_gain", "flare_ghosts", "flare_streak", "flare_veil"},
     "queue": {"light_concurrency"},
     "llm": {"script_model", "breakdown_model", "plan_model", "qc_model",
-            "repair_model", "ban"},
+            "repair_model", "ban",
+            "auto_continue", "continue_rounds", "auto_chunk", "input_budget_ratio"},
+    "img": {"prompt_token_budget", "prompt_tail_concat"},
 }
 
 
@@ -358,6 +378,12 @@ def save(patch: dict) -> dict:
 
 def get(group: str, key: str, default=None):
     return (load().get(group) or {}).get(key, default)
+
+
+def as_bool(group: str, key: str, default: bool = False) -> bool:
+    """读一个"开关"型配置。`on/off/true/false/1/0` 都认（面板传的是字符串）。"""
+    v = get(group, key, "on" if default else "off")
+    return _to_bool(v)
 
 
 def model_overrides() -> dict:

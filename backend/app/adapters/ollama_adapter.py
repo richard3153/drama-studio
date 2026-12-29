@@ -72,6 +72,47 @@ async def _comfy_yield(max_wait: float = 60.0) -> None:
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
+# 【P44·2026-12-29】撞上限自动续写。用户口径："遇到模型文本上限，在新的里面自动续写"。
+# 现象：Ollama 返回 `done_reason == "length"` 时，输出是被 num_predict 从中间砍断的——
+# 大纲只收到 29 集、拆解 JSON 断在半个字符串上、剧本写到高潮就没了尾。旧行为把断稿当成品
+# 返回，上层要么解析失败要么少内容，然后整段重跑（一次 20 分钟起）。
+# 现在：把已写内容的尾部当 assistant 前缀，再要一次"从断点继续"，拼接后按轮次重复；
+# 拼接前做重叠剪裁，避免模型重抄上一段。
+_CONTINUE_INSTR = (
+    "你上一段回答因为长度上限被截断了。请紧接着截断处继续写，不要重头开始、"
+    "不要重复已经写过的内容、不要写任何说明或前缀，直接从下一个字写起，"
+    "保持与上文相同的格式与语气。"
+)
+_CONTINUE_INSTR_JSON = (
+    "你上一段 JSON 输出因为长度上限被截断了。请紧接着截断处继续输出剩余的 JSON 内容，"
+    "不要重复已经输出过的部分、不要重新开新的 JSON 外壳、不要加代码块标记，"
+    "直接从断点处的下一个字符继续。"
+)
+
+
+def _overlap_trim(prev: str, cont: str, min_k: int = 16, max_k: int = 1200) -> str:
+    """剪掉续写中"重抄上段结尾"的重叠。
+
+    模型被要求"接着写"时常常先复述最后一句；直接拼会出现同一句话两遍
+    （散文里看得见，JSON 里直接解析失败）。这里取「上段后缀 == 续段前缀」的最长重合。
+    """
+    if not prev or not cont:
+        return cont or ""
+    hi = min(len(prev), len(cont), max_k)
+    for k in range(hi, min_k - 1, -1):
+        if prev.endswith(cont[:k]):
+            return cont[k:]
+    return cont
+
+
+def _looks_restart(prev: str, cont: str) -> bool:
+    """续段其实是"整篇重写"（开头与上段开头一致）——这种取更长的那份，别拼成两篇。"""
+    head = (prev or "")[:60].strip()
+    if not head or len(cont or "") < len(prev) * 0.6:
+        return False
+    return (cont or "").lstrip().startswith(head[:40])
+
+
 def effective_model(role: str = "script", chars: int = 0) -> str:
     """当前生效的 LLM 档。
 
@@ -113,12 +154,32 @@ class OllamaAdapter:
                    json_mode: bool = False, temperature: float = 0.7,
                    timeout: float | None = None, num_ctx: int = 8192,
                    num_predict: int | None = None,
-                   disable_think: bool = True) -> str:
+                   disable_think: bool = True,
+                   allow_split: bool = True) -> str:
         model = (model or "").strip() or effective_model()
         # 【#394】上下文按显存+提示词长度收口：调用方仍可传 8192，但真装不下时
         # 会自动压到装得下的档——宁可变小，也不要"46% 落 CPU、单次 >120s"的白等
         # （qwen3:8b 默认 40k 那次事故）。压不动的极端情况留给 Ollama 自己分页。
         num_ctx = ctx_for(model, len(prompt or "") + len(system or ""), num_ctx)
+        # 【P44·2026-12-29】输入本身就装不下 → 分段处理（map-reduce，见 `_chunked`）。
+        # 触发线 default 0.78：留给输出与模板的余量。切不动时按原样发，日志写明会被截。
+        if allow_split and app_settings.as_bool("llm", "auto_chunk", True):
+            try:
+                from ..prompt_budget import est_tokens
+                _ratio = float(app_settings.get("llm", "input_budget_ratio", 0.78) or 0.78)
+                _need = est_tokens(prompt) + est_tokens(system)
+                if _need > max(512, int(num_ctx * _ratio)):
+                    _split_out = await self._chunked(
+                        prompt, system, model=model, json_mode=json_mode,
+                        temperature=temperature, num_ctx=num_ctx,
+                        num_predict=num_predict, timeout=timeout,
+                        disable_think=disable_think)
+                    if _split_out is not None:
+                        return _split_out
+                    print(f"[分段] 输入 {_need} token 超过 num_ctx={num_ctx} 可用区，"
+                          f"但没有可切的段落，按原样发送（尾部可能被截）", flush=True)
+            except Exception as _e:
+                print(f"[分段] 跳过：{_e}", flush=True)
         # 【#193 现场】超时原来写死 600s，拆解一次要出 12~25 镜 JSON（num_predict=12288），
         # 本地 4B 模型写满这段预算要 20 分钟以上 → 连接读超时 → 重试 3 次共 32 分钟，
         # 最后报错只有一个空的 "LLM 结构化输出失败:"（httpx.TimeoutException 的 str 是空串）。
@@ -155,15 +216,40 @@ class OllamaAdapter:
         await _comfy_yield()
         # 首 token 预算按提示词长度自适应（见 _first_token_budget）
         ft = _first_token_budget(prompt, system)
+        reason = ""
         try:
             try:
-                content = await self._post_chat(payload, timeout, ft)
+                content, reason = await self._post_chat(payload, timeout, ft)
             except httpx.HTTPStatusError as e:
-                if disable_think and e.response.status_code == 400:
-                    payload.pop("think", None)
-                    content = await self._post_chat(payload, timeout, ft)
-                else:
+                if e.response.status_code != 400:
                     raise
+                # 400 = Ollama 认定这次请求装不进 num_ctx。先按老办法去掉 `think` 重试
+                # （新版模型不认这个字段时也报 400），仍然 400 就说明是长度问题。
+                if disable_think and "think" in payload:
+                    payload.pop("think", None)
+                    try:
+                        content, reason = await self._post_chat(payload, timeout, ft)
+                        e = None
+                    except httpx.HTTPStatusError as e2:
+                        if e2.response.status_code != 400:
+                            raise
+                        e = e2
+                # 【P44·2026-12-29】估算低于实际被 400 打回时，就地补一次分段兜底：
+                # 宁可多跑几次，也不要整条任务因为"输入装不下"直接失败。
+                if e is not None:
+                    if allow_split and app_settings.as_bool("llm", "auto_chunk", True):
+                        try:
+                            _out = await self._chunked(
+                                prompt, system, model=model, json_mode=json_mode,
+                                temperature=temperature, num_ctx=num_ctx,
+                                num_predict=num_predict, timeout=timeout,
+                                disable_think=disable_think)
+                        except Exception as _ce:
+                            print(f"[分段] 400 兜底失败：{_ce}", flush=True)
+                            _out = None
+                        if _out is not None:
+                            return _out
+                    raise e
             except httpx.ReadTimeout as e:
                 # 【#306】看门狗判定卡死：踹掉僵尸 runner 后重试一次，
                 # system 末尾挂 /no_think 软开关（实测能把首 token 压到 0.1s）。
@@ -176,7 +262,7 @@ class OllamaAdapter:
                     msgs[0]["content"] = msgs[0]["content"].rstrip() + " /no_think"
                 elif msgs:
                     msgs.insert(0, {"role": "system", "content": "/no_think"})
-                content = await self._post_chat(retry, timeout, ft)
+                content, reason = await self._post_chat(retry, timeout, ft)
         except httpx.TimeoutException as e:
             # httpx 的超时异常 str 是空串，直接往上抛会让任务错误变成一句空的
             # "LLM 结构化输出失败:"，查不出是超时还是解析失败。
@@ -184,12 +270,146 @@ class OllamaAdapter:
                 f"本地 LLM 超时：模型 {model} 在 {timeout:.0f}s 内没有返回"
                 f"（num_ctx={num_ctx}，输出预算 {num_predict or '默认'}）。"
                 f"拆解这类长 JSON 建议减少单次镜头数或换更快的模型") from e
+        # 【P44·2026-12-29】撞输出上限就自动续写（用户口径：在新的请求里接着写）。
+        if reason == "length" and app_settings.as_bool("llm", "auto_continue", True):
+            try:
+                rounds = int(app_settings.get("llm", "continue_rounds", 3) or 3)
+            except Exception:
+                rounds = 3
+            content = await self._continue_tail(
+                payload, content, timeout=timeout, ft=ft,
+                json_mode=json_mode, rounds=max(1, min(6, rounds)))
         # 不再在这里整段 json.loads 校验：模型常把 JSON 包在 ```json 里，
         # 硬校验会把本来能被 _extract_json 救回来的输出直接判死。解析交给上层。
         return content
 
+    async def _continue_tail(self, payload: dict, content: str, *, timeout: float,
+                             ft: float, json_mode: bool, rounds: int) -> str:
+        """撞上限后续写并拼接（最多 `rounds` 轮）。
+
+        做法：把已写内容的**尾部**（1500 字）当 assistant 消息塞回去，再补一句
+        "紧接着断点继续、不要重复"，重新请求；把返回的增量按重叠剪裁后拼上。
+        拼接而不是"重跑"的理由：重跑要花同样的 20 分钟，而且新一版未必更好。
+        """
+        total = content or ""
+        for i in range(rounds):
+            tail = total[-1500:]
+            msgs = list(payload.get("messages") or []) + [
+                {"role": "assistant", "content": tail},
+                {"role": "user",
+                 "content": _CONTINUE_INSTR_JSON if json_mode else _CONTINUE_INSTR},
+            ]
+            # 续写不再带 `format: json`：强制 JSON 外壳会让模型从 `{` 重新开头，
+            # 拿到的就不是"断点后的字符"了。
+            p = {k: v for k, v in payload.items() if k != "format"}
+            p["messages"] = msgs
+            try:
+                piece, reason = await self._post_chat(p, timeout, ft)
+            except Exception as e:
+                print(f"[续写] 第 {i + 1} 轮失败，保留已收内容：{e}", flush=True)
+                break
+            piece = _strip_think(piece or "")
+            if not piece.strip():
+                print(f"[续写] 第 {i + 1} 轮空返回，停止", flush=True)
+                break
+            if _looks_restart(total, piece):
+                # 模型整篇重写：取更长的那份，不再拼接
+                if len(piece) > len(total):
+                    print(f"[续写] 第 {i + 1} 轮判定为整篇重写，采用新版"
+                          f"（{len(total)} → {len(piece)} 字）", flush=True)
+                    total = piece
+                else:
+                    print(f"[续写] 第 {i + 1} 轮判定为整篇重写且更短，丢弃", flush=True)
+                    break
+            else:
+                delta = _overlap_trim(total, piece)
+                if not delta.strip():
+                    print(f"[续写] 第 {i + 1} 轮无增量（重叠剪裁后为空），停止", flush=True)
+                    break
+                total += delta
+                print(f"[续写] 第 {i + 1} 轮 +{len(delta)} 字，累计 {len(total)} 字"
+                      f"（done_reason={reason or 'stop'}）", flush=True)
+            if reason != "length":
+                break
+        return total
+
+    async def _chunked(self, prompt: str, system: str, *, model: str, json_mode: bool,
+                       temperature: float, num_ctx: int, num_predict: int | None,
+                       timeout: float | None, disable_think: bool) -> str | None:
+        """输入超上下文时的分段处理（map-reduce）。
+
+        只切**最长的那一段**（段落 = `\\n\\n` 分隔），其余文本当"指令/背景"原样保留；
+        每段单独跑一次同样的任务，最后再要一次"合并成一份结果"。
+        切不动（整段没有空行 / 太短）时返回 None，交回调用方走原来的单次请求。
+        """
+        try:
+            from ..prompt_budget import est_tokens
+        except Exception:
+            return None
+        paras = (prompt or "").split("\n\n")
+        if len(paras) < 2:
+            return None
+        li = max(range(len(paras)), key=lambda i: len(paras[i]))
+        material = paras[li]
+        if len(material) < 900:
+            return None
+        head = "\n\n".join(p for i, p in enumerate(paras) if i != li)
+        # 每段留给模型的推理空间：预算按 num_ctx 的 45%，中文约 0.95 token/字
+        chunk_chars = max(900, int(num_ctx * 0.45 / 0.95))
+        parts: list[str] = []
+        cur = ""
+        for line in material.splitlines(keepends=True):
+            if cur and len(cur) + len(line) > chunk_chars:
+                parts.append(cur)
+                cur = ""
+            cur += line
+        if cur:
+            parts.append(cur)
+        if len(parts) < 2:
+            return None
+        if len(parts) > 8:
+            # 段数太多会把总耗时放大到不可接受：按等长合并回 8 段，宁可每段接近上限
+            merged, step = [], (len(parts) + 7) // 8
+            for i in range(0, len(parts), step):
+                merged.append("".join(parts[i:i + step]))
+            parts = merged
+        k = len(parts)
+        print(f"[分段] 输入 {est_tokens(prompt)} token 超过 num_ctx={num_ctx} 的可用区，"
+              f"切成 {k} 段分别处理后再合并", flush=True)
+        outs: list[str] = []
+        for i, part in enumerate(parts, start=1):
+            marker = (f"\n\n【材料第 {i}/{k} 段】下面只给你这段材料，"
+                      f"请只针对这一段完成上面要求的任务，不要总结整篇、不要写说明。\n")
+            try:
+                out = await self.chat(head + marker + part, system=system, model=model,
+                                      json_mode=json_mode, temperature=temperature,
+                                      timeout=timeout, num_ctx=num_ctx,
+                                      num_predict=num_predict,
+                                      disable_think=disable_think, allow_split=False)
+            except Exception as e:
+                print(f"[分段] 第 {i}/{k} 段失败：{e}", flush=True)
+                outs.append(f"（第 {i} 段处理失败：{e}）")
+                continue
+            outs.append(out)
+            print(f"[分段] 第 {i}/{k} 段完成，{len(out)} 字", flush=True)
+        merge_prompt = (
+            f"{head}\n\n【分段处理结果（共 {k} 段）】\n"
+            + "\n\n".join(f"--- 第 {i} 段 ---\n{o}" for i, o in enumerate(outs, 1))
+            + "\n\n请把上面各段结果合并成一份完整、连贯、彼此不重复的最终结果，"
+              "严格保持原任务要求的格式（要求 JSON 就只输出一个合法 JSON，"
+              "要求分集列表就继续编号）。只输出结果本身，不要写合并说明。"
+        )
+        print(f"[分段] 开始合并（输入 {est_tokens(merge_prompt)} token）", flush=True)
+        merged = await self.chat(merge_prompt, system=system, model=model,
+                                 json_mode=json_mode, temperature=temperature,
+                                 timeout=timeout, num_ctx=num_ctx,
+                                 num_predict=num_predict,
+                                 disable_think=disable_think, allow_split=False)
+        print(f"[分段] 合并完成，{len(merged)} 字", flush=True)
+        return merged
+
     async def _post_chat(self, payload: dict, timeout: float,
-                         first_token_timeout: float = FIRST_TOKEN_TIMEOUT) -> str:
+                         first_token_timeout: float = FIRST_TOKEN_TIMEOUT) -> tuple[str, str]:
         """流式收 token。
 
         【#306 现场】非流式下整段等一条 JSON，模型把预算全烧在思考通道时
@@ -202,6 +422,7 @@ class OllamaAdapter:
         payload["stream"] = True
         chunks: list[str] = []
         seen_any = False
+        done_reason = ""
         loop = asyncio.get_event_loop()
         t0 = loop.time()
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=15.0)) as c:
@@ -235,10 +456,12 @@ class OllamaAdapter:
                         seen_any = True
                         chunks.append(msg["content"])
                     if d.get("done"):
+                        # 【P44】收下结束原因：`length` = 撞输出上限被砍断，需要续写。
+                        done_reason = str(d.get("done_reason") or "")
                         break
                     if not seen_any and loop.time() - t0 > first_token_timeout:
                         raise httpx.ReadTimeout("first-token watchdog")
-        return "".join(chunks)
+        return "".join(chunks), done_reason
 
     async def list_models(self) -> list[str]:
         async with httpx.AsyncClient(timeout=5) as c:

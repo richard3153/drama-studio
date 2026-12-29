@@ -6174,6 +6174,57 @@ function SettingsModal({ open, onClose }) {
               <div className="cfg-tip">选档即时生效；参考链路只接受有对应工作流模板的档，选错会在任务里报错。</div>
             </div>
 
+            <div className="cfg-group" data-tab="models">
+              <div className="cfg-group-title">文本上限自动续写 <span className="cfg-badge">即时生效</span></div>
+              <div className="cfg-grid">
+                <CfgField label="LLM 输出续写"
+                  hint="模型写到自己设定的上限（done_reason=length）时，把已写内容末尾接回去、在新请求里接着往下写，最多续几轮（见 llm.continue_rounds）。关掉＝认了半截输出">
+                  <select className="cfg-select" value={cfg.llm?.auto_continue || 'on'}
+                    onChange={e => set('llm', 'auto_continue', e.target.value)}>
+                    <option value="on">on（撞上限自动续写）</option>
+                    <option value="off">off（保持原样，半截就半截）</option>
+                  </select>
+                </CfgField>
+                <CfgField label="续写轮数上限"
+                  hint="每轮都要重新跑一次生成，60 集大纲那种长输出会明显变慢；3 轮实测够把 4096 token 的输出补完整，填 1–6">
+                  <input className="cfg-input" type="number" min="1" max="6"
+                    value={cfg.llm?.continue_rounds ?? 3}
+                    onChange={e => set('llm', 'continue_rounds', Number(e.target.value))} />
+                </CfgField>
+                <CfgField label="LLM 输入超上下文分段"
+                  hint="提示词本身装不进 num_ctx 时，把最长那一段材料切成 2–8 块分别处理、再合并成一份结果。关掉＝按原样发（尾部会被静默截掉）">
+                  <select className="cfg-select" value={cfg.llm?.auto_chunk || 'on'}
+                    onChange={e => set('llm', 'auto_chunk', e.target.value)}>
+                    <option value="on">on（超了自动分段再合并）</option>
+                    <option value="off">off（原样发送）</option>
+                  </select>
+                </CfgField>
+                <CfgField label="输入预算占比"
+                  hint="超过 num_ctx × 这个比例就判为装不下。0.78 = 留 22% 给输出和模板；调低更容易触发分段，调高更省时间">
+                  <input className="cfg-input" type="number" step="0.02" min="0.5" max="0.95"
+                    value={cfg.llm?.input_budget_ratio ?? 0.78}
+                    onChange={e => set('llm', 'input_budget_ratio', Number(e.target.value))} />
+                </CfgField>
+                <CfgField label="生图提示词续段"
+                  hint="首帧提示词超过 Qwen 文本编码器上限时，把后半段（站位/手部/光线/质感）送进第 2 个编码器并用 ConditioningConcat 拼起来。关掉＝后半段直接丢">
+                  <select className="cfg-select" value={cfg.img?.prompt_tail_concat || 'on'}
+                    onChange={e => set('img', 'prompt_tail_concat', e.target.value)}>
+                    <option value="on">on（续段接进第 2 编码器）</option>
+                    <option value="off">off（只发前段）</option>
+                  </select>
+                </CfgField>
+                <CfgField label="生图提示词预算（token）"
+                  hint="前段留给第 1 个编码器的额度，默认 512。前段放画风→景别→主体→场景，续段放细节；调小会切得更早、续段更长">
+                  <input className="cfg-input" type="number" min="128" max="2048" step="64"
+                    value={cfg.img?.prompt_token_budget ?? 512}
+                    onChange={e => set('img', 'prompt_token_budget', Number(e.target.value))} />
+                </CfgField>
+              </div>
+              <div className="cfg-tip">
+                三处都是"撞上限才动"：没撞上限的请求完全不受影响。日志里搜 <b>[续写]</b> / <b>[分段]</b> 能看到每次触发的字数与轮次。
+              </div>
+            </div>
+
             <div className="cfg-group" data-tab="lora">
               <div className="cfg-group-title">LoRA 与加速</div>
               <div className="cfg-grid">

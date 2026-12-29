@@ -4913,6 +4913,11 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                       + prompt)
             neg = (neg + ", " if neg else "") + ("copy of the reference image framing, same pose as "
                                                  "the reference portrait, blank background")
+        # 【P44·2026-12-29】撞生图提示词上限 → 切段续写（用户口径"新的里面自动续写"）。
+        # 必须放在**所有正向拼装完成之后**：风格锁 / 场景词 / 站位 / 人体约束 / 族尾锚
+        # 都是在这行之前现拼上去的（实测 s11 落库 2280 字符，发给编码器时 4068 字符），
+        # 早切等于拿半截字符串判断要不要切，续段也就接错了对象。
+        prompt, _ptail = _split_image_prompt(shot, prompt)
         _tpl = ("char_qwen_edit_multi.json" if _fam == "qwen_image_edit"
                 else "char_portrait_qwen.json")
         _ov: dict = {"EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
@@ -5013,6 +5018,10 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                         else "资产图")
                 update_progress(db, task, 0.22,
                                 f"Qwen 首帧参考图 {len(imgs)} 张（{_src}）")
+        # 【P44·2026-12-29】提示词续段的接线放在最后：此时编码器节点/参考图都挂好了，
+        # 复制出来的第 2 个编码器会原样带上 clip/vae/images/resolution。
+        if _ptail:
+            wf = _append_prompt_tail(wf, _ptail, comfy, shot.idx)
     out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
     if not out:
         raise ComfyUIError("Qwen 首帧生成没有返回文件")
@@ -5021,6 +5030,112 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         with Image.open(out[0]) as im:
             im.convert("RGB").resize((w, h), Image.LANCZOS).save(out[0])
     return out[0]
+
+
+def _split_image_prompt(shot: Shot, prompt: str) -> tuple[str, str]:
+    """按镜号切段（薄封装，日志里打 s{idx}）。"""
+    return _split_image_prompt_text(f"s{getattr(shot, 'idx', 0)}", prompt)
+
+
+def _split_image_prompt_text(label: str, prompt: str) -> tuple[str, str]:
+    """把超出生图编码器预算的正向提示词切成 (前段, 续段)；没超就给 (原文, "")。
+
+    调用点必须在**正向最终拼装完成之后**（`_qwen_frame` 里 `_tpl` 之前），
+    因为风格锁 / 场景词 / 站位 / 人体约束 / 族尾锚都是在那之前现拼上去的：
+    `shots.image_prompt` 落库 2280 字符，实际发给编码器 4068 字符（P44 s11 实测）。
+
+    口径（见 `prompt_budget` 模块头）：画风→景别→主体→场景留前段，
+    站位/手部/光线/质感这些"补充说明"进续段。
+    """
+    try:
+        from ..prompt_budget import split_prompt, est_tokens, note
+        try:
+            lim = int(app_settings.get("img", "prompt_token_budget", 512) or 512)
+        except Exception:
+            lim = 512
+        total = est_tokens(prompt)
+        head, tail = split_prompt(prompt, lim)
+        if not tail:
+            return prompt, ""
+        if not app_settings.as_bool("img", "prompt_tail_concat", True):
+            print(f"[续写] {label} 生图提示词 {total} token 超预算 {lim}，"
+                  f"续段按开关丢弃 {est_tokens(tail)} token（prompt_tail_concat=off）",
+                  flush=True)
+            return head, ""
+        print(f"[续写] {label} 生图提示词 {total} token 超预算：{note(head, tail, lim)}"
+              f" → 续段走第 2 编码器", flush=True)
+        return head, tail
+    except Exception as e:
+        print(f"[续写] {label} 切段失败，按原提示词出图：{e}", flush=True)
+        return prompt, ""
+
+
+def _append_prompt_tail(wf: dict, tail: str, comfy, shot_idx: int = 0, label: str = "") -> dict:
+    """把提示词的"续段"接到第 2 个文本编码器，并用 ConditioningConcat 拼回正向。
+
+    【为什么这么做】Qwen-Image 的文本编码器对 `prompt` 有内部长度截断，超出的从句
+    静默丢弃（日志里没有任何痕迹）。首帧提示词现在 700–900 字符，断在半句上等于没写。
+    切段续写把"画风/景别/主体/场景"留在第 1 段、"站位/手部/光线/质感/兜底"放进第 2 段，
+    两个条件各自编码后拼接——后段虽然权重低于前段，但比"被丢掉"强。
+
+    实现要点：
+    - 复制原编码器节点（同 clip/vae/images/resolution），只换 `prompt`；
+    - 新节点号从当前最大值往后排（历史上撞号把负向节点顶掉过，见 #279e）；
+    - 只改**正向**接线（`[enc, 0]`），负向 `[enc, 1]` 与其它引用一律不动；
+    - 任何异常都退回原 wf（宁可少一段提示词，也不能整镜出图失败）。
+    """
+    tag = label or f"s{shot_idx}"
+    try:
+        idx = comfy.index_by_class(wf)
+        enc = (idx.get("TextEncodeQwenImage21")
+               or idx.get("TextEncodeQwenImageEditPlus")
+               or idx.get("TextEncodeQwenImageEdit") or [None])[0]
+        if not enc:
+            print(f"[续写] {tag} 模板里没有 Qwen 文本编码器，续段无法接入", flush=True)
+            return wf
+        src = wf[str(enc)]
+        nid = max([int(k) for k in wf if str(k).isdigit()] or [0]) + 1
+        node = {"class_type": src.get("class_type"),
+                "inputs": {k: (json.loads(json.dumps(v)) if isinstance(v, (dict, list)) else v)
+                           for k, v in (src.get("inputs") or {}).items()}}
+        key = "prompt" if "prompt" in node["inputs"] else None
+        if key:
+            node["inputs"][key] = tail
+        else:
+            # TextEncodeQwenImageEdit 系列的字段名可能是 text/prompt，兜底按首个字符串字段写
+            for k, v in node["inputs"].items():
+                if isinstance(v, str) and len(v) > 8:
+                    node["inputs"][k] = tail
+                    break
+        wf[str(nid)] = node
+        cat = str(nid + 1)
+        wf[cat] = {"class_type": "ConditioningConcat",
+                   "inputs": {"conditioning_to": [str(enc), 0],
+                              "conditioning_from": [str(nid), 0]}}
+        rewired = 0
+        for _nid, nd in wf.items():
+            # 【P44·2026-12-29 真 bug】新拼的 ConditioningConcat 自己的 `conditioning_to`
+            # 就是 `[enc, 0]`，不排除的话会被下面这轮"改接正向引用"改成 `[cat, 0]`
+            # ——自引用，ComfyUI 直接 400：
+            # `ConditioningConcat：25 (ConditioningConcat) -> 25 (ConditioningConcat)`。
+            if str(_nid) in (str(nid), cat):
+                continue
+            ins = nd.get("inputs") or {}
+            for k, v in list(ins.items()):
+                if isinstance(v, list) and len(v) == 2 and str(v[0]) == str(enc) and v[1] == 0:
+                    ins[k] = [cat, 0]
+                    rewired += 1
+        if not rewired:
+            print(f"[续写] {tag} 没有节点引用正向条件，续段未生效（保留原 wf）", flush=True)
+            wf.pop(str(nid), None)
+            wf.pop(cat, None)
+            return wf
+        print(f"[续写] {tag} 续段已接入第 2 编码器（节点 {nid}→{cat}，"
+              f"改接 {rewired} 处正向引用）", flush=True)
+        return wf
+    except Exception as e:
+        print(f"[续写] {tag} 续段接入失败，沿用单段提示词：{e}", flush=True)
+        return wf
 
 
 def _qwen_frame_ok(shot: Shot, chars, prompt: str) -> bool:
@@ -5125,9 +5240,15 @@ async def _inject_ref_nodes(wf, comfy, refs: list[str]) -> int:
 
 async def _qwen_t2i(comfy, model, prompt: str, neg: str, refs: list[str],
                    qw: int, qh: int, seed: int, save_root: Path, prefix: str) -> Path:
-    """单次 Qwen 文生图（可带参考图）——抽出来给"先出单人再合成"复用。"""
+    """单次 Qwen 文生图（可带参考图）——抽出来给"先出单人再合成"复用。
+
+    【P44·2026-12-29】提示词撞编码器上限时在这里切段续写：多人镜的单人图与合成图
+    都走这一个函数（`_qwen_multi_compose` 里两处调用），所以续段接线挂在这里
+    就同时覆盖了「单人首帧 / 多人单人图 / 多人合成图」三条路。
+    """
+    _head, _ptail = _split_image_prompt_text(prefix, prompt)
     wf = comfy.apply_overrides(comfy.load_template("char_portrait_qwen.json"), {
-        "positive_text": prompt, "negative_text": neg,
+        "positive_text": _head, "negative_text": neg,
         "EmptyLatentImage.width": qw, "EmptyLatentImage.height": qh,
         "KSampler.seed": seed,
         "KSampler.cfg": QWEN_CFG,   # 【#294】cfg 维持 1.0，负向靠模板里的 NAGuidance
@@ -5135,6 +5256,8 @@ async def _qwen_t2i(comfy, model, prompt: str, neg: str, refs: list[str],
     })
     if refs:
         await _inject_ref_nodes(wf, comfy, refs)
+    if _ptail:
+        wf = _append_prompt_tail(wf, _ptail, comfy, label=prefix)
     out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
     if not out:
         raise ComfyUIError(f"Qwen 单人图生成没有返回文件（{prefix}）")
