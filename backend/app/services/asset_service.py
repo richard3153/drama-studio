@@ -1334,7 +1334,62 @@ def _era_of(db, project_id: int, slots: dict, name: str) -> str:
     return "modern"
 
 
-def _wardrobe_prompt(slots: dict, preset: str, outfit_en: str, palette: str, era: str) -> str:
+def _face_ref_of(ch, front: str, tag: str = "faceref") -> str:
+    """这个角色的「面部特写」文件路径 —— 服装 / 习惯动作 / 道具配饰 / 常用表情 四处的硬参考。
+
+    【用户口径 2026-12-29】「服装、习惯动作、道具配饰应该锁死人物面部特写；常用表情
+    应该在人物面部特写的基础上进行微调。」所以这四条链路都必须拿到同一张脸特写：
+      1. 优先 `characters.face_lock_path`（出三视图 / 手动设锚点时落的，已是肩线以上特写）；
+      2. 没有脸锁（老项目、手动上传图、脸锁文件被删）时，从正面全身立绘**现抠一张**：
+         SCRFD 量脸框后按 4:5 外扩到"头 + 颈肩"，存到系统临时目录（不污染资产库）。
+    旧口径是"没有脸锁就只喂立绘"，实测同组 8 张能出 3~5 种脸 —— 这正是要修的东西。
+    """
+    p = str(getattr(ch, "face_lock_path", "") or "")
+    if p and Path(p).is_file():
+        return p
+    if not front or not Path(front).is_file():
+        return ""
+    try:
+        from PIL import Image, ImageFilter
+        from . import face_sim
+        box = face_sim.face_crop_box(front, pad=0.9) if face_sim.available() else None
+        with Image.open(front) as im0:
+            im = im0.convert("RGB")
+        W, H = im.size
+        if box:
+            x1, y1, x2, y2 = box
+            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+            w, h = max(32, x2 - x1), max(32, y2 - y1)
+            # 统一成 4:5（832×1024 的比例），宁可多带衣领也不切头顶
+            want_w, want_h = w, w * 1.25
+            if want_h < h:
+                want_h, want_w = h, h / 1.25
+            X1 = int(max(0, min(W - want_w, cx - want_w / 2)))
+            Y1 = int(max(0, min(H - want_h, cy - want_h * 0.42)))
+            im = im.crop((X1, Y1, int(min(W, X1 + want_w)), int(min(H, Y1 + want_h))))
+        else:
+            # 检出不到脸：取上部中央（立绘口径下头在这个位置），比整张图当脸参考强
+            im = im.crop((int(W * 0.28), int(H * 0.02), int(W * 0.72), int(H * 0.02 + H * 0.55)))
+        if im.width > 900:
+            im = im.resize((900, int(round(im.height * 900 / im.width))), Image.LANCZOS)
+        elif im.width < 640:
+            # 立绘只有 640×960 时脸框裁出来才 ~200 px，直接当 init 会糊成马赛克
+            # （=拿一张低清图当全片身份参考）。拉到 640 宽再补一档锐化。
+            im = im.resize((640, int(round(im.height * 640 / im.width))), Image.LANCZOS)
+            im = im.filter(ImageFilter.UnsharpMask(radius=1.4, percent=70, threshold=2))
+        cid = int(getattr(ch, "id", 0) or 0)
+        out = Path(tempfile.gettempdir()) / "drama_studio_face" / f"c{cid}_{tag}.png"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        im.save(out)
+        print(f"[face_ref] 角色#{cid} 无脸锁，从立绘现抠面部特写 -> {out.name}", flush=True)
+        return str(out)
+    except Exception as e:
+        print(f"[face_ref] 现抠面部特写失败（回落只喂立绘）：{e}", flush=True)
+        return ""
+
+
+def _wardrobe_prompt(slots: dict, preset: str, outfit_en: str, palette: str, era: str,
+                     face_first: bool = True, edit: bool = False) -> str:
     lock = ""
     try:
         lock = style_lock_for("character", preset)
@@ -1343,6 +1398,37 @@ def _wardrobe_prompt(slots: dict, preset: str, outfit_en: str, palette: str, era
     who = str(slots.get("identity") or "").strip()
     era_clause = ("period-accurate ancient Chinese tailoring, layered fabric, natural drape"
                   if era == "ancient" else "contemporary tailoring, real fabric texture")
+    if edit:
+        # edit 通道（Edit-2511）：image1 是立绘、image2 是面部特写。指令式写法——
+        # 只允许动衣服，"其余一切不变"必须明写，否则 2511 会顺手把姿势/背景一起重画。
+        parts = [
+            lock,
+            f"Change only the clothing of the figure in image 1 into {outfit_en}; "
+            f"keep everything else exactly the same, {who}".strip(),
+            f"the new outfit uses this colour palette: {palette}, {era_clause}",
+            ("keep the face exactly identical to the close-up in image 2: the same eye shape, "
+             "the same iris colour, the same nose, mouth, jawline and cheekbones, the same skin tone "
+             "and the same apparent age, do not beautify and do not change the facial proportions"),
+            "keep the same pose, the same body build, the same height, the same hairstyle, "
+            "the same camera framing and the same plain light grey studio background of image 1",
+            # 【2026-12-29 修·残影】实测「只换衣服」会被 2511 理解成"在新衣服上再叠一层"：
+            # 项目 43 日常常服重出时，长袍裙摆和原裤装同时出现，下半身成了一片半透明叠加层。
+            # 必须明写"旧衣服整件消失、只剩一层布"，否则负向词（ghost / afterimage）压不住。
+            "the original garment is fully replaced and gone: no part of the old clothing remains, "
+            "no translucent overlay, no second layer of fabric, no overlapping skirt or hem, "
+            "only one single opaque layer of clean cloth on the whole body",
+            "full body, standing straight, front view, arms relaxed at the sides, single figure, "
+            "whole figure in frame with space above the head and below the feet",
+            "soft even lighting, the face is clearly rendered with natural eyes, nose and mouth",
+        ]
+        try:
+            from .costume_card import clause_of
+            _c = clause_of((slots or {}).get("costume_card") or {})
+            if _c:
+                parts.insert(2, f"garment spec (must match item by item): {_c}")
+        except Exception:
+            pass
+        return ", ".join(x for x in parts if x)
     parts = [
         lock,
         f"the same person as in image_1 and image_2, {who}".strip(),
@@ -1350,9 +1436,18 @@ def _wardrobe_prompt(slots: dict, preset: str, outfit_en: str, palette: str, era
         "with space above the head and below the feet, keep the same body build and stance",
         f"wearing {outfit_en}",
         f"colour palette: {palette}, {era_clause}",
-        "keep the face, hairstyle, body build, height and skin tone exactly identical to image_1",
+        # 【2026-12-29 锁脸口径】image_1 是面部特写、image_2 是正面全身立绘：
+        # 五官/脸型/肤色/年纪只能抄 image_1（立绘上脸只占几十像素，抄不出五官差异），
+        # 发型/体型/身高抄 image_2。旧句统一写成"对 image_1 保持一致"，
+        # 等于让模型拿一张脸图去对身高和体型 —— 实测脸型会跟着走样。
+        (("keep the face exactly identical to the close-up in image_1: the same eye shape, "
+          "the same iris colour, the same nose, mouth, jawline and cheekbones, the same skin tone "
+          "and the same apparent age; keep the hairstyle, body build and height consistent with image_2")
+         if face_first else
+         ("keep the face, hairstyle, body build, height and skin tone exactly identical to image_1")),
         "single figure, plain light grey studio background, soft even lighting",
-        "the face is clearly rendered with natural eyes, nose and mouth",
+        "the face is clearly rendered with natural eyes, nose and mouth, "
+        "the facial proportions are not altered, the face is not beautified",
     ]
     # 【B1】有服装拆解卡就把 11 项部件拼进去：一句 outfit 概述撑不住"领型/袖型/鞋"这三处
     # 形制漂移高发点，卡面把每一处都写死（同一套衣服才可能两镜长得一样）。
@@ -1405,18 +1500,23 @@ async def generate_character_wardrobe(db, task, params: dict) -> dict:
     from .shot_service import (_outfit_ref_for, _latest_front_board,
                                _qwen_t2i, _inject_ref_nodes)
     front = ""
-    face = getattr(ch, "face_lock_path", "") or ""
+    face = _face_ref_of(ch, "", tag="wardrobe_face")   # 有脸锁就直接拿；没有先返回空
     if face and Path(face).exists():
         front = _outfit_ref_for(face) or ""
     if not front:
         front = _latest_front_board(db, cid) or ""
     if not front or not Path(front).exists():
         raise RuntimeError(f"角色「{ch.name}」没有可用的正面全身立绘，先出三视图再生成服装")
+    if not face:
+        # 脸锁缺失 / 文件被删：从刚拿到的正面立绘现抠一张面部特写（锁脸口径见 _face_ref_of）
+        face = _face_ref_of(ch, front, tag="wardrobe_face")
     # 【#362 四次修】脸裁图放 image_1、立绘放 image_2：Qwen 对第一张参考图的权重
     # 明显更重——夜行黑衣重出时脸直接换成另一个人（asset 3229），改成脸优先。
     imgs = [front]
+    face_first = False
     if face and Path(face).exists() and Path(face).name != Path(front).name:
         imgs = [face, front]
+        face_first = True
 
     # 【#362 二次修·性能】原用 FP8 Edit-2511（staged 19.5GB）跑 8G 卡：实测首步就
     # 18~30 s/it，20 步 = 6~10 分钟/张、8 套近一小时，第二张起还会在 RAM/VRAM 之间反复
@@ -1425,8 +1525,22 @@ async def generate_character_wardrobe(db, task, params: dict) -> dict:
     #   init（LoadImage→VAEEncode, denoise 0.6）= 正面全身立绘 → 保体型/发型/画风/站姿；
     #   image_1（TextEncodeQwenImage21.images）= 脸裁图 → 保五官。
     # 语义编辑强度比 Edit-2511 弱，但 8 套是「换衣服」不是「换场景」，0.6 去噪够用。
-    model_key, model = await pick_model("image_edit", "high", model_key="img_qwen_image",
-                                        allowed_families=frozenset(("qwen_image",)))
+    # 【2026-12-29 锁脸口径】衣橱通道可切换：
+    #   edit = Edit-2511 双图编辑（image1=立绘、image2=面部特写，指令只换衣服，约 250 s/张）→ 默认；
+    #   t2i  = 旧快档（Qwen-Image 2.1 int8 文生图 + 脸/立绘两路参考，约 45~80 s/张）。
+    # 默认给 edit 是因为用户口径要求"服装锁死面部特写"：t2i 实测（project 43 禾禾）80 s 出图
+    # 但脸直接画成 20 岁盘发成年女性，参考图只是弱条件；edit 实测同一张脸（麻花辫/13~14 岁）。
+    # 代价：8 套从 ~6 分钟涨到 ~35 分钟/角色，冷启动首张还要多等 4~6 分钟模型加载，
+    # 所以下面 edit 分支的 timeout 提到 1800 s（900 s 曾在冷启动时把首张 KSampler 打断）。
+    wmode = str(params.get("mode") or "").strip().lower()
+    if wmode not in ("t2i", "edit"):
+        wmode = "edit"
+    if wmode == "edit":
+        model_key, model = await pick_model("image_edit", "high", model_key="img_qwen_edit_2511",
+                                            allowed_families=frozenset(("qwen_image_edit",)))
+    else:
+        model_key, model = await pick_model("image_edit", "high", model_key="img_qwen_image",
+                                            allowed_families=frozenset(("qwen_image",)))
     task.model_key = model_key
     task.vram_gb = model.get("vram_gb", 13.5)
     comfy = ComfyUIAdapter()
@@ -1446,21 +1560,37 @@ async def generate_character_wardrobe(db, task, params: dict) -> dict:
         except Exception:
             pass
         update_progress(db, task, i / (total + 0.6), f"服装 {i + 1}/{total}：{label}")
-        prompt = _wardrobe_prompt(slots, preset, outfit_en.format(pal=palette), palette, era)
+        prompt = _wardrobe_prompt(slots, preset, outfit_en.format(pal=palette), palette, era,
+                                  face_first=face_first, edit=(wmode == "edit"))
         seed = int(params.get("seed") or 0) or random.randint(0, 2**31 - 1)
         # 文件名用固定槽位号，不能拿循环下标（keys=["night"] 时会把夜行衣写成 _01，
         # 和日常常服撞名，人和文件对不上）
         slot = _WARDROBE_SLOT.get(key, i + 1)
         prefix = f"drama_studio/p{pid}_wardrobe_{cid}_{slot:02d}"
         try:
-            # 【#362 三次修】不用 img2img 了：第一张实测（wardrobe_55_01）虽然衣服对，
-            # 但 0.6 去噪把立绘底子里的「仙山 + 云雾 + 背后长剑」整片带了过来，
-            # 衣服也基本还是原来那件。改成**纯文生图 + 两张参考图**
-            # （image_1 正面全身立绘定体型/发型/画风，image_2 脸裁图定五官），
-            # 背景、构图、服装全部由文字重新生成，不再继承底图。
-            p = await _qwen_t2i(comfy, model, prompt, _WARDROBE_NEG + _era_neg(era),
-                                [str(x) for x in imgs], 832, 1216, seed,
-                                save_root, prefix)
+            if wmode == "edit":
+                # 【2026-12-29 锁脸口径】Edit 2511 双图：image1=正面全身立绘（保体型/发型/
+                # 画风/站姿），image2=面部特写（钉五官）。指令只换衣服，其余一律不变。
+                # 注意 _qwen_edit_two 是本模块自己的函数（不在 shot_service 里）。
+                # 【2026-12-29 修·残影续】正向里已写"旧衣整件消失、只有一层不透明布"，
+                # 负向再补"双层/半透明/裙摆叠影"，两头夹一层，专治下半身透视叠加。
+                p = await _qwen_edit_two(comfy, model, prompt, _WARDROBE_NEG + _era_neg(era)
+                                         + ", ghost, semi-transparent figure, double exposure, "
+                                           "afterimage, a second figure, "
+                                           "outline of the original clothing, "
+                                           "two layers of clothing, translucent garment, "
+                                           "see-through skirt, overlapping hem, double outfit",
+                                         front, (face if face and Path(face).exists() else None),
+                                         832, 1216, seed, save_root, prefix, timeout=1800)
+            else:
+                # 【#362 三次修】不用 img2img 了：第一张实测（wardrobe_55_01）虽然衣服对，
+                # 但 0.6 去噪把立绘底子里的「仙山 + 云雾 + 背后长剑」整片带了过来，
+                # 衣服也基本还是原来那件。改成**纯文生图 + 两张参考图**
+                # （image_1 面部特写定五官，image_2 正面全身立绘定体型/发型/画风），
+                # 背景、构图、服装全部由文字重新生成，不再继承底图。
+                p = await _qwen_t2i(comfy, model, prompt, _WARDROBE_NEG + _era_neg(era),
+                                    [str(x) for x in imgs], 832, 1216, seed,
+                                    save_root, prefix)
             out = [p]
         except Exception as e:
             print(f"[#362] {ch.name} 服装「{label}」失败（继续下一套）：{e}", flush=True)
@@ -1654,6 +1784,10 @@ QWEN_CFG_LIB = 1.0
 # 注意：这个常量必须叫 LIB_EXPR_DENOISE —— 本模块 2900 行后另有设定卡「表情格」用的
 # EXPR_DENOISE=0.82，模块级赋值后者会覆盖前者，曾让 #381 以为在跑 0.5、实际一直跑 0.82。
 LIB_EXPR_DENOISE = 0.58
+# 【2026-12-29 锁脸口径】表情改成「脸特写当 init + 只微调」后的强度。
+# 0.45 的取舍：脸特写已带全部骨相/肤质像素，0.45 只够改眉峰、眼角、嘴角与下颊肌肉；
+# 想更明显（如惊愕/愤怒）可走接口的 denoise 覆盖（0.30–0.95 已开放）。
+EXPR_FACE_DENOISE = 0.45
 # 动作/配饰的强度：姿势要能大改（站着→半跪、空手→握剑），所以比表情高一档；
 # 0.6 以上开始脱离立绘的服装质感，0.55 实测能改姿势又留住麻袍与乱发。
 BODY_DENOISE = 0.62
@@ -1749,22 +1883,22 @@ def _lib_prompt(slots: dict, preset: str, lib: str, anchor_en: str, era: str,
         # 单图 edit：唯一的图像条件就是立绘。必须明说"原站姿要整条消失"——
         # 不说这句，2511 会把新姿势画在原站姿下面，得到一个半透明重影
         # （probe_kneel3 实测：上面一个雾状站立的鬼影）。
-        head = (f"Replace the pose of the man in image 1 completely; the standing figure of image 1 "
+        head = (f"Replace the pose of the figure in image 1 completely; the standing figure of image 1 "
                 f"must disappear entirely, leaving one single figure in the new pose, {who}").strip()
-        keep = ("keep his face, his short messy black hair, his tattered grey robe, his cloth-wrapped "
-                "shins and his worn wooden sandals identical to image 1, keep the painterly "
-                "semi-realistic illustration style of image 1")
+        keep = ("keep the hairstyle, the clothing, the body build, the footwear and the painting style "
+                "of image 1 identical")
         if face_ref:
             # 【#384 四修】edit 只吃 image1 时，姿势是对的、脸被重画：实测「背手而立」出来
-            # 眼白发光、下颌变尖、左颊那道细疤消失（同一角色立绘上有），因为重绘阶段
-            # 模型没有"原脸"的像素约束。补一张脸部特写当 image2 —— 它不含衣服和构图，
-            # 所以不会像"姿势参考图"那样被整段抄走，只用来钉眼睛/鼻嘴/颧骨/疤/肤色。
-            keep = ("keep his face exactly the same as the close-up in image 2: same eye shape, "
-                    "same dark brown irises with clear pupils, same nose, mouth, jawline, cheekbones, "
-                    "same pale skin tone and the same facial marks (the thin scar on his left cheek) as "
-                    "image 2; keep his short messy black hair, his tattered grey robe, his "
-                    "cloth-wrapped shins and his worn wooden sandals identical to image 1, keep the "
-                    "painterly semi-realistic illustration style of image 1")
+            # 眼白发光、下颌变尖（同一角色立绘上不是这样），因为重绘阶段模型没有"原脸"的像素约束。
+            # 补一张面部特写当 image2 —— 它不含姿势和构图，不会被整段抄走，只用来钉眼睛/鼻嘴/颧骨/肤色。
+            # 【2026-12-29 锁脸口径】原句把角色写死成「他」+「短乱黑发 / 破灰袍 / 布缠小腿 /
+            # 左颊细疤」——那是沈砚一个人的特征，套到禾禾（14 岁学生）、阿婆（老妇）身上
+            # 等于每次出图都在往另一个角色上拽。改成只锁"五官不变量"，衣服发型交给 image 1。
+            keep = ("keep the face exactly the same as the close-up in image 2: the same eye shape, "
+                    "the same iris colour, the same nose, mouth, jawline and cheekbones, the same "
+                    "skin tone and the same apparent age as image 2, do not beautify and do not "
+                    "change the facial proportions; keep the hairstyle, the clothing, the body build, "
+                    "the footwear and the painting style of image 1 identical")
     elif i2i:
         # img2img：init 就是本人那张脸，"同一人"改成指输入图（没有 image_1/image_2 了）
         head = f"the same person as the input image, {who}".strip()
@@ -1888,7 +2022,8 @@ async def _qwen_i2i(comfy, model, prompt: str, neg: str, init_path: str, denoise
 
 
 async def _qwen_edit_two(comfy, model, prompt: str, neg: str, img_a: str, img_b: str,
-                         qw: int, qh: int, seed: int, save_root: Path, prefix: str) -> Path:
+                         qw: int, qh: int, seed: int, save_root: Path, prefix: str,
+                         timeout: int = 900) -> Path:
     """Qwen-Image-Edit 2511 双图编辑：image1 定"这个人"，image2 定"这个姿势/这个物件"。
 
     【#381 四修 —— 这才是动作锚点的正解】
@@ -1931,7 +2066,8 @@ async def _qwen_edit_two(comfy, model, prompt: str, neg: str, img_a: str, img_b:
         for nid in [n for n in list(wf) if wf[n].get("class_type") == "LoadImage"]:
             if str(wf[nid]["inputs"].get("image", "")).startswith("placeholder"):
                 wf.pop(nid, None)
-    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
+    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root,
+                          timeout=max(120, int(timeout)))
     if not out:
         raise RuntimeError(f"Qwen edit 双图没有返回文件（{prefix}）")
     return out[0]
@@ -1999,13 +2135,16 @@ async def generate_character_library(db, task, params: dict) -> dict:
     from .shot_service import (_outfit_ref_for, _latest_front_board,
                                _qwen_t2i, _inject_ref_nodes, _qwen_frame)
     front = ""
-    face = getattr(ch, "face_lock_path", "") or ""
+    face = _face_ref_of(ch, "", tag="lib_face")      # 有脸锁就直接拿
     if face and Path(face).exists():
         front = _outfit_ref_for(face) or ""
     if not front:
         front = _latest_front_board(db, cid) or ""
     if not front or not Path(front).exists():
         raise RuntimeError(f"角色「{ch.name}」没有可用的正面全身立绘，先出三视图再生成锚点图")
+    if not face:
+        # 没有脸锁就从立绘现抠一张（锁脸口径见 _face_ref_of）；三条锚点链路都要这张脸
+        face = _face_ref_of(ch, front, tag="lib_face")
     # 脸优先：Qwen 对第一张参考图权重更重（衣橱 #362 四次修踩过换脸）
     imgs = [front]
     if face and Path(face).exists() and Path(face).name != Path(front).name:
@@ -2063,8 +2202,9 @@ async def generate_character_library(db, task, params: dict) -> dict:
             (sub == "expression" and bool(front and Path(front).exists()))
         costume = _costume_words(getattr(ch, "base_prompt", "") or "")
         # #384 四修：动作/配饰的 edit 通道额外带一张脸特写（face_ref=image2），治"姿势对了人变了"
-        face_ref = bool(mode == "edit" and sub in ("action", "accessory")
-                        and face and Path(face).exists())
+        # 【2026-12-29 锁脸口径】动作/配饰/表情三类一律带脸特写当 image2：
+        # 用户要求"服装、习惯动作、道具配饰锁死面部特写"，edit 通道不给脸参考就是纯靠文字押脸。
+        face_ref = bool(mode == "edit" and face and Path(face).exists())
         prompt = _lib_prompt(slots, preset, sub, anchor_en, era, palette,
                              i2i=(mode == "i2i" and use_i2i), costume=costume,
                              edit=(mode == "edit"), face_ref=face_ref)
@@ -2110,8 +2250,17 @@ async def generate_character_library(db, task, params: dict) -> dict:
                 # 表情：立绘裁胸像当 init（只重绘眉眼嘴，肤色/发际/衣领从像素继承）；
                 # 动作/配饰：全身立绘当 init（改姿势不改人）
                 if sub == "expression":
-                    init = _bust_init(front, qw, qh, prefix)
-                    dn = LIB_EXPR_DENOISE
+                    # 【用户口径 2026-12-29】表情必须"在面部特写的基础上微调"，不是拿立绘
+                    # 裁胸像重画一遍。init 直接用脸特写（本函数上面已保证拿到 face），
+                    # denoise 压到 EXPR_FACE_DENOISE（0.45）：像素底子就是这张脸，
+                    # 重绘只落在眉/眼/嘴的肌肉变化上，脸型/骨质/痣/肤质全继承。
+                    # 旧口径（立绘裁胸像 + 0.58）暖机后肉眼可见"每个表情像同父异母的兄弟"。
+                    if face and Path(face).is_file():
+                        init = face
+                        dn = EXPR_FACE_DENOISE
+                    else:
+                        init = _bust_init(front, qw, qh, prefix)
+                        dn = LIB_EXPR_DENOISE
                 else:
                     init = front
                     dn = BODY_DENOISE

@@ -1219,6 +1219,9 @@ def set_face_lock(cid: int, body: FaceLockIn):
 class WardrobeIn(BaseModel):
     redo: bool = False               # true=已存在的整套重出；false=只补缺的
     keys: list[str] | None = None    # 只出某几套（daily/battle/formal/night/sect/worn/cloak/inner）
+    # 【2026-12-29】出图通道：不填=t2i（Qwen-Image 2.1，约 45 s/张）；
+    # edit=Edit-2511 双图编辑（image1 立绘 + image2 面部特写，约 4 min/张，锁脸明显更死）
+    mode: str | None = None
 
 
 @router.get("/characters/{cid}/wardrobe")
@@ -1261,7 +1264,9 @@ async def make_wardrobe(cid: int, body: WardrobeIn):
                 return {"task_id": None, "skipped": "8 套已齐（要重出请勾「重出」）"}
         t = task_queue.create_task(db, "character_wardrobe",
                                    {"project_id": ch.project_id, "character_id": cid,
-                                    "keys": todo or [], "redo": bool(body.redo)})
+                                    "keys": todo or [], "redo": bool(body.redo),
+                                    # t2i=快档（45 s/张，锁脸偏弱）；edit=Edit-2511（约 4 min/张，真锁脸）
+                                    "mode": str(body.mode or "").strip().lower() or None})
         db.commit()
         tid = t.id
     # 锁外启动异步执行（与建角色/三视图同一条路：create_task 只落库，

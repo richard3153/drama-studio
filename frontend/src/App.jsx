@@ -3424,7 +3424,7 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
           <div className="row" style={{ gap: 10, alignItems: 'center', margin: '6px 0', fontSize: 12 }}>
             <label style={{ display: 'flex', gap: 6, alignItems: 'center', cursor: 'pointer' }}>
               <input type="checkbox" checked={fillExtras} onChange={e => setFillExtras(e.target.checked)} />
-              顺带补齐<b>衣橱 8 套 + 锚点库</b>（默认关；实测衣橱约 6 分钟/角色，锚点库每项约 4 分钟 → 三类全补约 1.5 小时/角色，走同一条出图队列）
+              顺带补齐<b>衣橱 8 套 + 锚点库</b>（默认关；全走锁脸通道：衣橱 8 套约 35 分钟/角色，动作/配饰每类约 45 分钟，表情约 15 分钟 → 三类全补约 3 小时/角色，走同一条出图队列）
             </label>
             {fillExtras && (
               <span style={{ display: 'flex', gap: 10, alignItems: 'center', color: 'var(--dim)' }}>
@@ -3434,7 +3434,7 @@ function ScriptPage({ project, refreshTasks, setStage, setAssetsVersion }) {
                     <input type="checkbox" checked={!!extrasLibs[k]}
                       onChange={e => setExtrasLibs(x => ({ ...x, [k]: e.target.checked }))} />
                     {{ action: '习惯动作', expression: '常用表情', accessory: '道具配饰' }[k]}
-                    <span style={{ color: 'var(--dim)', fontSize: 11 }}>≈30 分</span>
+                    <span style={{ color: 'var(--dim)', fontSize: 11 }}>{{ action: '≈45 分', expression: '≈15 分', accessory: '≈45 分' }[k]}</span>
                   </label>
                 ))}
                 {!Object.values(extrasLibs).some(Boolean) && <span style={{ color: '#f5a623' }}>（一个都没勾，只补衣橱）</span>}
@@ -5058,12 +5058,17 @@ function WardrobeModal({ character, pid, refreshTasks, onClose }) {
     .then(r => { setItems(r.outfits || []); if (r.project_id) setPidRemote(r.project_id) })
     .catch(e => setMsg(`读取失败：${e.message}`))
   const effPid = pid || pidRemote
+  // 通道：edit = 双图编辑（image1 立绘 + image2 面部特写，锁脸，约 4~5 分钟/套）；t2i = 快档（约 1 分钟/套，但锁不住脸）
+  const [wmode, setWmode] = useState('edit')
   useEffect(() => { loadW() }, [character.id])
-  // 生成本身是一条 GPU 任务（8 张 ≈ 5–7 分钟）：轮询到结束再刷新列表
+  // 生成本身是一条 GPU 任务：edit 通道 8 套 ≈ 35 分钟（含冷启动首张），t2i ≈ 6~8 分钟
   const gen = async (redo = false) => {
-    setBusy(true); setMsg(redo ? '重出 8 套（约 5–7 分钟）…' : '补齐缺的套装…')
+    setBusy(true)
+    setMsg(redo
+      ? `重出 8 套（${wmode === 'edit' ? '锁脸通道，约 35 分钟' : '快档，约 7 分钟'}）…`
+      : `补齐缺的套装（${wmode === 'edit' ? '锁脸通道，约 35 分钟' : '快档，约 7 分钟'}）…`)
     try {
-      const r = await post(`/characters/${character.id}/wardrobe`, { redo })
+      const r = await post(`/characters/${character.id}/wardrobe`, { redo, mode: wmode })
       if (!r.task_id) { setMsg(r.skipped || '已齐'); setBusy(false); loadW(); return }
       if (refreshTasks) refreshTasks()
       const t0 = Date.now()
@@ -5095,7 +5100,17 @@ function WardrobeModal({ character, pid, refreshTasks, onClose }) {
         <div className="row" style={{ margin: '10px 0' }}>
           <button className="small accent" disabled={busy} onClick={() => gen(false)}>🎽 补齐 8 套</button>
           <button className="small ghost" disabled={busy} onClick={() => gen(true)}>🔁 全部重出</button>
+          <select value={wmode} disabled={busy} onChange={e => setWmode(e.target.value)}
+            title="通道决定脸能不能锁住：edit 以图 1 立绘定人、图 2 面部特写钉五官，只换衣服；t2i 只把两张参考当弱条件，快但容易换脸"
+            style={{ fontSize: 11 }}>
+            <option value="edit">🔒 锁脸通道（edit · 约 4~5 分钟/套）</option>
+            <option value="t2i">⚡ 快档（t2i · 约 1 分钟/套，脸会漂）</option>
+          </select>
           <span style={{ fontSize: 11, color: 'var(--dim)' }}>{msg}{busy ? '' : `｜已有 ${items.length} 套`}</span>
+        </div>
+        <div style={{ fontSize: 11, color: 'var(--dim)', marginBottom: 8 }}>
+          锁脸通道把 <b>角色面部特写</b> 当硬参考（image2），衣服只按文字换；快档只喂参考图，实测同一个人会被画成另一个成年人。
+          8 套一次跑完约 35 分钟（首张含 4~6 分钟模型冷启动），中途可关窗口，任务在队列里继续。
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           {items.map(x => (
@@ -5115,9 +5130,9 @@ function WardrobeModal({ character, pid, refreshTasks, onClose }) {
 
 /* ---------- 角色锚点库：动作 / 表情 / 配饰 各 8 项（#381） ---------- */
 const LIB_TABS = [
-  ['action', '🎬 习惯动作', '同一张脸、同一套衣服，只换姿势：整袖、背手、按剑、拂袖…八项不重复'],
-  ['expression', '😐 常用表情', '胸像特写，只换眉/眼/嘴的肌肉变化：沉静、浅笑、压抑怒、震惊…八项不重复'],
-  ['accessory', '🎒 道具配饰', '佩剑、折扇、酒葫芦、玉佩、斗笠…八项不重复品类，可与动作/表情交叉搭配'],
+  ['action', '🎬 习惯动作', '同一张脸、同一套衣服，只换姿势：整袖、背手、按剑、拂袖…八项不重复。以角色面部特写作硬参考（image2），脸被钉死，只动身体'],
+  ['expression', '😐 常用表情', '胸像特写，只换眉/眼/嘴的肌肉变化：沉静、浅笑、压抑怒、震惊…八项不重复。直接把面部特写当底图低幅度重绘（denoise 0.45），五官/脸型/肤质全继承'],
+  ['accessory', '🎒 道具配饰', '佩剑、折扇、酒葫芦、玉佩、斗笠…八项不重复品类，可与动作/表情交叉搭配。同样以面部特写作硬参考（image2），换的是手里/身上的东西'],
 ]
 function LibraryModal({ character, pid, refreshTasks, onClose }) {
   const [tab, setTab] = useState('action')
@@ -5130,7 +5145,7 @@ function LibraryModal({ character, pid, refreshTasks, onClose }) {
     .then(r => setGroups(r.groups || {})).catch(e => setMsg(`读取失败：${e.message}`))
   useEffect(() => { loadL() }, [character.id])
   const gen = async (redo = false) => {
-    setBusy(true); setMsg(redo ? '重出这一类 8 项（约 9–12 分钟）…' : '补齐缺的项…')
+    setBusy(true); setMsg(redo ? `重出这一类 8 项（${tab === 'expression' ? '约 15 分钟' : '约 45 分钟'}，锁脸通道）…` : '补齐缺的项…')
     try {
       const r = await post(`/characters/${character.id}/library`, { lib: tab, redo })
       if (!r.task_id) { setMsg(r.skipped || '已齐'); setBusy(false); loadL(); return }
