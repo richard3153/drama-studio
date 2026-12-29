@@ -1245,6 +1245,28 @@ def _indoor_shot(shot) -> bool | None:
     return None
 
 
+def _gaze_down(shot, prompt: str = "") -> bool:
+    """这一镜要不要把视线钉在画面下方（低头 / 垂眼 / 看地面 / 盯手上的东西）。
+
+    【#P44 s2】卡写「头部向下倾斜，目光朝地面」，实际出成「回头看向镜头」。
+    判据只认**明确的向下视线**：低头、垂下眼、目光落在地面/手/纸上、俯视。
+    不认"抬头/看向远处/望向山峦"这类——它们本来就要看别处，不该被压。
+    """
+    txt = " ".join(str(getattr(shot, k, "") or "") for k in
+                   ("action", "subject_action", "blocking", "image_prompt"))
+    txt = (txt + " " + str(prompt or "")).lower()
+    if not txt.strip():
+        return False
+    up = ("抬头", "抬起眼", "仰头", "望向天空", "眺望", "looking up", "chin up", "head raised")
+    if any(k in txt for k in up):
+        return False
+    down = ("低头", "垂下眼", "垂眼", "目光朝地面", "目光落在地", "看着地面",
+            "看了眼自己的手", "盯着手", "俯视", "向下看", "目光向下",
+            "looking down", "eyes down", "head lowered", "head bowed",
+            "gaze downward", "staring at the floor", "looking at the ground")
+    return any(k in txt for k in down)
+
+
 def _shot_text_blob(shot) -> str:
     """这一镜所有可能描述环境的文字（用来找"窗"的证据）。"""
     keys = ("atmosphere", "blocking", "subject_action", "composition",
@@ -6867,6 +6889,19 @@ async def _gen_frame(db, task, shot: Shot, project: Project, *, frame_type: str,
     aneg = _action_tokens(shot, "negative")
     if aneg:
         neg += f", {aneg}"
+    # 【#P44 s2 现场】镜头卡写「头部向下倾斜，目光朝地面」，出图是「男孩回头看向镜头」——
+    # 近景/中景只要画里有一张正脸，底模默认把视线交给镜头（证件照惯性），
+    # 卡里的视线指令被当成氛围词吞掉。低头/垂眼类镜在负向点名"看镜头"那一族。
+    if _gaze_down(shot, prompt):
+        # 负向挡不住全部：底模对"眼睛的位置"更吃正向描述。正向把眼睑/下巴写死，
+        # 负向挡"看镜头"，两头夹住视线（P44 s2 第二版仍侧脸看观众）。
+        prompt = _insert_comp(
+            prompt,
+            "eyes cast down toward the floor, eyelids lowered, chin slightly tucked, "
+            "gaze directed away from the camera")
+        neg += (", looking at the camera, eye contact with the camera, facing the camera, "
+                "head raised, chin up, looking up, posing for the camera, "
+                "portrait pose, staring at viewer")
     # 【#355 P22 s7 现场】特写镜（人+道具占满画面）时，背景只剩边缘一条，
     # 模型会把"夜 + 霓虹"当成"港式夜市街"，室内唱片行被画成旺角马路
     # （货架变路边摊、窗外变街景）。场景名是硬事实，室内镜补一条负向把街景挡住。
