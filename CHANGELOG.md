@@ -1,3 +1,48 @@
+## 2026-12-29 三条拍板落地：默认 0.65 /「顺带锁脸」默认开 / 多人镜归属 + 服装色
+
+用户看完 d0.70 对照后拍三条：默认档换 **0.65**、「顺带锁脸」批量**默认勾选**、
+多人镜「人脸↔角色归属」**要做**；并指出 s1 上衣偏米白、不是棕麻色。
+
+### 一、默认档与勾选
+
+| 位置 | 改动 |
+|---|---|
+| `face_lock.py` | `FACE_LOCK_DENOISE = 0.70 → 0.65`（更保底、改动更小） |
+| `frontend/src/App.jsx` | `faceLock` 初值 `false → true`；勾选与「🔒 锁脸」chip 的 title 写明 0.65 档与多人镜行为 |
+
+### 二、多人镜归属（`face_lock.py` 重写）
+
+- `detect_faces_raw()`：`box/score/5 点 lms`，面积过滤（≥ 最大脸 40%）+ 按 x 排序；
+- `_arcface()` / `_align_112()` / `_embed()` / `ref_embedding()`：机上 `buffalo_l/w600k_r50.onnx`，
+  ArcFace 五点对齐 + L2 归一，带嵌入缓存；
+- `_assign_faces()`：余弦贪心匹配，`FACE_ID_MIN_SIM = 0.28`，一人只认一张脸；
+- `_lock_one()` 抽出单脸流程；`lock_frame()` 单人走老路，多人"归属 → 逐张锁"，meta 写
+  `mode: multi` + `faces[]`（`character`/`sim`/`face_box`/`crop`）；
+- **新增侧脸闸** `face_yaw()` + `FACE_MAX_YAW = 0.35`：正脸板重绘近侧脸会把脸"掰正"
+  （s11 陆小满 yaw −0.711，锁完眉更浓、颊更平），越界跳过并在 `note` 写明。
+
+实跑 s11（shot 116，苏见月 + 陆小满）：检出 2 张脸 → 苏见月 sim 0.517、陆小满 sim 0.302 →
+侧脸闸跳过陆小满 → `locked 1/2`。对照 `docs/screenshots/p44/24_multi_lock_ab.png`、
+`25_multi_lock_zoom.png`。
+
+### 三、服装颜色漂移（米白 → 棕麻）
+
+四档措辞探针（同 seed / 同工作流，只改文本，`docs/screenshots/p44/23_color_probe.png`）：
+原样 / 只换色名 / 只加 `dyed` / 前置 `costume colour locked` 全部仍是米黄；
+**只有服装段内加一句 `the tunic is dyed deep earthy brown all over` 才变回棕麻**（尺寸不变）。
+全改长句那版颜色也准，但词太长把景别挤掉、人被画小。
+
+落地（`character_bible.py`）：`_COLOR_TO_DYE` + `dye_name()` + `upgrade_colors()`（色名→染料色名，
+上衣补 `dyed`，白系不动）+ `dye_clause()`（整件染色陈述，褐色沿用探针逐字验证的措辞）；
+`bible_neg()` 补 `undyed natural linen / unbleached hemp colour / raw beige cotton / white undershirt`。
+主帧通道 `shot_service._look_tokens` 与 `bible_prompt`（锁脸/单人/合成）都调用。
+染色句只看上衣：拿下装颜色去说"袍衫染色"会把裴照的深蓝袍说成裤子的炭灰（踩过）。
+
+实跑 s1（任务 131）：棕麻短衫 + 棕带 + 棕裤 + 草鞋，锁脸 0.65（脸框 63×83）。
+残留：这一版人物偏左、景别比镜头卡略近，属构图/景别权重，另行处理。
+
+---
+
 ## 2026-12-29 脸区锁脸（方案 A）：只重绘脸，不动构图
 
 承接「返修后，人物细节还是有差异」和随后的「IPA 锁脸，是否能独立做？」。答案是能，
@@ -18,7 +63,7 @@
 对照条 `docs/screenshots/p44/20_faceid_probe.png`。
 
 同源通道另探：Qwen img2img `denoise 0.30 / 0.40` 几乎不动（等于没做），`0.65 / 0.80` 才把
-脸宽 / 下颌 / 眉位拉向资产板；0.80 更贴但略显老 → **默认 0.70**。
+脸宽 / 下颌 / 眉位拉向资产板；0.80 更贴但略显老 → 当轮默认 0.70，随后按用户拍板改 **0.65**。
 
 ### 二、落地物
 
@@ -35,7 +80,7 @@
 ### 三、跳过条件
 
 单人镜 + 只检出一张脸；脸框短边 ≥ 40px；有脸锁参考图；非片头/片尾集数卡。
-多人镜 v1 直接跳过并在 meta 写明原因（"哪张脸属于谁"像素级归属不可靠）。
+多人镜 v1 直接跳过并在 meta 写明原因；此限制已在上面「三条拍板落地」里补齐（ArcFace 归属 + 侧脸闸）。
 
 ### 四、实跑（P44 ep1 s1，768×1344，任务 129：脸框 58×76，裁片 131px）
 

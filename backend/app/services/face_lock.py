@@ -9,7 +9,7 @@
   denoise 0.35/0.50 × 告白白国漫V3 / 3D电商 四组，结果是**换了画风而不是换回这张脸**：
   脸变胖、唇变红、泥点被画成"刺青"——因为 ① FaceID 的 embedding 是真人脸训练的，
   3D 卡通风脸对它是分布外；② SDXL 与 Qwen 不是同一个渲染器，怎么调都不会"同源"。
-详见图 `docs/screenshots/p44/20_faceid_probe.png` 与 CHANGELOG「#P44-续三」。
+  详见图 `docs/screenshots/p44/20_faceid_probe.png` 与 CHANGELOG「#P44-续三」。
 
 本模块的做法（同源通道，零新模型）：
   ① `cv2.FaceDetectorYN`（yuNet，机上现成，零下载）在首帧上找人脸框；
@@ -19,13 +19,19 @@
      负面直接压"漂亮/大眼/红唇/尖下巴"这些美型偏置；
   ④ 按羽化椭圆贴回原帧，**其余像素一个都不改**。
 
-为什么 denoise 默认 0.70：0.30/0.40 几乎不改变脸型（等于没做），0.65 起脸宽/眉位开始跟资产板
-走，0.80 更贴但会略"显老"。0.70 是实测折中档（P44 s1：脸框 73x99）。
+为什么 denoise 默认 0.65：0.30/0.40 几乎不改变脸型（等于没做），0.65 起脸宽/眉位开始跟资产板
+走，0.80 更贴但会略"显老"。0.70 是更早的折中档，用户看过 0.65/0.70 两档对照后定了 **0.65**
+（改动更小、更保底）。
 
-已知边界（v1 刻意保守）：
-  · 只处理**单人镜且只检出一张脸**的镜头；多人镜像素级归属不可靠，宁可跳过并在 meta 里写明；
+多人镜（#403m）：按"人脸↔角色"做归属，再一张张锁。归属不靠站位猜，靠**人脸嵌入**：
+  同一套 `buffalo_l/w600k_r50.onnx`（ArcFace R50，机上现成）给"帧里的脸"和"角色脸锁参考图"
+  各算一个 512 维向量，余弦相似度贪心匹配，低于 `FACE_ID_MIN_SIM` 的不锁并写明原因；
+  画面左右顺序只用来做同名次冲突时的哨兵，不用来决定谁是谁。
+
+已知边界：
   · 脸区小于 ~40px 时上采样后信息不足，跳过（`FACE_MIN_PX`）；
-  · 贴回用椭圆羽化，靠近脸框的发梢/耳廓会带一点重绘痕迹，近距离特写镜收益最大。
+  · 贴回用椭圆羽化，靠近脸框的发梢/耳廓会带一点重绘痕迹，近距离特写镜收益最大；
+  · 多人镜的锁脸成本是"每张脸一次 848 img2img"，两人镜约为单人镜的两倍。
 """
 from __future__ import annotations
 
@@ -37,11 +43,17 @@ from sqlalchemy import select
 
 FACE_LOCK_WF = "face_lock_qwen.json"
 FACE_LOCK_SIDE = 848          # 脸区上采样边长：够 SDXL/Qwen 编进五官，又不至于让模型"重编场景"
-FACE_LOCK_DENOISE = 0.70      # 实测折中档（0.30/0.40 不动、0.65/0.80 才真的改脸型）
+FACE_LOCK_DENOISE = 0.65      # 用户定档：0.30/0.40 不动，0.65 起跟板走，0.80 略老
 FACE_CROP_FACTOR = 1.7        # 裁片边长 / 脸框长边：带住发髻与耳廓，太少会让脸"浮"在背景上
 FACE_MIN_PX = 40              # 脸框短边低于此值 → 信息不足，跳过
-FACE_MASK_PAD = 0.10          # 贴回椭圆的边距（相对裁片边长）
-FACE_MASK_BLUR = 0.04         # 贴回羽化半径（相对裁片边长）
+FACE_MASK_PAD = 0.10          # 贴回椭圆的边距（相对裁片边长，仅无脸框时兜底用）
+FACE_MASK_BLUR = 0.04         # 贴回羽化半径（相对裁片边长，仅无脸框时兜底用）
+FACE_ID_MIN_SIM = 0.28        # 人脸嵌入余弦相似度下限：低于它不认这张脸属于任何角色
+# 【#403m 实测】偏航角上限：yuNet 五点里"鼻尖 x 相对两眼中点的偏移 / 眼距"≈ yaw。
+# s11 双人镜实测 苏见月 0.265（浅侧，锁完还行）、陆小满 **-0.711**（接近正侧）——
+# 拿正脸资产板去重绘那张侧脸，模型把它"掰正"了：眉更浓、脸颊更平滑、侧脸被换成正面，
+# 反而离板更远。所以偏航超过 0.35 的脸直接跳过，只锁得住的那些。
+FACE_MAX_YAW = 0.35
 
 # yuNet 人脸检测模型：本机 ComfyUI 节点包里已经带了一份，零下载。
 _YUNET_CANDIDATES = (
@@ -50,6 +62,14 @@ _YUNET_CANDIDATES = (
     Path(r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\custom_nodes"
          r"\comfyui-vrgamedevgirl\assets\face_detection_yunet_2023mar (1).onnx"),
 )
+# ArcFace R50：insightface buffalo_l 里的识别模型，同样零下载（cv2.dnn 直接读 onnx）
+_ARCFACE_CANDIDATES = (
+    Path(r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\models\insightface"
+         r"\models\buffalo_l\w600k_r50.onnx"),
+)
+# ArcFace 标准五点模板（112×112）
+_ARC_TEMPLATE = ((38.2946, 51.6963), (73.5318, 51.5014), (56.0252, 71.7366),
+                 (41.5493, 92.3655), (70.7299, 92.2041))
 
 # 美型偏置的显式反面（这条负面是"脸像不像"的关键：模型默认会把人往"好看"推）
 BEAUTY_NEG = (
@@ -74,16 +94,29 @@ FACE_TAIL = ("close-up of the head and shoulders, matte stylized skin, "
              "soft even side light, one single face")
 
 
+# ---------------------------------------------------------------- 检测 / 识别
+
 def _detector():
-    import cv2
     for p in _YUNET_CANDIDATES:
         if p.exists():
             return p
     return None
 
 
-def detect_faces(image_path: str | Path) -> list[tuple[int, int, int, int]]:
-    """返回人脸框列表 [(x, y, w, h)]；没有检测器/没检出都返回空列表（调用方跳过即可）。
+def _arcface():
+    for p in _ARCFACE_CANDIDATES:
+        if p.exists():
+            import cv2
+            try:
+                return cv2.dnn.readNetFromONNX(str(p))
+            except Exception as e:  # 模型坏了就当没有，锁脸退化成"只检脸不认人"
+                print(f"[facelock] ArcFace 载入失败：{e}", flush=True)
+                return None
+    return None
+
+
+def detect_faces_raw(image_path: str | Path) -> list[dict]:
+    """检出人脸，返回 [{"box": (x,y,w,h), "score": s, "lms": ((x,y)*5)}]。
 
     【#403l】yuNet 在"书页/卷轴/扫帚"这类强纹理上会给出假脸，`score` 被一并取出并按
     面积做一次归并：比最大脸小 60% 以上的一律当误检丢掉，否则单人镜会被判成"多人镜"
@@ -103,19 +136,94 @@ def detect_faces(image_path: str | Path) -> list[tuple[int, int, int, int]]:
         _, faces = det.detect(bgr)
     if faces is None:
         return []
-    boxes = []
+    out = []
     for row in faces:
         x, y, w, h = [float(v) for v in row[:4]]
         score = float(row[-1]) if len(row) >= 15 else 1.0
         if score < 0.55 or w <= 2 or h <= 2:
             continue
-        boxes.append((int(x), int(y), int(w), int(h), w * h))
-    if not boxes:
+        lms = tuple((float(row[4 + i * 2]), float(row[5 + i * 2])) for i in range(5))
+        out.append({"box": (int(x), int(y), int(w), int(h)), "score": score,
+                    "lms": lms, "_area": w * h})
+    if not out:
         return []
-    boxes.sort(key=lambda b: -b[4])
-    biggest = boxes[0][4]
-    return [(x, y, w, h) for x, y, w, h, a in boxes if a >= biggest * 0.4]
+    out.sort(key=lambda d: -d["_area"])
+    biggest = out[0]["_area"]
+    out = [d for d in out if d["_area"] >= biggest * 0.4]
+    out.sort(key=lambda d: d["box"][0])       # 从左到右，便于日志与冲突哨兵
+    for d in out:
+        d.pop("_area", None)
+    return out
 
+
+def detect_faces(image_path: str | Path) -> list[tuple[int, int, int, int]]:
+    """只要人脸框（对外兼容旧调用），顺序从左到右。"""
+    return [d["box"] for d in detect_faces_raw(image_path)]
+
+
+def face_yaw(lms) -> float:
+    """五点定标人脸偏航：鼻尖 x 相对两眼中点的偏移 / 眼距（正脸≈0，正侧脸≈±0.7）。"""
+    try:
+        (l, r, n) = lms[0], lms[1], lms[2]
+        dist = ((float(l[0]) - float(r[0])) ** 2 + (float(l[1]) - float(r[1])) ** 2) ** 0.5
+        if dist < 1e-6:
+            return 0.0
+        return (float(n[0]) - (float(l[0]) + float(r[0])) / 2) / dist
+    except Exception:
+        return 0.0
+
+
+def _align_112(img: Image.Image, lms) -> "object":
+    """按 ArcFace 五点模板做相似变换，裁成 112×112（RGB ndarray）。"""
+    import cv2
+    import numpy as np
+    src = np.array(lms, dtype=np.float32)
+    dst = np.array(_ARC_TEMPLATE, dtype=np.float32)
+    M, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.LMEDS)
+    if M is None:
+        M = cv2.getAffineTransform(src[:3], dst[:3])
+    arr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+    aligned = cv2.warpAffine(arr, M, (112, 112), borderValue=0)
+    return cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB)
+
+
+def _embed(net, img: Image.Image, lms) -> "object | None":
+    import cv2
+    import numpy as np
+    if net is None:
+        return None
+    try:
+        aligned = _align_112(img, lms)
+        blob = cv2.dnn.blobFromImage(aligned, 1.0 / 127.5, (112, 112),
+                                     (127.5, 127.5, 127.5), swapRB=False)
+        net.setInput(blob)
+        v = net.forward().reshape(-1).astype(np.float32)
+        n = float(np.linalg.norm(v)) or 1.0
+        return v / n
+    except Exception as e:
+        print(f"[facelock] 嵌入失败：{e}", flush=True)
+        return None
+
+
+_EMB_CACHE: dict[str, object] = {}
+
+
+def ref_embedding(path: str | Path):
+    """角色参考图的人脸嵌入（按路径缓存）。取不到返回 None。"""
+    key = str(path)
+    if key in _EMB_CACHE:
+        return _EMB_CACHE[key]
+    vec = None
+    net = _arcface()
+    faces = detect_faces_raw(path)
+    if net is not None and faces:
+        with Image.open(path) as im:
+            vec = _embed(net, im.convert("RGB"), faces[0]["lms"])
+    _EMB_CACHE[key] = vec
+    return vec
+
+
+# ---------------------------------------------------------------- 裁片 / 贴回
 
 def _square_crop(img: Image.Image, box, factor: float = FACE_CROP_FACTOR):
     x, y, w, h = box
@@ -161,6 +269,8 @@ def _paste_back(frame: Image.Image, info, gen: Image.Image, box=None) -> Image.I
     return base
 
 
+# ---------------------------------------------------------------- 提示词
+
 def _strip_dirt(pos: str) -> str:
     """把正向里的 dirt/smudge 从句摘掉。
 
@@ -181,17 +291,15 @@ def _strip_dirt(pos: str) -> str:
     return ", ".join(out)
 
 
-def face_prompt(db, shot, ref_label: str = "image_1") -> tuple[str, str]:
-    """按角色圣经生成脸区提示词与负面。取不到就退回一句通用身份句。"""
+def face_prompt_for(db, shot, name: str, ref_label: str = "image_1") -> tuple[str, str]:
+    """按**指定角色**的圣经生成脸区提示词与负面。取不到就退回一句通用身份句。"""
     from . import character_bible as cb
     from ..db import Character
-    names = json.loads(shot.characters_json or "[]") \
-        if isinstance(shot.characters_json, str) else (shot.characters_json or [])
     pos = ""
     neg = ""
-    if isinstance(names, list) and names:
+    if name:
         c = db.scalars(select(Character).where(Character.project_id == shot.project_id,
-                                              Character.name == names[0])).first()
+                                              Character.name == name)).first()
         if c is not None:
             try:
                 slots = json.loads(c.prompt_json or "{}")
@@ -209,54 +317,99 @@ def face_prompt(db, shot, ref_label: str = "image_1") -> tuple[str, str]:
     return f"{_strip_dirt(pos)}, {FACE_TAIL}", ", ".join([x for x in (neg, BEAUTY_NEG) if x])
 
 
-async def lock_frame(db, comfy, shot, image_path: str | Path, *,
-                     denoise: float | None = None, on_stage=None) -> tuple[Path, dict]:
-    """对一帧做脸区锁脸。返回 (新图路径, 说明)；跳过时返回原路径与 {"skipped": 原因}。
-
-    **不改主链路**：新图另存 `*_lock.png`，调用方决定要不要把它当首帧。
-    """
-    src = Path(image_path)
-    if not src.exists():
-        return src, {"skipped": "图不存在"}
-    faces = detect_faces(src)
-    if not faces:
-        return src, {"skipped": "没检出人脸"}
-    if len(faces) > 1:
-        # 多人镜像素归属不可靠（谁的脸对应谁的角色），v1 宁可跳过也不猜
-        return src, {"skipped": f"检出 {len(faces)} 张脸，多人镜暂不处理"}
-    x, y, w, h = faces[0]
-    if min(w, h) < FACE_MIN_PX:
-        return src, {"skipped": f"脸太小（{w}x{h}px）"}
-
+def face_prompt(db, shot, ref_label: str = "image_1") -> tuple[str, str]:
+    """兼容旧调用：用本镜第一个角色。"""
     names = json.loads(shot.characters_json or "[]") \
         if isinstance(shot.characters_json, str) else (shot.characters_json or [])
-    if not isinstance(names, list) or len(names) != 1:
-        return src, {"skipped": "本镜不是单人镜"}
+    name = names[0] if isinstance(names, list) and names else ""
+    return face_prompt_for(db, shot, name, ref_label=ref_label)
 
-    from .shot_service import _char_ref_paths
-    refs = _char_ref_paths(db, shot, limit=1)
+
+def _char_faces(db, shot) -> list[tuple[str, str]]:
+    """本镜每个角色的脸锁参考图（缺失时退回同版正面立绘）。"""
+    from ..db import Character
+    try:
+        names = [str(x).strip() for x in json.loads(shot.characters_json or "[]")]
+    except Exception:
+        return []
+    out = []
+    for nm in names:
+        if not nm:
+            continue
+        c = db.scalars(select(Character).where(
+            Character.project_id == shot.project_id, Character.name == nm)).first()
+        if c is None:
+            continue
+        face = str(getattr(c, "face_lock_path", "") or "")
+        if face and Path(face).exists():
+            out.append((nm, face))
+            continue
+        from .shot_service import _latest_front_board
+        board = _latest_front_board(db, c.id)
+        if board:
+            out.append((nm, str(board)))
+    return out
+
+
+def _assign_faces(faces: list[dict], chars: list[tuple[str, str]]) -> list[dict]:
+    """人脸 → 角色 的贪心匹配（按余弦相似度从高到低）。
+
+    返回 [{"face": face, "name": name, "ref": path, "sim": float}]，只保留过了阈值的；
+    同一角色只认一张脸（同名次冲突时保留相似度更高的那张）。
+    """
+    net = _arcface()
+    if net is None or not chars:
+        return []
+    refs = [(nm, p, ref_embedding(p)) for nm, p in chars]
+    refs = [(nm, p, v) for nm, p, v in refs if v is not None]
     if not refs:
-        return src, {"skipped": "该角色没有脸锁参考图"}
-    ref = Path(refs[0])
+        return []
+    pairs = []
+    for fi, f in enumerate(faces):
+        try:
+            with Image.open(f.get("_src")) as im:      # 由 lock_frame 塞进来的原图路径
+                q = _embed(net, im.convert("RGB"), f["lms"])
+        except Exception:
+            q = None
+        if q is None:
+            continue
+        for nm, p, v in refs:
+            sim = float((q * v).sum())
+            pairs.append((sim, fi, nm, p))
+    pairs.sort(key=lambda t: -t[0])
+    used_f, used_n, out = set(), set(), []
+    for sim, fi, nm, p in pairs:
+        if sim < FACE_ID_MIN_SIM:
+            break
+        if fi in used_f or nm in used_n:
+            continue
+        used_f.add(fi)
+        used_n.add(nm)
+        out.append({"face": faces[fi], "name": nm, "ref": p, "sim": round(sim, 3)})
+    out.sort(key=lambda d: d["face"]["box"][0])       # 贴回顺序无所谓，日志按左右
+    return out
 
-    with Image.open(src) as _im:
-        frame = _im.convert("RGB")
+
+# ---------------------------------------------------------------- 单脸重绘 / 贴回
+
+async def _lock_one(comfy, frame: Image.Image, *, box, lms, ref: Path, pos: str, neg: str,
+                    denoise: float, work: Path, save_root: Path, tag: str, src_stem: str,
+                    on_stage=None) -> tuple[Image.Image, dict]:
+    """对**一张**脸做重绘并贴回，返回 (新帧, 说明)。异常向上抛，由调用方兜底。"""
+    x, y, w, h = box
     crop, info = _square_crop(frame, (x, y, w, h))
     if on_stage:
-        on_stage(f"锁脸：脸框 {w}x{h}，裁片 {crop.size[0]}px")
+        on_stage(f"锁脸{tag}：脸框 {w}x{h}，裁片 {crop.size[0]}px")
 
-    # 临时裁片落在项目目录下，便于复现/回看（不进 git）
-    work = src.parent / "_facelock"
     work.mkdir(parents=True, exist_ok=True)
-    init_local = work / f"{src.stem}_face.png"
+    init_local = work / f"{src_stem}_{tag}_face.png"
     crop.resize((FACE_LOCK_SIDE, FACE_LOCK_SIDE), Image.LANCZOS).save(init_local)
-    ref_local = work / f"{src.stem}_ref{ref.suffix or '.png'}"
+    ref_local = work / f"{src_stem}_{tag}_ref{ref.suffix or '.png'}"
     with Image.open(ref) as r:
         r.convert("RGB").resize((FACE_LOCK_SIDE, FACE_LOCK_SIDE), Image.LANCZOS).save(ref_local)
 
     init_name = await comfy.upload_image(init_local)
     ref_name = await comfy.upload_image(ref_local)
-    pos, neg = face_prompt(db, shot)
 
     wf = comfy.load_template(FACE_LOCK_WF)
     wf["9"]["inputs"]["image"] = init_name
@@ -265,20 +418,103 @@ async def lock_frame(db, comfy, shot, image_path: str | Path, *,
     wf["10"]["inputs"]["height"] = FACE_LOCK_SIDE
     wf["4"]["inputs"]["prompt"] = pos
     wf["4"]["inputs"]["negative_prompt"] = neg
-    wf["5"]["inputs"]["denoise"] = float(denoise or FACE_LOCK_DENOISE)
+    wf["5"]["inputs"]["denoise"] = float(denoise)
     wf["5"]["inputs"]["seed"] = 0
     outs = await comfy.run(wf, filename_prefix="drama_studio/face_lock",
-                           save_root=src.parent, on_stage=on_stage)
+                           save_root=save_root, on_stage=on_stage)
     if not outs:
-        return src, {"skipped": "ComfyUI 没有返回图"}
-
+        raise RuntimeError("ComfyUI 没有返回图")
     with Image.open(outs[0]) as g:
         merged = _paste_back(frame, info, g, box=(x, y, w, h))
-    dst = src.with_name(f"{src.stem.rstrip('_')}_lock{src.suffix or '.png'}")
-    merged.save(dst)
-    info_out = {"path": str(dst), "face_box": [x, y, w, h],
-                "denoise": float(denoise or FACE_LOCK_DENOISE),
-                "ref": str(ref), "crop": list(info)}
-    print(f"[facelock] 完成 {dst.name} denoise={info_out['denoise']}", flush=True)
-    return dst, info_out
+    return merged, {"face_box": [x, y, w, h], "denoise": float(denoise),
+                    "ref": str(ref), "crop": list(info)}
+
+
+# ---------------------------------------------------------------- 对外入口
+
+async def lock_frame(db, comfy, shot, image_path: str | Path, *,
+                     denoise: float | None = None, on_stage=None) -> tuple[Path, dict]:
+    """对一帧做脸区锁脸。返回 (新图路径, 说明)；跳过时返回原路径与 {"skipped": 原因}。
+
+    **不改主链路**：新图另存 `*_lock.png`，调用方决定要不要把它当首帧。
+    单人镜锁一张脸；多人镜先做"人脸↔角色"归属，再一张张锁（#403m）。
+    """
+    src = Path(image_path)
+    if not src.exists():
+        return src, {"skipped": "图不存在"}
+    faces = detect_faces_raw(src)
+    if not faces:
+        return src, {"skipped": "没检出人脸"}
+    for f in faces:
+        f["_src"] = str(src)
+
+    small = [f for f in faces if min(f["box"][2], f["box"][3]) < FACE_MIN_PX]
+    faces = [f for f in faces if f not in small]
+    # 【#403m 实测】侧脸不锁：正脸资产板重绘近侧脸 = 把脸"掰正"（s11 陆小满 yaw -0.711，
+    # 锁完眉毛变浓、脸颊变平，比不锁更不像）。把越界的脸摘出来，最后写进 meta。
+    profile = [f for f in faces if abs(face_yaw(f.get("lms"))) > FACE_MAX_YAW]
+    faces = [f for f in faces if f not in profile]
+
+    chars = _char_faces(db, shot)
+    if not chars:
+        return src, {"skipped": "该镜角色没有脸锁参考图"}
+    work = src.parent / "_facelock"
+    stem = src.stem.rstrip("_")
+    dn = float(denoise or FACE_LOCK_DENOISE)
+
+    if not faces:
+        if profile:
+            b = profile[0]["box"]
+            return src, {"skipped": f"只有侧脸（yaw {face_yaw(profile[0].get('lms')):.2f}，"
+                                    f"脸框 {b[2]}x{b[3]}px），正脸板重绘会把脸掰正"}
+        b = small[0]["box"] if small else (0, 0, 0, 0)
+        return src, {"skipped": f"脸太小（{b[2]}x{b[3]}px）"}
+
+    with Image.open(src) as _im:
+        frame = _im.convert("RGB")
+
+    # —— 单人镜：沿用"本镜第一个角色"的老口径，省一次嵌入 ——
+    if len(faces) == 1 and len(chars) == 1:
+        pos, neg = face_prompt_for(db, shot, chars[0][0])
+        frame, info = await _lock_one(comfy, frame, box=faces[0]["box"], lms=faces[0]["lms"],
+                                      ref=Path(chars[0][1]), pos=pos, neg=neg,
+                                      denoise=dn, work=work, save_root=src.parent, tag="p1", src_stem=stem,
+                                      on_stage=on_stage)
+        dst = src.with_name(f"{stem}_lock{src.suffix or '.png'}")
+        frame.save(dst)
+        info.update({"path": str(dst), "denoise": dn, "mode": "single"})
+        print(f"[facelock] 完成 {dst.name} denoise={dn}", flush=True)
+        return dst, info
+
+    # —— 多人镜（或单人镜但库里有多人）：先归属再逐张锁 ——
+    assign = _assign_faces(faces, chars)
+    if not assign:
+        return src, {"skipped": f"检出 {len(faces)} 张脸，但没匹配上任何角色（人脸嵌入未过阈值）"}
+
+    infos = []
+    for i, a in enumerate(assign):
+        pos, neg = face_prompt_for(db, shot, a["name"])
+        frame, info = await _lock_one(comfy, frame, box=a["face"]["box"], lms=a["face"]["lms"],
+                                      ref=Path(a["ref"]), pos=pos, neg=neg, denoise=dn,
+                                      work=work, save_root=src.parent, tag=f"p{i + 1}", src_stem=stem,
+                                      on_stage=on_stage)
+        info.update({"character": a["name"], "sim": a["sim"]})
+        infos.append(info)
+
+    dst = src.with_name(f"{stem}_lock{src.suffix or '.png'}")
+    frame.save(dst)
+    out = {"path": str(dst), "denoise": dn,
+           "mode": "multi" if (len(faces) + len(profile)) > 1 else "single",
+           "faces": infos, "detected": len(faces) + len(profile), "locked": len(infos)}
+    notes = []
+    if len(infos) < len(faces):
+        notes.append(f"检出 {len(faces)} 张正脸，只锁了 {len(infos)} 张（其余未匹配上角色）")
+    if profile:
+        notes.append("跳过 %d 张侧脸（yaw %s）" % (
+            len(profile), ", ".join(f"{face_yaw(f.get('lms')):.2f}" for f in profile)))
+    if notes:
+        out["note"] = "；".join(notes)
+    print(f"[facelock] 完成 {dst.name} 多人镜锁了 {len(infos)}/{len(faces) + len(profile)} 张脸"
+          f"{'（侧脸跳过 %d）' % len(profile) if profile else ''}", flush=True)
+    return dst, out
 

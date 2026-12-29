@@ -139,6 +139,96 @@ _SKIN_TAN_WORDS = ("tanned", "sun-tanned", "bronze", "olive", "weathered", "dusk
                    "dark skin", "tan skin")
 
 
+def _garment_colors(text: str) -> list[str]:
+    """从服装描述里挑出颜色词（只挑原文写到的，不编造）。"""
+    low = str(text or "").lower()
+    hits = []
+    for w in ("brown", "earth tone", "ochre", "khaki", "dark grey", "dark gray",
+              "black", "navy", "deep blue", "dark green", "maroon", "crimson",
+              "white", "cream", "ivory", "beige", "grey", "gray", "red", "green",
+              "blue", "yellow", "purple"):
+        if w in low:
+            hits.append(w)
+    return hits
+
+
+# ── 服装**颜色**：从"色名"升级为"染过的色" ─────────────────────────────────
+# 【P44·2026-12-29 第四轮 用户现场】s1 上衣出成米白，设定是 brown coarse-hemp（棕麻）。
+# 四档措辞探针（同 seed、同工作流，只改文本，图见 docs/screenshots/p44/23_color_probe.png）：
+#   A 原样 "brown coarse-hemp tunic"                → 米白/浅灰（错）
+#   B 全换成 "chestnut-brown dyed …" + 长锚句        → 棕，但人被画小了（词太长）
+#   C 提示词最前面加 "costume colour locked: …"      → 仍米白（前置句被稀释）
+#   D "brown dyed coarse-hemp tunic"（只加 dyed）    → 略深，仍偏米黄
+#   E "chestnut-brown coarse-hemp tunic"（只换色名）  → 仍米白
+#   G 服装段内加一句 "the tunic is dyed deep earthy brown all over" → **棕麻到位、尺寸不变**
+# 结论：Qwen 把 hemp/coarse 当"原色粗麻"（=米白/浅灰）先验，只有**明确的染色动词**
+# 才能覆盖它；只换色名或只加 dyed 都不够。所以服装段统一过一遍这里的两个函数。
+_COLOR_TO_DYE = {
+    "brown": "chestnut-brown", "dark brown": "dark chestnut-brown",
+    "grey": "slate grey", "gray": "slate grey", "dark grey": "charcoal grey",
+    "dark gray": "charcoal grey", "black": "ink-black", "blue": "indigo",
+    "deep blue": "indigo", "navy": "navy blue", "green": "moss green",
+    "dark green": "pine green", "red": "cinnabar red", "crimson": "crimson",
+    "maroon": "maroon", "yellow": "ochre", "khaki": "olive khaki",
+    "ochre": "ochre", "purple": "plum", "beige": "oatmeal",
+}
+# 白系不算"染色"（白麻衣本来就该是白的），不追加染色句也不改色名
+_WHITE_FAMILY = ("white", "cream", "ivory", "beige")
+
+
+def dye_name(color: str) -> str:
+    return _COLOR_TO_DYE.get(str(color or "").strip().lower(), "")
+
+
+def upgrade_colors(text: str, *, dye: bool = False) -> str:
+    """把服装描述里的笼统色名换成具体染料色名（brown → chestnut-brown）。
+
+    `dye=True` 时给第一个色名加 `dyed`（只给上衣用，下装/鞋不需要）。
+    已经带染料色名的（"chestnut-brown"）不会被二次替换。
+    """
+    t = str(text or "")
+    if not t:
+        return ""
+    # 先把已有的染料色名占位，避免 "chestnut-brown" → "chestnut-chestnut-brown"
+    holds: dict[str, str] = {}
+    for i, v in enumerate(sorted(set(_COLOR_TO_DYE.values()), key=len, reverse=True)):
+        if v and v.lower() in t.lower():
+            key = f"\x00{i}\x00"
+            holds[key] = v
+            t = re.sub(re.escape(v), key, t, flags=re.I)
+    for k, v in sorted(_COLOR_TO_DYE.items(), key=lambda kv: -len(kv[0])):
+        if k in _WHITE_FAMILY:
+            continue
+        pat = rf"(?<![\w-]){re.escape(k)}(?![\w-])"
+        if not re.search(pat, t, flags=re.I):
+            continue
+        t = re.sub(pat, v, t, flags=re.I)
+        if dye:
+            t = re.sub(rf"(?<![\w-]){re.escape(v)}(?![\w-])", f"{v} dyed", t,
+                       count=1, flags=re.I)
+            dye = False
+    for k, v in holds.items():
+        t = t.replace(k, v)
+    return t
+
+
+def dye_clause(text: str, *, noun: str = "garment") -> str:
+    """"整件都是染的"陈述句——这句才是把米白拉回棕麻的那一句。
+
+    只在原文写了非白系颜色时生成，白/米白/象牙色衣装返回空串。
+    褐色沿用探针 G 里**逐字验证过**的那句 "dyed deep earthy brown all over"；
+    其他色按染料色名生成。
+    """
+    cols = [c for c in _garment_colors(text) if c not in _WHITE_FAMILY]
+    if not cols:
+        return ""
+    base = cols[0]
+    if base.startswith("brown"):
+        return f"the {noun} is dyed deep earthy brown all over"
+    name = dye_name(base) or base
+    return f"the {noun} is dyed deep {name} all over"
+
+
 def bible_neg(bible: dict) -> str:
     """六层反向词（肤色 / 鞋 / 面料 / 束发 / 年龄体态）。空值不编造。"""
     if not bible:
@@ -164,6 +254,18 @@ def bible_neg(bible: dict) -> str:
     if any(k in top for k in ("hemp", "coarse", "patch", "worn", "linen", "cotton")):
         out.append("silk brocade robe, glossy satin, shiny synthetic fabric, "
                    "plastic costume")
+    # 【P44·2026-12-29 第四轮】服装**颜色**也会漂：设定是"brown coarse-hemp tunic"（粗麻褐衫），
+    # 首帧出来是**米白上衣**——形状、领型、裤、鞋都对，只有颜色不对。颜色词那几句在正向里
+    # 被后面的画风/光效词稀释掉了，这里按"原文真的写了非白色系"补反向，零成本。
+    _tops = _garment_colors(top)
+    _dark = [c for c in _tops if c not in ("white", "cream", "ivory", "beige")]
+    if _dark:
+        # 探针 G 的配套负面：Qwen 把 hemp/coarse 画成"原色未染麻布"，得把这条路堵掉；
+        # white undershirt 是同一张图里"外层深、里衬雪白"的来源。
+        out.append("white robe, cream-white tunic, ivory garment, off-white clothes, "
+                   "pale beige outfit, light grey robe, bleached linen shirt, "
+                   "undyed natural linen, unbleached hemp colour, raw beige cotton, "
+                   "white undershirt")
     if any(k in hair for k in ("bun", "topknot", "tied", "updo")):
         out.append("loose hair hanging over the eyes, shaggy unkempt hair")
     # 年轻角色反向：挡住"儿童比例"这条最常见的漂移路径（P44 陆小满十九岁被画成小孩）
@@ -300,9 +402,29 @@ def bible_prompt(bible: dict, ref_label: str = "image_1", *, wide: bool = False)
         bits.append(f"face: {bible['face']}")
     if bible.get("hair"):
         bits.append(f"hair: {bible['hair']}")
-    for k, label in (("top", "top"), ("bottom", "bottom"), ("shoe", "footwear")):
-        if bible.get(k):
-            bits.append(f"{label}: {bible[k]}")
+    # 【P44·2026-12-29 第四轮】服装两层过一遍 `upgrade_colors`：
+    # 笼统色名（brown）→ 染料色名（chestnut-brown），上衣再加一个 `dyed`。
+    # 依据见 `_COLOR_TO_DYE` 上方那段探针记录：Qwen 对 hemp/coarse 的原色先验很强，
+    # "染过的"是唯一能把它压下去的说法。
+    _top = upgrade_colors(bible.get("top") or "", dye=True)
+    _bot = upgrade_colors(bible.get("bottom") or "")
+    for k, label, val in (("top", "top", _top), ("bottom", "bottom", _bot),
+                          ("shoe", "footwear", bible.get("shoe") or "")):
+        if val:
+            bits.append(f"{label}: {val}")
+    # 【P44·2026-12-29 第四轮】服装颜色单独钉一句：颜色词夹在"领型/袖型/材质"长句里，
+    # 会被画风与光效词稀释（P44 s1 的 brown 粗麻衫出成米白上衣）。这里只列原文写到的颜色，
+    # 不做否定式的"not white"——否定从句交给 `bible_neg`。
+    _cols = _garment_colors(" ".join(str(bible.get(k) or "")
+                                     for k in ("top", "bottom", "shoe")))
+    if _cols:
+        bits.append("wardrobe colors: " + ", ".join(dict.fromkeys(_cols)) +
+                    ", keep these garment colors exactly")
+    # 探针 G 验证过的那一句：没有它，"chestnut-brown" 也会被画成米黄。
+    # 只看上衣——下装颜色（褐色裤子）会把"袍衫染色"说成裤子的颜色（裴照踩过）。
+    _dye = dye_clause(str(bible.get("top") or ""), noun="tunic")
+    if _dye:
+        bits.append(_dye)
     if bible.get("accessory"):
         bits.append(f"accessory: {bible['accessory']}")
     if bible.get("palette"):

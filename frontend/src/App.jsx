@@ -305,9 +305,10 @@ function BatchBar({ episodeId, onDone }) {
   const [grammar, setGrammar] = useState(null)   // 衔接体检结果（#136）
   const [vmodels, setVmodels] = useState([])
   const [vkey, setVkey] = useState(getVideoKey())
-  // 【#403】批量首帧顺带锁脸（方案 A 脸区重绘）。默认关：每镜多一次 Qwen img2img，
-  // 8G 上 +50~70s/镜；开了就不走链式接力（接力那条路不经过锁脸，等于一半镜头没锁）。
-  const [faceLock, setFaceLock] = useState(false)
+  // 【#403】批量首帧顺带锁脸（方案 A 脸区重绘）。默认**开**（用户定档）：
+  // 每镜多一次 Qwen img2img，8G 上 +40~70s/镜；开了就不走链式接力
+  // （接力那条路不经过锁脸，等于一半镜头没锁）。不想锁的可以手动取消。
+  const [faceLock, setFaceLock] = useState(true)
   // 轮询句柄存 ref：组件卸载（切页/切集）时必须清掉，否则每切一次就多留一个
   // 3 秒轮询，越切越多，最后并发十几个 /tasks/:id 请求，且往已卸载组件里 setState。
   const pollRef = useRef(null)
@@ -428,7 +429,7 @@ function BatchBar({ episodeId, onDone }) {
         </select>
         <span className="batch-div" />
         <span className="batch-label">批量补缺</span>
-        <label className="batch-check" title="顺带锁脸：每镜出完首帧后，只对脸区再做一次同源 Qwen img2img（参考图=该角色脸锁特写），把骨相拉回资产板；构图/服装/背景像素不动。代价：+50~70s/镜（24 镜约多 20~28 分钟），多人镜与脸太小的镜自动跳过；勾选后本批不走链式接力，保证口径一致">
+        <label className="batch-check" title="顺带锁脸（默认勾选）：每镜出完首帧后，只对脸区再做一次同源 Qwen img2img（denoise 0.65，参考图=该角色脸锁特写），把骨相拉回资产板；构图/服装/背景像素不动。代价：+40~70s/镜（24 镜约多 20~28 分钟）；多人镜会先按人脸嵌入做「人脸↔角色」归属再逐张锁（每人 +1 次重绘），脸太小的镜自动跳过；本批不走链式接力，保证口径一致">
           <input type="checkbox" checked={faceLock} onChange={e => setFaceLock(e.target.checked)} />
           顺带锁脸 <span className="dim">(+20~28 分钟)</span>
         </label>
@@ -7909,7 +7910,7 @@ function CanvasPage({ project }) {
                             🎭 参考{shot && (shot.characters || []).length ? ` ${shot.characters.length}` : ''}
                           </button>
                           <button className="cv-chip" title="重出首帧" disabled={!!busy} onClick={() => regenFrame(n)}>↻ 首帧</button>
-                          <button className="cv-chip" title="首帧 + 锁脸：出完首帧后只对脸区再做一次同源 Qwen img2img（参考图=本角色脸锁特写），把骨相拉回资产板；构图/服装/背景不动，约 +1 分钟。多人镜/脸太小的镜会自动跳过" disabled={!!busy} onClick={() => regenFaceLock(n)}>🔒 锁脸</button>
+                          <button className="cv-chip" title="首帧 + 锁脸：出完首帧后只对脸区再做一次同源 Qwen img2img（denoise 0.65，参考图=本角色脸锁特写），把骨相拉回资产板；构图/服装/背景不动，约 +1 分钟。多人镜按人脸嵌入做「人脸↔角色」归属后逐张锁；脸太小的镜自动跳过" disabled={!!busy} onClick={() => regenFaceLock(n)}>🔒 锁脸</button>
                           <button className="cv-chip" title="Blender previz 重搭体块（真机位，顺带导出 3D 场景 GLB）" disabled={!!busy} onClick={() => regenWhite(n)}>🧱 Previz</button>
                           <button className="cv-chip" title="生成九宫格候选（分镜页选格）" disabled={!!busy} onClick={() => regenGrid(n)}>⊞ 九宫</button>
                         </div>

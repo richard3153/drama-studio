@@ -3213,6 +3213,21 @@ def _look_tokens(db, shot: Shot, max_chars: int = 860, subject_text: str = "") -
                     if _pc:
                         seg = f"{_pc} {seg}"
                         print(f"[P44] {c.name} 服装补主色：{_pc}", flush=True)
+                # 【P44·2026-12-29 第四轮】色名升级 + "整件染色"陈述句。
+                # 只在服装槽原文写了非白系颜色时生效（白麻衣本来就是白的）。
+                # 依据：四档措辞探针，见 `character_bible._COLOR_TO_DYE` 上方记录——
+                # 只换色名不够、只加 dyed 也不够，必须有一句明确的染色陈述。
+                if key == "clothing" and seg:
+                    try:
+                        from . import character_bible as _cbb
+                        seg = _cbb.upgrade_colors(seg, dye=True)
+                        _dye = _cbb.dye_clause(str(slots.get("clothing") or ""),
+                                               noun="tunic")
+                        if _dye and _dye.lower() not in seg.lower():
+                            seg = f"{seg}, {_dye}"
+                            print(f"[P44] {c.name} 服装染色句：{_dye}", flush=True)
+                    except Exception as _e:
+                        print(f"[P44] 服装染色句失败 {_e}", flush=True)
                 if key == "hair" and seg and not _has_any(seg, _HAIR_STYLE_WORDS):
                     seg = f"{seg}, tied back"
                     print(f"[P44] {c.name} 发型补形制：tied back", flush=True)
