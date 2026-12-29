@@ -119,5 +119,27 @@ check("guide 列出原型中文名", "仙尊" in g and "白月光" in g)
 neg = ct.negative_extra()
 check("负向挡网红脸", "influencer" in neg and "no bone structure" in neg)
 
+print("⑩ 别名只看「名字+描述」窗口，不被剧本正文带偏")
+# 2026-12-30 沈鹤年现场：evidence = 描述 + 整集剧本，正文里"转向师父沈鹤年"的
+# 「师父」把他判成了仙尊，凭空补了 white jade crown / silver hairpin
+boatman = {"identity": "male, middle aged, master/elder", "ethnicity": "chinese",
+           "appearance": "tall, slender build, late 40s",
+           "face": "angular face, deep-set eyes, subtle lines of age",
+           "hair": "long, dark hair tied back",
+           "clothing": "deep indigo flowing robe, dark trousers, simple dark sandals",
+           "expression": "calm steady gaze", "pose": "standing straight, arms relaxed at sides",
+           "palette": "indigo, black"}
+desc = "male, middle aged, master/elder，tall, slender build, late 40s，long, dark hair tied back，de"
+script = "△ 沈砚的目光从剑上移开，转向师父沈鹤年。\n沈鹤年:(平静) 砚儿，你撑住了。"
+out10, k10 = ct.harmonize(dict(boatman), desc + " " + script)
+check("剧本里的「师父」不再把人判成仙尊", k10 == "baseline_male_ancient", k10)
+check("不再凭空补玉冠银簪", not out10.get("accessories"), out10.get("accessories"))
+check("长袍仍是自己的", out10["clothing"] == boatman["clothing"], out10["clothing"])
+check("名字+描述里的人设词仍然命中",
+      ct.harmonize({}, "小美，典型白月光")[1] == "bai_yue_guang")
+out11, k11 = ct.harmonize({}, "沈鹤年 修仙门派的长老，白衣胜雪")
+check("空白角色仍吃整套原型（含配饰）",
+      k11 == "xian_zun" and out11.get("accessories") == "white jade crown, silver hairpin", k11)
+
 print("\n结果：" + ("全部通过" if not fails else f"{len(fails)} 项失败 → {fails}"))
 sys.exit(1 if fails else 0)

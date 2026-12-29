@@ -349,6 +349,30 @@ _FACE_ANCHORS = (
 _FILL_KEYS = ("identity", "appearance", "face", "hair", "makeup",
               "clothing", "accessories", "pose", "palette")
 
+# 装扮类槽位：角色已经有具体造型时不许用原型覆盖/填充（见 harmonize 里的说明）
+_COSTUME_KEYS = ("identity", "appearance", "hair", "clothing", "accessories",
+                 "pose", "palette")
+
+# 别名匹配只看「名字 + 描述」这一小段，不把整段剧本当人设：
+# 本项目描述落库实测 90 字，100 字窗口装得下名字+描述，装不下后面的剧本正文
+# （正文里"转向师父沈鹤年"的「师父」曾把老船夫判成仙尊，补出玉冠银簪）
+_MATCH_WINDOW = 100
+
+
+def _match_scope(text: str) -> str:
+    """把"角色是谁"的信号从一坨文本里切出来：取第一行、且不超过窗口字数。"""
+    s = str(text or "")
+    for sep in ("\n", "△"):
+        if sep in s:
+            s = s.split(sep, 1)[0]
+    return s[:_MATCH_WINDOW].strip()
+
+
+def _dressed(slots: dict) -> int:
+    """角色是否已经被写过具体造型：identity/clothing/hair 里填了几样。"""
+    return sum(1 for k in ("identity", "clothing", "hair")
+               if str((slots or {}).get(k) or "").strip())
+
 # ── 兜底基线：没有命中任何原型的角色，也不能交一张平均脸 ──────────────────
 # 实测（2026-12-30，项目 45 三个角色）：沈砚写成 `oval face, sharp features,
 # faint scar on cheek`、沈鹤年写成 `angular face, deep-set eyes, subtle lines of age`
@@ -490,11 +514,17 @@ def harmonize(slots: dict, text: str = "", key: str = "",
     """
     out = dict(slots or {})
     tpl = get(key) if key else None
+    # 【2026-12-30 沈鹤年现场】别名匹配只能看"这个角色是谁"，不能看整部剧本。
+    # `sanitize_asset_slots` 的 evidence 是「描述 + 全部已写集的剧本正文」，几千字；
+    # 正文里随便一句"转向师父沈鹤年"就含别名「师父」→ 老船夫被判成仙尊，凭空长了
+    # `white jade crown, silver hairpin`（沈鹤年第一次重渲就是这么被污染的）。
+    # 描述在 evidence 里排最前（本项目实测 90 字），所以只看开头那 100 字，剧本正文进不来。
     if tpl is None:
-        tpl = match(text or " ".join(str(out.get(k) or "")
-                                     for k in ("identity", "description", "appearance", "face")),
-                    out)
+        _t = _match_scope(text) or " ".join(
+            str(out.get(k) or "") for k in ("identity", "description", "appearance", "face"))
+        tpl = match(_t, out)
     if tpl is None and allow_baseline:
+        # 基线判年代要看得宽一点（剧本里的仙/宗/宫是有效证据），这里给全文
         tpl = _baseline(out, text)
     if tpl is None:
         return out, ""
@@ -505,9 +535,19 @@ def harmonize(slots: dict, text: str = "", key: str = "",
             return out, ""
     except Exception:
         pass
+    # 「这个角色是否已经被设计过」按**进来时**的槽位判一次，不能边填边算
+    # （边算的话补完 identity/hair 就成了"已设计"，后面的 clothing/accessories 被误跳过）
+    _d0 = _dressed(out)
     for k in _FILL_KEYS:
         want = str(tpl["slots"].get(k) or "").strip()
         if not want:
+            continue
+        # 【2026-12-30】装扮类槽位（身份/发型/服装/配饰/姿态/配色/体型）只在角色
+        # **还没被设计过**时才补：identity/clothing/hair 里已有两样、说明这个人是
+        # 有具体造型的（沈鹤年＝深靛长袍的老船夫），此时把原型的 `white jade crown,
+        # silver hairpin` 塞进空的 accessories，就是给穷人戴玉冠。结构类（face/makeup）
+        # 照补——那才是"去平均脸"的正题。
+        if k in _COSTUME_KEYS and _d0 >= 2:
             continue
         cur = str(out.get(k) or "").strip()
         if not cur:

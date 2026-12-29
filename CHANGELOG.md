@@ -63,10 +63,39 @@ API：`GET /api/cast-templates`、`POST /api/characters/{cid}/cast-template`（`
 旧板是平均脸 → 写的是 `square jaw face`；脸换成"长窄脸"后它仍留在槽位里，提示词自相矛盾。
 `harmonize` 现在一旦换脸就清掉 `face_visual`，交给下次出图时 VL 按新板重新反读。
 
-### 七、边界
+### 七、第二个验证对象：沈鹤年（含两个真 bug）
+
+沈鹤年（P45 老船夫 / 沈砚的师父，9 键、`makeup` 与 `accessories` 都空）套同一条基线重渲，
+`docs/screenshots/p46/05_shen_henian_sheet_ab.png`（整张三视图）、`04_shen_henian_face_ab.png`（脸区）：
+
+| 维度 | 改前 `angular face, deep-set eyes, subtle lines of age` | 改后 |
+|---|---|---|
+| 脸型 | 宽、下颌角方、面中平 | 窄长脸、下颌线清晰 |
+| 颧骨 | 平 | 有支撑、不过度外扩 |
+| 眼 | 圆、上睑厚 | 窄长（凤眼走向）、眼窝更深 |
+| 唇 | 偏厚 | 上唇变薄 |
+| 年龄痕迹 | `subtle lines of age` | **保留**（按记忆点逐段接回） |
+| 服装/发型/版式 | 深靛长袍、长发束起、四格 | 完全一致 |
+
+**坑①：剧本正文污染别名匹配。** 第一次重渲凭空多出
+`accessories: white jade crown, silver hairpin`。不是原型乱写：`sanitize_asset_slots` 把
+「描述 + 整集剧本」当匹配文本喂给 `harmonize`，正文里"转向师父沈鹤年"的「师父」是 `xian_zun`
+的别名 → 老船夫被判成仙尊，空的 `accessories` 被玉冠银簪补上。
+修：`_match_scope()` 只取第一行且 ≤100 字（描述落库实测 90 字，剧本正文进不来）；
+**基线判年代仍看全文**，剧本里的仙/宗/宫仍是有效证据。
+
+**坑②：装扮类槽位不能"只补空"。** 已有深靛长袍 + 束发的长辈，`accessories` 空是"他不戴东西"，
+不是"没写完"。修：按**进来时**的槽位算 `_dressed`（identity/clothing/hair 填了几样），≥2 就
+不让原型填身份/发型/服装/配饰/姿态/配色，只补 `face`/`makeup`；空白角色仍吃整套原型。
+
+两条都进了 `scripts/test_cast_templates.py` 第 ⑩ 组，现 **72 项断言全过**。
+
+### 八、边界
 
 原型库只补"脸/妆/发"的结构，不替代服装设定；出图质量最终仍取决于底模。
 UI 演示时对沈鹤年套用过一次「仙尊」（保底模式），已按原 `prompt_json` 字节数（405）还原，P45 资产未改动。
+沈鹤年改前槽位快照 `backend/data/p45_c13_snapshot.json`（未跟踪）；新版角色板
+`p45_portrait13_sheet_901239475.png` / `..._face_901239475.png`，旧版 `..._2004364170.png` 保留。
 
 ---
 
