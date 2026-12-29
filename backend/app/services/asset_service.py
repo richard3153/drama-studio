@@ -1417,6 +1417,12 @@ def _wardrobe_prompt(slots: dict, preset: str, outfit_en: str, palette: str, era
             "the original garment is fully replaced and gone: no part of the old clothing remains, "
             "no translucent overlay, no second layer of fabric, no overlapping skirt or hem, "
             "only one single opaque layer of clean cloth on the whole body",
+            # 【2026-12-29 修·参考图泄漏】image2 是脸特写（近景、和全身图不同尺度），2511 会把它
+            # 当成"画面里的第二个对象"拓印成一大团半透明头像（禾禾宗门制服/战斗劲装实测，左后方
+            # 整片淡影 = image2 的脸）。必须显式声明它只是脸部参考、不许出现在画面里。
+            "image 2 is a face reference only: do not paint image 2 itself into the picture, "
+            "no large face, no half-transparent head, no portrait outline, no second head anywhere, "
+            "the background stays empty plain light grey with nothing but the single figure",
             "full body, standing straight, front view, arms relaxed at the sides, single figure, "
             "whole figure in frame with space above the head and below the feet",
             "soft even lighting, the face is clearly rendered with natural eyes, nose and mouth",
@@ -1579,7 +1585,9 @@ async def generate_character_wardrobe(db, task, params: dict) -> dict:
                                            "afterimage, a second figure, "
                                            "outline of the original clothing, "
                                            "two layers of clothing, translucent garment, "
-                                           "see-through skirt, overlapping hem, double outfit",
+                                           "see-through skirt, overlapping hem, double outfit, "
+                                           "large face in the background, ghost face, faded head, "
+                                           "portrait of the reference image, collage",
                                          front, (face if face and Path(face).exists() else None),
                                          832, 1216, seed, save_root, prefix, timeout=1800)
             else:

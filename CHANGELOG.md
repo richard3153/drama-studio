@@ -40,10 +40,27 @@ SCRFD 量脸框 → 按 4:5 外扩到"头 + 颈肩"（`pad=0.9`）→ 宽 >900 �
 负向补 `two layers of clothing / translucent garment / see-through skirt / overlapping hem / double outfit`。
 重出后下半身干净（单层、不透视）。
 
-**实测汇总（项目 43 / 禾禾 / RTX 4070 Laptop 8G / guofeng_ink）**：
-衣橱 edit 单张 252~345 s 锁脸成功；动作 edit 337 s 锁脸成功；配饰（同 edit 路线）未单测；表情 i2i 108 s 锁脸成功。
-未解：动作通道仍有左侧雾状重影人形（负向压不住，属 edit 工作流层面）；衣橱词表 `daily` 写的是 `a simple everyday long robe`，
-与立绘的「斜襟短衫 + 长裤」不是同一形制，锁脸后形制按词表走 —— 要改形制得改 `WARDROBE_ANCIENT` 词条或服装拆解卡。
+**⑤ 修 edit 通道"双层衣服"残影 + "参考图泄漏成大头"**
+
+两个不同的假影，都在 `char_qwen_edit_multi.json` 这条链路上出现（模板是 `EmptyLatentImage` + `denoise 1.0`，
+即"按两张参考重新画"，不是拿立绘当 init 的真编辑）：
+
+- **双层衣服**：长袍裙摆和原裤装同时出现，下半身一片半透明叠加。正向补「旧衣整件消失、只有一层不透明布」，
+  负向补 `two layers of clothing / translucent garment / see-through skirt / overlapping hem / double outfit`。
+- **参考图泄漏**：image2 是近景脸特写、和全身图不同尺度，2511 会把它当"画面里的第二个对象"拓印成
+  一大团半透明头像（宗门制服 / 战斗劲装实测，左后整片淡影就是 image2 的脸）。正向加
+  「image 2 只作脸部参考，不许把 image 2 画进画面，不许大头/半透明头/第二颗头，背景只有单人」，
+  负向加 `large face in the background / ghost face / faded head / portrait of the reference image / collage`。
+
+实测（禾禾 8 套全量重出 + 定点重出 4 槽）：**8/8 同一张脸**，脸部与脸锁同尺度 `sim` 0.49~0.80
+（偏低的是身上还带淡灰晕、SCRFD 抠到两处所致）；假影从"一大团人头"降到"淡灰水痕"，宗门/寝衣/厚裘
+三张仍能看到边缘淡影。逐张见 `docs/img/_wardrobe_lock8.png`。
+
+**实测汇总（项目 43 / 禾禾 / RTX 4070 Laptop 8G / guofeng_ink）**
+衣橱 edit 单套 252~345 s（暖机），8 套全量 8/8 锁脸；动作 edit 337 s 锁脸成功（仍有左侧雾状人形重影）；
+配饰与动作同一条 edit 路线，本轮未单测；表情 i2i 108 s 锁脸成功。
+未解：衣橱词表 `daily` 写的是 `a simple everyday long robe`，与立绘的「斜襟短衫 + 长裤」不是同一形制，
+锁脸后形制按词表走 —— 要改形制得改 `WARDROBE_ANCIENT` 词条或服装拆解卡。
 
 ## 2026-12-29 修：角色衣橱弹窗整排裂图（p=undefined）
 
