@@ -505,11 +505,24 @@ def scene_part_prompt(slots: dict, preset: str, part: str, lifelike: bool = True
     if part == "plan":
         # 顶视平面草图：这是工具图，故意不吃画风锁 —— 套上 anime/3D 词会变成插画版
         # 的"俯视图"，家具比例全丢。用中性制图语言。
+        # 【P45·2026-12-29】户外场景不能画成室内平面图：P45 场景 13「归墟海畔」
+        # （海边悬崖 + 石灯塔）的平面格出的是一张**带房间隔墙、桌椅、卫生间**的
+        # 室内户型图——那句 "walls, door openings, furniture footprints" 是写死的。
+        # 外景改画场地平面：海岸线 / 崖边 / 礁石 / 路径 / 主体建筑基座轮廓。
+        if _interior:
+            return ", ".join(x for x in (
+                f"simple top-down floor plan of {space}",
+                "thin clean pencil line drawing on warm beige paper",
+                "walls, door openings, furniture footprints and the main aisle drawn as simple outlines",
+                "orthographic top view, flat technical drawing, muted beige and grey palette",
+                "no perspective, no shading", elems) if x)
         return ", ".join(x for x in (
-            f"simple top-down floor plan of {space}",
+            f"simple top-down site plan of {space}",
             "thin clean pencil line drawing on warm beige paper",
-            "walls, door openings, furniture footprints and the main aisle drawn as simple outlines",
+            "open-air site layout: coastline, cliff edge, rock outcrops, footpath and the "
+            "footprint of the main structure drawn as simple outlines",
             "orthographic top view, flat technical drawing, muted beige and grey palette",
+            "no interior room partitions, no furniture footprints, no floor tiles",
             "no perspective, no shading", elems) if x)
 
     # detail：材质与光影微距（场景板右下格）

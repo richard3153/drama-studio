@@ -545,7 +545,11 @@ def _flatten_slots(entity: dict) -> str:
 
 _NONHUMAN_RE = re.compile(
     r"monster|creature|faceless|no face|no facial|undead|corpse|claw|bony|"
-    r"pale skin|灰色皮肤|怪物|灰人|无脸|无五官|骨爪|无皮|非人", re.I)
+    r"pale skin|灰色皮肤|怪物|灰人|无脸|无五官|骨爪|无皮|非人|"
+    # 【P45·2026-12-29】英文 identity 写 `non-human, ageless, sea spirit` 时旧表一处都不命中，
+    # 于是走了人类模板：P45 ep1 s1 的水鬼被配上 `light warm skin tone` 画成一个有皮肤的女人。
+    r"\bnon-?human\b|\bspirit\b|\bghost\b|\bwraith\b|\bapparition\b|\bphantom\b|"
+    r"\belemental\b|\bdemon\b|\bbeast\b|\bskeleton\b|妖|鬼|灵体|魂魄", re.I)
 
 # 【#388-AE】非人爪约束的两道闸（见 `_nonhuman_clause`）
 _NONHUMAN_CLAUSE_MARK = "the claws and hands are bare bone"
@@ -3148,7 +3152,7 @@ async def generate_outline(db, task, params: dict) -> dict:
     prompt = (
         f"创意/大纲（设定基线，逐字遵守，不得改写人名与道具）：\n{idea}\n\n"
         f"题材/风格：{_genre_txt}\n"
-        f"全剧共 {n} 集，每集 1-2 分钟竖屏短剧。\n"
+        f"全剧共 {n} 集，每集 1-3 分钟竖屏短剧。\n"
         f"{golden.template_block(_tpl)}\n"
         "请按上面的创意拆集，输出 JSON。"
     )
@@ -3394,7 +3398,14 @@ SCRIPT_FORMAT_SYSTEM = (
     + golden.episode_beat_plan(90) + "\n"
     "（若本集按 60s 剪，把 pressure/turn 各压一镜、cliff 提前到 50s 即可，"
     "但 0-3s 钩子与集尾卡点都不可省。）\n"
-    "2分钟竖屏短剧约 800-1200 字，2-4 个场景，结尾必须留强钩子。直接输出剧本文本。\n"
+    # 【P45·2026-12-29】时长口径从"只认 2 分钟"放宽到 1-3 分钟：
+    # 旧文案写死「2分钟约 800-1200 字」，用户在项目里要 1-3 分钟时模型只会写 2 分钟的量，
+    # 三分钟集只能靠拆解硬拉镜头，节奏就塌了。90 秒仍是卡点基线（beat_plan(90)），
+    # 长集按下面第二句各加一拍。
+    "1-3 分钟竖屏短剧：2 分钟量约 800-1200 字，1-3 分钟档按 800-1800 字写，"
+    "2-4 个场景，结尾必须留强钩子。直接输出剧本文本。\n"
+    "（要做 2-3 分钟的长集，就把 pressure/turn 各加一拍、cliff 后移到 150s 附近，"
+    "0-3s 钩子与集尾卡点都不可省。）\n"
     # 【#359】字数硬下限：P23 玄幻仙侠只写了 529 字（8 个动作行、一条对白都没有），
     # 拆解出 8 镜、成片 29 秒 —— S 级精品短剧要求 60~180 秒，一集戏根本立不起来。
     # 光写"约 800-1200 字"小模型会当成建议，所以要写成不许破的底线，并给出"怎么补"。

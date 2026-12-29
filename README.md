@@ -2093,6 +2093,96 @@ seed 是 `(角色 ID × 100003 + 槽位 × 7919) % 2^31-1` 派生的：同角色
 
 ---
 
+## 本轮（#395–#402，2026-12-29）电影写实 × 古装玄幻仙侠 60 集冒烟：八处缺陷，含一次"自己人杀自己人"
+
+新开 **P45《归墟灯》**（`cinematic_film` + `xuanhuan_xianxia`，9:16，60 集 × 每集 1–3 分钟），
+从建项目一路跑到首帧批量，按"问题驱动"逐个定位并修掉 8 处。剧本与设定为**原创**（守灯人替亡魂点灯、
+师父以命封镇蚀月），不改编任何现存作品——这条写进了 `projects.description`，也是本项目版权合规的落点：
+流水线里没有"仿某片"的入口，风格只走 `style_preset` 的摄影语言，世界观只走原创大纲。
+
+| 阶段 | 实跑结果 |
+|---|---|
+| 建项目 | `POST /api/projects` → id **45**，`style_preset=cinematic_film`、`genre=xuanhuan_xianxia` |
+| 60 集大纲 | 任务 #133，`60/60`，集 id 65…124 |
+| ep1 剧本 | 任务 #134，**1458 字**（标准影视格式，结尾落在断剑浮现陌生纹路） |
+| ep1 拆解 | 任务 #135，**29 镜 / 100 秒**（含 idx 0 片头卡、idx 28 片尾卡） |
+| 候选 → 实体 | `POST /api/projects/45/confirm-candidates` → Character 12/13/14、Scene 13、Prop 19，任务 #136–#140 |
+| 资产板 | 角色 3 张（含脸锁副图）+ 场景 1 + 道具 1，任务 #141/#142 补跑后全 done |
+| 首帧批量 | `POST /api/episodes/65/batch-frames`（`face_lock=true`、`denoise=0.65`、`candidates=1`）→ 任务 #144 |
+
+**① 非人角色被喂了一整套"人形美型词"（`beauty.py`）。** 水鬼是 `non-human / sea spirit`，
+但 `subject_tokens()` 只看"是不是 plain"，于是提示词里出现 `refined elegant form, luminous detail,
+clear highlights, handsome`，镜头侧再补一句 `light warm skin tone`。修法：新增 `_NONHUMAN_KW` 与
+`is_nonhuman(slots)`，在 `is_plain` 之前先判非人 → 换成 `clear readable silhouette, consistent surface detail`。
+实测同一镜提示词：
+
+```
+改前  … clear highlights, light warm skin tone …
+改后  … clear readable silhouette, consistent surface detail, non-human, ageless,
+        sea spirit, amorphous, fluid form, constantly shifting …
+```
+
+**② 肤色词是无条件注入的（`shot_service._face_marks`）。** 原写法 `out.append(skin or "light warm skin tone")`
+——取不到肤色也必须给一句。非人镜里这就等于硬塞人类肤色。改成"取到才 append"，取不到且 `is_nonhuman`
+成立时闭嘴。
+
+**③ 拆解的非人识别只认中文（`script_service._NONHUMAN_RE`）。** 认 `monster|creature|非人`，
+但设定里写的是英文 `non-human`，于是水鬼走人类模板，被配上五官和肤色。补 `non-human / spirit / ghost /
+wraith / apparition / phantom / elemental / demon / beast / skeleton / 妖 / 鬼 / 灵体 / 魂魄`。
+
+**④ 时长口径写死"每集 1–2 分钟"（`script_service`）。** 大纲 prompt 与 `SCRIPT_FORMAT_SYSTEM`
+里都是 `每集 1-2 分钟` / `2 分钟约 800-1200 字`，与本轮"1–3 分钟"直接冲突。改成 `1-3 分钟`，
+并补一句"长集把 pressure/turn 各加一拍、cliff 后移到 150s"。ep1 实测落 100 秒 / 1458 字，在口径内。
+
+**⑤ 外景的"平面布局格"被画成室内户型图（`design_board.scene_part_prompt`）。** 归墟海畔是外景，
+平面格却画出隔墙、家具脚印、卫生间地砖——模型把 `top-down plan` 一律理解成 floor plan。按 `_interior`
+分流：外景改画 `simple top-down site plan` + `coastline, cliff edge, rock outcrops, footpath and the
+footprint of the main structure` + `no interior room partitions, no furniture footprints, no floor tiles`。
+重出后（任务 #143）平面格变成海岸线 + 礁石 + 建筑基座轮廓。
+
+**⑥ 质检把氛围光点当"多出来的东西"（`frame_qc` extra）。** s1 场景卡写着 `distant spectral lights
+drifting over the water`，VL 报的多余物是「远处绿色光点」——镜头卡正文是英文，中英 2-gram 兜不住，
+于是每一镜都要为"画面里有盏灯/一点幽光"judged 死一次。口径按 #330 的火把先例扩到发光物：
+`光点|光斑|光晕|灯火|磷光|幽光|鬼火|微光|亮光|流光|光`，一律不算多余物。
+
+**⑦ 纯声音动作被当成"拍错事"（`frame_qc` content）。** 镜头卡写「水鬼发出尖锐的、如同水流摩擦的嘶鸣」
+——这是**声音**指令，画面上合理做法就是走向镜头张着嘴，于是内容判据必判"拍的不是卡写的事"。
+与 #203（音效不驱动画面）同一口径：把声音片段从卡里剔掉，剩下的视觉核不足 6 字就记 `unknown`
+（不计满分、进待复核），不判死。
+
+**⑧ 守望脚本把自己人一分钟杀一次（`scripts/run_backend.vbs`）。** 本轮最贵的一个坑：
+出图时 uvicorn 事件循环被同步任务占住，`/api/system` 几秒不答 → watchdog 判"后端死了" → 每分钟起一个
+新实例；新实例绑 8766 必然失败退出，**但它在启动阶段会做"把遗留 running 任务标 interrupted"** ——
+于是正在跑的首帧批量被自家人连杀三次（每次都停在 s2/s3 合成）。修法：`netstat` 看到 8766 处于
+`LISTENING` 就直接退出——**端口在听 = 有人活着**，活着但忙不是死。`uvicorn_err.log` 里那串
+`[Errno 10048]` 就是这些"抢输的僵尸实例"留下的证据。
+
+**⑨ 多人镜的外观词块没有归属标记，两个人被画成一个人（`shot_service._look_tokens`）。**
+ep1 s2/s3 的首帧提示词实际长这样：
+
+```
+… Shen Yan 's lips move, refined elegant form, luminous detail, clear highlights, male,
+simple dark robe, warm skin, short, non-human, ageless, sea spirit, amorphous, fluid form …
+```
+
+前半截是沈砚（人类男性），后半截是水鬼（非人海绵体），中间**没有任何归属标记**，
+于是 `male / warm skin / short` 被模型读成水鬼的外观——非人角色被画成人类男子。
+修法：多人镜给每个角色的词块加一句序数标签（`the first figure: …` / `the second figure: …`），
+不动既有的 `person N is … in image_N` 身份句，也不吃单人镜的预算。
+注意：提示词是**落库**的，这条要等下次 `rebuild-prompts` 才会落到已拆解的镜头上。
+
+界面截图（`docs/screenshots/p45/`）：`01_projects.png` 项目中心、`05_script.png` 剧本工作台
+（风格锁 / 颜值层 / 题材词库 / 60 集分页）、`02_assets.png` 资产库（3 角色 + 1 场景 + 1 道具，
+含锚点与"生成中预览"实时窗）、`03_storyboard.png` 分镜页（29 镜时间轴 + 片头集数卡 + 队列状态）、
+`04_config.png` 后台配置（模型档位 / 参考链路 / H3 参数）。
+
+**照实写的剩余问题**：多人镜 `image_prompt` 有拼接语病（动作句末尾名词被外观词块劈开，如
+`… shifts his gaze from the broken sword towards, Shen Henian, refined elegant form …`，模型仍能解析）；
+水鬼资产板画成了人形女子，与镜头侧已改的非人外形词继续漂；60 集大纲约 ep40 之后从"具体灯下奇案"
+退化成抽象哲学叙述，缺可拍事件与对白（重写成本高，待定）；首帧 QC 的 `content` 判据在本片误杀率偏高
+（s2/s4 均判"拍的不是卡写的事"）。
+
+
 ## 本轮（#370–#376，2026-12-24）MiniMax-H3 模型包补齐：五项落地，一项实测后默认关
 
 `Comfy-Org/MiniMax-H3` 官方 40 个文件 **535.4 GB**，D 盘只剩 523 GB ——「全量下载」这个前提本身不成立。

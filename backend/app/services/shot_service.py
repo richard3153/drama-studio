@@ -3044,6 +3044,8 @@ def _face_marks(slots: dict) -> str:
             if _f and not any(_f.lower() in x.lower() for x in out):
                 out.append(_f)
         # 肤色：从 makeup / appearance 推，缺省给一个中性值，保证全片同一色温词
+        # 【P45·2026-12-29】非人形（水鬼/妖/灵体）没有肤色这回事：给"light warm
+        # skin tone"会把海灵画成有皮肤的活人。命中非人形且槽位里没写肤色词时直接跳过。
         skin = ""
         make = str((slots or {}).get("makeup") or "").lower()
         for keys, en in (("porcelain", "porcelain skin"), ("fair", "fair skin"),
@@ -3052,7 +3054,16 @@ def _face_marks(slots: dict) -> str:
             if keys in low or keys in make or keys in str((slots or {}).get("appearance") or "").lower():
                 skin = en
                 break
-        out.append(skin or "light warm skin tone")
+        if skin:
+            out.append(skin)
+        else:
+            try:
+                from ..beauty import is_nonhuman as _isnh
+                _nh = _isnh(slots)
+            except Exception:
+                _nh = False
+            if not _nh:
+                out.append("light warm skin tone")
         return ", ".join(x for x in out if x)
     except Exception:
         return ""
@@ -3168,6 +3179,19 @@ def _look_tokens(db, shot: Shot, max_chars: int = 860, subject_text: str = "") -
             _single = len(names) == 1
             _SEG_CAP = 5 if _single else 4
             _WORD_CAP = 18 if _single else 14
+            # 【P45·2026-12-29 现场】多人镜的外观词块是**平铺**的，两个角色的词会被
+            # 模型当成同一个人的描述：ep1 s2/s3 首帧提示词变成
+            #   "…, refined elegant form, luminous detail, clear highlights, male,
+            #    simple dark robe, warm skin, short, non-human, ageless, sea spirit …"
+            # 前半截是沈砚（人类男性），后半截是水鬼（非人海绵体），中间没有任何
+            # 归属标记 —— 于是"male / warm skin / short"被读成水鬼的外观，
+            # 水鬼被画成一个人形男子。修法：多人镜给每个角色的词块加一句归属标签，
+            # 只用序数、不动既有的 "person N is … in image_N" 句。
+            _fig_lbl = ""
+            if not _single:
+                _fig_lbl = ("the first figure" if names.index(n) == 0
+                            else "the second figure")
+            _lbl_done = False
             for key in _keys:
                 raw = str(slots.get(key) or "")
                 # 【2026-12-07 冒烟实测】这里原先只取 `split(",")[0]`，即**每个槽位
@@ -3232,6 +3256,9 @@ def _look_tokens(db, shot: Shot, max_chars: int = 860, subject_text: str = "") -
                     seg = f"{seg}, tied back"
                     print(f"[P44] {c.name} 发型补形制：tied back", flush=True)
                 if seg and seg.lower() not in ", ".join(bits).lower():
+                    if _fig_lbl and not _lbl_done:
+                        seg = f"{_fig_lbl}: {seg}"
+                        _lbl_done = True
                     bits.append(seg)
                 # 固定面部标记（痣 / 疤 / 肤色）单独补一次：这三项是跨镜身份识别的锚，
                 # 一旦被预算挤掉就会"同一角色不同镜不同脸"。

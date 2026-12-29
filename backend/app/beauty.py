@@ -139,6 +139,23 @@ PLAIN_SHORT = ("clear readable facial features, matte natural skin, "
                "plain honest expression")
 
 
+# 【P45·2026-12-29】非人形角色（水鬼/妖/灵体/兽）不许吃人形美型词与肤色词。
+# 现场：项目 45 ep1 s1 的水鬼提示词是 `refined elegant form, luminous detail,
+# light warm skin tone`——「暖白肤色」把一团海灵画成了有皮肤的活人。
+_NONHUMAN_KW = ("non-human", "nonhuman", "spirit", "ghost", "monster", "beast",
+                "demon", "undead", "skeleton", "puppet", "elemental", "apparition",
+                "妖", "鬼", "灵体", "兽", "妖灵", "魂魄")
+NONHUMAN_SHORT = "clear readable silhouette, consistent surface detail"
+
+
+def is_nonhuman(slots: dict) -> bool:
+    """设定是不是非人形（只读 identity / etype / appearance，避免误伤正常人）。"""
+    slots = slots or {}
+    blob = " ".join(str(slots.get(k) or "") for k in
+                    ("identity", "etype", "kind", "appearance")).lower()
+    return any(k in blob for k in _NONHUMAN_KW)
+
+
 def is_plain(slots: dict) -> bool:
     """角色设定是否是"普通长相/不修边幅"——这类角色不能叠美型词。"""
     slots = slots or {}
@@ -182,6 +199,9 @@ def subject_tokens(level: str, slots: dict, short: bool = False) -> str:
     """
     if level not in ("glow", "fresh"):
         return ""
+    # 非人形优先：妖/鬼/灵体连"普通人的脸"都没有，给中性轮廓词
+    if is_nonhuman(slots):
+        return NONHUMAN_SHORT
     if is_plain(slots):
         return PLAIN_SHORT
     key = (level, _gender(slots))

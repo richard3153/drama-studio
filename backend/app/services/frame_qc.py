@@ -1327,6 +1327,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # 否则每一镜都要因为"画面里有盏灯"被判死。
     _LIGHT_CARRIER = re.compile(r"火把|油灯|灯笼|蜡烛|烛台|灯台|火盆|壁灯|提灯|马灯|灯")
     extras = [e for e in extras if not _LIGHT_CARRIER.search(str(e or ""))]
+    # 【P45 s1 现场·2026-12-29】发光/光斑类一律不算多余物。
+    # 归墟海畔的镜，场景卡写着 `distant spectral lights drifting over the water`，
+    # 镜头卡正文是英文，VL 却把远处的幽绿光点报成「远处绿色光点」这个中文多余物——
+    # 中英不互通于是 2-gram 兜不住。光点/光斑/幽光属于**氛围层**，和火把同一性质：
+    # 它们几乎不可能是"拍错的东西"，判死只会让每一镜都白烧一次重出。
+    _GLOW_WORD = re.compile(r"光点|光斑|光晕|灯火|磷光|幽光|鬼火|微光|亮光|流光|光")
+    extras = [e for e in extras if not _GLOW_WORD.search(str(e or ""))]
     # 【#342】非人角色的「爪」不算多余物、也不算"人工机械件"。
     # P21 s20（怪物骨爪扣喉·特写）连续两轮被判"多出机械手 / 机械手是人工的"，
     # 而提示词里早就写了 `the claws are bare bone and living grey skin, organic growth,
@@ -1377,6 +1384,19 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
     # 改看它有没有跟动作/场景对得上的名词（雨/玻璃/车厢…），对不上也只记提示。
     _empty_desc = bool(re.search(r"无主要人物|没有人物|无人|无人物|看不到人|only the (scene|environment)",
                                  seen_action))
+    # 【P45 s1 现场·2026-12-29】纯声音动作不是"一帧能拍的事"。
+    # 镜头卡写的是「水鬼发出尖锐的、如同水流摩擦的嘶鸣」——这是一条**声音**指令，
+    # 画面上合理的做法就是走向镜头张着嘴，于是内容判据必然判"拍的不是卡写的事"。
+    # 口径与 #203（音效不驱动画面）一致：把声音片段从卡里剔掉，剩下的视觉核太短
+    # 就记 unknown（不计满分、进待复核），不判死。
+    _SOUND_ONLY = re.compile(r"尖啸|嘶鸣|嘶吼|嚎叫|惨叫|长鸣|低吟|呜咽|作响|响起|轰响|"
+                             r"发出.{0,8}(声|响|鸣|吼|啸)|(声|响)(响|起)")
+    _want_visual = ""
+    if want:
+        _segs = [s for s in re.split(r"[，,；;。、]", want) if s.strip()]
+        _vis = [s for s in _segs if not _SOUND_ONLY.search(s)]
+        _want_visual = "，".join(_vis).strip()
+    _sound_only = bool(want) and bool(_SOUND_ONLY.search(want)) and len(_want_visual) < 6
     if is_empty_shot and (_empty_desc or len(seen_action) < 8):
         items.append({"k": "content", "ok": True,
                       "why": "空镜：VL 未描述画面内容（问的是人物动作），内容判据不适用"})
@@ -1414,6 +1434,10 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         if not _hit and _same_verb:
             items.append({"k": "action", "ok": True,
                           "why": f"近义改写成同一动作（{'、'.join(_same_verb)}）：{seen_action[:24]}"})
+        elif not _hit and _sound_only:
+            items.append({"k": "content", "ok": True, "st": "unknown",
+                          "why": f"卡写的是声音（{want[:16]}），单帧取证不到，声音归音频层"})
+            _unverified.append("content")
         elif not _hit and _prop_use_hit(want, seen_action, expect_props):
             # 【P44】卡写"双手握住扫帚柄，刷毛接触地面"，VL 复述成"蹲着扫地" ——
             # 握（抓组）与扫（不在动词表）不同组，2-gram 也零命中（扫地/扫帚 不共享二连），

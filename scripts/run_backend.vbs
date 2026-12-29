@@ -30,10 +30,30 @@ Function IsUp()
   On Error GoTo 0
 End Function
 
+Function PortBusy()
+  ' 只看端口有没有人在听，不问它答得快不快。
+  Dim e
+  On Error Resume Next
+  Set e = sh.Exec("cmd /c netstat -ano -p TCP | findstr LISTENING | findstr :8766")
+  PortBusy = (Trim(e.StdOut.ReadAll()) <> "")
+  Err.Clear
+  On Error GoTo 0
+End Function
+
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 
 If IsUp() Then
+  WScript.Quit 0
+End If
+
+' 2026-12-29（P45 现场）：**活着但忙**的后端不能被当成死的。
+' 出图/出视频时 uvicorn 事件循环被同步任务占住，/api/system 可能几百毫秒到几秒不答，
+' IsUp() 于是判 false，watchdog 每分钟起一个新实例；新实例绑 8766 必然失败退出，
+' 但它在**启动阶段**会做「把遗留 running 任务标成 interrupted」——于是正在跑的任务
+' 被自家人一分钟杀一次（P45 首帧批量连挂三次、每次都停在 s2 合成就是这个）。
+' 端口在听 = 有实例活着 → 直接退出，绝不落 startup 逻辑。
+If PortBusy() Then
   WScript.Quit 0
 End If
 
