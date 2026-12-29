@@ -981,6 +981,13 @@ async def generate_portrait_composed(db, task, params: dict) -> dict:
         prompt = character_view_prompt(slots, preset, view, lifelike, full)
         # 【#391】背视图单独加"脸不许朝镜头"的负向（见 CHAR_VIEW_NEG_BACK）
         _vn = _view_neg + (f", {CHAR_VIEW_NEG_BACK}" if view == "back" else "")
+        try:                                     # 【P44】异性骨相压掉（见 gender_neg）
+            from ..style_presets import gender_neg as _gneg
+            _g = _gneg(slots)
+            if _g:
+                _vn += f", {_g}"
+        except Exception:
+            pass
         overrides = {
             "positive_text": prompt,
             "negative_text": _vn,

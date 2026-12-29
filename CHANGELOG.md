@@ -1,3 +1,30 @@
+## 2026-12-29 P44 3D国风玄幻喜剧 60 集冒烟：性别判定从模型手里夺回归剧本
+
+用户口径：3D 国风 + 玄幻仙侠 + 搞笑，60 集 × 1 分钟，原创无版权风险，跑链路查问题并修。
+
+**① 主角性别错判：提示词改了不等于生效，改成用剧本人称硬判**（`script_service`）
+
+- 现场：ep1 拆解把十九岁男杂役陆小满写成 `identity: female, outer disciple servant` / `hair: simple braid`，
+  三视图与首帧全变女弟子，只能整集重出。
+- 第一次修（提示词）：`_PREFILL_RULES["character"]` 前置"性别必须先判后写"+ 人称判据；outline 的角色 brief 要求"男/女，XX岁，"开头。
+  重跑拆解 5 分钟 done（命中 `data/llm_cache`），**结果仍是 female** —— 本地 4B 模型对中性名字稳定猜女性。
+- 真修法：新增 `_gender_evidence()`（扫剧本中"含该名字的行"，数男向词/女向词定性别）+ `_force_gender()`
+  （改写 identity 首词、male 遇 `braid/bun/hairpin` 换短发）。实测 `陆小满 male / 裴照 male / 苏见月 female`，
+  重跑后 identity / hair / `_char_looks` 三处同步为 male。
+
+**② 性别对了脸还是小生脸：3D 底模缺"骨相锚"**（`style_presets`）
+
+- 现场：苏见月正向已有 `beautiful woman`，出图仍与男主同款脸（同眉骨/下颌/肩宽）。
+- 修法：`GENDER_CUES`（female：soft rounded jawline / delicate cheekbones / slender feminine figure / female body proportions；
+  male 镜像）+ `GENDER_NEG`（female 负向点名 male / boyish face / adam's apple / flat chest / broad shoulders），
+  接入 `character_view_prompt`、`assemble_character_design_prompt` 与角色视图负向。重出 task 102 复核通过。
+
+**③ 配饰被当衣服穿**：提示词固定前缀 `wearing ` 遇到账簿/玉碟/扫帚成了"穿着账簿"，改中性前缀 `accessory: `。
+
+**④ 60 集大纲四轮迭代**：基调锁（禁维度/频率/熵增）→ 150-300 字硬指标 → 标题查重（过严时 60 集只收 29 集，
+放宽到原名 LCS≥7 / 去场景词后≥6）→ 60/60，约 30 分钟。遗留：11–56 集标题仍偏"地点+物件"模板。
+
+**⑤ 截图与文档**：十页 + 后台配置七页重截至 `docs/screenshots/p44/`；README 增补本轮章节。
 ## 2026-12-29 口径：衣橱 / 习惯动作 / 道具配饰 锁死面部特写，常用表情在脸特写基础上微调
 
 用户口径原文：「服装、习惯动作、道具配饰应该锁死人物面部特写；常用表情应该在人物面部特写的基础上进行微调。」

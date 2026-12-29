@@ -551,6 +551,46 @@ CHAR_VIEW_NEG = ("headshot, portrait crop, bust shot, close-up, upper body only,
 CHAR_SINGLE_SPEC = ("single character, full body, front facing, plain background, "
                     "no other characters, no text")
 
+# 【P44】性别锚：光写 "female"/"beautiful woman" 压不住 3D 国风底模的默认脸。
+# P44 实测：苏见月槽位是 `female, senior disciple` + "beautiful woman, delicate refined
+# facial features"，出图仍是与男主几乎同款的小生脸（同眉骨、同下颌、同肩宽）——
+# 原因是槽位里的 `oval face, sharp features, stern expression` 与 "senior disciple"
+# 一起把脸推向中性，而正向里没有任何"女性骨相"的硬词，负向也没有"男性特征"。
+# 所以性别要双向钉：正向给骨相/体型词，负向点掉异性特征。
+GENDER_CUES = {
+    "female": ("female face, soft rounded jawline, delicate cheekbones, slender feminine "
+               "figure, narrow shoulders, female body proportions"),
+    "male": ("male face, defined jawline, flat chest, masculine figure, "
+             "male body proportions, broader shoulders"),
+}
+GENDER_NEG = {
+    "female": ("male, man, boy, boyish face, masculine jaw, beard, moustache, stubble, "
+               "adam's apple, flat chest, broad shoulders, muscular male torso"),
+    "male": ("female, woman, girl, feminine face, soft jawline, breasts, makeup, "
+             "long eyelashes, slender female waist, wide hips"),
+}
+
+
+def gender_of(slots: dict) -> str:
+    """从槽位 identity 读性别（male/female/空）。"""
+    ident = str((slots or {}).get("identity") or "").strip().lower()
+    if ident.startswith("female"):
+        return "female"
+    if ident.startswith("male"):
+        return "male"
+    return ""
+
+
+def gender_clause(slots: dict) -> str:
+    """性别正面锚（空性别返回空串）。"""
+    return GENDER_CUES.get(gender_of(slots), "")
+
+
+def gender_neg(slots: dict) -> str:
+    """性别负面向（压掉异性骨相，空性别返回空串）。"""
+    return GENDER_NEG.get(gender_of(slots), "")
+
+
 # 【#388-R】风格级的"照片味"负向：正向提示词一律不写 no X（会稀释正向权重），
 # 该被压掉的东西只走 negative。原来 guofeng_3d 把 "not a photograph, no real skin pores"
 # 写在 style_lock 里，等于拿正向预算去说一句否定；game_cg 反过来缺这条，
@@ -1831,13 +1871,19 @@ def character_view_prompt(slots: dict, preset_key: str, view: str,
         _prop_anchor = ""
     parts = [VIEW_SPEC[view], _prop_anchor, s["style_lock"]]
     eth = ethnicity_token(slots)
+    _gcue = gender_clause(slots)          # 【P44】性别骨相锚紧跟 identity，权重够高
+    _gput = False
     for key in ("identity", "appearance", "face", "hair", "clothing", "makeup",
                 "accessories", "expression", "pose"):
         v = _take(slots, key)
         if v:
             parts.append(v)
-        if key == "identity" and eth:
-            parts.append(eth)
+        if key == "identity":
+            if eth:
+                parts.append(eth)
+            if _gcue and not _gput:
+                parts.append(_gcue)
+                _gput = True
     palette = _take(slots, "palette")
     if palette:
         parts.append(f"color palette: {palette}")
@@ -1977,6 +2023,10 @@ def assemble_character_design_prompt(slots: dict, preset_key: str,
             parts.append(v)
         if key == "identity" and eth:
             parts.append(eth)
+        if key == "identity":                      # 【P44】性别骨相锚紧跟身份
+            _gc = gender_clause(slots)
+            if _gc:
+                parts.append(_gc)
     # palette 不再注入：原设配色（青/绯）与"灰粗布"服装词冲突，
     # 实测会把粗布长衫染成青色/墨绿（2026-11-27）
     #
@@ -1985,7 +2035,7 @@ def assemble_character_design_prompt(slots: dict, preset_key: str,
     # 的信息来源，不给它们位置等于按钮点了不出效果。六槽全空时不占 token。
     for key, label in (("face", ""), ("expression", "expression: "),
                        ("makeup", "makeup: "), ("appearance", "build: "),
-                       ("pose", "posture: "), ("accessories", "wearing ")):
+                       ("pose", "posture: "), ("accessories", "accessory: ")):
         v = _clip_n(_take(slots, key), 6)
         if v and beauty == "glow" and key == "appearance":
             from .beauty import body_soften

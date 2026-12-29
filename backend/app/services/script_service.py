@@ -2960,6 +2960,103 @@ def _restrained_genre(genre, idea: str, tpl: str = "") -> bool:
     return sum(1 for k in _RESTRAINED_IDEA_KW if k in text) >= 2
 
 
+# 【P44】基调锁：喜剧/沙雕类创意，批次续写时最容易丢调性。
+# 实测 60 集 3D 国风玄幻喜剧：前 22 集还是「抢灵果 / 御剑科目三」的土味闹剧，
+# 第 23 集起被写成「维度坍塌 / 共振频率 / 熵增的终极代价」——因为补齐批次只带
+# 「最近 6 集摘要 + genre key」，摘要越抽象越滚越抽象，创意里的喜剧基调整段丢失。
+_COMEDY_KW = ("喜剧", "搞笑", "轻喜", "沙雕", "爆笑", "欢乐", "笑点", "闹剧")
+
+
+def _comedy_tone(idea: str) -> str:
+    """创意里带喜剧诉求时返回基调锁文本，否则空串（不干扰正剧/悬疑题材）。"""
+    text = str(idea or "")
+    if not any(k in text for k in _COMEDY_KW):
+        return ""
+    return (
+        "\n基调锁（最高优先级，与设定守恒同级，违反即废稿）：\n"
+        "· 本剧是喜剧。每一集必须落地成一个**具体场景里的具体闹剧**"
+        "（谁抢了谁的灵果、膳堂断粮怎么凑、御剑考试挂科、灵兽走丢满山找），"
+        "笑点靠人物对话、反应和物理闹剧（摔、滑、砸、认错人）产生；\n"
+        "· 严禁用「维度 / 频率 / 共振 / 熵增 / 虚空 / 高维 / 维度坍塌 / 血脉觉醒」"
+        "这类抽象科幻词替代剧情，也不许把冲突升级成宇宙级灾难；\n"
+        "· 反派可以强、可以狠，但落点仍是宗门日常里的琐事（考核、名额、灵田、门规），"
+        "不许中途改写成正剧或末世向；\n"
+        "· 每集标题要具体、带物件或动作（「御剑的尴尬」可以，「维度回响」不行）；"
+        "标题句式必须变化，禁止连续用「X的『Y』与Z的W」这一种模板。"
+    )
+
+
+# 【P44】创意文本里的英文双引号会把「输出 JSON」带歪：
+# 创意写「佩剑名"昭雪"」，模型照抄进 JSON 字符串 → 裸引号把字段切断，
+# 解析只能保住前半句（实测人物表停在「佩剑名」）。这里成对替换成中文引号。
+_DQ_RE = re.compile(r'"([^"\n]{1,40})"')
+
+
+def _dequote_dq(s: str) -> str:
+    return _DQ_RE.sub(lambda m: f"「{m.group(1)}」", str(s or ""))
+
+
+def _title_key(s: str) -> str:
+    """标题归一化：去引号/标点/空白，用于查重。"""
+    t = re.sub(r"[\s“”\"'‘’「」『』：:，,、。.！!？?—\-（）()《》]+", "", str(s or ""))
+    return t
+
+
+# 标题里的「场景词 + 虚词」：剥掉后剩下的才是事件本体（灵果争夺战 / 烟火失控）。
+_SCENE_WORDS = ("藏经阁", "试炼场", "御剑场", "膳堂", "灵田", "山门", "宗门大比", "大比",
+                "秘境", "祭典", "外门", "内门", "山下", "后山", "禁地")
+
+
+def _title_core(k: str) -> str:
+    t = str(k or "")
+    for w in _SCENE_WORDS:
+        t = t.replace(w, "")
+    for w in ("的", "与", "和", "上", "中", "里", "再", "之", "了", "又", "前", "后"):
+        t = t.replace(w, "")
+    return t
+
+
+def _lcs_len(a: str, b: str) -> int:
+    """最长公共子串长度（60 集规模下 O(n*m) 足够快）。"""
+    if not a or not b:
+        return 0
+    best = 0
+    prev = [0] * (len(b) + 1)
+    for ch in a:
+        cur = [0] * (len(b) + 1)
+        for j, bc in enumerate(b, 1):
+            if ch == bc:
+                cur[j] = prev[j - 1] + 1
+                if cur[j] > best:
+                    best = cur[j]
+        prev = cur
+    return best
+
+
+def _title_taken(title: str, taken: set[str]) -> bool:
+    """标题是否与已有分集撞车（同场景换词也算撞车）。
+
+    判据分两层：① 归一化后完全同名/互相包含；② 先剥掉场景词与虚词
+    （「膳堂的灵果争夺战」→「灵果争夺战」），再比公共子串。
+    只比原名会漏掉「山门祭典上的烟火失控」vs「山门祭典的烟火失控与青砖的最终归宿」这类。
+    """
+    k = _title_key(title)
+    if not k:
+        return True
+    if k in taken:
+        return True
+    core = _title_core(k)
+    for t in taken:
+        if k in t or t in k:
+            return True
+        if _lcs_len(k, t) >= 7:
+            return True
+        tc = _title_core(t)
+        if core and tc and (core in tc or tc in core or _lcs_len(core, tc) >= 6):
+            return True
+    return False
+
+
 async def generate_outline(db, task, params: dict) -> dict:
     """一句话/大纲 → 高概念 + 人物小传 + 分集大纲。params: {project_id, idea, num_episodes, genre?}
 
@@ -2979,6 +3076,7 @@ async def generate_outline(db, task, params: dict) -> dict:
         idea = (getattr(p, "description", "") or "").strip()
     if not idea:
         raise RuntimeError("缺少创意输入：请在大纲输入框填写一句话描述或大纲")
+    idea = _dequote_dq(idea)
     _tpl = golden.match_template(str(params.get("genre") or ""), idea)
     _label = ""
     try:
@@ -2988,13 +3086,23 @@ async def generate_outline(db, task, params: dict) -> dict:
         _label = ""
     _genre_txt = (f"{_label}（{params.get('genre')}）" if _label
                   else (params.get("genre") or "不限"))
+    _tone = _comedy_tone(idea)
     system = (
         "你是资深短剧策划。第一步用高概念公式提炼卖点：熟悉设定 + 颠覆性反差 = 高概念。"
         "第二步按三幕剧逻辑拆分集：每集解决一个具体矛盾（小反转），结尾设强钩子。\n"
         + golden.outline_rules(restrained=_restrained_genre(params.get("genre"), idea, _tpl)) + "\n"
-        '输出 JSON：{"high_concept":"一句话卖点","characters":[{"name":"","brief":"身份+性格反差+欲望"}],'
+        + _tone + "\n"
+        '输出 JSON：{"high_concept":"一句话卖点","characters":[{"name":"","brief":"性别+年龄，身份+性格反差+欲望"}],'
         '"episodes":[{"idx":1,"title":"","summary":"150-300字梗概","hook":"本集结尾钩子一句话"}]}'
         "episodes 数组必须恰好包含要求的集数，一集都不能少。\n"
+        # 【P44】人物表 brief 必须以「男/女 + 年龄」开头：下游拆解按这段文字判性别，
+        # 创意里没明写性别时（如「陆小满十九岁」）模型会默认写成女性，角色板与首帧全错。
+        "人物表硬指标：每个 characters[].brief 必须以「男，XX岁，」或「女，XX岁，」开头"
+        "（如「男，十九岁，碎霞宗外门杂役弟子，…」），创意没写性别就按人物设定合理定一个并全剧一致。\n"
+        # 【P44】summary 长度是硬指标：不给这条，模型 60 集会写成 80 字一句话，
+        # 下游剧本只能照着一句话编，整集没有事件密度。
+        "硬指标：每集 summary 必须 150-300 字，写清「谁要什么 · 谁挡 · 怎么闹 · 结果」四拍；"
+        "少于 150 字算不合格稿。\n"
         # 【#355】设定守恒：P22 冒烟时用户给的 1997 唱片行 / 阿珊 / 阿俊 / 一盘磁带，
         # 大纲直接换成了「林晚 + 阿哲 + 旧木箱日记本」的悬疑怪谈——模型把 idea 当灵感而不是设定。
         # 这类改写下游全链都会跟着错（角色资产、场景、道具、提示词都要按人名检索）。
@@ -3023,7 +3131,10 @@ async def generate_outline(db, task, params: dict) -> dict:
     )
 
     # 首批：高概念 + 人物小传 + 第一批分集
-    first = await _chat_json(prompt, system, on_stage=lambda m: update_progress(db, task, 0.1, m))
+    # num_predict 必须给：不给时模型一直写到 8192 上下文塞满为止，
+    # 首批的【人物表】会被切在半句（P44 实测 ep1 结尾停在「佩剑名）」）。
+    first = await _chat_json(prompt, system, num_predict=4096,
+                             on_stage=lambda m: update_progress(db, task, 0.1, m))
     high_concept = str(first.get("high_concept", ""))
     chars_brief = first.get("characters", [])
     batch_eps = first.get("episodes", [])
@@ -3031,15 +3142,19 @@ async def generate_outline(db, task, params: dict) -> dict:
     seen_titles: set[str] = set()
     for e in batch_eps:
         t = str(e.get("title", "")).strip()
-        if e.get("summary") and t and t not in seen_titles:
-            seen_titles.add(t)
+        # 【P44】查重从「完全同名」升级成「归一化 + 公共子串」：
+        # 60 集实测模型会交「山门祭典上的烟火失控」和「山门祭典的烟火失控与青砖的最终归宿」，
+        # 精确比较放过去，用户在分集列表里看到的就是两条几乎一样的集名。
+        if e.get("summary") and t and not _title_taken(t, seen_titles):
+            seen_titles.add(_title_key(t))
             all_eps.append({"title": t, "summary": str(e.get("summary", "")),
                             "hook": str(e.get("hook", ""))})
 
     # 补齐循环：每批 6 集，带最近分集摘要做上下文，LLM 偷懒就继续催
+    # 轮次上限按集数放宽：60 集 + 撞名被退回的批次，12 轮跑不满（P44 实测 7 轮才 29 集）。
     BATCH = 6
     rounds = 0
-    while len(all_eps) < n and rounds < 12:
+    while len(all_eps) < n and rounds < max(12, (n // BATCH) * 3):
         rounds += 1
         start = len(all_eps) + 1
         want = min(n - len(all_eps), BATCH)
@@ -3049,18 +3164,27 @@ async def generate_outline(db, task, params: dict) -> dict:
             f"- 第{i + 1}集《{e['title']}》: {e['summary'][:70]}"
             for i, e in enumerate(all_eps[-6:]))
         p2 = (
-            f"题材/风格：{params.get('genre') or '不限'}\n"
+            f"创意/大纲（设定基线，逐字遵守，不得改写人名与道具）：\n{idea[:900]}\n\n"
+            f"题材/风格：{_genre_txt}\n"
             f"全剧共 {n} 集；高概念：{high_concept}\n{ctx}\n\n"
             f"请继续创作第 {start} 集到第 {start + want - 1} 集，"
             f"共 {want} 集（episodes 数组必须恰好 {want} 个元素，idx 从 {start} 开始连续编号）。"
-            "每集推进一个新矛盾，钩子强度递进。只输出 JSON。"
+            "每集推进一个新矛盾，钩子强度递进；每集 summary 必须 150-300 字，"
+            "写清「谁要什么 · 谁挡 · 怎么闹 · 结果」四拍，少于此长度算不合格稿。"
+            # 【P44】场景/句式复用是 60 集最显眼的崩坏：第 31-60 集全变成
+            # 「膳堂的X与灵田的Y」同模板换词，用户一眼就是"复制粘贴"。
+            "同一地点（膳堂/灵田/藏经阁/试炼场/山门）全剧不要超过 8 集出现；"
+            "标题句式每 6 集必须换一种写法，禁止「X的『Y』与Z的W」这种模板连用。"
+            + ("每集都必须仍是一个具体的仙门日常闹剧，标题与梗概里要看得见具体物件和具体动作。"
+               if _tone else "")
+            + "只输出 JSON。"
         )
-        data = await _chat_json(p2, system)
+        data = await _chat_json(p2, system, num_predict=4096)
         got = 0
         for e in data.get("episodes", []):
             t = str(e.get("title", "")).strip()
-            if e.get("summary") and t and t not in seen_titles:
-                seen_titles.add(t)
+            if e.get("summary") and t and not _title_taken(t, seen_titles):
+                seen_titles.add(_title_key(t))
                 all_eps.append({"title": t, "summary": str(e.get("summary", "")),
                                 "hook": str(e.get("hook", ""))})
                 got += 1
@@ -3146,7 +3270,8 @@ async def continue_outline(db, task, params: dict) -> dict:
     system = (
         "你是资深短剧策划。按三幕剧逻辑拆分集：每集解决一个具体矛盾（小反转），结尾设强钩子。"
         '输出 JSON：{"episodes":[{"idx":1,"title":"","summary":"150-300字梗概","hook":"本集结尾钩子一句话"}]}'
-        "episodes 数组必须恰好包含要求的集数，一集都不能少，严禁与已有分集重复。"
+        "episodes 数组必须恰好包含要求的集数，一集都不能少，严禁与已有分集重复。\n"
+        + _comedy_tone(idea) + "\n"
     )
     all_new: list[dict] = []
     seen_titles = {e.title.strip() for e in existing if e.title}
@@ -3162,12 +3287,12 @@ async def continue_outline(db, task, params: dict) -> dict:
         ctx = "已有分集（剧情线顺延）:\n" + "\n".join(recent[-6:])
         p2 = (
             f"题材/风格：{params.get('genre') or '不限'}\n"
-            f"全剧创意：{idea}\n{ctx}\n\n"
+            f"全剧创意：{idea[:900]}\n{ctx}\n\n"
             f"请继续创作第 {idx_from} 集到第 {idx_from + want - 1} 集，"
             f"共 {want} 集（episodes 数组必须恰好 {want} 个元素，idx 从 {idx_from} 开始连续编号）。"
             "每集推进一个新矛盾，钩子强度递进。只输出 JSON。"
         )
-        data = await _chat_json(p2, system)
+        data = await _chat_json(p2, system, num_predict=4096)
         got = 0
         for e in data.get("episodes", []):
             t = str(e.get("title", "")).strip()
@@ -8268,6 +8393,72 @@ def _cand_weak(etype: str, c: dict) -> bool:
     return not any(_clean((c or {}).get(k)) for k in fields)
 
 
+_G_MALE = ("少年", "少年郎", "小子", "师兄", "师弟", "汉子", "小伙", "他")
+_G_FEMALE = ("少女", "姑娘", "师姐", "师妹", "妇人", "女子", "女弟子", "她")
+
+
+def _gender_of_text(text: str) -> str:
+    """从一段中文里判性别：男/女线索谁多听谁的，平手返回空串。"""
+    t = str(text or "")
+    m = sum(t.count(w) for w in _G_MALE)
+    f = sum(t.count(w) for w in _G_FEMALE)
+    if m > f:
+        return "male"
+    if f > m:
+        return "female"
+    return ""
+
+
+def _gender_evidence(db, project_id: int, name: str) -> str:
+    """按剧本里「名字所在行」的人称/称呼判角色性别（P44）。
+
+    为什么必须用代码判：本地 4B/8B 模型在名字中性（陆小满/小满/林安）时稳定猜成女性，
+    连写进提示词也照猜；而剧本原文里「他决定先适应」「他蹲在角落」是硬证据。
+    证据不足返回空串，交给模型。
+    """
+    from ..db import Episode
+    nm = str(name or "").strip()
+    if not nm:
+        return ""
+    try:
+        rows = db.scalars(select(Episode).where(Episode.project_id == project_id)).all()
+    except Exception:
+        return ""
+    m = f = 0
+    for ep in rows:
+        for line in (ep.script_text or "").splitlines():
+            if nm not in line:
+                continue
+            m += sum(line.count(w) for w in _G_MALE)
+            f += sum(line.count(w) for w in _G_FEMALE)
+    if m > f:
+        return "male"
+    if f > m:
+        return "female"
+    return ""
+
+
+_FEM_HAIR = ("braid", "bun", "hairpin", "ponytail", "tied up", "updo")
+_MALE_HAIR = "short black hair, roughly tied back"
+
+
+def _force_gender(slots: dict, gender: str) -> dict:
+    """把判定出的性别钉进 identity / hair，清掉与性别冲突的发饰词。"""
+    if not gender or not isinstance(slots, dict):
+        return slots
+    other = "female" if gender == "male" else "male"
+    ident = _clean(slots.get("identity")) or ""
+    if not ident.lower().startswith(gender):
+        rest = ident[len(other):].lstrip(", ") if ident.lower().startswith(other) else ident
+        slots["identity"] = f"{gender}, {rest}".strip(", ") if rest else gender
+    hair = _clean(slots.get("hair")) or ""
+    if gender == "male" and any(w in hair.lower() for w in _FEM_HAIR):
+        slots["hair"] = _MALE_HAIR
+    if gender == "female" and "beard" in hair.lower():
+        slots["hair"] = "neatly tied back, black"
+    return slots
+
+
 async def prefill_new_entities(db, project_id: int, preset: str, genre: str,
                                new_chars: list[dict] | None = None,
                                new_scenes: list[dict] | None = None,
@@ -8323,12 +8514,18 @@ async def prefill_new_entities(db, project_id: int, preset: str, genre: str,
             got.update(part)
     for b in buckets:
         slots = got.get((b["entity_type"], b["name"])) or {}
-        if not isinstance(slots, dict) or not slots:
-            continue
         ref = b["_ref"]
-        for k, v in slots.items():
-            if v and not _clean(ref.get(k)):
-                ref[k] = v
+        if isinstance(slots, dict) and slots:
+            # 【P44】角色性别先用剧本原文定死，再让模型词落地：
+            # 模型对中性名字稳定猜 female（陆小满→female/braid），换成提示词也照猜。
+            if b["entity_type"] == "character":
+                _g = _gender_evidence(db, project_id, b["name"])
+                if _g:
+                    slots = _force_gender(dict(slots), _g)
+                    print(f"[P44] 性别按剧本判定：{b['name']} → {_g}{ep_label}", flush=True)
+            for k, v in slots.items():
+                if v and not _clean(ref.get(k)):
+                    ref[k] = v
         if not _cand_weak(b["entity_type"], ref):
             out[b["entity_type"]] += 1
     if any(out.values()):
@@ -10636,6 +10833,14 @@ _PREFILL_RULES = {
     "character": ("剧本没写外观时按身份与题材做**合理设计**（HR 经理=深色衬衣打领、企业高管=西装、"
                   "保安=深蓝制服配大盖帽），不要留空、不要套古代装束；"
                   "clothing 必须写三段（上身-下装-鞋）；保留 1-2 个记忆点（痣/疤/眼镜/腕表）。"
+                  # 【P44】性别默认成 female 是这个程序最贵的错：P44 实测十九岁男主陆小满被写成
+                  # 「female, simple braid, simple jade disc」，三视图、首帧、视频全跟着变成女弟子，
+                  # 只能整集重出。判据必须从文本里读，不能凭名字"小满"这种中性感猜。
+                  "**性别必须先判后写，禁止默认 female**：identity 第一个词只能是 male 或 female；"
+                  "判据优先看剧本原文的人称与称呼（他/少年/小子/师兄/师弟/汉子/小伙 → male；"
+                  "她/少女/姑娘/师姐/师妹/妇人 → female），其次看现有描述里的年龄与身份；"
+                  "剧本里的人称与描述冲突时以剧本原文为准。"
+                  "发型与配饰必须与判定的性别一致（male 不写 braid/发簪/耳坠，female 不写胡须/喉结）。"
                   "**剧本已明确写出的服装/配饰/身体状态必须照写**：例如「领带歪斜」→ 衬衫+歪斜的领带，"
                   "但不得改成 T 恤工装裤这类与剧本冲突的造型。"
                   "**身份要按剧本里的行为定**：例如「黑衣人 A」在剧本里是拿黑色文件夹上门逼债/送法院传票的人 → "

@@ -935,6 +935,31 @@ def _verbs_in(text: str) -> set[str]:
     return {_VERB_CANON[m.group(0)] for m in _VERB_RE.finditer(str(text or ""))}
 
 
+# 【P44】"道具被正确使用"也算动作对上。镜头卡写"双手握住扫帚柄，刷毛接触石板地面"，
+# 取证模型复述成"蹲着扫地" —— 握（抓组）与扫（不在动词表）八竿子打不着，
+# 2-gram 也零命中（扫地 / 扫帚 不共享二连），于是首帧被判"拍的不是镜头卡写的事"。
+# 判据：卡里点了某件道具 + 画面出现"用这件道具的动词" → 认作同一件事。
+_USE_VERBS = ("扫", "擦", "拭", "拖", "掸", "刷", "挥", "捧", "托", "抱", "举", "端",
+              "夹", "提", "拎", "背", "扛", "推", "拉", "翻", "写", "读", "端详")
+
+
+def _prop_use_hit(want: str, seen: str, props) -> str:
+    """道具被正确使用则返回道具名，否则空串。"""
+    w, s = str(want or ""), str(seen or "")
+    if not w or not s:
+        return ""
+    for p in (props or []):
+        name = str(p or "").strip()
+        if len(name) < 1 or name in ("无", "None"):
+            continue
+        if name not in w:
+            continue
+        # 道具名在卡里，画面里出现它的使用动词（或道具名本身）即认对
+        if name in s or any(v in s for v in _USE_VERBS):
+            return name
+    return ""
+
+
 def _cast_age_table(db, shot) -> list[dict]:
     """本镜角色的年龄表：名字 / 年龄 / 性别 / 是否未成年。
 
@@ -1389,6 +1414,13 @@ def judge(shot, q1: dict | None, q2: dict | None, q3: dict | None,
         if not _hit and _same_verb:
             items.append({"k": "action", "ok": True,
                           "why": f"近义改写成同一动作（{'、'.join(_same_verb)}）：{seen_action[:24]}"})
+        elif not _hit and _prop_use_hit(want, seen_action, expect_props):
+            # 【P44】卡写"双手握住扫帚柄，刷毛接触地面"，VL 复述成"蹲着扫地" ——
+            # 握（抓组）与扫（不在动词表）不同组，2-gram 也零命中（扫地/扫帚 不共享二连），
+            # 于是首帧被判"拍的不是镜头卡写的事"。改判：点了道具 + 画面在用它 = 对。
+            items.append({"k": "content", "ok": True,
+                          "why": f"画面在正确地使用道具（{_prop_use_hit(want, seen_action, expect_props)}）："
+                                 f"{seen_action[:24]}"})
         elif not _hit and _age_note:
             items.append({"k": "content", "ok": True,
                           "why": f"{_age_note}；按取证偏差处理，不判内容无关"})
