@@ -305,6 +305,9 @@ function BatchBar({ episodeId, onDone }) {
   const [grammar, setGrammar] = useState(null)   // 衔接体检结果（#136）
   const [vmodels, setVmodels] = useState([])
   const [vkey, setVkey] = useState(getVideoKey())
+  // 【#403】批量首帧顺带锁脸（方案 A 脸区重绘）。默认关：每镜多一次 Qwen img2img，
+  // 8G 上 +50~70s/镜；开了就不走链式接力（接力那条路不经过锁脸，等于一半镜头没锁）。
+  const [faceLock, setFaceLock] = useState(false)
   // 轮询句柄存 ref：组件卸载（切页/切集）时必须清掉，否则每切一次就多留一个
   // 3 秒轮询，越切越多，最后并发十几个 /tasks/:id 请求，且往已卸载组件里 setState。
   const pollRef = useRef(null)
@@ -425,7 +428,11 @@ function BatchBar({ episodeId, onDone }) {
         </select>
         <span className="batch-div" />
         <span className="batch-label">批量补缺</span>
-        <button className="small ghost" disabled={!!busy} title="为所有缺首帧的镜头批量生成首帧" onClick={() => go('batch-frames', '批量首帧')}>🖼 补首帧</button>
+        <label className="batch-check" title="顺带锁脸：每镜出完首帧后，只对脸区再做一次同源 Qwen img2img（参考图=该角色脸锁特写），把骨相拉回资产板；构图/服装/背景像素不动。代价：+50~70s/镜（24 镜约多 20~28 分钟），多人镜与脸太小的镜自动跳过；勾选后本批不走链式接力，保证口径一致">
+          <input type="checkbox" checked={faceLock} onChange={e => setFaceLock(e.target.checked)} />
+          顺带锁脸 <span className="dim">(+20~28 分钟)</span>
+        </label>
+        <button className="small ghost" disabled={!!busy} title="为所有缺首帧的镜头批量生成首帧（勾了「顺带锁脸」会逐镜再做一次脸区重绘）" onClick={() => go('batch-frames', '批量首帧', faceLock ? { face_lock: true } : {})}>🖼 补首帧</button>
         {/* 【#361】合成图：把角色+场景+道具先合成一张基准图，首帧再以它为底图精修 */}
         <button className="small ghost" disabled={!!busy} title="合成图前置：为还没合成图的镜头出一张「角色站在本镜场景里、拿着本镜道具」的基准图（Qwen 图生图，约 40s/镜），首帧会自动以它为底图精修" onClick={() => go('batch-plates', '批量合成图')}>🧩 补合成图</button>
         <button className="small ghost" disabled={!!busy} title="为所有已出首帧、缺视频的镜头批量生成视频" onClick={() => go('batch-videos', '批量视频')}>🎥 补视频</button>
@@ -7521,6 +7528,16 @@ function CanvasPage({ project }) {
     } catch (e) { setMsg('派任务失败：' + e.message) }
     setBusy(null)
   }
+  /* 【#403】只锁脸：以本镜**已有首帧**为底，只重绘脸区（参考图=该角色脸锁特写）。
+     1 分钟量级；多人镜/脸太小会跳过并在任务结果里写明原因。 */
+  const regenFaceLock = async n => {
+    setBusy('l' + n.id)
+    try {
+      const r = await post(`/shots/${n.shotId}/frame`, { frame_type: 'first', face_lock: true })
+      setMsg(`已派首帧+锁脸任务 #${r.task_id}（出完首帧再只重绘脸区，约 +1 分钟）`)
+    } catch (e) { setMsg('锁脸任务派发失败：' + e.message) }
+    setBusy(null)
+  }
   const regenVideo = async n => {
     setBusy('v' + n.id)
     try {
@@ -7892,6 +7909,7 @@ function CanvasPage({ project }) {
                             🎭 参考{shot && (shot.characters || []).length ? ` ${shot.characters.length}` : ''}
                           </button>
                           <button className="cv-chip" title="重出首帧" disabled={!!busy} onClick={() => regenFrame(n)}>↻ 首帧</button>
+                          <button className="cv-chip" title="首帧 + 锁脸：出完首帧后只对脸区再做一次同源 Qwen img2img（参考图=本角色脸锁特写），把骨相拉回资产板；构图/服装/背景不动，约 +1 分钟。多人镜/脸太小的镜会自动跳过" disabled={!!busy} onClick={() => regenFaceLock(n)}>🔒 锁脸</button>
                           <button className="cv-chip" title="Blender previz 重搭体块（真机位，顺带导出 3D 场景 GLB）" disabled={!!busy} onClick={() => regenWhite(n)}>🧱 Previz</button>
                           <button className="cv-chip" title="生成九宫格候选（分镜页选格）" disabled={!!busy} onClick={() => regenGrid(n)}>⊞ 九宫</button>
                         </div>

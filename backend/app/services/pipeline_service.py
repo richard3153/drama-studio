@@ -129,6 +129,11 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
     # _collect 已剔除集数卡（#369），这里的 body 只是给下面统计口径一个明确名字
     body = shots
     use_chain = params.get("chain", True)
+    # 【#403】开了脸区锁脸就不走链式接力：接力走的是 `chain_shot_frame`（另一条路径，
+    # 以本镜上一版为底图），不会经过锁脸那一步，等于"批量里一半镜头没锁"。
+    # 宁可慢一点，也保证口径一致：锁脸批次全部走独立生成。
+    if params.get("face_lock"):
+        use_chain = False
     # redo=True：不跳过已有首帧（换新管线/换模型后整集重出时用）
     redo = bool(params.get("redo"))
     n_cand = int(params.get("candidates") or 1)
@@ -159,6 +164,8 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
                                       shot_service.generate_shot_frame(
                                           db, t, {"shot_id": sh.id, "frame_type": "first",
                                                   "ipa_weight": params.get("ipa_weight"),
+                                                  "face_lock": bool(params.get("face_lock")),
+                                                  "face_lock_denoise": params.get("face_lock_denoise"),
                                                   "candidates": n_cand}))
             else:
                 chained += 1
@@ -168,6 +175,8 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
                                   shot_service.generate_shot_frame(
                                       db, t, {"shot_id": sh.id, "frame_type": "first",
                                               "ipa_weight": params.get("ipa_weight"),
+                                              "face_lock": bool(params.get("face_lock")),
+                                              "face_lock_denoise": params.get("face_lock_denoise"),
                                               "candidates": n_cand}))
         if err:
             failed.append({"shot_idx": sh.idx, "error": err})

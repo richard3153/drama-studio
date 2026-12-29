@@ -8035,7 +8035,8 @@ async def _produce_frame(db, task, shot: Shot, project: Project, frame_type: str
     return path
 
 
-def _record_frame(db, shot: Shot, frame_type: str, path: Path) -> None:
+def _record_frame(db, shot: Shot, frame_type: str, path: Path,
+                  extra_meta: dict | None = None) -> None:
     if frame_type == "end":
         shot.end_frame_path = str(path)
     else:
@@ -8048,6 +8049,8 @@ def _record_frame(db, shot: Shot, frame_type: str, path: Path) -> None:
         or (shot.end_frame_prompt if frame_type == "end" else shot.image_prompt)
     _meta = {"shot_id": shot.id, "episode_id": shot.episode_id, "shot_idx": shot.idx,
              "kind": f"shot_{frame_type}", "prompt": _prompt}
+    if extra_meta:
+        _meta.update(extra_meta)
     _write_meta_sidecar(path, _meta)
     db.add(AssetImage(project_id=shot.project_id, kind=f"shot_{frame_type}",
                       file_path=str(path),
@@ -8953,9 +8956,29 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
         path = await _still_prop_frame(db, task, shot, project, _still)
     else:
         path = await _produce_frame(db, task, shot, project, frame_type, params)
+    # 【#403 方案 A】脸区锁脸：出完首帧后**只**对脸区做一次同源 img2img（Qwen），
+    # 参考图是该角色的脸锁特写。不改构图、不碰服装背景，失败/不适用只写 meta 不报错。
+    face_lock_info = None
+    if frame_type == "first" and params.get("face_lock"):
+        try:
+            from .face_lock import lock_frame
+            from ..adapters.comfyui_adapter import ComfyUIAdapter
+            update_progress(db, task, 0.86, "脸区锁脸（只重绘脸，不动构图）")
+            locked, face_lock_info = await lock_frame(
+                db, ComfyUIAdapter(), shot, path,
+                denoise=params.get("face_lock_denoise"),
+                on_stage=lambda s: update_progress(db, task, 0.88, s))
+            if locked and str(locked) != str(path):
+                path = locked
+        except Exception as _e:
+            face_lock_info = {"error": f"{type(_e).__name__}: {_e}"}
+            print(f"[facelock] 跳过：{_e}", flush=True)
     update_progress(db, task, 0.9, "写入镜头卡")
-    _record_frame(db, shot, frame_type, path)
+    _record_frame(db, shot, frame_type, path,
+                  extra_meta={"face_lock": face_lock_info} if face_lock_info else None)
     result = {"shot_id": shot.id, "frame_type": frame_type, "path": str(path)}
+    if face_lock_info is not None:
+        result["face_lock"] = face_lock_info
     if _still:
         # 固定版没有"生成误差"，质检没有意义；直接记 pass 并在页面说明原因
         shot.qc_status = "pass"

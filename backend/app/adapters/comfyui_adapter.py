@@ -221,6 +221,10 @@ class ComfyUIAdapter:
     def index_by_class(wf: dict) -> dict[str, list[str]]:
         idx: dict[str, list[str]] = {}
         for nid, node in wf.items():
+            # 【#403f】模板里可能带 "_comment"/"_note" 这类字符串说明项（人写的备注），
+            # 不能当成节点去 .get()，否则整个模板一提交就 AttributeError。
+            if not isinstance(node, dict):
+                continue
             idx.setdefault(node.get("class_type", ""), []).append(nid)
         return idx
 

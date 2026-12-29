@@ -1,3 +1,68 @@
+## 2026-12-29 脸区锁脸（方案 A）：只重绘脸，不动构图
+
+承接「返修后，人物细节还是有差异」和随后的「IPA 锁脸，是否能独立做？」。答案是能，
+而且不该往 IPAdapter 那条路走——先做了探针再落地。
+
+### 一、探针：SDXL + IPAdapter FaceID 四组全废
+
+本机有 `ip-adapter-faceid-plusv2_sdxl`、CLIP vision、insightface、SDXL 底模，零下载即可跑。
+底图 s1 首帧 + 参考图资产板面部特写，`{国漫V3, 3D电商} × denoise {0.35, 0.50}`：
+
+| 组 | 结果 |
+|---|---|
+| 国漫V3 d0.35 / d0.50 | 脸变胖、唇变红、泥点被画成"刺青"；d0.50 更像另一个角色 |
+| 3D电商 d0.35 / d0.50 | 同上，且画风从 Qwen 的 3D 国风滑向 SDXL 味 |
+
+死因两条：① FaceID 的 identity embedding 是真人脸分布，3D 卡通风脸属于分布外；
+② SDXL 与 Qwen 不同源，"重绘回来"这个动作本身就不成立。
+对照条 `docs/screenshots/p44/20_faceid_probe.png`。
+
+同源通道另探：Qwen img2img `denoise 0.30 / 0.40` 几乎不动（等于没做），`0.65 / 0.80` 才把
+脸宽 / 下颌 / 眉位拉向资产板；0.80 更贴但略显老 → **默认 0.70**。
+
+### 二、落地物
+
+| 文件 | 改动 |
+|---|---|
+| `backend/workflows/face_lock_qwen.json` | 新增。Qwen-Image img2img 模板（init → `ImageScale 848` → `VAEEncode` → `KSampler denoise 0.7`），`TextEncodeQwenImage21` 带参考图 |
+| `backend/app/services/face_lock.py` | 新增。`detect_faces()`（yuNet，零下载）、`_square_crop()` 1.7×、`_paste_back()` 椭圆羽化 + 轻锐化、`face_prompt()`、`lock_frame()` |
+| `backend/app/services/shot_service.py` | 首帧出完、写卡前插入锁脸；`_record_frame` 增 `extra_meta` 把 `face_lock` 写进 `.meta.json` |
+| `backend/app/api.py` | `POST /api/shots/{id}/frame` 与 `POST /api/episodes/{id}/batch-frames` 各加 `face_lock` / `face_lock_denoise` |
+| `backend/app/services/pipeline_service.py` | 勾锁脸 → 强制 `use_chain=False`（链式接力不经过锁脸，否则一半镜头没锁） |
+| `frontend/src/App.jsx` / `index.css` | 首帧节点「🔒 锁脸」chip + 批量条「顺带锁脸 (+20~28 分钟)」勾选（默认关） |
+| `backend/app/adapters/comfyui_adapter.py` | `index_by_class` 跳过非 dict 项（模板里的 `_comment` 备注曾让整个模板一提交就 `AttributeError`） |
+
+### 三、跳过条件
+
+单人镜 + 只检出一张脸；脸框短边 ≥ 40px；有脸锁参考图；非片头/片尾集数卡。
+多人镜 v1 直接跳过并在 meta 写明原因（"哪张脸属于谁"像素级归属不可靠）。
+
+### 四、实跑（P44 ep1 s1，768×1344，脸框 71×95，裁片 161px）
+
+`docs/screenshots/p44/21_facelock_ab.png`（资产板 / 锁脸前 / 锁脸后 d0.70）：
+眉形从细上扬眉修回粗平眉、脸型变宽下颌更方、眼形收窄；贴回无可见方框。
+
+调试中修掉的四处：
+
+1. **模板 `_comment` 让整条链路静默失败**：`wf` 里混进一个字符串，`index_by_class` 直接
+   `AttributeError: 'str' object has no attribute 'get'`，被 `generate_shot_frame` 的兜底
+   except 吞成 `{"error": ...}`，界面上只看到"跳过"。已删注释项 + 适配器加类型判断。
+2. **泥点被重绘成大块黑斑**：正向里的 `dirt/smudge` 从句与 init 像素里的泥点叠加，d0.55/0.60/0.70
+   三档都犯。加 `_strip_dirt()` 摘掉正向脏污从句，负面补 `heavy dirt / soot patch / freckles / mottled skin`。
+3. **纹理麻点**：脸区只有一两百像素，重绘在 848 上做，缩回目标尺寸时把放大里"编"出来的高频皮纹
+   压成一片密集小点。缩之前过一次 `MedianFilter(7)`，再 `UnsharpMask(1.0, 100%)` 找回五官。
+4. **原脸信息被洗掉**：全替换会把上一轮刚补回的泥点、颧骨阴影抹平 → 贴回时混 12% 原脸。
+5. **肩膀被磨平**：蒙版原来取"1.7× 脸框裁片的内切椭圆"，等于一路铺到胸口，衣领/肩线的明暗被抹平。
+   改成按**脸框**画椭圆（横向 ±0.42w、纵向眉上 0.55h → 下巴下 0.42h，按 0.16h 羽化）。
+
+顺带发现：`face_lock_qwen.json` 的 seed 固定为 0，同一张 init 第二次跑会命中 ComfyUI 的节点缓存
+（几秒返回、不重新采样），调后处理参数时正好省时间；换 init 图则一定重跑。
+
+残留（照实记）：脸小于 ~60px 的远景镜里，重绘的脸比原帧略"平"（磨皮感，4× 放大可见）；
+近景/特写不受影响，收益也最大。
+
+---
+
 ## 2026-12-29 P44 身份返修第二轮：槽位尾段被词数预算整段丢弃（"返修后细节还是有差异"）
 
 用户看过第一轮返修（`18_identity_fix.png`：资产板 / 旧 s1 / 返修 s1 三联）后说

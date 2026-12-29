@@ -4843,6 +4843,11 @@ class ShotGenBody(BaseModel):
     # 前端没暴露这个开关，脚本/接口重出这类镜时要显式关掉。
     near_anchor: bool | None = None          # False = 不用近景锚，退回场景弱锚或文生图
     near_anchor_denoise: float | None = None  # 要保留锚但动作幅度大时抬到 0.75–0.85
+    # 方案 A 脸区锁脸（2026-12-29）：出完首帧后只对**脸区**做一次 Qwen img2img，
+    # 参考图 = 该角色脸锁特写，把骨相拉回资产板；构图/服装/背景像素不动。
+    # 默认关：单镜多花 ~1 分钟。多人镜/脸太小自动跳过（meta 里写明原因）。
+    face_lock: bool | None = None           # True = 首帧出完再锁一次脸
+    face_lock_denoise: float | None = None  # 默认 0.70（0.30/0.40 几乎不改脸型）
 
 
 @router.post("/shots/{sid}/split-prop")
@@ -4901,7 +4906,9 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "candidates": max(1, min(4, int(b.candidates or 1))),
                                                "frame_engine": b.frame_engine,
                                                "near_anchor": b.near_anchor,
-                                               "near_anchor_denoise": b.near_anchor_denoise},
+                                               "near_anchor_denoise": b.near_anchor_denoise,
+                                               "face_lock": bool(b.face_lock),
+                                               "face_lock_denoise": b.face_lock_denoise},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()
@@ -7030,6 +7037,10 @@ class BatchIn(BaseModel):
     # [2026-12-07] 批量视频是否先补尾帧再走双帧 i2v。实测 8G 卡上 H3 双帧约 5 分钟/条、
     # 单帧 i2v 约 2 分钟/条；3 秒短镜用单帧已经够稳，默认关掉可以省一半时间。
     with_end_frame: bool = True
+    # 【#403】批量首帧时顺带锁脸（方案 A 脸区重绘）。默认关：每镜多一次 Qwen img2img
+    # （8G 实测 +50~70s/镜），整集 24 镜大概多 20~28 分钟。多人镜/脸太小自动跳过。
+    face_lock: bool = False
+    face_lock_denoise: float | None = None
 
 
 @router.post("/episodes/{eid}/batch-frames")
@@ -7044,6 +7055,9 @@ async def episode_batch_frames(eid: int, body: BatchIn = None):
                   "chain": body.chain if body else True,
                   "candidates": max(1, min(4, int(body.candidates or 1))) if body else 1,
                   "redo": bool(body.redo) if body else False}
+        if body and body.face_lock:
+            params["face_lock"] = True
+            params["face_lock_denoise"] = body.face_lock_denoise
         t = task_queue.create_task(db, "batch_frames", params)
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id, "task_type": "batch_frames"}
