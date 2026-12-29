@@ -123,6 +123,30 @@ SHORT = {
     ("fresh", ""): "clear elegant form, clean detail",
 }
 
+# 【P44·2026-12-29】"普通脸"角色不许套颜值短词。
+# 现场：项目 44 的陆小满，资产板是「圆方脸 + 粗直眉 + 脸颊泥点 + 麦色皮肤 + 小个子杂役」，
+# 首帧却是「细眉、脸更小更白、米白上衣」的通用帅哥——用户当场指出「资产和分镜不是同一个人」。
+# 查提示词：外形锚词已经把 `round face, simple features, dirt smudges` 写进去了，
+# 但同一条提示词后面还跟着 `handsome, sharp refined features, luminous skin, catchlight in eyes`
+# （颜值档 short 块），两句直接对冲，后一句在尾巴上、权重更高，模型按"美型"重画了五官。
+# 判据只看槽位里有没有写"普通/粗糙/晒黑"这类设定词：命中就不给美型词，改给中性描述。
+_PLAIN_KW = ("simple features", "plain features", "ordinary face", "unremarkable",
+             "homely", "round face", "square face", "broad face", "round cheeks",
+             "dirt smudge", "weathered", "rough skin", "sun-tanned", "tanned",
+             "freckles", "scar", "pockmark")
+
+PLAIN_SHORT = ("clear readable facial features, matte natural skin, "
+               "plain honest expression")
+
+
+def is_plain(slots: dict) -> bool:
+    """角色设定是否是"普通长相/不修边幅"——这类角色不能叠美型词。"""
+    slots = slots or {}
+    blob = " ".join(str(slots.get(k) or "") for k in
+                    ("face", "appearance", "face_visual", "identity")).lower()
+    return any(k in blob for k in _PLAIN_KW)
+
+
 # 光：颜值层要的是"亮面 + 眼神光 + 轮廓光"，不是"暗部塑形"
 LIGHT_FULL = {
     "glow": ("bright soft key light on the face, clean luminous skin highlights, "
@@ -151,9 +175,15 @@ _SAFE_SKIN = "visible pores"
 
 
 def subject_tokens(level: str, slots: dict, short: bool = False) -> str:
-    """人物美型词块。raw 档返回空串（保持旧行为）。"""
+    """人物美型词块。raw 档返回空串（保持旧行为）。
+
+    【P44】设定是"普通脸/糙脸"的角色，任何档位都不给美型词：
+    `handsome, sharp refined features` 会把资产板上的方脸粗眉重画成通用帅哥。
+    """
     if level not in ("glow", "fresh"):
         return ""
+    if is_plain(slots):
+        return PLAIN_SHORT
     key = (level, _gender(slots))
     src = SHORT if short else FULL
     return src.get(key) or src.get((level, ""), "")

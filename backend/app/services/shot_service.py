@@ -3039,6 +3039,42 @@ def _face_marks(slots: dict) -> str:
         return ""
 
 
+_COLOR_WORDS = ("black", "white", "grey", "gray", "brown", "tan", "khaki", "olive",
+                "beige", "cream", "navy", "blue", "red", "crimson", "green", "gold",
+                "golden", "silver", "purple", "yellow", "orange", "charcoal", "indigo",
+                "maroon", "jade", "cyan", "pink")
+
+_HAIR_STYLE_WORDS = ("bun", "topknot", "tied", "braid", "ponytail", "updo", "bob",
+                     "short", "long", "shaved", "buzz", "curly", "wavy", "straight",
+                     "loose", "parted", "bangs", "fringe", "crew cut", "pigtail")
+
+
+def _palette_color(slots: dict) -> str:
+    """从 `palette` 槽取服装主色（"earth tones/brown" → "brown"）。
+
+    【P44·2026-12-29】服装槽只写形制、不写颜色时（"simple hemp tunic"），
+    模型按先验给一件米白麻衣，而资产板是褐色粗麻——同一角色两套衣服色。
+    设定里其实有 `palette`，只是从来没进过提示词。
+    """
+    pal = str((slots or {}).get("palette") or "").lower()
+    if not pal:
+        return ""
+    hits = [c for c in _COLOR_WORDS if c in pal]
+    # "black/dark blue" 这类两色，取前两个，去重保序
+    out: list[str] = []
+    for c in hits:
+        if c in ("gray",):
+            c = "grey"
+        if c not in out:
+            out.append(c)
+    return " ".join(out[:2])
+
+
+def _has_any(text: str, words) -> bool:
+    low = (text or "").lower()
+    return any(w in low for w in words)
+
+
 def _look_tokens(db, shot: Shot, max_chars: int = 700, subject_text: str = "") -> str:
     """从角色资产的九段式槽位里取「外形锚词」注入镜头提示词。
 
@@ -3120,6 +3156,18 @@ def _look_tokens(db, shot: Shot, max_chars: int = 700, subject_text: str = "") -
                     seg.append(_s)
                     _used += _w
                 seg = ", ".join(seg)
+                # 【P44·2026-12-29】槽位缺"颜色/形制"时补合成最低限度，不让模型自由发挥：
+                # ① 服装段没有颜色词 → 用 palette 的主色打头（褐色粗麻 → brown ...）；
+                # ② 发型段没有形制词（bun/tied/short…）→ 补 "tied back"，
+                #    否则「束顶发髻」会被画成披散乱发（P44 s1 首帧就是这么变的）。
+                if key == "clothing" and seg and not _has_any(seg, _COLOR_WORDS):
+                    _pc = _palette_color(slots)
+                    if _pc:
+                        seg = f"{_pc} {seg}"
+                        print(f"[P44] {c.name} 服装补主色：{_pc}", flush=True)
+                if key == "hair" and seg and not _has_any(seg, _HAIR_STYLE_WORDS):
+                    seg = f"{seg}, tied back"
+                    print(f"[P44] {c.name} 发型补形制：tied back", flush=True)
                 if seg and seg.lower() not in ", ".join(bits).lower():
                     bits.append(seg)
                 # 固定面部标记（痣 / 疤 / 肤色）单独补一次：这三项是跨镜身份识别的锚，

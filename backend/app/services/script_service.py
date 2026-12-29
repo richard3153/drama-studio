@@ -1122,6 +1122,17 @@ def _char_short(slots: dict, budget: int = 22) -> str:
         _mk.append(_s.group(1).strip())
     _skin = ("porcelain skin" if "porcelain" in (_face + str(slots.get("makeup") or "")).lower()
              else "light warm skin tone")
+    # 【P44·2026-12-29】肤色不能一律写"浅暖色"：陆小满的资产板是晒成麦色的杂役，
+    # 提示词里"light warm skin tone"与"sun-tanned"对冲，首帧脸比资产板白两档。
+    # 槽位写了晒黑/橄榄/古铜/风霜，就按槽位写，只有完全没写时才用中性浅暖色。
+    _skin_blob = (_face + " " + str(slots.get("appearance") or "") + " "
+                  + str(slots.get("makeup") or "")).lower()
+    for _k, _en in (("sun-tanned", "sun-tanned skin"), ("tanned", "sun-tanned skin"),
+                    ("bronze", "bronze skin"), ("olive", "olive skin"),
+                    ("weathered", "weathered skin"), ("dark skin", "dark tan skin")):
+        if _k in _skin_blob:
+            _skin = _en
+            break
     _mk.append(_skin)
     marks = ", ".join(_mk)
     if budget < 22:

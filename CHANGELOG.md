@@ -1,3 +1,49 @@
+## 2026-12-29 身份漂移返修：资产板与首帧「不是同一个人」的真因在文字层
+
+用户现场：项目 44 的陆小满，资产板是束顶发髻 + 粗直眉 + 方脸 + 褐色麻衣 + 草鞋，s1 首帧是散发 +
+细眉 + 白净小脸 + 米白上衣。确认成立后逐层倒查，结论不是参考图选错——Qwen 首帧通道本来就没有
+IPAdapter / 锁脸（`_qwen_frame` docstring 已写明），身份全由锚词决定，而锚词被三处文字自己拆掉。
+
+**① `beauty.py`：普通脸不许套颜值词**
+
+- 新增 `_PLAIN_KW`（simple/plain features、round/square face、dirt smudges、sun-tanned、scar…）、
+  `is_plain(slots)`、`PLAIN_SHORT`。
+- `subject_tokens()` 命中普通脸时返回 `clear readable facial features, matte natural skin,
+  plain honest expression`，不再给 `handsome, sharp refined features, luminous skin`——
+  这句原来和锚词 `round face, simple features` 直接对冲，且在尾部权重更高，把方脸重画成通用帅哥。
+
+**② `script_service._char_short`：肤色按槽位，不再一刀切**
+
+- 原逻辑只区分 `porcelain` 与 `light warm skin tone`；现在识别 sun-tanned / tanned / bronze /
+  olive / weathered / dark skin，晒黑的杂役不再被写成白皮。
+
+**③ `shot_service._look_tokens`：缺颜色、缺形制时补最低限度**
+
+- 新增 `_palette_color(slots)`：服装段没有颜色词时用 `palette` 主色打头（earth tones/brown → brown）。
+- hair 段没有形制词（bun/topknot/tied/short…）时补 `tied back`。
+- 两处都打 `[P44]` 日志，便于实跑核对。
+
+**④ 资产数据按已出的板子回填（P44 三角色）**
+
+- 陆小满：small topknot bun / thick straight eyebrows / square rounded face / 褐色粗麻交领短衫 +
+  布腰带 + 褐色灯笼裤 + 草鞋 / sun-tanned；脸描述重写。
+- 裴照：墨蓝交领长袍 + 黑靴 + 小发髻 + 粗眉长脸。
+- 苏见月：深蓝交领宗袍 + 白内领 + 发髻 parted bangs；`face_visual` 原是 VL 残句
+  （`narrow almond (since the eyes are...`），整段重写。
+
+**⑤ 实跑（同镜 s1，只改文字不重出资产）**
+
+- 00005 旧口径：散发/细眉/米白上衣 → QC pass 94（分数没抓到身份问题）。
+- 00007：发髻、粗眉、粗麻短衫 + 布腰带、麻质宽裤、草鞋到位 → fail「下装要棕，画面浅灰」。
+- 00009（服装段补棕色）：褐色短衫 + 褐色灯笼裤 + 草鞋 + 发髻，与资产板同一套行头 →
+  fail「景别偏了：要中景，接近全景」。
+
+**⑥ 顺带查出：ep2/ep3 的拆解从未跑成**
+
+- 任务 92/93 的 `params.episode_id` 都是 5、desc 都写「第1集」，`result` 与 91 一致，
+  任务却都报 `done`；`episodes` 表 ep2/ep3 仍是 `script`、`shots` 只有 ep1。
+- 判据改为看 `episodes.status == 'broken_down'` 且 `shots` 有行，不能只看任务状态。
+
 ## 2026-12-29 多人站位法落地：从「站成一排」到「安排观众的眼睛」
 
 用户口径：学习 7 张《AI 短剧站位指南》的站位方法与提示词，并集成进程序。

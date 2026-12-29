@@ -586,10 +586,12 @@ s2 的镜头卡是「陆小满的头部向下倾斜，目光朝地面」，出�
 
 ### 十、还没解决的（留给下一轮，不装作已经好了）
 
-- **服装颜色漂移**：角色板是褐色麻袍，s1 首帧出成米白上衣。`_char_looks` 的 clothing 串不带颜色词，
-  palette 槽（earth tones / brown）没参与画面描述。
-- **发型漂移**：角色板是束发，首帧是散落的短碎发（hair 槽写了 `tied back`，底模没照做）。
+- ~~**服装颜色漂移**：角色板是褐色麻袍，s1 首帧出成米白上衣。~~ **已修，见第十二节**
+  （`palette` 主色参与提示词 + 槽位按资产板回填）。
+- ~~**发型漂移**：角色板是束发，首帧是散落的短碎发。~~ **已修，见第十二节**
+  （hair 段缺形制词时补 `tied back`，槽位改为 `small topknot bun`）。
 - 60 集标题仍偏「地点 + 物件」模板（11–56 集）；逐集人工审读版权未做。
+- 9:16 竖画幅里"中景"仍常被画成接近全景（质检会判 `景别偏了`），景别判据待调。
 
 ### 十一、多人站位法：把「站成一排」换成「谁在前、谁看谁、谁占多大」
 
@@ -629,6 +631,54 @@ both turned inward in three-quarter view facing each other, eyes meeting in the 
 
 **边界（明说）**：判站位只看镜头卡文本关键词，不做 3D 遮挡推理；真要「谁挡住谁」仍走 Blender previz。
 ep2/ep3 的镜头卡还是旧口径，点一次「重组装提示词」即可整集换装。
+
+### 十二、返修：资产板与分镜首帧「不是同一个人」
+
+用户指着 s1 首帧说的原话。核过之后成立：资产板是**束顶小发髻 + 粗直眉 + 方脸 + 褐色粗麻短衫 + 绑腿草鞋 + 脸颊泥点**，
+首帧是**散发 + 细眉 + 脸更小白净 + 米白上衣 + 凉鞋**。
+
+**查到的结构原因**（不是参考图选错）
+
+- `shot_service._qwen_frame` 的 docstring 自己写着：Qwen 首帧通道**没有 IPAdapter、没有锁脸**，
+  身份只靠 `_look_tokens` 的 hair / face / clothing 锚词。所以"像不像"完全由**文字**决定。
+- 锚词其实进了提示词，但被三处文字自己拆掉了：
+  1. **颜值档对冲**。`beauty.SHORT[("glow","male")]` = `handsome, sharp refined features, luminous skin,
+     catchlight in eyes`，而同一句里锚词是 `round face, simple features, dirt smudges`。
+     两句相反的指令同时在场，且美型词在尾部（权重更高）→ 模型按"美男"重画。
+  2. **槽位不带颜色/形制**。clothing = `simple hemp tunic-loose trousers-worn sandals`（没颜色），
+     hair = `short black hair, roughly tied back`（没发髻）；`palette`（earth tones/brown）从来没进过提示词。
+  3. **肤色一刀切**。`script_service._char_short` 里写死 `light warm skin tone`（除非 porcelain），
+     晒成麦色的杂役被写成白皮。
+  4. 顺带发现苏见月的 `face_visual` 是 VL 残句：`narrow almond (since the eyes are narrow eyes, brown (since...`，
+     整段会被当噪音灌进提示词。
+
+**改法（全部是文字层，零显存）**
+
+| 落点 | 改动 |
+| --- | --- |
+| `beauty.py` | 新增 `_PLAIN_KW` / `is_plain()` / `PLAIN_SHORT`：槽位写了普通脸/圆方脸/泥点/晒黑/疤，`subject_tokens()` 一律不给美型词，改给 `clear readable facial features, matte natural skin, plain honest expression` |
+| `script_service._char_short` | 肤色按槽位判（sun-tanned / bronze / olive / weathered / dark），只有完全没写才用浅暖色 |
+| `shot_service._look_tokens` | ① clothing 段无颜色词 → 用 `palette` 主色打头（新增 `_palette_color`）；② hair 段无形制词（bun/tied/short…）→ 补 `tied back`；两处都打 `[P44]` 日志 |
+| 资产数据（P44 三角色） | 按**已出的资产板**逐项回填槽位：陆小满 = 束顶小发髻 / 粗直眉 / 方脸 / 褐色粗麻短衫 + 布腰带 + 褐色灯笼裤 + 草鞋 / sun-tanned；裴照 = 墨蓝交领长袍 + 黑靴 + 小发髻；苏见月 = 深蓝交领宗袍 + 白内领 + 发髻parted bangs，并重写 `face_visual` |
+
+**实跑验证**（同一镜 s1，只改文字、不重出资产）
+
+| 版本 | 结果 | 质检 |
+| --- | --- | --- |
+| 00005（旧口径） | 散发、细眉、米白上衣、凉鞋 | pass 94（分数没抓到身份问题） |
+| 00007（槽位对齐 + 素颜档） | 束顶小发髻、粗直眉、粗麻短衫 + 布腰带、麻质宽裤、草鞋全部到位 | fail：下装要棕、画面浅灰 |
+| 00009（服装段补棕色） | 褐色短衫 + 褐色灯笼裤 + 草鞋 + 发髻，与资产板同一套行头 | fail：景别偏了（要中景，出了接近全景） |
+
+结论：**身份漂移的根子在"美型词 + 无颜色词 + 一刀切肤色"，不在参考图**。修完之后 s1 与资产板是人；
+但 9:16 竖画幅里"中景"仍容易被画成接近全景（这条是老的景别判据问题，另记）。
+
+### 十三、顺手查出的另一处：ep2 / ep3 的拆解**从来没跑成**
+
+`episodes` 表里 ep2/ep3 的状态一直是 `script`，`shots` 表里只有 ep1（26 镜）。
+查任务 92/93：`params.episode_id` 都是 **5**、desc 都写「第1集分镜拆解」，
+`result` 与任务 91 完全一致——也就是那两次"ep2/ep3 拆解"实际是 ep1 的重跑，任务都报 `done`。
+落库判据要看 `episodes.status == 'broken_down'` 且 `shots` 有行，**不能只看任务状态**。
+ep2/ep3 的拆解排到 ep1 首帧批次跑完之后（同一张 8G 卡，出图与 LLM 并行会互抢显存）。
 
 ---
 
