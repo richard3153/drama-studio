@@ -175,15 +175,13 @@ def audit_shots(rows: list[dict]) -> dict:
         talk = sum(x["chars"] for x in lines if not x["mono"])
         mono = sum(x["chars"] for x in lines if x["mono"])
         # ① 无台词无独白却超过 3 秒
-        # 【口径冲突，照实记】图 03 要求"无台词和独白的镜头不超过 3 秒"，
-        # 但本项目既有硬规则是"单镜 3~6 秒"（2026-12-09 用户口径）。两条在
-        # 4 秒这一格正面打架，所以这条**只报警告、不当红线**：压不压到 3 秒
-        # 由剪辑节奏决定，程序不替用户拍板（P45 ep1 现有 8 镜落在 4~5 秒）。
+        # 【2026-12-30 用户拍板】本项目单镜 3~6 秒与图 03"无台词镜 ≤3 秒"原本打架，
+        # 用户在 P45 ep1 上选了**按 3 秒压**（27 镜里 11 镜重排、全片 100s→91s），
+        # 所以这条从"警告"升为**红线**，往后拆镜再写出 4 秒静场镜就是缺陷。
         if not lines and dur > SILENT_SHOT_MAX_SEC:
             st["silent_over"] += 1
-            warns.append(f"s{idx} 无台词无独白给了 {dur:g} 秒"
-                         f"（导演口径 ≤{SILENT_SHOT_MAX_SEC} 秒；本项目单镜 3~6 秒，"
-                         f"要严格对齐就压到 {SILENT_SHOT_MAX_SEC} 秒）")
+            errors.append(f"s{idx} 没有台词也没有独白，却给了 {dur:g} 秒"
+                          f"（红线：无台词镜 ≤{SILENT_SHOT_MAX_SEC} 秒）")
         # ② 台词字数超该镜时长
         cap_t, cap_m = dialogue_cap(dur), monologue_cap(dur)
         if talk > cap_t:
