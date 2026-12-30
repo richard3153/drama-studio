@@ -261,6 +261,17 @@ END_FRAME_DENOISE = 0.42
 # 环境变量 DS_QWEN_CFG 留着做对照实验，默认不覆盖模板值。
 QWEN_CFG = float(os.getenv("DS_QWEN_CFG", "1.0") or 1.0)
 
+# 【#413b】近景空镜锚这一档专用的 img2img CFG。
+# 实测（`scripts/probe_closeup_cfg.py`，同一张无人海畔底板）：
+#   cfg 1.0 / denoise 0.75 → 纯空镜，一个人都不长
+#   cfg 2.5 / denoise 0.75 → 仍无人
+#   cfg 3.5 / denoise 0.75 → 右侧长出持剑的人（贴边被裁）
+#   cfg 3.5 / denoise 0.90 → 近景人像 + 海景，构图成立
+# 结论：cfg=1 时正向提示词几乎不参与，init 说什么就是什么；"近景拍不成/一看就是
+# 全身全景"这一整类现象都是它造成的。这里只给近景空镜锚抬高，不动其他通道
+# （场景弱锚/定妆锚的历史形态已被用户接受，全局抬 cfg 会连带改掉它们）。
+I2I_CFG_CLOSEUP = float(os.getenv("DS_I2I_CFG_CLOSEUP", "3.5") or 3.5)
+
 # 首帧引擎（2026-12-09 定稿）：**只有 Qwen-Image 一条**。资产板 100% 是 Qwen 出的，
 # 首帧必须同族，整集画风才可能一致。SDXL 已从首帧链路退出，只保留两条轻量用途：
 # `refine_img2img`（3D 白模细化）与 `grid_storyboard`（九宫格）；`frame_engine=sdxl`
@@ -1447,6 +1458,78 @@ def _scene_row(db, shot: Shot):
         if (cand.name or "").strip().lower() == name.lower():
             return cand
     return None
+
+
+def _scene_closeup_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path | None:
+    """【#413】「近景空镜底板」cover 裁成首帧画幅，供单人近景/特写当 init。
+
+    底板不是模型资产，而是"按近景机位先拍一张没人的场景"（`scripts/gen_closeup_plate.py`
+    走 Qwen t2i 出图），落盘在 `data/projects/<pid>/assets/`：
+
+      · `p<pid>_closeup_s<scene_no>.png` —— 某一场景专用（优先）
+      · `p<pid>_closeup_plate.png`      —— 项目通用
+
+    为什么要有这东西：场景板是全景观角，当近景 init 会把构图锁成"人站在海边的小全身"
+    （P45 ep1 s2 连出四版），而定妆正脸锚又会把棚拍底与角色卡粗布衣一起带进来。
+    把"构图"与"环境"拆成两张图，是这张卡上唯一能同时拿到"近景 + 海边"的路。
+    """
+    try:
+        from PIL import Image, ImageFilter
+        pid = shot.project_id
+        assets = Path(save_root).parent / "assets"
+        cands: list[Path] = []
+        sn = getattr(shot, "scene_no", None)
+        if sn not in (None, ""):
+            cands.append(assets / f"p{pid}_closeup_s{sn}.png")
+        cands.append(assets / f"p{pid}_closeup_plate.png")
+        src = next((p for p in cands if p.exists()), None)
+        if src is None:
+            return None
+        # 【#413c】缓存 key 带上底板指纹：换底板（版本/时间戳变化）后必须重算，
+        # 否则会拿旧底板的 init 继续出图（换第二版底板时踩过一次）。
+        _st = src.stat()
+        _key = f"{int(_st.st_mtime)}_{_st.st_size}"
+        out = Path(save_root) / f"p{pid}_s{shot.idx}_closeupinit_{_key}.png"
+        if out.exists():
+            return out
+        im = Image.open(src).convert("RGB")
+        sw, sh = im.size
+        tr = qw / qh
+        if sw / sh > tr:
+            nw = int(round(sh * tr))
+            x0 = (sw - nw) // 2
+            im = im.crop((x0, 0, x0 + nw, sh))
+        else:
+            nh = int(round(sw / tr))
+            y0 = (sh - nh) // 2
+            im = im.crop((0, y0, sw, y0 + nh))
+        im = im.filter(ImageFilter.GaussianBlur(0.4)).resize((qw, qh), Image.LANCZOS)
+        # 【#413c】人形占位：纯空镜对"人"的引导太弱，seed 一变模型就不画人
+        # （s2 00027 出了纯空镜，QC 还给了 pass 88 —— QC 在"画没画人"上不可信）。
+        # 在 init 上糊一个"头 + 肩"的中性灰剪影，denoise 0.90 会把它重绘成真人，
+        # 同时把人物位置钉在画面中央偏右、头顶留出空间。
+        try:
+            from PIL import ImageDraw
+            lay = Image.new("L", (qw, qh), 0)
+            d = ImageDraw.Draw(lay)
+            hx, hy = int(qw * 0.56), int(qh * 0.345)      # 头中心
+            hr = int(qh * 0.072)                          # 头半径（占画高 14%）
+            d.ellipse((hx - hr, hy - hr, hx + hr, hy + hr), fill=255)
+            # 肩：从下巴下方展开，往下出画；宽度 0.32 画宽，避免糊成一根竖条
+            d.rounded_rectangle(
+                (hx - int(qw * 0.16), hy + int(hr * 0.85),
+                 hx + int(qw * 0.16), qh),
+                radius=int(qw * 0.05), fill=255)
+            lay = lay.filter(ImageFilter.GaussianBlur(int(qh * 0.011)))
+            im = Image.composite(Image.new("RGB", (qw, qh), (58, 60, 64)), im, lay)
+        except Exception as _e2:
+            print(f"[#413] 人形占位跳过: {_e2}", flush=True)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        im.save(out)
+        return out
+    except Exception as _e:
+        print(f"[#413] 近景空镜底板不可用 s{getattr(shot, 'idx', '?')}: {_e}", flush=True)
+        return None
 
 
 def _scene_init_image(db, shot: Shot, save_root: Path, qw: int, qh: int) -> Path | None:
@@ -4264,6 +4347,43 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                   flush=True)
     except Exception:
         pass
+    # 【#413】近景空镜锚（用户 2026-12-30 拍板 A 方案）：场景板是"建立镜头"的全景，
+    # 拿它当近景 init 只会把构图锁成"人站在海边的小全身"；定妆正脸锚能收进近景，
+    # 但棚拍底与角色卡粗布衣会一起带进来。于是把"构图"和"环境"拆成两张图：
+    # 先按近景机位拍一张**没人的海畔空镜**（`scripts/gen_closeup_plate.py`），
+    # 再用它当 init 把人画进去。这张底板按**项目**登记（`assets/p<pid>_closeup_plate.png`），
+    # 同场景若要单独一张，命名 `p<pid>_closeup_s<scene_no>.png` 优先级更高。
+    # 只给"单人 + 近景/特写 + 不是物件镜"的镜用。
+    # 【#413b 实证】denoise 0.62 / 0.85 两版都**完全不长人**（出图和底板几乎一样），
+    # 用 `scripts/probe_closeup_cfg.py` 同一张底板对照 cfg ∈ {1.0,2.5,3.5} 才找到根因：
+    # img2img 那条链路 cfg 被钉在 1.0，正向提示词只有 1 倍引导，构图 100% 由 init 决定
+    # —— init 是空镜就出空镜。cfg 3.5 + denoise 0.90 第一次出"近景人像 + 海景"。
+    # 所以这一档单独抬 cfg（见 `I2I_CFG_CLOSEUP`），denoise 定 0.90。
+    if not init and frame_type == "first" and _p.get("closeup_anchor") is not False \
+            and _nchar_all == 1 and not _is_wide and not _is_mid \
+            and not _part_anchor_skip \
+            and not _obj_only_shot(shot, prompt):
+        try:
+            _cup = _scene_closeup_image(db, shot, save_root, qw, qh)
+            if _cup:
+                init, denoise, init_from = str(_cup), float(
+                    _p.get("closeup_denoise") or 0.90), "近景空镜锚"
+                # 【#413c】这一档必须回到"镜头卡原文"（`shots.image_prompt`），
+                # 不能用运行时装配出来的超长 prompt：cfg 抬到 3.5 后每一句都真的参与，
+                # 而运行时那版把过肩/侧脸/仰俯等相互矛盾的镜头词全叠在一起，实测直接
+                # 退回纯空镜（s2 00022/00024 两张）。探针用镜头卡原文 + cfg3.5 + 0.90
+                # 稳定出"近景人像 + 海景"。
+                _plain = str(getattr(shot, "image_prompt", "") or "").strip()
+                if _plain:
+                    prompt = _plain
+                # 注意：**不要**在这里追加"人物居中"的构图句。负面词表里有
+                # `perfectly centered portrait`（防证件照），cfg 抬到 3.5 后负向真正参与，
+                # 正向写"centred"会和它正面打架 —— 实测加这句直接退回纯空镜。
+                print(f"[#413] s{shot.idx} 近景空镜锚：{Path(_cup).name} "
+                      f"denoise {denoise} cfg {I2I_CFG_CLOSEUP} "
+                      f"prompt=镜头卡原文({len(prompt)} 字)", flush=True)
+        except Exception as _e:
+            print(f"[#413] s{shot.idx} 近景空镜锚失败: {_e}", flush=True)
     if not init and frame_type == "first" and _p.get("near_anchor") is not False \
             and _nchar_all == 1 and not _is_wide and not _is_mid \
             and not _part_anchor_skip \
@@ -4711,7 +4831,9 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             "KSampler.denoise": denoise, "KSampler.seed": seed,
             # 【#294】cfg 保持 1.0（蒸馏档，抬了会二次引导）；负向改由模板里的
             # NAGuidance 生效，见 `QWEN_CFG` 注释。物件镜在这里再抬 NAG 电压。
-            "KSampler.cfg": QWEN_CFG,
+            # 【#413b】唯一例外：近景空镜锚（空镜 init + 靠提示词画人）必须抬 cfg，
+            # 否则 init 主导、一个人都长不出来，见 `I2I_CFG_CLOSEUP` 的实测表。
+            "KSampler.cfg": (I2I_CFG_CLOSEUP if init_from == "近景空镜锚" else QWEN_CFG),
             **_neg_kw,
             "UNETLoader.unet_name": model["weight"],
         })
@@ -4730,7 +4852,12 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
                     # 多人：每人一张脸（喂两张立绘会让 Qwen 出宫格拼贴）
                     _irefs = _multi_face_refs(db, shot, max_people=3)
                 else:
-                    _irefs = _face_ref_paths(db, shot, limit=2)
+                    # 【#413c】近景空镜锚只喂**一张脸锁特写**：cfg 抬到 3.5 后
+                    # Qwen 会把第二张（正面立绘）当"第二个人物的素材"整张抄进画面，
+                    # s2 实测出成"左右各一个半脸"的双人拼贴（00026，QC 报 2 人）。
+                    # 身份由脸锁保证，立绘在这一档纯属噪声。
+                    _irefs = _face_ref_paths(
+                        db, shot, limit=(1 if init_from == "近景空镜锚" else 2))
             except Exception as _e:
                 print(f"[#204i] s{shot.idx} 参考图取用失败: {_e}", flush=True)
                 _irefs = []

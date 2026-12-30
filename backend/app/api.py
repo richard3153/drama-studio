@@ -4950,6 +4950,10 @@ class ShotGenBody(BaseModel):
     # 前端没暴露这个开关，脚本/接口重出这类镜时要显式关掉。
     near_anchor: bool | None = None          # False = 不用近景锚，退回场景弱锚或文生图
     near_anchor_denoise: float | None = None  # 要保留锚但动作幅度大时抬到 0.75–0.85
+    # 【#413】近景空镜锚（A 方案）：无人空镜当 init，人物由提示词画进去。
+    # 0.62 实测模型完全不画人（Qwen 对 init 结构保留太强），0.82 起才开始长人。
+    closeup_anchor: bool | None = None        # False = 跳过近景空镜锚
+    closeup_denoise: float | None = None      # 默认见 shot_service（0.85）
     # 方案 A 脸区锁脸（2026-12-29）：出完首帧后只对**脸区**做一次 Qwen img2img，
     # 参考图 = 该角色脸锁特写，把骨相拉回资产板；构图/服装/背景像素不动。
     # 默认关：单镜多花 ~1 分钟。多人镜/脸太小自动跳过（meta 里写明原因）。
@@ -5017,6 +5021,8 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "frame_engine": b.frame_engine,
                                                "near_anchor": b.near_anchor,
                                                "near_anchor_denoise": b.near_anchor_denoise,
+                                               "closeup_anchor": b.closeup_anchor,
+                                               "closeup_denoise": b.closeup_denoise,
                                                "face_lock": bool(b.face_lock),
                                                "face_lock_denoise": b.face_lock_denoise,
                                                "multi_compose": b.multi_compose},
