@@ -195,8 +195,34 @@ def check(db, episode_id: int, shots=None, strict: bool | None = None) -> dict:
     dv_stats: dict = {}
     try:
         from . import director_vocab as DV
+        import json as _json
+        import re as _re
+
+        def _props_of(s) -> list[str]:
+            """道具名列表（跨镜衔接自检用）：props_json 可能是 dict 列表或纯文本。"""
+            raw = getattr(s, "props_json", "") or ""
+            if not raw:
+                return []
+            try:
+                v = _json.loads(raw)
+            except Exception:
+                return [x.strip() for x in _re.split(r"[,，、;；]", str(raw)) if x.strip()]
+            out: list[str] = []
+            if isinstance(v, list):
+                for it in v:
+                    if isinstance(it, str):
+                        out.append(it)
+                    elif isinstance(it, dict):
+                        for k in ("name", "名称", "prop", "item", "title", "label"):
+                            if it.get(k):
+                                out.append(str(it[k]))
+                                break
+            return out
+
         dv = DV.audit_shots([{
             "idx": s.idx,
+            "scene_no": getattr(s, "scene_no", None),
+            "props": _props_of(s),
             "duration": getattr(s, "duration", 0),
             "dialogue": getattr(s, "dialogue", "") or "",
             "sfx": getattr(s, "sfx", "") or "",

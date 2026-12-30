@@ -489,7 +489,10 @@ function BatchBar({ episodeId, onDone }) {
             无台词镜超 3 秒 {dvAudit.stats?.silent_over || 0} ·
             动作笼统 {dvAudit.stats?.vague_action || 0} ·
             场景同前 {dvAudit.stats?.same_as_before || 0} ·
-            缺音效 {dvAudit.stats?.no_sfx || 0}
+            缺音效 {dvAudit.stats?.no_sfx || 0} ·
+            衔接断裂 {dvAudit.stats?.continuity || 0} ·
+            独白非第一人称 {dvAudit.stats?.mono_not_fp || 0} ·
+            台词无署名 {dvAudit.stats?.no_party || 0}
           </div>
           {(dvAudit.errors || []).map((t, n) => (
             <div key={'de' + n} style={{ color: '#ff8a8a' }}>❌ {t}</div>

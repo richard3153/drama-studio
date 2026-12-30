@@ -108,6 +108,92 @@ _MONO = re.compile(r"内心|独白|心声|旁白|画外|OS|os|V\.?O\.?", re.I)
 _TALK = re.compile(r"^([^：:]{1,12})[：:]\s*(.*)$")
 
 
+# ── 八、Seedance 2.0 四页（2026-12-30 第二批图）里 #408 没落的判据 ────────────
+# 第二批图和第一批（导演级提示词 02–05）大面积重叠：景别/运镜/动作/特效/音效词表、
+# 台词字数表、无台词镜 ≤3 秒、正反打、独白嘴闭——这些在 #408 已经落地。
+# 这里只收**上一批没写死**的四类：拍摄方式禁写项、独白第一人称、对话双方署名、
+# 道具在手/落地的跨镜连续性（图 04「上一镜收尾须精准衔接下一镜起始，道具在手不得无故改变」）。
+
+#: 图 03 明令禁止写进分镜的拍摄方式词。真写进去，底模会把手机竖屏边框画进画面。
+BANNED_CAMERA = ("横屏", "竖屏", "横屏拍摄", "竖屏拍摄",
+                 "horizontal screen", "vertical screen", "vertical frame border")
+
+#: 图 03：独白强制第一人称，禁止第三人称解说、禁止照搬原文叙述。
+_FIRST_PERSON = re.compile(r"我|咱|俺|吾|余(?=[不未要曾心身])")
+#: 图 03：双人以上对话必须写明对话双方——这些词等于没署名。
+_PARTY = ("两人", "二人", "双方", "众人", "大家", "有人", "对方", "他们", "她们", "旁人")
+
+#: 图 04：道具在手 / 道具落地。跨镜状态翻转而中间没有过渡动作，就是衔接断裂。
+_IN_HAND = re.compile(r"握|抓|持|提|拎|攥|手中|手里|掌心|举|横在|端在")
+_ON_GROUND = re.compile(r"插在|插着|斜插|钉在|戳在|落在|躺在地|横在地|嵌在|搁在|扔在|丢在|掷在")
+_HANDOFF = re.compile(r"松手|脱手|放开|放下|插下|戳下|掷|抛|丢|扔|掉落|滑落|脱|塞进|递")
+#: 「目光落在断剑上」不是"剑落在地上"——先剔掉这类看视句再判状态。
+_GAZE_ON = re.compile(r"(目光|视线|眼神|眼光|眼睛|眸子)[^，。；、]{0,6}落在")
+#: 「目光落在断剑上」不是"剑落在地上"——先剔掉这类看视句再判状态。
+_POSTURE_LOW = re.compile(r"跪|蹲|坐|躺|伏|趴|伏地")
+#: 姿态跳变（跪着/坐着 → 站着）必须有起身动作，否则是"人凭空站起来"。
+_POSTURE_UP = re.compile(r"站起|起身|撑起|爬起|直起")
+_STANDING = re.compile(r"站在|直立|站起身|立着")
+
+
+def _prop_state(text: str, prop: str) -> str:
+    """道具在该镜里的状态：hand / ground / ""（未提及或无法判断）。"""
+    i = str(text or "").find(prop)
+    if i < 0:
+        return ""
+    w = _GAZE_ON.sub("", text[max(0, i - 8): i + len(prop) + 8])
+    if _IN_HAND.search(w):
+        return "hand"
+    if _ON_GROUND.search(w):
+        return "ground"
+    return ""
+
+
+def audit_continuity(rows: list[dict]) -> dict:
+    """跨镜衔接自检（零 LLM）。只比**同一场景内的相邻剧作镜**。
+
+    `rows` 每项取 idx/scene_no/subject_action/props（道具名列表）。
+    抓两类断裂：
+      ① 同一道具「在手 → 落地」或反向翻转，中间镜没有松手/插下/掷出类过渡动作；
+      ② 相邻镜从跪/坐/躺直接变站立，中间没有起身动作。
+    """
+    warns: list[str] = []
+    seq = [r for r in rows or [] if str(r.get("props") or "").strip() != "" or r.get("subject_action")]
+    n = 0
+    #: 道具名 → (上一个镜 idx, 状态, 在 seq 里的位置)。中间允许隔 1–2 镜不提该道具
+    #: （道具出画/被身体挡住是正常的），但状态一翻转就必须有过渡动作兜着。
+    last: dict[str, tuple] = {}
+    for pos, r in enumerate(seq):
+        a = str(r.get("subject_action") or "")
+        prev = seq[pos - 1] if pos else None
+        # ① 姿态跳变（只看严格相邻，且同场景）
+        if prev is not None and r.get("scene_no") == prev.get("scene_no"):
+            pa = str(prev.get("subject_action") or "")
+            if _POSTURE_LOW.search(pa) and _STANDING.search(a) and not _POSTURE_UP.search(a):
+                n += 1
+                warns.append(f"s{prev.get('idx')}→s{r.get('idx')} 从跪/坐/躺直接站起，"
+                             f"缺「撑地起身」类过渡姿态")
+        # ② 道具状态翻转（跨 1–2 镜，中间无过渡动作）
+        for p in [str(x or "").strip() for x in (r.get("props") or [])]:
+            if len(p) < 2:
+                continue
+            sb = _prop_state(a, p)
+            if not sb:
+                continue
+            rec = last.get(p)
+            if rec and rec[1] != sb and (pos - rec[2]) <= 6:
+                mid = seq[rec[2] + 1: pos]
+                handoff = _HANDOFF.search(a) or any(
+                    _HANDOFF.search(str(m.get("subject_action") or "")) for m in mid)
+                if not handoff:
+                    n += 1
+                    where = "在手→落地" if (rec[1], sb) == ("hand", "ground") else "落地→在手"
+                    warns.append(f"s{seq[rec[2]].get('idx')}→s{r.get('idx')} 「{p}」{where}，"
+                                 f"中间没有松手/插下/拾起类过渡动作（衔接断裂）")
+            last[p] = (r.get("idx"), sb, pos)
+    return {"warns": warns, "count": n}
+
+
 def dialogue_cap(sec: float) -> int:
     """该镜头时长允许的**对话**字数上限。"""
     try:
@@ -162,7 +248,9 @@ def audit_shots(rows: list[dict]) -> dict:
     errors: list[str] = []
     warns: list[str] = []
     st = {"shots": 0, "silent_over": 0, "dialogue_over": 0, "monologue_over": 0,
-          "vague_action": 0, "same_as_before": 0, "no_sfx": 0, "no_action": 0}
+          "vague_action": 0, "same_as_before": 0, "no_sfx": 0, "no_action": 0,
+          "mono_not_fp": 0, "no_party": 0, "light_unbased": 0, "banned_cam": 0,
+          "continuity": 0}
     for r in rows or []:
         st["shots"] += 1
         idx = r.get("idx")
@@ -214,9 +302,48 @@ def audit_shots(rows: list[dict]) -> dict:
         # ⑤ 音效空缺（图 05：音效写在分镜末尾）—— 逐镜记数，最后合成一条，避免刷屏
         if not str(r.get("sfx") or "").strip():
             st["no_sfx"] += 1
+        # ⑥ 独白必须是第一人称（图 03：禁止第三人称解说、禁止照搬原文叙述）
+        for x in lines:
+            if x["mono"] and not _FIRST_PERSON.search(x["line"]):
+                st["mono_not_fp"] += 1
+                warns.append(f"s{idx} 独白写成第三人称「{x['line'][:18]}」："
+                             f"独白强制第一人称（我/我听见…），并标「内心独白·画外音」")
+        # ⑦ 对话/独白必须写明归属（图 03：双人以上对话须写明对话双方）
+        for x in lines:
+            who = str(x.get("who") or "").strip()
+            if (not who) or (who in _PARTY):
+                st["no_party"] += 1
+                warns.append(f"s{idx} 台词没写清是谁说的（「{who or '无署名'}」）："
+                             f"格式「角色名（语气）：台词」，对话双方都要写明")
+                break
+        # ⑧ 光只写有依据的类型（图 04）：无因果的粒子/光斑会把画面写成特效堆砌
+        light = str(r.get("light") or "")
+        if light and re.search(r"粒子|光斑|星尘|光点|光雾|光尘|霓虹粒子", light) \
+                and not re.search(r"法术|施法|剑|刀|火|雷|冰|符|阵|气", act):
+            st["light_unbased"] += 1
+            warns.append(f"s{idx} 的 light 写了「{light[:20]}」这类无依据光效："
+                         f"光只写轮廓光/侧逆光/冷白光/暖黄光/体积光/反射光/明暗变化")
+        # ⑨ 禁写横屏/竖屏拍摄（图 03）——写进去底模会把手机边框画进画面
+        _cam = " ".join(str(r.get(k) or "") for k in
+                        ("composition", "camera_move", "shot_size", "light", "atmosphere"))
+        for w in BANNED_CAMERA:
+            if w in _cam:
+                st["banned_cam"] += 1
+                warns.append(f"s{idx} 写了「{w}」：拍摄方式禁用横屏/竖屏，"
+                             f"画幅由项目设置决定")
+                break
     if st["no_sfx"]:
         warns.append(f"本集 {st['no_sfx']}/{st['shots']} 镜没写 sfx"
                      f"（音效写在分镜末尾，分环境音效与动作音效）")
+    # ⑩ 跨镜衔接（图 04：上一镜收尾须精准衔接下一镜起手，道具在手不得无故改变）
+    #    这一组必须看"相邻两镜"，不能逐镜独立判，所以放在循环外。
+    try:
+        cc = audit_continuity(rows)
+        st["continuity"] = cc["count"]
+        warns.extend(cc["warns"])
+    except Exception as _e:      # 判据本身出错不能静默成"0 条"——那会把真缺陷藏起来
+        st["continuity"] = -1
+        warns.append(f"跨镜衔接自检失败（{type(_e).__name__}: {_e}），本项未生效")
     st["errors"] = len(errors)
     st["warns"] = len(warns)
     return {"errors": errors, "warns": warns, "stats": st}
@@ -239,6 +366,12 @@ def rules_block() -> str:
         + "、".join(ACTIONS[:10]) + "；打斗：" + "、".join(FIGHT[:8])
         + "；兵器：" + "、".join(WEAPON[:8]) + "；法术：" + "、".join(ABILITY[:6]) + "。\n"
         "- **上一镜的收尾必须精准衔接下一镜的起手**（手的位置、手里拿的东西、朝向都不能跳）。\n"
+        "- **道具在手/落地不得无故改变**：同场景相邻镜里，某道具从「握在手里」变成"
+        "「插在地上」（或反向）必须有一镜写清松手/插下/拾起这个动作，否则就是衔接断裂。\n"
+        "- **每镜只承担一个主要动作或一次信息变化**，复杂动作继续拆镜；"
+        "每镜的时间区间要连续、无重叠、无缺口。\n"
+        "- **拍摄方式禁写「横屏/竖屏」**：画幅由项目设置决定，"
+        "写进提示词会让底模把手机边框画进画面。\n"
         "- **视觉特效写进画面描写**（如「他挥剑瞬间，刀光剑影闪过，剑气冲击波向前扩散」），"
         "可用：" + "、".join(VFX_ACTION[:8]) + "；抒情段：" + "、".join(VFX_LYRIC[:6]) + "。\n"
         "- **sfx 必填**（写在分镜末尾）：环境音效 + 动作音效各至少一项，"
@@ -259,6 +392,7 @@ def vocab_block() -> str:
         "camera_narr": CAMERA_NARR,
         "moves": MOVES,
         "transitions": TRANSITIONS,
+        "banned_camera": BANNED_CAMERA,
         "lights": LIGHTS,
         "actions": ACTIONS,
         "fight": FIGHT,

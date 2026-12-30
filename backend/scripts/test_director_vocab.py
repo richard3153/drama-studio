@@ -87,9 +87,55 @@ for name, seq, must in (
 print("⑤ 提示词块")
 rb = DV.rules_block()
 for phrase in ("3 字/秒", "无台词且无独白的镜头不超过 3 秒", "正反打",
-               "第一人称", "sfx", "场景同前"):
+               "第一人称", "sfx", "场景同前",
+               # 第二批图（Seedance 2.0 四页）新增口径
+               "道具在手/落地不得无故改变", "横屏", "一个主要动作"):
     check(f"rules_block 含「{phrase}」", phrase in rb)
-check("rules_block 长度克制（<1400 字）", len(rb) < 1400, len(rb))
+check("rules_block 长度克制（<1600 字）", len(rb) < 1600, len(rb))
+
+print("⑥ 第二批图新增判据（2026-12-30）")
+# 独白非第一人称
+r6 = DV.audit_shots([{"idx": 1, "duration": 3, "sfx": "风声",
+                      "dialogue": "沈砚内心独白：他终究还是不肯回头。",
+                      "subject_action": "他垂眸敛目"}])
+check("第三人称独白判 warn", any("第三人称" in w for w in r6["warns"]), r6["warns"])
+# 台词无署名
+r7 = DV.audit_shots([{"idx": 1, "duration": 3, "sfx": "风声",
+                      "dialogue": "两人：快走！", "subject_action": "他抬手抚额"}])
+check("台词没写清谁说的判 warn", any("没写清是谁说的" in w for w in r7["warns"]), r7["warns"])
+# 无依据光效
+r8 = DV.audit_shots([{"idx": 1, "duration": 3, "sfx": "风声",
+                      "dialogue": "沈砚：走。", "subject_action": "他转身",
+                      "light": "蓝紫色粒子悬浮"}])
+check("无依据光效判 warn", any("无依据光效" in w for w in r8["warns"]), r8["warns"])
+# 禁写横屏/竖屏
+r9 = DV.audit_shots([{"idx": 1, "duration": 3, "sfx": "风声",
+                      "dialogue": "沈砚：走。", "subject_action": "他转身",
+                      "composition": "竖屏构图，人物居中"}])
+check("写了竖屏判 warn", any("横屏/竖屏" in w for w in r9["warns"]), r9["warns"])
+# 跨镜衔接：道具在手 → 落地，中间没有过渡动作
+r10 = DV.audit_shots([
+    {"idx": 1, "scene_no": "1-1", "duration": 3, "sfx": "风声", "dialogue": "",
+     "subject_action": "沈砚举起断剑", "props": ["断剑"]},
+    {"idx": 2, "scene_no": "1-1", "duration": 3, "sfx": "风声", "dialogue": "",
+     "subject_action": "沈砚向前倾倒，断剑斜插在礁石上", "props": ["断剑"]},
+])
+check("道具在手→落地判 warn", any("衔接断裂" in w for w in r10["warns"]), r10["warns"])
+# 中间有松手动作就不报
+r11 = DV.audit_shots([
+    {"idx": 1, "scene_no": "1-1", "duration": 3, "sfx": "风声", "dialogue": "",
+     "subject_action": "沈砚举起断剑", "props": ["断剑"]},
+    {"idx": 2, "scene_no": "1-1", "duration": 3, "sfx": "风声", "dialogue": "",
+     "subject_action": "沈砚松手，断剑脱手掉落", "props": ["断剑"]},
+    {"idx": 3, "scene_no": "1-1", "duration": 3, "sfx": "风声", "dialogue": "",
+     "subject_action": "断剑斜插在礁石上", "props": ["断剑"]},
+])
+check("有松手过渡不报衔接断裂",
+      not any("衔接断裂" in w for w in r11["warns"]), r11["warns"])
+# "目光落在剑上"不是"剑落在地上"
+check("看视句不误判落地",
+      DV._prop_state("沈鹤年目光落在断剑上", "断剑") == "", 
+      DV._prop_state("沈鹤年目光落在断剑上", "断剑"))
 
 print("\n结果：" + ("全部通过" if not fails else f"{len(fails)} 项失败 → {fails}"))
 sys.exit(1 if fails else 0)

@@ -167,6 +167,20 @@ def pick(n: int, text: str = "") -> str:
     return "two_row"
 
 
+# ── 体位守卫 / 景别收口（#411，2026-12-30 第二批图 02/04）────────────────────
+# 图 02：双人交谈用特写/过肩/近景交替的正反打，视线与左右关系保持一致；
+# 图 04：上一镜收尾姿态 = 下一镜起始姿态。
+# 现场：P45 ep1 三个双人镜分别写的是「沈鹤年俯身看剑」「一人跪一人站俯视」「沈砚向前倾倒」，
+# 全被默认的 face_to_face 模板压成"两人对称站立、视线在中间交汇"，QC 三镜全判"内容与动作不符"。
+# 判据：中文动作句里出现体位词时，站位模板只给"谁在哪侧、隔多远"，不再替模型决定站/坐/跪。
+_POSTURE = ("跪", "俯身", "弯腰", "屈膝", "蹲", "躺", "倒地", "跌倒", "倒下",
+            "伏", "趴", "坐", "倾倒", "踉跄")
+#: 站姿专属模板（体位词命中时要让位）
+_STANDING_KEYS = ("face_to_face", "side_by_side", "row_even", "back_to_back", "diagonal_guard")
+#: 近景级景别：两个人的 1.2 米间距塞不进胸上景别，会被模型解成"退后拉全身"
+_TIGHT_SIZES = ("中近景", "近景", "特写", "大特写")
+
+
 def gaze_of(text: str = "") -> str:
     low = str(text or "").lower()
     for key, kws, _en in GAZE_CUES:
@@ -198,20 +212,39 @@ def _names(labels: list[str], n: int) -> list[str]:
     return out
 
 
-def clause(labels: list[str], n: int, text: str = "", *, tail: str = "") -> str:
-    """产出一句站位（自带前导逗号），顺序＝图上的写作顺序：数量→左右→前后→朝→视线。"""
+def clause(labels: list[str], n: int, text: str = "", *, tail: str = "",
+           size: str = "") -> str:
+    """产出一句站位（自带前导逗号），顺序＝图上的写作顺序：数量→左右→前后→朝→视线。
+
+    `size` 传该镜景别：近景级会把双人间距压到 0.6 米，否则"两人 1.2 米分开 + 胸上景别"
+    在几何上不成立，模型只能退后拉全身（P45 ep1 s16/s23 现场）。
+    """
     if n <= 1:
         return ""
     key = pick(n, text)
     who = _names(labels, n)
     pat = PATTERNS.get(key) or PATTERNS["triangle"]
-    if n == 2:
-        body = pat["en"].format(a=who[0], b=who[1])
-    elif n == 3 and key not in ("arc", "two_row", "row_even", "crowd_symmetric"):
-        # 三人默认三角错落：图里点名的废片就是"三个人挤成一排"
-        body = PATTERNS["triangle"]["en"]
-    else:
-        body = pat["en"]
+    sz = (size or "").strip()
+    # 体位守卫：动作写了跪/俯身/倾倒，就不再套"对称站立对视"的站姿模板
+    posture = next((w for w in _POSTURE if w in (text or "")), "")
+    body = ""
+    if n == 2 and posture and key in _STANDING_KEYS:
+        body = (f"{who[0]} on frame left and {who[1]} on frame right, "
+                f"about {pat['gap']} apart, clearly separated, "
+                "their bodies held at clearly different heights as their postures differ, "
+                "each turned the way their own action turns them")
+    if not body:
+        if n == 2:
+            body = pat["en"].format(a=who[0], b=who[1])
+        elif n == 3 and key not in ("arc", "two_row", "row_even", "crowd_symmetric"):
+            # 三人默认三角错落：图里点名的废片就是"三个人挤成一排"
+            body = PATTERNS["triangle"]["en"]
+        else:
+            body = pat["en"]
+    # 近景级：双人间距必须收窄，否则与"胸上景别"打架
+    if n == 2 and sz in _TIGHT_SIZES:
+        body = body.replace("about 1.2 metres", "about 0.6 metres") \
+                   .replace("about 1.2 m", "about 0.6 m")
     # 视线：图的第 ④ 条——视线要跟情绪走，不能一律看镜头
     # 与"目光朝地面/看远处"打架时，先把对望那句摘掉，否则一句让两人对视、
     # 一句让人低头，模型只会挑一个执行（P44 s2 实测过这种自相矛盾）。

@@ -135,8 +135,12 @@ _PLAIN_KW = ("simple features", "plain features", "ordinary face", "unremarkable
              "dirt smudge", "weathered", "rough skin", "sun-tanned", "tanned",
              "freckles", "scar", "pockmark")
 
-PLAIN_SHORT = ("clear readable facial features, matte natural skin, "
-               "plain honest expression")
+# 【#411·2026-12-30】"plain honest expression" 从这条里删掉了。
+# 现场：P45 ep1 s2 要的是「眉头骤紧，眼睛睁大，嘴唇微张」，出图却是一张平静闭唇的脸。
+# 查提示词：外形锚词已经给了表情要求，但尾巴上这条 `plain honest expression`
+# 把脸先钉成"老实平静"，模型按最后这句画——和 #P44 的"handsome 对冲外形锚"是同一类事故。
+# 表情只能由镜头动作提供，基线档不许盖章任何情绪。
+PLAIN_SHORT = "clear readable facial features, matte natural skin"
 
 
 # 【P45·2026-12-29】非人形角色（水鬼/妖/灵体/兽）不许吃人形美型词与肤色词。

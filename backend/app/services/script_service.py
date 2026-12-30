@@ -2836,6 +2836,11 @@ def _slots_for(n: int) -> list[str]:
 # 判据取自中文动作句（中文人名在动作文本里是可靠的锚，英文名是 LLM 音译，回指不可靠）：
 # 武器词向左 30 字窗口内最近出现的人名 = 持械者，再按 characters 顺序翻成站位词。
 _WEAPON_WORDS = ("剑", "刀", "匕首", "长枪", "铁枪", "矛", "杖", "拂尘", "弓", "戟", "锤")
+#: 【#411】武器"不在手里"的说法。动作里写了这些，"谁握着"就不成立——
+#: 现场：P45 ep1 s23 动作是「断剑斜插在礁石上」，提示词却硬写
+#: "the weapon is gripped in the hand of the figure at left"，出图成了两人各持一剑对峙。
+_NOT_HELD = ("插在", "插着", "斜插", "戳在", "嵌在", "搁在", "落在", "落地",
+             "脱手", "丢在", "扔在", "掷在", "放在", "靠在", "断成两截")
 
 
 def _weapon_owner_clause(names: list[str], action: str) -> str:
@@ -2845,6 +2850,11 @@ def _weapon_owner_clause(names: list[str], action: str) -> str:
     slots = _slots_for(len(names))
     for m in re.finditer("|".join(_WEAPON_WORDS), action):
         window = action[max(0, m.start() - 30):m.start()]
+        near = action[max(0, m.start() - 10): m.end() + 10]
+        if any(k in near for k in _NOT_HELD):
+            # 武器固定在场景里：不写持有者，改写成"没人握着"
+            return (", the weapon is not in anyone's hand in this frame, "
+                    "it stays exactly where the action puts it")
         owner, best = "", -1
         for name in names:
             k = window.rfind(name)
@@ -2860,7 +2870,8 @@ def _weapon_owner_clause(names: list[str], action: str) -> str:
 
 
 def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "",
-                       action: str = "", part_only: bool = False) -> str:
+                       action: str = "", part_only: bool = False,
+                       size: str = "") -> str:
     """双人/多人同框的空间锚点（自带前导逗号，模板里直接 {{ layout }}）。
 
     实测：链式双 IPA 已把两张脸都锁住，但提示词没有布局词时底模只画一个人
@@ -2948,14 +2959,29 @@ def _multi_layout_hint(names: list[str], looks: list[str], blocking: str = "",
     from .staging import clause as _stg_clause, note_zh as _stg_note
     _stg_text = f"{blocking or ''} {action or ''}"
     _stg = _stg_clause([_tag(l) for l in looks], n, _stg_text,
-                       tail="clear gaps between them, no one hiding another")
+                       tail="clear gaps between them, no one hiding another", size=size)
     try:
         print(f"[站位] {_stg_note(n, _stg_text)}", flush=True)
     except Exception:
         pass
+    # 【#411】"the two figures fill the frame, hands at chest height" 原本无条件加，
+    # 落在中景/近景里自相矛盾：两个人 1.2 米分开还要"填满画幅"，模型只能退回全身全景
+    # （P45 ep1 s16/s23 两个中景都画成全身对峙，QC 判"景别不符/动作不符"）。
+    # 景别是硬约束，必须由景别决定收口词；近景还要顺手把手挡出画外——
+    # 手在画面里但没有动作要求，就是 s18 那种"指缝粘连"的来源。
+    _sz = (size or "").strip()
+    _tight = _sz in ("中近景", "近景", "特写", "大特写")
+    _mid = _sz in ("中景", "中全景")
+    if _tight:
+        _fill = ", framed from the chest up, no feet and no waist in frame"
+    elif _mid:
+        _fill = ", framed from the waist up, feet stay out of frame"
+    else:
+        _fill = f", the {num} figures fill the frame"
+    _hands = "" if _tight else ", hands at chest height"
     return (f", only {num} people in frame, no other characters"
             + (_stg or ", " + ", ".join(groups) + ", clear gaps between them")
-            + f", the {num} figures fill the frame, hands at chest height" + _w)
+            + _fill + _hands + _w)
 
 
 async def _chat_json(prompt: str, system: str, *, model: str = "",
@@ -8849,7 +8875,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                            else ", ".join(_clean(x) for x in char_looks)
                            + _multi_layout_hint(shot.get("characters"), char_looks,
                                                 action=shot.get("action") or "",
-                                                part_only=False)),
+                                                part_only=False,
+                                                size=shot.get("shot_size") or "")),
             # props 互动句常写成"抓着票 before 跌倒掉落"双时刻 → 首帧只保留前一刻，
             # 否则 SDXL 会把两个时刻画成上下两格同样的脸（2026-11-26 s1 现场）
             "props": _props,
@@ -8861,7 +8888,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             "layout": _multi_layout_hint(shot.get("characters"), char_looks,
                                                 _en_of(shot, "blocking", shot.get("blocking") or ""),
                                                 action=shot.get("action") or "",
-                                                part_only=_part_pre),
+                                                part_only=_part_pre,
+                                                size=shot.get("shot_size") or ""),
             "scene_short": _scene_short(_closeup_scene(
                 _clean(scene_concept),
                 slots_en.get("framing_start") or slots_en.get("shot_size", ""),
@@ -9786,7 +9814,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "characters": ("" if _part_pre
                            else ", ".join(_clean(x) for x in char_looks)
                            + _multi_layout_hint(d.get("characters"), char_looks,
-                                                action=d.get("action") or "")),
+                                                action=d.get("action") or "",
+                                                size=d.get("shot_size") or getattr(r, "shot_size", "") or "")),
             "props": _props,
             # 短版槽位（与拆解组装同一套规则）：分镜模板只引用这几项
             "style_short": shot_style_short(preset),
@@ -9794,7 +9823,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "layout": _multi_layout_hint(d.get("characters"), char_looks, 
                                            _en_of(d, "blocking", d.get("blocking", "")),
                                            action=d.get("action") or "",
-                                           part_only=_part_pre),
+                                           part_only=_part_pre,
+                                           size=d.get("shot_size") or getattr(r, "shot_size", "") or ""),
             "scene_short": _scene_short(_closeup_scene(
                 _clean(scene_concept), r.framing_start or r.shot_size or "",
                 len(d.get("characters") or []), getattr(r, "int_ext", "") or "")
