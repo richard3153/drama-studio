@@ -1877,6 +1877,20 @@ def add_episode(pid: int, body: EpisodeIn):
         return {"id": ep.id, "idx": ep.idx, "title": ep.title}
 
 
+@router.get("/projects/{pid}/contract")
+def project_contract(pid: int, ep: int | None = None):
+    """阶段交付契约自检（#414）。
+
+    把《AI 漫剧工作流》12 个阶段的"给它什么 / 它负责什么 / 最后拿到"变成可跑的判据：
+    逐阶段返回 ok / warn / block 与缺失明细，另附 11、12 号要的量化审查
+    （镜长分布、对白密度、无台词 3 秒红线）。`ep` 指定时量化只算这一集。
+    只读，不改任何数据。
+    """
+    from .services import stage_contract
+    with SessionLocal() as db:
+        return stage_contract.report(db, pid, ep)
+
+
 @router.get("/projects/{pid}/episodes")
 def list_episodes(pid: int):
     with SessionLocal() as db:
