@@ -10034,6 +10034,13 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 r.image_prompt = (f"{r.image_prompt}, the claws and hands are bare bone and "
                                   "living grey skin, organic growth, no metal, "
                                   "no mechanical joints, no robotic arm, no cybernetic parts")
+            # 【#409】非人镜最稳的一类失败是"画风漂成 3D"（P45 ep1 水鬼 s9 重出后仍被判
+            # 写实摄影项目里出现 3D）。非人+发光/流体形态特别吃 CG 先验，只能正向钉死
+            # "实拍特效"这条路径：实体模型 + 湿表面 + 现场打光。
+            if "practical creature effects" not in r.image_prompt:
+                r.image_prompt = (f"{r.image_prompt}, practical creature effects built as a "
+                                  "physical prop on set, real wet organic surface, "
+                                  "photographed under practical set lighting")
         # 【#342】双时刻动作压成单帧一刻（"00:45 变 00:44" 曾出成并排两个数字）
         r.image_prompt = _freeze_moment(r.image_prompt or "")
         # 【#349】接地姿态的比例锚收口：`ensure_shot_guards` 只负责"追加"，

@@ -181,7 +181,11 @@ def _names(labels: list[str], n: int) -> list[str]:
     if _dup(labels):
         for i in range(n):
             if n == 2:
-                out.append("the figure on frame left" if i == 0 else "the figure on frame right")
+                # 【#410】这里不能再返回 "the figure on frame left"：face_to_face 模板
+                # 自己就会拼 "… on frame left and … on frame right"，两段叠加后
+                # 提示词里出现 "the figure on frame left on frame left"（P45 s15/s16
+                # 实测），模型读到两个方位、权重被稀释。改成不带方位的指代。
+                out.append("the left-hand figure" if i == 0 else "the right-hand figure")
             elif n == 3:
                 out.append(("the foreground figure", "the figure on frame left",
                             "the figure on frame right")[i])
@@ -219,6 +223,9 @@ def clause(labels: list[str], n: int, text: str = "", *, tail: str = "") -> str:
         body += ", eyes locked on each other"
     if tail:
         body += ", " + tail
+    # 【#410】兜底去重：任何模板与指代叠加出 "… on frame left on frame left"
+    # 这种双方位时压回一句（P45 s15/s16/s23 实测），否则模型会按两个方位各画一半。
+    body = re.sub(r"on frame (left|right)\s+on frame \1", r"on frame \1", body)
     return ", " + body
 
 
