@@ -1787,7 +1787,7 @@ def _portrait_anchor_image(db, shot: Shot, save_root: Path, qw: int, qh: int,
     try:
         import hashlib
         from PIL import Image, ImageFilter
-        _tag = hashlib.md5((src + "|" + str(bg or "") + "|v4").encode("utf-8")).hexdigest()[:8]
+        _tag = hashlib.md5((src + "|" + str(bg or "") + "|v5").encode("utf-8")).hexdigest()[:8]
         out = Path(save_root) / f"p{shot.project_id}_s{shot.idx}_portraitinit_{_tag}.png"
         if out.exists():
             return out
@@ -1822,8 +1822,14 @@ def _portrait_anchor_image(db, shot: Shot, save_root: Path, qw: int, qh: int,
                     _a[:4].reshape(-1, 3), _a[-4:].reshape(-1, 3),
                     _a[:, :4].reshape(-1, 3), _a[:, -4:].reshape(-1, 3)])
                 _bgc = _np.median(_border, axis=0)
-                # 只有"背景真是均匀亮色"才敢替换，否则（暗背景/复杂背景）原样保留
-                if _bgc.min() > 120:
+                # 只有"背景真是均匀底色"才敢替换，否则（真实场景背景）原样保留。
+                # 【#412】原先的死条件是"必须够亮"（min > 120），只覆盖白底棚拍。
+                # P45 的定妆照是**暗灰影棚底**（边框中位 (99,105,100)），于是整段换底
+                # 被跳过：近景 init 带着灰底进模型，denoise 0.80 出来后就是"灰底大头照、
+                # 海边没了"（s2 第一版 QC 88 分但根本不能用）。改成按**均匀度**判棚底：
+                # 边框中位色不太暗（min > 60）且四边方差小（std < 18）就认为可替换。
+                _bstd = float(_border.std())
+                if _bgc.min() > 60 and _bstd < 18:
                     _dist = _np.abs(_a - _bgc).sum(axis=2)
                     _keep = (_dist >= 54).astype(_np.float32)      # 1=人，0=背景
                     _soft = Image.fromarray((_keep * 255).astype(_np.uint8), mode="L")
@@ -3773,6 +3779,15 @@ def _face_anchor_loose(shot, prompt: str) -> bool:
         low = (prompt or "").lower()
         if "no person in frame" in low or "face out of frame" in low:
             return False
+        # 【#412】"放松"只该给真正偏离正面的机位。原实现无条件 return True，于是
+        # **平视正面的近景**也被判成变体——定妆正脸锚被跳过，兜底却把场景板当 init
+        # （denoise 0.93→0.97 都压不住那张全景的空间布局），P45 ep1 s2 连出四版
+        # "人站在海边全景里"。平视/正面没有构图漂移问题：定妆锚是唯一能把画幅
+        # 拉到近景的 init（它本身就是头肩尺度），必须留着。
+        _ang = str(getattr(shot, "camera_angle", "") or "")
+        if _ang and not re.search(r"过肩|侧|背|荷兰|俯|仰|低角|高角|斜|over.?shoulder"
+                                 r"|side|back|dutch|low.angle|high.angle|tilt", _ang):
+            return False
         i = int(getattr(shot, "idx", 0) or 0) % len(_FACE_CAM_BY_IDX)
         # 六个变体里没有一个该画成"正面对称证件照"，所以这一档全部放松。
         # 实测 s29（idx%6=5，轻微偏心构图）留在白名单外就照旧画回正面胸像。
@@ -4220,6 +4235,8 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
     # 立绘参考图（服装配色），景别由提示词里写死的「只手占满画面」决定。
     _part_anchor_skip = False
     _pure_part = False
+    # 【#412】这一档是"脸特写/近景 + 机位变体"：它的意图是**构图交给提示词**（见 #294b）。
+    _loose_face = False
     try:
         _blob_p = _action_blob(shot) or ""
         _part_anchor_skip = bool(
@@ -4242,6 +4259,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # 构图必须交给提示词，身份交给脸锁参考图（t2i 分支会把脸图当 image_1/image_2 编码）。
         if not _part_anchor_skip and _face_anchor_loose(shot, prompt):
             _part_anchor_skip = True
+            _loose_face = True
             print(f"[#294b] s{shot.idx} 机位非正面：跳过定妆正脸锚，改纯文生图+脸锁参考",
                   flush=True)
     except Exception:
@@ -4313,8 +4331,16 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         try:
             _soft = _scene_init_image(db, shot, save_root, qw, qh)
             if _soft:
-                init, denoise, init_from = str(_soft), float(
-                    _p.get("scene_denoise_soft") or 0.93), "场景弱锚"
+                _dn_s = float(_p.get("scene_denoise_soft") or 0.93)
+                # 【#412】"跳过定妆锚改纯文生图"这一档（单人近景/特写 + 机位变体）不能
+                # 在这里被场景图悄悄接管：0.93 仍会把场景板的**全景空间布局**带过来，
+                # 于是每张"近景"都被画成"人站在全景里的小全身"（P45 ep1 s2 连出三版）。
+                # 这一档只借色调与光位，denoise 抬到 0.97 —— 构图真正由提示词决定。
+                if _loose_face:
+                    _dn_s = max(_dn_s, float(_p.get("scene_denoise_loose") or 0.97))
+                    print(f"[#412] s{shot.idx} 单人近景/特写：场景图只当色调底，"
+                          f"denoise 抬到 {_dn_s}", flush=True)
+                init, denoise, init_from = str(_soft), _dn_s, "场景弱锚"
         except Exception as _e:
             print(f"[scene-soft] s{shot.idx} 失败: {_e}", flush=True)
     # 【2026-12-07】画面内零伪字：陈默手里永远有"平板"，模型一定会往屏幕上糊字

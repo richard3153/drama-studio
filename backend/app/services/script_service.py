@@ -5291,6 +5291,10 @@ def _staging_seg(shot: dict, en_of) -> str:
     l = (shot.get("axis_left") or "").strip()
     r = (shot.get("axis_right") or "").strip()
     names = shot.get("characters") or []
+    # 【#411】单人镜不写轴位：没有相对位置可言，写了 `X on frame left` 只会把主体
+    # 推到画面一角、再为了留出右侧空间把画幅拉宽（P45 s2 近景被画成全身的直接原因之一）。
+    if len(names) <= 1:
+        return ""
     if not (l and r):
         return ""
     _l = en_of(shot, "axis_left", l) or l

@@ -376,6 +376,10 @@ _SOLO_CLOSE = re.compile(
     r"(?:the subject fills the frame edge to edge, no empty room around it|"
     r"face fills the frame|chest and face fill most of the frame)", re.I)
 
+#: 【#411】单人近景级的硬收口。只写 "medium close-up" 不够——同一句提示词里还有
+#: 「整头双肩入画 / 头顶留白」，模型会折中成"中景偏全身"（P45 s2 连出三版）。
+_TIGHT_CUT = "the frame cuts at the chest, no waist and no legs inside the frame"
+
 
 def fit_framing(text: str, size: str, n_cast: int = 1) -> str:
     """按景别摘掉与取景矛盾的取景词（双向收口）。
@@ -416,7 +420,14 @@ def fit_framing(text: str, size: str, n_cast: int = 1) -> str:
         return t
     # idx>=2 即中景/近景/特写
     out = _WIDE_ONLY.sub("", t)
-    return ", ".join(x.strip() for x in out.split(",") if x.strip())
+    out = ", ".join(x.strip() for x in out.split(",") if x.strip())
+    # 【#411 二修】单人近景仍被画成"中景偏全身"（P45 s2 连出三版都是同一形态）。
+    # 卡里只写 `medium close-up`，但同一条提示词还带着「整头双肩入画 + 头顶留白」
+    # 和全身姿势，模型只能折中拉远。这里给单人近景补一句硬收口：画幅切在胸口，
+    # 腰和腿都不在画面里。多人镜的收口由 `_multi_layout_hint` 按景别给。
+    if n_cast == 1 and 0 <= idx <= size_idx("近景") and _TIGHT_CUT not in out:
+        out = f"{out}, {_TIGHT_CUT}" if out else _TIGHT_CUT
+    return out
 
 
 # 【#409】双人站位模板自带的"占满画幅"（原本是给近景写的），落在全景里等于把人放大。
