@@ -29,6 +29,7 @@ from .vfx_vocab import detect_vfx, vfx_tokens   # 特效词库（特效镜自动
 from .prompt_clean import clean_video_prompt, clean_image_prompt   # 提示词去重（2026-12-05）
 from . import golden_structure as golden   # 爆款结构库（单集节拍表/题材五幕/镜头任务/状态账本）
 from . import director_pass   # #323 导演执法层（运镜弧线/手性/落地/转场/光影）
+from . import director_vocab  # 2026-12-30 导演级分镜词表 + 台词/音效硬指标
 from . import shot_language   # #324 逐秒叙事 / 施法编排 / 动作分层 / 运动模糊 / 自发光分层
 from . import director_thinking   # #332 导演思维：写本集/结构化拆解/切镜/单镜四层 prompt
 from . import prompt_optimizer as _po0   # #350 接地比例句的唯一真源（无反向导入，不会循环）
@@ -4675,6 +4676,9 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         + f"{director_thinking.BREAKDOWN_BLOCK}\n\n{director_thinking.CUT_BLOCK}\n\n"
         f"{CUTTING_RULES}\n\n{RHYTHM_RULES}\n\n{_gram.profile_text()}\n\n"
         f"{TRANSITION_GUIDE}\n\n{golden.tasks_guide()}\n"
+        # 【2026-12-30 用户口径】台词字数/无台词镜 3 秒/动作具象/音效必填/正反打，
+        # 见 services/director_vocab.py（四张《小说转分镜·导演级提示词》蒸馏）
+        f"\n{director_vocab.rules_block()}\n"
         f"\n{golden.episode_beat_plan(90)}\n"
         "输出 JSON，结构严格遵守：\n" + schema +
         "\n要求：\n"

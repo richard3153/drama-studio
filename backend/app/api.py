@@ -4642,6 +4642,47 @@ def prompts_optimize(body: dict):
     return {"ok": bool(out), "prompt": out}
 
 
+@router.get("/director-vocab")
+def director_vocab_meta():
+    """导演级分镜词表 + 字数红线（2026-12-30，四张《小说转分镜·导演级提示词》蒸馏）。
+
+    零 LLM：只回词表与换算表，供资产页/分镜页做下拉、字数提示与编辑器校验。
+    """
+    from .services import director_vocab as DV
+    return DV.vocab_block()
+
+
+@router.get("/episodes/{eid}/director-audit")
+def episode_director_audit(eid: int):
+    """整集导演级自检**完整清单**（不折叠）：台词字数 / 无台词镜时长 / 动作笼统 /
+    「场景同前」/ 缺音效。与 /shot-guard 里的第 ⑧ 组是同一套判据，这边不截断。"""
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        from .services import director_vocab as DV
+        from sqlalchemy import select
+        rows = db.scalars(select(Shot).where(Shot.episode_id == eid)
+                          .order_by(Shot.idx)).all()
+        # 【#369】片头/片尾集数卡不是剧作镜头，不进这轮自检：
+        # 否则会稳定报出"片头卡没写 subject_action / 无台词 4 秒"这类假缺陷。
+        rows = [s for s in rows if not (getattr(s, "card_kind", "") or "").strip()]
+        res = DV.audit_shots([{
+            "idx": s.idx,
+            "duration": s.duration,
+            "dialogue": s.dialogue or "",
+            "sfx": s.sfx or "",
+            "subject_action": s.subject_action or "",
+            "composition": s.composition or "",
+            "light": s.light or "",
+            "atmosphere": s.atmosphere or "",
+            "shot_size": s.shot_size or "",
+            "camera_move": s.camera_move or "",
+        } for s in rows])
+        res["episode_id"] = eid
+        return res
+
+
 @router.get("/episodes/{eid}/shot-guard")
 def episode_shot_guard(eid: int, strict: int | None = None):
     """【#345】镜头账本守卫：零 LLM 校验结构不变量，返回 errors/warns/stats + 人读报告。

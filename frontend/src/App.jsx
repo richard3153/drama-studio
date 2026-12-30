@@ -303,6 +303,7 @@ function BatchBar({ episodeId, onDone }) {
   const [busy, setBusy] = useState('')
   const [msg, setMsg] = useState('')
   const [grammar, setGrammar] = useState(null)   // 衔接体检结果（#136）
+  const [dvAudit, setDvAudit] = useState(null)   // 导演级自检结果（台词字数/无台词镜时长/音效，#407）
   const [vmodels, setVmodels] = useState([])
   const [vkey, setVkey] = useState(getVideoKey())
   // 【#403】批量首帧顺带锁脸（方案 A 脸区重绘）。默认**开**（用户定档）：
@@ -405,6 +406,20 @@ function BatchBar({ episodeId, onDone }) {
         : `衔接体检通过：${st.shots || 0} 镜，硬切 ${Math.round((st.hard_cut_ratio || 0) * 100)}%`)
     } catch (e) { setBusy(''); setMsg('体检失败：' + e.message) }
   }
+  /* 导演级自检（#407）：台词字数超该镜时长 / 无台词镜超 3 秒 / 动作笼统 /
+     「场景同前」/ sfx 整集空缺。判据来自用户 12-30 交的《小说转分镜·导演级提示词》。 */
+  const checkDirector = async () => {
+    setBusy('director')
+    try {
+      const r = await get(`/episodes/${episodeId}/director-audit`)
+      setDvAudit(r)
+      const st = r.stats || {}
+      setBusy('')
+      setMsg(`导演自检：${st.shots || 0} 镜 · 红线 ${st.errors || 0} 条 · 提示 ${st.warns || 0} 条`
+        + `（台词超字数 ${st.dialogue_over || 0} / 无台词镜超 3 秒 ${st.silent_over || 0}`
+        + ` / 缺音效 ${st.no_sfx || 0}）`)
+    } catch (e) { setBusy(''); setMsg('导演自检失败：' + e.message) }
+  }
   /* 按语法规则重标转场并落库（不改画面，改的是下一轮视频提示词里的衔接词） */
   const applyGrammar = async () => {
     setBusy('grammar')
@@ -447,6 +462,8 @@ function BatchBar({ episodeId, onDone }) {
           onClick={() => go('batch-transitions', '同场景过渡', { scope: 'all' })}>🪢 同场景过渡</button>
         <button className="small ghost" disabled={!!busy} title="体检镜头序列：连续同景别 / 硬切占比 / 缺插入镜 / 缺定场镜 / 节奏过平"
           onClick={checkGrammar}>🔍 衔接体检</button>
+        <button className="small ghost" disabled={!!busy} title="按导演口径自检文字：台词字数超该镜时长（3字/秒，独白4字/秒）/ 无台词镜超3秒 / 动作写成笼统词 / 「场景同前」/ sfx 整集空缺"
+          onClick={checkDirector}>🎬 导演自检</button>
         <button className="small ghost" disabled={!!busy} title="按「动作接戏 / 视线匹配 / 尺度跳变 / 换场」重标 transition_in 并落库，把该软的地方标成能注入衔接词的转场"
           onClick={applyGrammar}>🩹 应用转场修正</button>
         <span className="batch-div" />
@@ -462,6 +479,27 @@ function BatchBar({ episodeId, onDone }) {
           {(grammar.audit.issues || []).map((it, n) => (
             <div key={n}>· {it.detail}{it.shots && it.shots.length ? `（镜 ${it.shots.join(', ')}）` : ''} —— {it.fix}</div>
           ))}
+        </div>
+      )}
+      {dvAudit && (
+        <div className="batch-hint" style={{ lineHeight: 1.7 }}>
+          <div style={{ color: '#8fb8ff' }}>
+            导演自检 s{dvAudit.stats?.shots || 0} 镜 —— 台词超字数 {dvAudit.stats?.dialogue_over || 0} ·
+            独白超字数 {dvAudit.stats?.monologue_over || 0} ·
+            无台词镜超 3 秒 {dvAudit.stats?.silent_over || 0} ·
+            动作笼统 {dvAudit.stats?.vague_action || 0} ·
+            场景同前 {dvAudit.stats?.same_as_before || 0} ·
+            缺音效 {dvAudit.stats?.no_sfx || 0}
+          </div>
+          {(dvAudit.errors || []).map((t, n) => (
+            <div key={'de' + n} style={{ color: '#ff8a8a' }}>❌ {t}</div>
+          ))}
+          {(dvAudit.warns || []).slice(0, 10).map((t, n) => (
+            <div key={'dw' + n} style={{ color: '#ffcf7a' }}>⚠ {t}</div>
+          ))}
+          {(dvAudit.warns || []).length > 10 && (
+            <div style={{ color: '#8a93a6' }}>…另有 {(dvAudit.warns || []).length - 10} 条提示，完整清单走 /api/episodes/{episodeId}/director-audit</div>
+          )}
         </div>
       )}
       {grammar && (grammar.insert_plan || []).length > 0 && (

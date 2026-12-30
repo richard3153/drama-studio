@@ -188,6 +188,37 @@ def check(db, episode_id: int, shots=None, strict: bool | None = None) -> dict:
                                  f"既没 visible_evidence 也没声明依赖（来源不明）")
             prev = s
 
+    # ⑧ 导演级交付自检（2026-12-30 用户口径，见 `director_vocab`）：
+    #    台词字数超该镜时长、无台词无独白却超 3 秒、动作写成笼统词、
+    #    "场景同前"式偷懒、sfx 整集空缺。这一组看的是**文字红线**，
+    #    和上面 ①-⑦ 的结构校验互补：那组问"这一刀该不该存在"，这组问"这张卡写得对不对"。
+    dv_stats: dict = {}
+    try:
+        from . import director_vocab as DV
+        dv = DV.audit_shots([{
+            "idx": s.idx,
+            "duration": getattr(s, "duration", 0),
+            "dialogue": getattr(s, "dialogue", "") or "",
+            "sfx": getattr(s, "sfx", "") or "",
+            "subject_action": getattr(s, "subject_action", "") or "",
+            "composition": getattr(s, "composition", "") or "",
+            "light": getattr(s, "light", "") or "",
+            "atmosphere": getattr(s, "atmosphere", "") or "",
+            "shot_size": getattr(s, "shot_size", "") or "",
+            "camera_move": getattr(s, "camera_move", "") or "",
+        } for s in shots])
+        errors.extend(dv["errors"])
+        # 提示类会很多（老集几乎每镜都没写 sfx）：只放前 12 条，其余折叠成一行，
+        # 完整清单走 /api/episodes/{eid}/director-audit
+        _w = dv["warns"]
+        warns.extend(_w[:12])
+        if len(_w) > 12:
+            warns.append(f"…另有 {len(_w) - 12} 条导演级提示（台词字数/动作/音效），"
+                         f"完整清单见 /api/episodes/{episode_id}/director-audit")
+        dv_stats = dv["stats"]
+    except Exception as _e:      # 自检失败不能把整集结构校验一起带崩
+        print(f"[director_vocab] 导演级自检跳过：{_e}", flush=True)
+
     stats = {
         "episode_id": episode_id,
         "shots": len(shots),
@@ -197,6 +228,7 @@ def check(db, episode_id: int, shots=None, strict: bool | None = None) -> dict:
         "deps": sum(1 for v in deps.values() if v),
         "size_limited": sum(1 for s in shots if (ledger.get(s.idx, {}).get("size_limit") or "").strip()),
         "evidence": sum(1 for s in shots if (ledger.get(s.idx, {}).get("visible_evidence") or "").strip()),
+        "director": dv_stats,
     }
     return {"errors": errors, "warns": warns, "stats": stats}
 
@@ -301,6 +333,13 @@ def report(res: dict, limit: int = 8) -> str:
             f"可见证据 {st.get('evidence', 0)} 镜"
             + ("" if st.get("evidence_check") else "（未启用：本集还没按账本重拆）"))
     lines = [head]
+    dv = st.get("director") or {}
+    if dv.get("shots"):
+        lines.append(
+            f"  导演级：台词超字数 {dv.get('dialogue_over', 0)} 镜 / "
+            f"独白超字数 {dv.get('monologue_over', 0)} 镜 / "
+            f"无台词镜超 3 秒 {dv.get('silent_over', 0)} 镜 / "
+            f"动作笼统 {dv.get('vague_action', 0)} 镜 / 缺音效 {dv.get('no_sfx', 0)} 镜")
     if not errs and not wns:
         lines.append("  ✅ 无结构性错误")
         return "\n".join(lines)
