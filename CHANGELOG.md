@@ -1,3 +1,48 @@
+## 2026-12-30 景别一致性收口：宽景 / 举械 / 物件镜三类提示词自相矛盾（#409）
+
+用户指令：「按失败清单逐张重出」。重出前先把"不改代码就永远重出成同一个错"的提示词
+矛盾修掉——16 张 `qc=fail` 里有 4 张（s4/s12/s16/s13/s20/s21）是提示词自相矛盾造成的。
+
+### 一、`director_pass.fit_framing()` 双向收口
+- 全景/远景：摘掉 `clear readable facial features / catchlight in eyes / plain honest
+  expression`，换成 `the face stays small in the frame … performance carried by body
+  posture and silhouette`（原函数只处理"中景及更紧去宽景词"，反向没管）。
+- 全景/远景：双人站位段的 `the two figures fill the frame` → `read at true size inside
+  a wide frame`；有抬手动作时补 `hands read at true scale … no oversized hand`（s20 的
+  唯一剩余判词是"左手比正常手大两倍"）。
+
+### 二、新增 `director_pass.lift_guard()`
+中景/近景 + 动作含举/挥/抡/劈 + 提示词含兵器 → 把 `the whole head and both shoulders stay
+inside the frame` 升级成 `the whole upper body and the raised weapon stay inside the frame`，
+并补 `tall vertical framing … the blade and its tip are never cropped`。
+现场：s4「举起断剑过头顶」→ 剑被裁出画外，QC 判"缺断剑"。
+
+### 三、新增 `director_pass.object_focus_guard()`
+特写 + `task ∈ {insert, reveal, detail}` + 有道具 → 追加"物体是唯一清晰主体、身体部件只在
+边缘虚化"。现场：s13「剑尖刺入水柱」被整段水鬼外观拉成人像中景。同镜按拍法改镜卡
+（`characters` 撤成 `[]`、动作只写剑尖与水花），s13 重出后 `qc=pass 100 分`。
+
+### 四、两处零售语汇污染
+- `prompt_optimizer` 接地镜尾巴 `wherever shelves, counters or wall posters … the shelving
+  towers over the figure` → 换成"矮墙/巨石/树干"，旧串进迁移表（`GROUNDED_TAIL_V3_LEGACY`）。
+- `_frame_fill_clause()` 非零售场景的负向 `no shop shelves, no product displays, no store
+  counter` → `no indoor furnishings visible`；物件特写场景槽 `nothing of the room appears on
+  the glass` → `_OBJ_SCENE_EN = the set falls away into darkness behind the object`。
+
+### 五、工具
+- `POST /api/shots/{sid}/frame` 新增 `multi_compose`（多人镜"先出单人再合成"会把全景拼成
+  近景，s21 合成后占画高 51%）。
+- 新增 `backend/scripts/regenerate_frames.py`：按 idx 逐张重出、一张跑完再下一张、
+  `--fail-only`（只挑 `qc_status=fail`）、`--param k=v` 透传、`--dry` 空跑。
+- `probe_prompt_flags.py` 修两条假判据：全景认 `wide establishing shot`（不连续写法）；
+  道具按中文名→英文词表映射（断剑→sword/blade/hilt），不再整集误报"道具没点名"。
+
+实测：s4 203s `pass 94`、s13 123s `pass 100`、s20 244s `pass 82`；`probe_prompt_flags.py 65`
+27 镜全 OK。s21 仍是 `content=false`（一张卡里两个人的连续动作，单帧画不出），已把动作
+收成单拍后重出。
+
+---
+
 ## 2026-12-30 ep65 补 atmosphere + 按 3 秒重排时长（#408c）
 
 用户指令：「先把 atmosphere 补满，把它们压到 3 秒、重新排一遍时长」。

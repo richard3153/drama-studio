@@ -554,6 +554,12 @@ _NONHUMAN_RE = re.compile(
 
 # 【#388-AE】非人爪约束的两道闸（见 `_nonhuman_clause`）
 _NONHUMAN_CLAUSE_MARK = "the claws and hands are bare bone"
+
+# 【#409】物件特写的"场景槽"替换句。原来写死 `nothing of the room appears on the glass`
+# （监控/手机屏幕镜的语汇），于是 P45 ep1 s13（特写 insert：断剑剑尖刺入水柱）的提示词里
+# 出现"玻璃上没有房间"——一镜没有玻璃的道具，模型只能自己发明一块屏。
+# 改成场景无关的写法。
+_OBJ_SCENE_EN = "the set falls away into darkness behind the object"
 _HUMAN_LOOK_RE = re.compile(
     r"uniform|shirt|suit|jacket|coat|dress|jacket|blazer|tie|badge|raincoat|trench|"
     r"trousers|jeans|skirt|boots|shoes|vest|sweater|hoodie"
@@ -705,11 +711,16 @@ _RETAIL_CTX_RE = re.compile(r"店|超市|便利店|货架|商品|柜台|收银|�
 
 
 def _frame_fill_clause(ctx: str = "") -> str:
-    """全景镜"什么在填充画面"：零售场景写货架，其余场景写环境本身。"""
+    """全景镜"什么在填充画面"：零售场景写货架，其余场景写环境本身。
+
+    【#409】非零售场景原来还带一句负向 `no shop shelves, no product displays,
+    no store counter`——负向词照样是"货架"的强先验，P45 ep1 s20/s21（海崖全景）的
+    提示词里因此一直挂着"没有货架/收银台"，等于替模型把便利店摆在手边。
+    非零售场景改成"远景里没有室内陈设"这种不点名的写法。
+    """
     if _RETAIL_CTX_RE.search(ctx or ""):
         return "the store interior and shelving dominate the picture"
-    return ("the surrounding environment dominates the picture, no shop shelves, "
-            "no product displays, no store counter")
+    return ("the surrounding environment dominates the picture, no indoor furnishings visible")
 
 
 def _floor_word(ctx: str = "") -> str:
@@ -9053,8 +9064,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                     vars_ff.get("action") or "", _ov["suffix"]) if x)
                 shot["_obj_only"] = True   # 【#294】纯物件特写：后面不写轴线站位
                 shot["_obj_scene_strip"] = True
-                vars_ff["scene"] = "nothing of the room appears on the glass"
-                vars_ff["scene_short"] = "nothing of the room appears on the glass"
+                vars_ff["scene"] = _OBJ_SCENE_EN
+                vars_ff["scene_short"] = _OBJ_SCENE_EN
         rendered = render(tpl_ff, vars_ff)
         shot["image_prompt"] = rendered if len(rendered) > 20 else assemble_shot_prompt(
             {**slots_en, "light": apply_grade(_en_of(shot, "light", slots_en.get("light", "")),
@@ -9067,7 +9078,7 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                 _sv = str(vars_ff.get(_sk) or "").strip()
                 if len(_sv) > 12 and _sv in shot["image_prompt"]:
                     shot["image_prompt"] = shot["image_prompt"].replace(
-                        _sv, "nothing of the room appears on the glass")
+                        _sv, _OBJ_SCENE_EN)
         shot["image_prompt"] = _empty_prompt_clean(shot["image_prompt"],
                                                    len(shot.get("characters") or []))
         # 【#355】纸面文字：有人的镜也要把"该写什么字"写死
@@ -9141,6 +9152,18 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             shot.get("image_prompt", ""),
             slots_en.get("framing_start") or shot.get("shot_size", ""),
             n_cast=len(shot.get("characters") or []))
+        # 【#409】举械镜（举起/挥/劈）在中近景里要留出兵器：否则"头肩必入画"会把
+        # 举过头顶的断剑裁掉（P45 ep1 s4/s12/s16 的 QC 判词就是"缺断剑"）。
+        shot["image_prompt"] = director_pass.lift_guard(
+            shot.get("image_prompt", ""),
+            slots_en.get("framing_start") or shot.get("shot_size", ""),
+            str(shot.get("subject_action") or ""))
+        # 【#409】道具特写镜不许被角色整段外观拽成人像中景（P45 ep1 s13 剑尖触水柱）
+        shot["image_prompt"] = director_pass.object_focus_guard(
+            shot.get("image_prompt", ""),
+            slots_en.get("framing_start") or shot.get("shot_size", ""),
+            str(shot.get("task") or ""),
+            n_props=len(shot.get("props") or []))
         # 【#357】揭示镜的道具语汇：中/全景里有人时不能把道具当主角（P22 s5 巨型收录机）
         # 【#405】`n_props` 让"这一镜没有道具"时整段删掉 key object 语汇
         shot["image_prompt"] = _prop_scale_guard(
@@ -9909,8 +9932,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 d["_obj_only"] = True   # 【#294】纯物件特写：不写轴线站位
                 d["_obj_scene_strip"] = True
                 # 场景槽直接换掉（置空会留空段，换一句"玻璃上什么都没有"更稳）
-                v["scene"] = "nothing of the room appears on the glass"
-                v["scene_short"] = "nothing of the room appears on the glass"
+                v["scene"] = _OBJ_SCENE_EN
+                v["scene_short"] = _OBJ_SCENE_EN
         r.image_prompt = render(tpl_ff_shot, v)
         # 【#388-AH】物件特写不写空间：场景串照旧进提示词，模型会把**整间房**画进屏幕里
         # （s24 第一版就是一块"监控画面"，屏幕里是染缸房）。必须在 render 之后摘。
@@ -9919,7 +9942,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                 _sv = str(v.get(_sk) or "").strip()
                 if len(_sv) > 12 and _sv in r.image_prompt:
                     r.image_prompt = r.image_prompt.replace(
-                        _sv, "nothing of the room appears on the glass")
+                        _sv, _OBJ_SCENE_EN)
         r.image_prompt = _empty_prompt_clean(r.image_prompt, len(d.get("characters") or []))
         # 【#355】与拆解组装同一处口径：纸面文字必须写死
         _pt2 = _paper_text_seg(d.get("props") or [], props_db)
@@ -9939,6 +9962,14 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         r.image_prompt = director_pass.fit_framing(
             r.image_prompt, r.framing_start or r.shot_size or "",
             n_cast=len(d.get("characters") or []))
+        # 【#409】重组装路径同一处收口：举械镜留出兵器（拆解路径同款，缺一处就白改）
+        r.image_prompt = director_pass.lift_guard(
+            r.image_prompt, r.framing_start or r.shot_size or "",
+            str(getattr(r, "subject_action", "") or ""))
+        r.image_prompt = director_pass.object_focus_guard(
+            r.image_prompt, r.framing_start or r.shot_size or "",
+            str(getattr(r, "task", "") or ""),
+            n_props=len(_plist or []))
         # 【#357】重组装路径同样过道具尺度守卫（与拆解组装同一口径）
         r.image_prompt = _prop_scale_guard(
             r.image_prompt, r.framing_start or r.shot_size or "",

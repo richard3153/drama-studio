@@ -88,18 +88,34 @@ GROUNDED_HEAD = ("body weight rests on the ground through the contact points, "
                  "real contact shadow under the body, the folded or curled posture keeps "
                  "real adult body length, thighs and shins stay at true proportion, "
                  "no elongated or stretched-out legs")
-_TAIL_V2 = (", seated or lying on the floor the body rises only to about the waist height "
-            "of a standing adult, and wherever shelves, counters or wall posters are visible "
-            "the head stays clearly below their top edge, the shelving towers over the figure")
+_TAIL_V2_LEGACY = (
+    ", seated or lying on the floor the body rises only to about the waist height "
+    "of a standing adult, and wherever shelves, counters or wall posters are visible "
+    "the head stays clearly below their top edge, the shelving towers over the figure")
+_TAIL_V2 = (
+    ", seated or lying on the floor the body rises only to about the waist height "
+    "of a standing adult, and wherever a low wall, a boulder or a tree trunk rises "
+    "beside the figure the head stays clearly below its top edge, the surroundings "
+    "tower over the figure")
+# 【#409 现场】`_TAIL_V2_LEGACY` 里的"货架 / 收银台 / 墙上海报"是便利店语汇。
+# P45 ep1 s21（古装海崖全景、沈砚跪地）提示词里因此带着
+# `wherever shelves, counters or wall posters are visible … the shelving towers over
+# the figure`，等于在一个海崖上要求画一排货架 + 海报墙；QC 判 content=false。
+# 现在换成"矮墙/巨石/树干"这类场景无关的绝对高度锚，旧串进迁移表。
 # v3：补"台面线"与"占比上限"。s14 第 7 版占画高 62%，坐地人头顶压过收银台台面（210px）——
 # 没有占比上限时，全景描一句"上下留白"根本拦不住近景放大。
 _TAIL_V3 = (_TAIL_V2 + ", the head also stays below the top of any counter or checkout desk "
             "beside it, and the whole figure fills at most about one third of the frame height")
 # v4：「最多三分之一」模型仍出 45%（s14 第 10 版）。用户口径是**三分之一以下**，
 # 所以把上限写成"不到三分之一 + 环境主导画面"，给的是构图关系而不是一个可以四舍五入的数。
-_TAIL_V4 = (_TAIL_V2 + ", the head also stays below the top of any counter or checkout desk "
-            "beside it, and the whole figure fills less than one third of the frame height, "
-            "so the store interior and the shelving dominate the frame")
+# 【#409】v3/v4 是历史串（库里只可能是"零售语汇版"），基座必须用 `_TAIL_V2_LEGACY`，
+# 否则迁移表里的串永远匹配不到实际存量。
+_TAIL_V4 = (_TAIL_V2_LEGACY + ", the head also stays below the top of any counter or checkout "
+            "desk beside it, and the whole figure fills less than one third of the frame "
+            "height, so the store interior and the shelving dominate the frame")
+_TAIL_V3 = (_TAIL_V2_LEGACY + ", the head also stays below the top of any counter or checkout "
+            "desk beside it, and the whole figure fills at most about one third of the frame "
+            "height")
 # v5【#359e】把"店面/货架主导画面"换成中性环境句：v4 写死了 retail 语汇，
 # 于是每个接地镜（包含荒野废墟、军帐、山林）的提示词里都在召唤"店面与货架"。
 _TAIL_V5 = (_TAIL_V2 + ", the head also stays below the top of any counter, table or rock "
@@ -114,16 +130,23 @@ GROUNDED_TAIL = GROUNDED_BODY + GROUNDED_FURNITURE
 # 历史版本串，只用于把已入库的提示词迁移到当前口径。
 GROUNDED_BODY_V1 = GROUNDED_HEAD
 GROUNDED_TAIL_V1 = GROUNDED_BODY_V1 + GROUNDED_FURNITURE
-GROUNDED_BODY_V2 = GROUNDED_HEAD + _TAIL_V2
+GROUNDED_BODY_V2 = GROUNDED_HEAD + _TAIL_V2_LEGACY
 GROUNDED_TAIL_V2 = GROUNDED_BODY_V2 + GROUNDED_FURNITURE
 GROUNDED_BODY_V3 = GROUNDED_HEAD + _TAIL_V3
 GROUNDED_TAIL_V3 = GROUNDED_BODY_V3 + GROUNDED_FURNITURE
+# 【#409】_TAIL_V2 换掉了零售语汇，v3/v4/v5 的"旧零售版"仍留在库里，单列进迁移表，
+# 否则旧串认不出来、会被当成"已经写过比例句"而整段保留。
+GROUNDED_TAIL_V3_LEGACY = GROUNDED_HEAD + _TAIL_V2_LEGACY + (
+    ", the head also stays below the top of any counter or checkout desk "
+    "beside it, and the whole figure fills at most about one third of the frame height") \
+    + GROUNDED_FURNITURE
 # 迁移：一次交替匹配所有形态，**长的分支在前**（v1 的 body 是 v2/v3/v4 的前缀）。
 # 当前形态也在表里（映射到自己），这样才能"整体认领"而不是只吃掉前缀——
 # 否则 `V1_BODY` 会把当前串的开头当成旧串替换，越替越长。
 _LEGACY_TAIL_RE = re.compile("|".join(re.escape(_x) for _x in (
     GROUNDED_TAIL, GROUNDED_BODY,
     GROUNDED_TAIL_V4, GROUNDED_BODY_V4,
+    GROUNDED_TAIL_V3_LEGACY,
     GROUNDED_TAIL_V3, GROUNDED_BODY_V3,
     GROUNDED_TAIL_V2, GROUNDED_BODY_V2,
     GROUNDED_TAIL_V1, GROUNDED_BODY_V1)))

@@ -3350,6 +3350,43 @@ framing_end / shot_size`，于是 rebuild 出的视频提示词里 `camera:` 整
 
 ---
 
+## 本轮（#409，2026-12-30）景别一致性收口：宽景不许带近景约束、举械不许出画、物件镜不许拉成人像
+
+P45 ep1 重出 16 张 `qc=fail` 首帧前，先把"提示词自相矛盾"这一类根因修掉——它们不改代码
+就永远重出成同一个错。四处都在**两条组装路径**（拆解 `_assemble…` 与重组装
+`reassemble_episode_prompts`）上同时接，缺一处就白改。
+
+| 缺陷 | 现场 | 修法 |
+|---|---|---|
+| 宽景被近景约束拉近 | s20 卡是「全景 establish，人不足画高 1/3」，提示词里同时有 `the figure is small…` 和 `clear readable facial features / catchlight in eyes`，出图被判近景；s21 同因占画高 45–51% | `director_pass.fit_framing()` **双向收口**：全景/远景摘掉这三条面部级要求，换成 `the face stays small in the frame… performance carried by body posture` |
+| 双人占满画幅落在全景 | 双人站位模板自带 `the two figures fill the frame`（本是近景用语） | 同上函数里改成 `the two figures read at true size inside a wide frame` |
+| 举械被裁出画 | s4「举起断剑过头顶」只有"头肩必入画"，模型贴近上半身 → 剑没了（QC 判"缺断剑"），s12/s16 同因 | 新增 `director_pass.lift_guard()`：中景/近景 + 动作含举/挥/抡/劈 + 提示词里有兵器 → 头肩句升级成"上半身 + 兵器都入画"，并补 `tall vertical framing … blade never cropped` |
+| 物件特写被拉成人像中景 | s13 特写 insert「剑尖刺入水柱」，后半整段塞着水鬼外观 → 出图中景 | 新增 `director_pass.object_focus_guard()`（特写 + insert/reveal + 有道具 → "物体是唯一清晰主体、身体部件只在边缘"）；同镜把镜头卡的 `characters` 撤成 `[]`、动作只写剑尖与水花（**拍法问题按拍法改**） |
+
+另外两处一眼可见的语汇污染（都不是本轮引入的，但都在 ep1 提示词里）：
+
+- `prompt_optimizer` 接地镜尾巴里的 `wherever shelves, counters or wall posters are visible
+  … the shelving towers over the figure` 是便利店语汇，古装海崖镜里等于要求画一排货架 +
+  海报墙（s21 `content=false`）。换成"矮墙/巨石/树干"的场景无关锚，旧串进迁移表
+  （新增 `GROUNDED_TAIL_V3_LEGACY`，`migrate_grounded_tail` 逐个验过）。
+- `_frame_fill_clause()` 非零售场景原来还带负向 `no shop shelves, no product displays,
+  no store counter`——负向词同样是"货架"的强先验，改成 `no indoor furnishings visible`；
+  物件特写的场景槽 `nothing of the room appears on the glass`（屏幕镜语汇）改成
+  `_OBJ_SCENE_EN = the set falls away into darkness behind the object`。
+
+工程侧：`POST /api/shots/{sid}/frame` 补 `multi_compose` 开关（多人镜"先出单人再合成"
+会把全景拼成近景）；新增 `backend/scripts/regenerate_frames.py`（按 idx 逐张重出、
+等每张跑完再下一张、`--param k=v` 透传、`--fail-only` 只挑判失败的镜）；
+`probe_prompt_flags.py` 修掉两条假判据（全景认 `wide establishing shot` 不连续写法；
+道具按中文名→英文词表映射，不再整集误报"道具没点名"）。
+
+> 实测（本机 4070 8G，face_lock 0.65 全开）：s4 203s → `qc=pass 94 分`（原"缺断剑"）；
+> s13 123s → `pass 100`（原"特写→中景"）；s20 244s → `pass 82`（原"全景→近景 + 巨型手"）；
+> s21 仍是 `content=false`，根因是**一张卡里写了两人的连续动作**（合成单帧画不出），
+> 已把该镜动作收成单拍后重出。
+
+---
+
 ## 实测数据（RTX 4070 Laptop 8GB）
 
 | 任务 | 档位 | 实测 |

@@ -378,12 +378,18 @@ _SOLO_CLOSE = re.compile(
 
 
 def fit_framing(text: str, size: str, n_cast: int = 1) -> str:
-    """按景别摘掉与取景矛盾的宽景词（中景/近景/特写 → 去掉；全景/远景 → 保留）。
+    """按景别摘掉与取景矛盾的取景词（双向收口）。
 
     `n_cast`（#325 P18 现场）：两人以上还写特写的「画幅占满 / 四周不留空」，
     等于让模型把两个人塞进一个人大小的框——P18 S1「师徒特写」实测出来的提示词是
     `close-up two-shot, the subject fills the frame edge to edge`，两句直接打架。
     双人特写要的是「两张脸同框」而不是「一个人占满画幅」，这里换成可执行的写法。
+
+    【#409 P45 ep1 现场】反向也成立：全景/远景里如果写着"面部清楚可读 / 眼中有眼神光"，
+    模型会**为了凑这两条把景别拉近**。s20 的卡是「全景 establish，人不足画高 1/3」，
+    提示词里同时有 `the figure is small and takes up less than one third of the frame
+    height` 和 `clear readable facial features … catchlight in eyes`，出图被 QC 判成近景；
+    s21 同因被画成中景、人占画高 50%（上限 42%）。宽景里这两条必须换成"远看"的写法。
     """
     t = text or ""
     if not t:
@@ -392,11 +398,100 @@ def fit_framing(text: str, size: str, n_cast: int = 1) -> str:
         t = _SOLO_CLOSE.sub("heads and shoulders of both figures share the frame, "
                             "both faces readable", t)
     idx = size_idx(size)
-    # idx<0 说明景别不明（旧数据），不擅自动；idx>=2 即中景/近景/特写
-    if idx < size_idx("中景"):
+    if idx < 0:
         return t
+    # 全景/远景：摘"面部特写级"要求，换成靠形体演
+    if idx <= size_idx("全景"):
+        if n_cast >= 1 and _FACE_TIGHT.search(t):
+            # 三条各命中一次 → 逐个换成空会留下三份同一句，所以先全摘再补一句
+            t = _FACE_TIGHT.sub("", t)
+            t = ", ".join(x.strip() for x in t.split(",") if x.strip())
+            t = f"{t}, {_FACE_FAR}" if t else _FACE_FAR
+        # 【#409】双人站位段里的"两个人占满画幅"在中/全景里也是反向锚
+        if n_cast >= 2 and _TWO_FILL.search(t):
+            t = _TWO_FILL.sub("the two figures read at true size inside a wide frame", t)
+        # 【#409】有人 + 抬手类动作 → 手部尺度句（宽景里最容易出巨手）
+        if n_cast >= 1 and _HAND_RAISE.search(t) and _HAND_FAR not in t:
+            t = f"{t}, {_HAND_FAR}"
+        return t
+    # idx>=2 即中景/近景/特写
     out = _WIDE_ONLY.sub("", t)
     return ", ".join(x.strip() for x in out.split(",") if x.strip())
+
+
+# 【#409】双人站位模板自带的"占满画幅"（原本是给近景写的），落在全景里等于把人放大。
+_TWO_FILL = re.compile(
+    r"(?:the two figures fill the frame|both figures fill the frame|"
+    r"the two figures share the frame)", re.I)
+# 抬手类动作（宽景巨手的触发条件）
+_HAND_RAISE = re.compile(
+    r"(?:one hand raised|hand raised|raises? (?:his |her |a )?hand|arm raised|"
+    r"hand lifted|reaching out with one hand)", re.I)
+
+
+# 【#409】宽景（全景/远景）里不许出现的"面部特写级"要求：它们会把镜头往近景拉。
+_FACE_TIGHT = re.compile(
+    r"(?:clear readable facial features|catchlight in eyes|"
+    r"plain honest expression|expressive facial performance)", re.I)
+_FACE_FAR = ("the face stays small in the frame at this distance, "
+             "performance carried by body posture and silhouette")
+# 【#409】全景里"一只手抬起"这类动作，模型会把那只手画成巨手（P45 ep1 s20 重出后
+# 唯一剩下的判词就是"左手比正常手大两倍"）。远景尺度下补一句手部按真实尺寸。
+_HAND_FAR = "hands read at true scale against the body at this distance, no oversized hand"
+
+
+# 【#409】举械/挥砍镜：中近景里如果只写"头肩必入画"，模型会把镜头贴到上半身，
+# 举过头顶的兵器直接被裁出画外（P45 ep1 s4「举起断剑过头顶」→ QC 判"缺断剑"，
+# s12/s16 同因）。这类镜要把"头肩入画"升级成"上半身 + 兵器都入画"。
+_LIFT_CN = re.compile(r"举|挥|抡|劈|扬刀|横刀|抬起.{0,3}(剑|刀|枪|棍)|亮出")
+_WEAPON_EN = re.compile(r"\b(sword|blade|saber|spear|staff|halberd|dagger|hilt)\b", re.I)
+_HEAD_SHOULDER = re.compile(
+    r"the whole head and both shoulders stay inside the frame", re.I)
+_LIFT_TAIL = ("tall vertical framing, the raised weapon stays entirely inside the frame, "
+              "the blade and its tip are never cropped at the top or side edges, "
+              "clear air above the raised arm")
+
+
+# 【#409】道具特写（特写 + 揭示/插入镜 + 有道具）里，角色整段外观会把镜头拽成"人像中景"。
+# P45 ep1 s13 的卡是「特写 insert：剑尖触水柱」，提示词前半是
+# `close-up, the subject fills the frame edge to edge` + `tight insert, object detail legible`，
+# 后半却整段塞着水鬼的外观（`non-human, ageless, sea spirit, amorphous … Flowing tendrils`），
+# 出图被 QC 判成"特写→中景"。物件镜要撤人（P 系列反复验证过的口径），这里只加"人只在边缘"的正向约束。
+_OBJECT_TASKS = ("insert", "reveal", "detail")
+_OBJECT_TAIL = ("the object and the action on it are the only sharp subject, "
+                "any body part entering the frame stays at the edge and out of focus, "
+                "no full figure inside the frame")
+
+
+def object_focus_guard(text: str, size: str, task: str = "", n_props: int = 0) -> str:
+    """道具特写镜的"人在画外"约束（幂等）。"""
+    t = text or ""
+    if not t or n_props <= 0:
+        return t
+    if str(task or "").strip().lower() not in _OBJECT_TASKS:
+        return t
+    if size_idx(size) != size_idx("特写"):
+        return t
+    if "the only sharp subject" in t:
+        return t
+    return f"{t}, {_OBJECT_TAIL}"
+
+
+def lift_guard(text: str, size: str, action: str = "") -> str:
+    """举械镜的取景守卫（幂等）。只在 prompt 里真有兵器、且镜位是中景/近景时生效。"""
+    t = text or ""
+    if not t or not _LIFT_CN.search(action or ""):
+        return t
+    if not _WEAPON_EN.search(t):
+        return t
+    i = size_idx(size)
+    if i not in (size_idx("中景"), size_idx("近景")):
+        return t
+    if "the raised weapon stays entirely inside the frame" in t:
+        return t
+    t = _HEAD_SHOULDER.sub(
+        "the whole upper body and the raised weapon stay inside the frame", t)
+    return f"{t}, {_LIFT_TAIL}"
 
 
 # 人物专用词：空镜/道具特写里出现这些，等于让模型往空景里塞一张脸。

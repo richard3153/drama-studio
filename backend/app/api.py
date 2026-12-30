@@ -4955,6 +4955,9 @@ class ShotGenBody(BaseModel):
     # 默认关：单镜多花 ~1 分钟。多人镜/脸太小自动跳过（meta 里写明原因）。
     face_lock: bool | None = None           # True = 首帧出完再锁一次脸
     face_lock_denoise: float | None = None  # 默认 0.70（0.30/0.40 几乎不改脸型）
+    # 【#409】多人镜"先出单人再合成"的开关。合成器按半身人像拼，全景双人镜会被拼成
+    # 近景（P45 ep1 s21：卡是全景 1/3 画高，合成后 45%）。这类镜改单次多参考生图。
+    multi_compose: bool | None = None
 
 
 @router.post("/shots/{sid}/split-prop")
@@ -5015,7 +5018,8 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "near_anchor": b.near_anchor,
                                                "near_anchor_denoise": b.near_anchor_denoise,
                                                "face_lock": bool(b.face_lock),
-                                               "face_lock_denoise": b.face_lock_denoise},
+                                               "face_lock_denoise": b.face_lock_denoise,
+                                               "multi_compose": b.multi_compose},
                                               ensure_ascii=False))
         db.add(t)
         db.commit()
