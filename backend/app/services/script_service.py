@@ -3621,6 +3621,41 @@ async def write_episode_script(db, task, params: dict) -> dict:
     if _m:
         _cast = f"人物表（年龄/身份/服装以这里为准，严禁改岁数、严禁改称谓）：\n{_m.group(1).strip()}\n\n"
     prompt = (f"{_cast}本集标题：{ep.title}\n本集大纲：\n{ep.outline}\n\n请写本集完整剧本。")
+    # 【#416】目标时长配额：`target_seconds` 有值时把"3 分钟"翻译成模型能执行的量化指标
+    # （场数 / 可拆镜节拍数 / 正文字数 / num_predict）。
+    # 为什么必须给配额：P45 ep1 实测 1244 字 → 拆解 26 镜 86.0s，均镜长 3.3s；三分钟集要
+    # 约 55 镜、2500 字。system 里那句"2-4 个场景"是按 90 秒集写的，模型会照它写，
+    # 于是时长永远只有目标的一半——所以配额必须显式给，并在 system 末尾声明优先级。
+    _tgt = 0.0
+    try:
+        _tgt = float(params.get("target_seconds") or 0)
+    except Exception:
+        _tgt = 0.0
+    _quota, _np = "", 1800
+    if _tgt >= 60:
+        # 系数来自 P46 ep1 三次实测（game_cg / 玄幻仙侠，2026-12-30）：
+        #   A 第 1 版 1244 字 5 场 43 行 → 26 镜 86.0s（0.60 镜/行）
+        #   B 第 2 版 2893 字 9 场 86 行 → 38 镜 125.0s（0.44 镜/行）
+        #   C 第 3 版 4119 字 13 场 117 行 → 220 镜（1.9 镜/行，超账三倍）
+        # A/B 与 C 的差别不在字数，而在 **每行写了几个动作**：C 版每行是
+        # "握紧残柄，指关节泛白"这种双动作句，拆解会一行出两镜。
+        # 所以配额必须同时卡"行数 ≈ 镜数"和"一行一个动作"，否则时长翻倍。
+        _sph = 3.3
+        _nshot = int(round(_tgt / _sph))
+        _nscene = max(3, int(round(_nshot / 4.2)))
+        _lines = _nshot
+        _words = int(_lines * 33)
+        _quota = (
+            f"\n\n【本集时长配额（硬指标，优先于 system 里任何场景数建议）】"
+            f"目标成片 {int(_tgt)} 秒：\n"
+            f"- 必须分 {_nscene} 场，每场场景题头独立编号（1-1、1-2…）；\n"
+            f"- 全集合计 {_lines} 个 `△` 动作行（每场 {max(3, _lines // _nscene)} 行）；\n"
+            f"- **每个 △ 行只写一个可拍动作**：禁止用逗号/顿号并列两个动作"
+            f"（不写「握紧残柄，指关节泛白」，只写「握紧残柄」；第二个动作另起一行）。"
+            f"一行两动作会拆成两镜，时长直接翻倍；\n"
+            f"- 正文 {int(_words * 0.9)}~{_words} 字，对白不少于 {max(5, _nshot // 8)} 句；\n"
+            f"- 每场都要有空间变化或动作推进（走进来/转身/抬手/东西掉地/浪打过来）。")
+        _np = max(1800, min(6000, int(_words * 1.6)))
     _restrained = _restrained_genre(getattr(proj, "genre", ""), ep.outline or "")
     # 【#358】合规底线随 system 走：16 号令第 25/26 条 + 台词句长的最小可执行集。
     # 只加「不许写什么」，不加题材偏好，避免把创作风格带偏。
@@ -3632,9 +3667,10 @@ async def write_episode_script(db, task, params: dict) -> dict:
     #    会在中途被切断或整段卡在思考通道里（实测 600s 零 token，任务只报"超时"）。
     # 2) system 末尾挂 /no_think：qwen3.5 的 think:false 只改输出字段，
     #    思考照样吃预算；/no_think 才是真正让首 token 立刻出来的软开关。
+    prompt += _quota
     text = await OllamaAdapter().chat(prompt, system=_sys,
                                       model=params.get("model") or effective_model(),
-                                      temperature=LLM_TEMP, num_predict=1800)
+                                      temperature=LLM_TEMP, num_predict=_np)
     if len((text or "").strip()) < 200:
         # 空/半截剧本以前会被当成功写进库，后面拆解拿到空剧本直接 0 镜。
         update_progress(db, task, 0.5, "剧本过短，换档重试")
@@ -3650,15 +3686,21 @@ async def write_episode_script(db, task, params: dict) -> dict:
     # 是"跑通了但没法看"的典型。这里再要一版更长的，谁长用谁——不覆盖已有结果，
     # 所以最坏情况也只是白跑一次调用，不会把能用的剧本弄坏。
     _short = len((text or "").strip())
-    if _short < 560:
+    # 【#416】地板随目标时长走：不传 target_seconds 仍是 560 字（≈80 秒），
+    # 传了 180 秒就该按 180 秒的地板判——否则 1200 字的"三分钟集"会被当合格直接落库，
+    # 拆解出来只有 26 镜 86 秒（P45 ep1 实测）。
+    _floor = max(560, int(_tgt * 9)) if _tgt >= 60 else 560
+    _need = max(700, int(_tgt * 11)) if _tgt >= 60 else 700
+    if _short < _floor:
         update_progress(db, task, 0.4, f"剧本只有 {_short} 字，补写一版更完整的")
         try:
             longer = await OllamaAdapter().chat(
-                prompt + (f"\n\n【补写要求】上一版只有 {_short} 字，太少：本集必须写到 700 字以上，"
-                          "场景至少 5 场，必须有对白；补齐冲突的中间段（加阻挠、加一次失败、加一次反转），"
+                prompt + (f"\n\n【补写要求】上一版只有 {_short} 字，太少：本集必须写到 "
+                          f"{_need} 字以上，场景至少 {_nscene if _quota else 5} 场，必须有对白；"
+                          "补齐冲突的中间段（加阻挠、加一次失败、加一次反转），"
                           "禁止复读上一版已有的动作与台词。"),
                 system=_sys, model=params.get("model") or effective_model(),
-                temperature=min(0.95, LLM_TEMP + 0.1), num_predict=2600)
+                temperature=min(0.95, LLM_TEMP + 0.1), num_predict=max(2600, _np))
             if len((longer or "").strip()) > _short:
                 text = longer
         except Exception as e:
@@ -7403,11 +7445,32 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     new_chars, new_scenes, new_props = [], [], []
     prop_notes = {"merged_ambient": [], "skipped": []}
     prop_refs: dict[str, int] = {}      # 全片道具引用计数（跨场景累计）
+    # 【#416】目标镜数：`target_shots` 优先；没给就由 `target_seconds / 3.3` 换算。
+    # 换算完全是实测值（P46 ep1：均镜长 3.3s）。镜数再按各场动作行数占比分到每一场，
+    # 这样"戏多的场多分几刀、戏少的场少分"，而不是全场平均。
+    _tsh = 0
+    try:
+        _tsh = int(params.get("target_shots") or 0)
+    except Exception:
+        _tsh = 0
+    if not _tsh:
+        try:
+            _tsec = float(params.get("target_seconds") or 0)
+        except Exception:
+            _tsec = 0.0
+        if _tsec >= 60:
+            _tsh = int(round(_tsec / 3.3))
+    _rows_tot = max(1, sum(len(s.get("blocks") or []) for s in scenes))
+    if _tsh:
+        print(f"[#416] 拆解镜数预算：目标 {_tsh} 镜，动作行 {_rows_tot} 行，"
+              f"{len(scenes)} 场", flush=True)
     for si, scene in enumerate(scenes):
         update_progress(db, task, 0.1 + 0.8 * si / max(len(scenes), 1),
                         f"拆解场景 {si + 1}/{len(scenes)}：{scene['name']}")
         _base = 0.1 + 0.8 * si / max(len(scenes), 1)
         _span = 0.8 / max(len(scenes), 1)
+        _budget = (max(3, int(round(_tsh * len(scene.get("blocks") or []) / _rows_tot)))
+                   if _tsh else 0)
 
         def _onchunk(i, n, _b=_base, _s=_span, _nm=scene["name"], _si=si):
             # 分段拆镜每段都报进度，否则一个长场景 20 分钟里进度条一动不动
@@ -7444,7 +7507,8 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                                                       project.name if project else "",
                                                       on_progress=_onpipe,
                                                       constitution=_constitution,
-                                                      scene_sec=_sec)
+                                                      scene_sec=_sec,
+                                                      shots_budget=_budget)
                     if got.get("shots"):
                         for _f in got.get("_detail_failed") or []:
                             prop_notes.setdefault("detail_fallback", []).append(f"{_nm}#{_f}")

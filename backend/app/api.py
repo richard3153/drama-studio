@@ -1924,22 +1924,30 @@ def update_episode(eid: int, body: EpisodeUpdate):
 
 
 @router.post("/episodes/{eid}/write-script")
-async def write_script(eid: int, model: str | None = None):
+async def write_script(eid: int, model: str | None = None, target_seconds: int = 0):
+    """写本集剧本。`target_seconds`（#416）：目标成片时长，>0 时把秒数换算成
+    场数/可拆镜节拍/字数配额写进 prompt；0 = 沿用旧口径（不传即 0）。"""
     with SessionLocal() as db:
         if not db.get(Episode, eid):
             raise HTTPException(404, "分集不存在")
-        t = task_queue.create_task(db, "script", {"episode_id": eid, "model": model})
+        t = task_queue.create_task(db, "script", {"episode_id": eid, "model": model,
+                                                  "target_seconds": int(target_seconds or 0)})
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id}
 
 
 @router.post("/episodes/{eid}/breakdown")
-async def breakdown(eid: int, model: str | None = None):
+async def breakdown(eid: int, model: str | None = None, target_seconds: int = 0,
+                    target_shots: int = 0):
+    """拆解本集。`target_seconds` / `target_shots`（#416）：把目标时长或目标镜数
+    下发成每场镜数预算，超产/欠产都由 prompt 侧收口；都不传 = 沿用旧行为。"""
     with SessionLocal() as db:
         ep = db.get(Episode, eid)
         if not ep or not ep.script_text:
             raise HTTPException(400, "分集不存在或剧本正文为空")
-        t = task_queue.create_task(db, "breakdown", {"episode_id": eid, "model": model})
+        t = task_queue.create_task(db, "breakdown", {"episode_id": eid, "model": model,
+                                                     "target_seconds": int(target_seconds or 0),
+                                                     "target_shots": int(target_shots or 0)})
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id}
 

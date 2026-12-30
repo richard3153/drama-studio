@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Callable
 
@@ -638,14 +639,133 @@ def _camera_word(move: str, speed: str) -> str:
     return move
 
 
+def _merge_to_budget(shots: list[dict], budget: int) -> tuple[list[dict], int]:
+    """#416 按镜数预算收口：把超产的镜头两两合并，返回 (新表, 合并掉的镜数)。
+
+    为什么要有这一步：拆解镜数对剧本写法极敏感——同一档剧本（P46 ep1 game_cg）
+    实测 43 动作行拆出 26 镜（0.6 镜/行）、117 动作行拆出 220 镜（1.9 镜/行），
+    靠"字数配额"或"镜数预算提示"都压不住，只能由程序兜底。
+
+    合并规则（宁可少一刀，不可丢一句词）：
+    - 只合并**相邻且都没有台词**的两镜；有台词的镜一律不动（合并会吃掉一句台词，
+      配音与字幕立刻对不上）。
+    - 保留前者的景别/机位/角度/机位运动（观众看到的是切点位置），后者的 brief
+      并进 extra_action，covers 取并集，duration 相加封顶 6 秒。
+    """
+    budget = int(budget or 0)
+    if budget <= 0:
+        return shots, 0
+    cur = list(shots)
+    merged = 0
+    cap = max(1, int(round(budget * 1.05)))
+    while len(cur) > cap:
+        nxt: list[dict] = []
+        hit = 0
+        i = 0
+        while i < len(cur):
+            a = cur[i]
+            b = cur[i + 1] if i + 1 < len(cur) else None
+            if (b is not None
+                    and not str(a.get("dialogue") or "").strip()
+                    and not str(b.get("dialogue") or "").strip()):
+                m = dict(a)
+                m["brief"] = (str(a.get("brief") or "")[:16] + "→"
+                              + str(b.get("brief") or "")[:16])[:25]
+                _cv = []
+                for x in list(a.get("covers") or []) + list(b.get("covers") or []):
+                    if x not in _cv:
+                        _cv.append(x)
+                m["covers"] = _cv
+                try:
+                    m["duration"] = min(6, int(round(float(a.get("duration") or 3)
+                                                    + float(b.get("duration") or 3))))
+                except Exception:
+                    m["duration"] = 5
+                m["extra_action"] = str(b.get("brief") or "")
+                nxt.append(m)
+                hit += 1
+                i += 2
+                continue
+            nxt.append(a)
+            i += 1
+        if not hit:
+            break
+        cur = nxt
+        merged += hit
+    return cur, merged
+
+
+def _trim_to_budget(shots: list[dict], budget: int) -> tuple[list[dict], int]:
+    """#416 按镜数预算删减：超产时丢掉"信息量最低"的镜，返回 (新表, 删掉的镜数)。
+
+    为什么删而不是合并：合并会把两镜的时长叠进一镜（封顶 6s），整集时长反而被吃掉
+    （P46 ep1 实测 220 镜 → 26 镜 134s，看着接近 3 分钟其实是把戏砍了）。删减则是
+    "从超长的集里挑出 55 个该拍的镜"，时长自然落到 55×3.3s≈180s。
+
+    保留优先级（高→低）：有台词 > hook/turn/cliffhanger/peak 节拍 >
+    establish/action > reveal/reaction > insert/transition/atmosphere。
+    硬保护：每场首镜（建置）与末镜（卡点）不删；每场至少留 2 镜。
+    """
+    budget = int(budget or 0)
+    if budget <= 0:
+        return shots, 0
+    cur = list(shots)
+    if len(cur) <= budget:
+        return cur, 0
+
+    def _score(sh: dict) -> int:
+        s = 0
+        if str(sh.get("dialogue") or "").strip():
+            s += 100
+        beat = str(sh.get("beat") or "").strip().lower()
+        if beat in ("hook", "turn", "cliffhanger", "peak"):
+            s += 40
+        elif beat in ("pressure", "escalation"):
+            s += 20
+        task = str(sh.get("task") or "").strip().lower()
+        s += {"establish": 25, "action": 22, "reveal": 14,
+              "reaction": 10, "insert": 5, "transition": 3}.get(task, 8)
+        try:
+            s += max(0, min(6, int(round(float(sh.get("duration") or 3)))))
+        except Exception:
+            pass
+        return s
+
+    dropped = 0
+    while len(cur) > budget:
+        # 每场候选：非首非末，最低分
+        best_i, best_s = -1, 10 ** 9
+        seen_scene: dict[str, list[int]] = {}
+        for i, sh in enumerate(cur):
+            key = str(sh.get("scene_no") or sh.get("scene") or "")
+            seen_scene.setdefault(key, []).append(i)
+        for key, idxs in seen_scene.items():
+            if len(idxs) <= 2:
+                continue
+            for i in idxs[1:-1]:
+                sc = _score(cur[i])
+                if sc < best_s:
+                    best_s, best_i = sc, i
+        if best_i < 0:
+            break
+        # 只剩台词镜可删时停手：删一句台词，配音/字幕就对不上，宁肯这一场超预算
+        if best_s >= 100:
+            break
+        cur.pop(best_i)
+        dropped += 1
+    return cur, dropped
+
+
 async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
                           model: str = "", on_progress: Callable | None = None,
-                          constitution: str = "", scene_sec: float = 0.0) -> dict:
+                          constitution: str = "", scene_sec: float = 0.0,
+                          shots_budget: int = 0) -> dict:
     """单场景 → 镜头（层 2 表 + 层 3 画面），返回结构与 `_breakdown_scene` 一致。
 
     on_progress(phase: str, done: int, total: int)
     constitution: 项目级视觉宪法文本（storyboard_skill.constitution）
     scene_sec: 本场剧本时长估计，用于镜数预算提示（0=不提示）
+    shots_budget: 本场目标镜数（#416，0=不干预，沿用"镜数不限"）
     """
     from . import script_service as S
 
@@ -659,14 +779,31 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
     plan_shots: list[dict] = []
     prev_tail = ""
     used_sizes: list[str] = []
+    # 【#416】镜数预算（用户 2026-12-30「每集 3 分钟」的落地手段）。
+    # 实测两次拆解同一档剧本（P46 ep1，game_cg）：
+    #   1244 字 5 场 43 动作行 → 26 镜 86.0s（0.6 镜/行，欠账一半）
+    #   4119 字 13 场 117 动作行 → 单场 9 行就拆出 17~18 镜（1.9 镜/行，超账三倍）
+    # 也就是"镜数 = 动作行 × 系数"根本不稳定，靠字数配额卡不住 3 分钟。所以把
+    # 目标镜数作为**硬预算**下发到每一段：段内动作行不够拆就把连续小动作并进同一镜的
+    # action_beats，而不是一行一镜。
+    _budget = int(shots_budget or 0)
+    _tot_blocks = max(1, len(blocks))
     for i, chunk in enumerate(chunks):
         if on_progress:
             on_progress("plan", i + 1, len(chunks))
         head = ""
+        if _budget:
+            _seg = max(2, int(round(_budget * len(chunk) / _tot_blocks)))
+            head += (f"【镜数预算·硬指标】本场目标 {_budget} 镜（全片按时长配额算出），"
+                     f"本段 {len(chunk)} 行动作 → 必须拆 {max(1, _seg - 1)}~{_seg + 1} 镜。"
+                     f"**禁止一行一镜**：同一秒内连续的小动作（伸手→攥紧→指节泛白）并进"
+                     f"同一镜的 action_beats，只有景别/机位真的换了才切一刀。"
+                     f"这条优先于 system 里「镜数不限」。\n")
         if len(chunks) > 1:
-            head = (f"【分段切镜】本场共 {len(chunks)} 段，这是第 {i + 1} 段，"
-                    f"**只拆下面这段剧本**，输出 3~{_PLAN_SHOTS_SOFT_MAX} 镜，"
-                    f"no 从 1 开始编写（程序会统一重排），段与段的交界处不要重复别人的动作。\n")
+            head += (f"【分段切镜】本场共 {len(chunks)} 段，这是第 {i + 1} 段，"
+                     f"**只拆下面这段剧本**，"
+                     + ("" if _budget else f"输出 3~{_PLAN_SHOTS_SOFT_MAX} 镜，")
+                     + f"no 从 1 开始编写（程序会统一重排），段与段的交界处不要重复别人的动作。\n")
             if prev_tail:
                 head += f"【承接】上一段最后一镜：{prev_tail}\n"
             if used_sizes:
@@ -746,6 +883,26 @@ async def breakdown_scene(scene: dict, assets: dict, project_name: str, *,
     if len(_soft_all) > len(_soft):
         print(f"[#388-AA] 跳过 {len(_soft_all) - len(_soft)} 条不可演行（音效/镜头说明/无人称）："
               + "、".join(f"#{d['n']}" for d in _soft_all if d.get("skip")), flush=True)
+
+    # ---------- 【#416】镜数预算收口 ----------
+    # 放在三道闸之后、层 3 单镜画面之前：合并发生在最贵的一步（逐镜写画面）之前，
+    # 省的是实打实的调用时间；也保证"账上镜数 = 实际出图镜数"。
+    _merged_n = 0
+    # 【#416】镜数超产时默认走**删减**（保时长），合并走 env 开关（会吃时长）。
+    # 实测（P46 ep1，2026-12-30）：同一档剧本拆出 26/38/124/220 镜四档，
+    # 倍率 0.44~1.9 镜/行，靠 prompt 压不住，只能程序兜底。
+    _merge_on = str(os.getenv("DS_MERGE_TO_BUDGET", "0")).strip() in ("1", "true", "yes")
+    if _budget:
+        if _merge_on:
+            plan_shots, _merged_n = _merge_to_budget(plan_shots, _budget)
+            if _merged_n:
+                print(f"[#416] 镜数收口（合并）：合并 {_merged_n} 镜 → 本场 {len(plan_shots)} 镜"
+                      f"（预算 {_budget}，{scene.get('name')}）", flush=True)
+        else:
+            plan_shots, _merged_n = _trim_to_budget(plan_shots, _budget)
+            if _merged_n:
+                print(f"[#416] 镜数收口（删减）：删 {_merged_n} 镜 → 本场 {len(plan_shots)} 镜"
+                      f"（预算 {_budget}，{scene.get('name')}）", flush=True)
 
     # 新实体：镜头表里出现、资产库没有的 → 一次调用补成完整槽位
     known_c = {c["name"] for c in assets.get("characters") or []}
