@@ -4016,6 +4016,37 @@ def _scene_chunks(blocks: list[dict], per: int = _CHUNK_BLOCKS) -> list[list[dic
     return out
 
 
+def _split_oversized_scenes(scenes: list[dict], max_blocks: int = 24,
+                            per: int = 10) -> list[dict]:
+    """【#417】超长单场 → 虚拟子场（拆解前切，不改剧本原文）。
+
+    P46 现场（2026-12-31）：模型把整集写成「一场 100 行」的剧本（ep5）、
+    「一场 53 行」（ep9），拆解时一场被切成 20 段一次性下发，段段报
+    `400 Bad Request`，两集各落 0 镜，任务却仍标 done。同一档剧本被写成
+    12~13 场时（ep1/ep4/ep7）稳定出 33~37 镜、顺利落库。
+    结论：不是字数问题，是"单场太长 → 段数过多 + 每段上下文互相挤兑"。
+    这里按动作行把超长场切成子场（默认 10 行/子场），让每个子场独立走
+    pipeline/chunk：一段失败只丢一小块，不会把整集打成 0 镜。
+    场景名保持原样（带后缀会新建出 5 份场景资产），只给场号加 `-k`。
+    """
+    out: list[dict] = []
+    for sc in scenes:
+        blocks = sc.get("blocks") or []
+        if len(blocks) <= max_blocks:
+            out.append(sc)
+            continue
+        parts = _scene_chunks(blocks, per=per)
+        for k, part in enumerate(parts):
+            sub = dict(sc)
+            sub["blocks"] = part
+            sub["no"] = f"{sc.get('no')}-{k + 1}"
+            sub["_virtual_split"] = True
+            out.append(sub)
+        print(f"[#417] 超长单场切子场：《{sc.get('name')}》{len(blocks)} 行 → "
+              f"{len(parts)} 个子场（每场 {per} 行）", flush=True)
+    return out
+
+
 # ---------- 4. 拆解（分场景 + 资产强制引用 + 代码组装提示词） ----------
 
 CUTTING_RULES = (
@@ -4936,8 +4967,23 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
             print(f"[#193] 第 {i + 1}/{len(chunks)} 段拆解失败：{e}", flush=True)
             if len(chunks) == 1:
                 raise
-            merged.setdefault("_chunk_failed", []).append(i + 1)
-            continue
+            # 【#417】`400 Bad Request` 是 ollama 侧的瞬时故障（8G 卡换档/显存不够时
+            # 会连续几百毫秒内拒掉所有请求），P46 ep5/ep9 就是 20 段、14 段全挂。
+            # 退避 4s 再问一次，成功就继续用，失败才把这一段记成失败。
+            await asyncio.sleep(4)
+            try:
+                data = await _chat_json(
+                    prompt, system, model=model, num_ctx=8192, num_predict=1536,
+                    retries=0,
+                    recover_hint=("上次输出在 JSON 中途被截断。请重新输出**完整闭合**的 JSON："
+                                  "每镜的 subject_action/composition/light 各压到 10 词以内，"
+                                  "只填必需字段（no/shot_size/camera/subject_action/characters/props/beat/dialogue），"
+                                  "其余字段一律留空字符串，务必写完最后的 }。"))
+                print(f"[#193] 第 {i + 1}/{len(chunks)} 段退避重试成功", flush=True)
+            except Exception as e2:
+                print(f"[#193] 第 {i + 1}/{len(chunks)} 段重试仍失败：{e2}", flush=True)
+                merged.setdefault("_chunk_failed", []).append(i + 1)
+                continue
         for k in ("shots", "new_characters", "new_scenes", "new_props"):
             if not isinstance(data.get(k), list):
                 data[k] = []
@@ -4960,6 +5006,12 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
     # 段号重排
     for j, sh in enumerate(merged["shots"], 1):
         sh["no"] = j
+    # 【#417】整场全段失败时必须报错：原来这里 return 空 shots，上层照常落 0 镜并
+    # 把任务标成 done（P46 ep5/ep9 就是这样静默归零的，界面上看不出任何异常）。
+    if not merged["shots"] and merged.get("_chunk_failed"):
+        raise RuntimeError(
+            f"分段拆解整场无镜头：《{scene.get('name')}》"
+            f"失败 {len(merged['_chunk_failed'])}/{len(chunks)} 段")
     return merged
 
 
@@ -7435,6 +7487,9 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     if not scenes:
         raise RuntimeError("未解析到任何场景题头（应形如“1-1 仓库[内][夜]”）。"
                            "请在剧本页检查格式或重写剧本。")
+    # 【#417】超长单场先切子场：ep5（单场 100 行）/ep9（单场 53 行）就是在这里
+    # 一次性切 20/14 段下发，段段 400 → 整集 0 镜。切开后每场 10 行、2~3 段。
+    scenes = _split_oversized_scenes(scenes)
     assets = _load_asset_lists(db, ep.project_id)
     # 【#333】视觉宪法：整集只生成一次（画幅/风格 token/色调/镜头语言基线），
     # 层 2 切镜与 chunk 拆解两个 system 都注入，保证"整集一套视觉策略"而不是每场各自为政。
@@ -7521,7 +7576,20 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                                           model, on_chunk=_onchunk,
                                           constitution=_constitution)
 
-        data = await _run_scene()
+        try:
+            data = await _run_scene()
+        except Exception as _se:
+            # 【#417】子场级容错：一集被切成 9~10 个子场后，个别子场被 ollama 连拒
+            # （400）不该把整集打成 failed——ep5 第一轮就是第 2 子场两段全挂、整集归零。
+            # 记进账本、跳过这一块继续跑，最后只要整集有镜头就照常落库；
+            # 只有整集一个镜头都没有才抛错（见下面 len(all_shots) 检查）。
+            if len(scenes) > 1:
+                print(f"[#417] 子场放弃：{scene['name']}（{scene.get('no')}）"
+                      f"{type(_se).__name__}: {_se}", flush=True)
+                prop_notes.setdefault("skipped_scenes", []).append(
+                    f"{scene.get('no')}·{scene['name']}")
+                continue
+            raise
         # 【#359】漏拍账要留痕：补镜之后仍未成镜的动作行，在这里汇总进 prop_notes，
         # 前端拆解面板能直接看到"哪几条剧本动作没被拍"（否则它只是日志里一行 print）。
         if data.get("_uncovered") or data.get("_beat_gaps"):
@@ -7543,8 +7611,19 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         # 为了补几个空 subject_action 再全跑一遍＝白等 8 分钟（实测第 2 遍又从头开始）。
         # 现在只有"一条镜头都没出"才值得重跑；其余就地补占位（中文）。
         if problems and not data.get("shots"):
-            data = await _run_scene()
-            _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
+            try:
+                data = await _run_scene()
+                _promote_unknown(data, assets, scene["name"], shared_counts=prop_refs)
+            except Exception as _se2:
+                # 【#417】重跑一次仍失败：子场级跳过，别让整集归零
+                if len(scenes) > 1:
+                    print(f"[#417] 子场重跑失败，放弃：{scene['name']} "
+                          f"{type(_se2).__name__}: {_se2}", flush=True)
+                    prop_notes.setdefault("skipped_scenes", []).append(
+                        f"{scene.get('no')}·{scene['name']}")
+                    data = {"shots": []}
+                else:
+                    raise
         for shot in data["shots"]:
             if not shot.get("subject_action"):
                 _who = "、".join(shot.get("characters") or []) or "空镜"
@@ -7664,6 +7743,11 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         prop_notes["merged_ambient"] += notes.get("merged_ambient", [])
         prop_notes["skipped"] += notes.get("skipped", [])
 
+    # 【#417】整集一个镜头都没有时必须报错：否则照样落 0 镜并把任务标 done，
+    # 界面上完全看不出异常（P46 ep5/ep9 第一轮就是这样静默归零的）。
+    if not all_shots:
+        _sk = "；".join(prop_notes.get("skipped_scenes") or []) or "全部场景"
+        raise RuntimeError(f"整集拆解无镜头（{_sk}）：LLM 连续拒绝或空返回，未落库")
     update_progress(db, task, 0.92, "道具名中文化：英文代号 → 中文名，并对齐资产库既有道具")
     await _localize_prop_names(all_shots, new_props, prop_refs, assets,
                                db=db, project_id=ep.project_id)
