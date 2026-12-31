@@ -32,20 +32,27 @@ from ..db import Character
 
 logger = logging.getLogger(__name__)
 
-CARD_KEYS = ("形制", "领型", "袖型", "下装", "鞋", "材质", "主色", "辅色", "纹样", "配饰", "禁止")
+CARD_KEYS = ("形制", "领型", "袖型", "层次", "腰束", "下装", "裙型", "鞋",
+             "材质", "主色", "辅色", "纹样", "配饰", "气质", "禁止")
 
 # 每项的验收口径（写进提示词，也写进文档，给人工核对用）
 KEY_NOTE = {
     "形制": "整体廓形+朝代/年代制式，如「明代交领右衽长袍，及踝」",
     "领型": "交领右衽 / 立领盘扣 / 圆领 / 翻领 / 无领",
     "袖型": "宽袖(垂手过腕) / 窄袖(贴腕) / 短袖 / 无袖 / 广袖",
+    # 【#419】以下三项来自用户给的 9 张古风服饰卡：它们是"同一套衣服漂成另一套"的高发点，
+    # 旧卡里没有这三项，于是每次出图都在"外披当内搭/腰封漂成布带/塔裙漂成直筒"上重掷一次。
+    "层次": "外罩 / 外披 / 半臂 / 披帛 / 护肩（外穿在什么上面）",
+    "腰束": "腰封 / 束腰 / 草绳 / 布带 / 腰链（含挂饰）",
     "下装": "长裤 / 裙 / 袍摆 / 靴裤一体",
+    "裙型": "塔形轻纱裙 / 多层大摆 / 直筒（下装为裙时填）",
     "鞋": "布履 / 皂靴 / 皮鞋 / 运动鞋 / 赤足",
     "材质": "棉麻 / 丝绸 / 粗布 / 呢料 / 皮革",
     "主色": "主色一个词，不许写渐变",
     "辅色": "辅色一个词，可空",
-    "纹样": "云纹 / 暗纹 / 素面 / 织金团花；现代戏可写印花",
+    "纹样": "云纹 / 暗纹 / 素面 / 织金团花；最好带上载体（银线绣/金线织/暗纹压）",
     "配饰": "腰带/玉佩/围裙/工牌等，可空",
+    "气质": "清冷淡雅 / 温婉坚毅 / 冷艳邪魅 / 英姿飒爽（这套衣服给人的气质）",
     "禁止": "该卡专属的时代错位清单（现代拉链、反光条、运动鞋…）",
 }
 
@@ -62,48 +69,42 @@ CARD_PROMPT = """你是影视服装组。为下面这个角色写一张**服装�
    运动鞋、印花T恤"；现代戏写"古装宽袖、绣花鞋、发冠"）；
 3. 形制必须带**朝代/年代**（古装）或**当代品类**（现代戏），例如"明代交领右衽长袍"、
    "当代外卖骑手冲锋衣"；
-4. 只输出这个 JSON，11 个键一个都不能少：
-{{"形制":"","领型":"","袖型":"","下装":"","鞋":"","材质":"","主色":"","辅色":"","纹样":"","配饰":"","禁止":""}}
+4. 层次写清"外穿在什么上面"（如"外罩半透明纱衣"），腰束写清"什么束的+挂了什么"，
+   下装是裙就填裙型（塔形轻纱裙 / 多层大摆 / 直筒），气质写这套衣服给人的第一印象；
+5. 只输出这个 JSON，15 个键一个都不能少：
+{{"形制":"","领型":"","袖型":"","层次":"","腰束":"","下装":"","裙型":"","鞋":"",
+"材质":"","主色":"","辅色":"","纹样":"","配饰":"","气质":"","禁止":""}}
 """
 
-# 部件 → 英文（写提示词用）。只收常见值；查不到就原样塞中文（Qwen 认中文服装词）。
-_EN = {
-    # 领型
-    "交领右衽": "cross-collar right-over-left", "立领盘扣": "mandarin collar with knot buttons",
-    "圆领": "round collar", "翻领": "lapel collar", "无领": "collarless",
-    # 袖型
-    "宽袖": "wide hanging sleeves", "窄袖": "narrow fitted sleeves", "短袖": "short sleeves",
-    "无袖": "sleeveless", "广袖": "flowing broad sleeves",
-    # 下装
-    "长裤": "long trousers", "裙": "skirt", "袍摆": "robe hem", "靴裤一体": "boot-cut trousers",
-    # 鞋
-    "布履": "cloth shoes", "皂靴": "black boots", "皮鞋": "leather shoes",
-    "运动鞋": "sneakers", "赤足": "barefoot",
-    # 材质
-    "棉麻": "cotton-linen", "丝绸": "silk", "粗布": "coarse cloth", "呢料": "wool",
-    "皮革": "leather", "涤纶": "polyester",
-    # 纹样
-    "云纹": "cloud pattern", "暗纹": "subtle woven pattern", "素面": "plain surface",
-    "织金团花": "gold-woven roundels", "印花": "printed graphic",
-}
+# 部件 → 英文（写负面词用）。单一口径在 `look_library.OUTFIT_EN`（正句拼装也走它），
+# 这里只做别名，避免同一件衣服在两处译成两个词。
+from .look_library import OUTFIT_EN as _EN  # noqa: E402
+from .look_library import KEY_ALIASES as _KEY_ALIASES  # noqa: E402
+from .look_library import en_of as _look_en_of  # noqa: E402
 
 
 def _en(v: str) -> str:
-    """中文部件值 → 英文短语。
+    """中文部件值 → 英文短语（负面词用）。
 
-    只做**整值**映射：早先版本是"命中关键字就替换"，结果"明代交领右衽长袍"被切成
-    "明代cross-collar right-over-left长袍"——中英混排既不像英文也不像中文，模型反而更糊涂。
-    Qwen-Image 本身认中文服装词，查不到的表项原样保留中文即可。
+    走 `look_library.en_of`：整值命中直接英文，命中关键词则"英文锚点 + 中文原句"。
+    负面词里中文原句照样起作用（Qwen 认中文），但英文锚点让它不跑偏。
     """
-    s = (v or "").strip()
-    return _EN.get(s, s) if s else ""
+    return _look_en_of(v or "")
 
 
 def _norm_card(raw: dict) -> dict:
-    """把模型输出收敛成 11 键字符串卡面。缺键补空，超长截断。"""
+    """把模型输出收敛成 15 键字符串卡面。缺键补空，超长截断，别名键归一到标准键。"""
+    raw = raw if isinstance(raw, dict) else {}
     out = {}
     for k in CARD_KEYS:
-        v = raw.get(k) if isinstance(raw, dict) else None
+        v = raw.get(k)
+        if v in (None, "") or (isinstance(v, str) and not v.strip()):
+            # 【#419】别名回退：图的标题写"腰封/外罩/裙摆型"，模型也常自造同义键，
+            # 首轮验证里 `腰封` 整条丢失 → 卡面缺"腰束"。先按别名补齐。
+            for a in _KEY_ALIASES.get(k, ()):
+                if raw.get(a) not in (None, ""):
+                    v = raw.get(a)
+                    break
         if isinstance(v, (list, tuple)):
             v = "、".join(str(x) for x in v if str(x).strip())
         v = re.sub(r"\s+", " ", str(v or "")).strip(" ，,、;；")
@@ -121,28 +122,16 @@ def card_missing(card: dict) -> list[str]:
 
 
 def clause_of(card: dict) -> str:
-    """卡面 → 出图用的部件拼接句（英文，逗号分隔）。空卡返回空串（调用方保持旧行为）。"""
+    """卡面 → 出图用的部件拼接句（英文，逗号分隔）。空卡返回空串（调用方保持旧行为）。
+
+    【#419】改走 `look_library.outfit_clause`：顺序按用户给的服饰卡（领→袖→**层次→腰束**
+    →下装→**裙型**→鞋→材质→色→纹样→配饰→**气质**）。老卡这四项为空时输出与旧版等价，
+    新卡才会多出"外罩/腰束/裙型/气质"四段——纯增量，不翻新既有项目的成片。
+    """
     if not card_ok(card):
         return ""
-    parts = [
-        _en(card.get("形制", "")),
-        _en(card.get("领型", "")),
-        _en(card.get("袖型", "")),
-        _en(card.get("下装", "")),
-        _en(card.get("鞋", "")),
-        _en(card.get("材质", "")),
-    ]
-    col = card.get("主色", "").strip()
-    if col:
-        parts.append(f"{_en(col)} primary color")
-    col2 = card.get("辅色", "").strip()
-    if col2:
-        parts.append(f"{_en(col2)} trim")
-    if card.get("纹样"):
-        parts.append(_en(card["纹样"]))
-    if card.get("配饰"):
-        parts.append(_en(card["配饰"]))
-    return ", ".join(p for p in parts if p)
+    from . import look_library as _look
+    return _look.outfit_clause(card)
 
 
 def neg_of(card: dict) -> str:
@@ -157,11 +146,14 @@ def neg_of(card: dict) -> str:
 
 # 只问"看到的"，不许它推测朝代——朝代/制式由文本卡负责
 LOOK_PROMPT = """看这张角色全身照，只描述**你看到的这套衣服**，输出 JSON：
-{"形制":"","主色":"","辅色":"","鞋":"","材质":"","袖型":"","配饰":""}
-每项一个短语（≤8 字），看不见的留空字符串。不要推测朝代、不要写"可能"。"""
+{"形制":"","主色":"","辅色":"","鞋":"","材质":"","袖型":"","层次":"","腰束":"","裙型":"","配饰":""}
+每项一个短语（≤8 字），看不见的留空字符串。不要推测朝代、不要写"可能"。
+「层次」写外穿在什么上面（外罩/外披/半臂/披帛），「腰束」写用什么束的+挂了什么，
+「裙型」写下装是裙时的形状（塔形/多层大摆/直筒），看不见就不写。"""
 
 # 这几项以「照片里看到的」为准：它们是像素事实，文本设定容易与已出的图脱节
-LOOK_WINS = ("主色", "辅色", "鞋", "材质", "配饰", "袖型")
+# 【#419】补 层次/腰束/裙型：这三项是"同一套衣服漂成另一套"的高发点，而照片是唯一读数
+LOOK_WINS = ("主色", "辅色", "鞋", "材质", "配饰", "袖型", "层次", "腰束", "裙型")
 
 
 async def read_look(path: str, model: str = "", timeout: float = 180.0) -> dict:

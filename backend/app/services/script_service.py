@@ -74,16 +74,38 @@ def _merge_desc(d1: str, d2: str) -> str:
 
 # ---------- 结构化槽位 schema（LLM 只填这些，不再自由发挥提示词） ----------
 
+def _figure_slots_block() -> str:
+    """【#419】人物形象卡的填写顺序（来自用户给的 5 张仙侠男主形象卡）。
+
+    只做转发：顺序与必填口径都在 `look_library.FIGURE_SEQ` 一处维护，
+    拆解 prompt 与资产体检读同一份，避免"提示词里写 13 项、体检只查 5 项"。
+    """
+    try:
+        from .look_library import figure_template
+        return figure_template()
+    except Exception:
+        return ""
+
+
 CANDIDATE_SCHEMA = {
-    "characters": [{
-        "name": "角色名（简体中文，如「陈默」）", "description": "身份定位+性格反差点（中文）",
-        "identity": "性别,年龄段,职业/身份（英文填写）",
-        "appearance": "身高参照+体型+年龄感（英文填写，如 tall and slim, looks younger than actual age）",
-        "face": "脸型+五官特征+记忆点（英文填写，如 oval face, sharp brows, mole under left eye）",
-        "hair": "发型+发色（英文填写）",
+    "characters": [{        "name": "角色名（简体中文，如「陈默」）", "description": "身份定位+性格反差点（中文）",
+        "identity": "性别,年龄段,职业/身份（英文填写，带数字年龄，如 22-year-old male, outer disciple）",
+        "appearance": "身高参照+体型+年龄感，写到肩颈/锁骨/腰线（英文，如 tall and slim, graceful neck and shoulders, clean collarbone）",
+        # 【#419】人物卡按参考图的顺序拆：肤色肤质 → 脸型 → 眉 → 眼 → 鼻 → 唇 → 下颌。
+        # 原来只有一句 face，等于把六项压成一团，模型每镜都能自由发挥。
+        "skin": "肤色+肤质（英文，如 pearl-white skin with a faint luminous sheen；冷白/暖白/麦色都写清）",
+        "face_detail": "**按固定顺序**写：脸型 → 眉 → 眼(眼型+瞳色+瞳孔纹理) → 鼻 → 唇 → 下颌"
+                       "（英文，如 soft oval face, straight dark eyebrows, clear peach-blossom eyes with "
+                       "deep-blue iris and watery texture, slender nose bridge, thin coral lips, refined jawline）",
+        "face": "上面没写到的面部记忆点：痣/疤/眉间纹等（英文填写，无则空串）",
+        "hair": "发色+长度+发尾**渐变**+发丝质感+束法+刘海（英文，如 mist-blue waist-length hair, "
+                "fading to silver at the tips, silky wet texture, loosely tied low, wavy long fringe）",
+        "headdress": "发冠/发簪/头饰（英文填写，无则空串）",
         "clothing": "按上身-下装-鞋三段描述（英文填写，如 olive open coat over black tank top; dark pleated skirt; black boots）",
-        "makeup": "妆造特点（英文填写，无则空串）",
+        "makeup": "妆造特点：眼妆/内眼线/面颊光泽/唇妆（英文填写，无则空串）",
         "accessories": "1-2个标志性配件（英文填写，无则空串，宁缺勿多）",
+        "aura": "角色固有灵光/光效意象（英文，如 translucent water ribbons and tiny bubbles around him；"
+                "**不是**剧情特效，无则空串）",
         "expression": "常见表情与气质（英文填写，写成五官动作如 lips pressed, gaze lowered）",
         "pose": "常态姿态（英文填写，如 hands in pockets, slight forward lean）",
         "chibi": "Q版形象特点（英文填写，无则空串）",
@@ -540,9 +562,22 @@ def _extract_json(text: str) -> dict:
 
 
 def _flatten_slots(entity: dict) -> str:
-    """槽位 → 英文外貌/概念短句（用于镜头提示词的角色外貌引用）。"""
-    keys = ("identity", "appearance", "hair", "clothing", "expression")
-    return ", ".join(v for k in keys if (v := _clean(entity.get(k))))
+    """槽位 → 英文外貌/概念短句（用于镜头提示词的角色外貌引用）。
+
+    【#419】补 skin / face_detail（只取前 3 段）与 headdress：镜头提示词里没有"肤+五官"
+    就等于每镜重新长一张脸——image_prompt 的角色串是首帧里唯一的人物外观来源。
+    """
+    keys = ("identity", "appearance", "skin", "face_detail", "hair", "headdress",
+            "clothing", "expression")
+    out = []
+    for k in keys:
+        v = _clean(entity.get(k))
+        if not v:
+            continue
+        if k == "face_detail":  # 六项全塞会顶掉服装与动作，取前三段（脸型/眉/眼）
+            v = ", ".join([x.strip() for x in v.split(",")][:3])
+        out.append(v)
+    return ", ".join(out)
 
 
 _NONHUMAN_RE = re.compile(
@@ -1143,6 +1178,66 @@ def _costume_short(clothing: str, budget: int = 10) -> str:
     return " ".join(out)
 
 
+def _seg_first(v) -> str:
+    """【#419】取第一段（中英文逗号都算分隔符）。给"肤色"这类首段即结论的槽位用。"""
+    segs = [x.strip() for x in re.split(r"[,，、;；]", str(v or "")) if x.strip()]
+    return segs[0] if segs else ""
+
+
+def _seg_front(v, n: int = 3) -> str:
+    """【#419】取前 n 段（逗号分段，不用词数截断，避免半句残词进提示词）。"""
+    segs = [x.strip() for x in re.split(r"[,，、;；]", str(v or "")) if x.strip()]
+    return ", ".join(segs[:n])
+
+
+def _face_anchor_segs(v, n: int = 3) -> str:
+    """【#419】六项面部串 → 镜头提示词用的锚点：**脸型 + 眼 + 眉**。
+
+    为什么不直接取前三段：图里的顺序是 脸型→眉→眼→鼻→唇→下颌，但 28 词预算下
+    取三段正好在"眼"上被裁掉——而眼型+瞳色是跨镜锁脸的第一锚点（`audit_figure`
+    也是这么判的）。这里显式把眼提到第二位，眉第三位。
+    """
+    segs = [x.strip() for x in re.split(r"[,，、;；]", str(v or "")) if x.strip()]
+    if not segs:
+        return ""
+    eyes = next((x for x in segs[1:] if re.search(r"\beyes?\b|eye |眼", x, re.I)), "")
+    pick = [segs[0]]
+    if eyes:
+        pick.append(eyes)
+    pick += [x for x in segs[1:] if x != eyes]
+    return ", ".join(pick[:n])
+
+
+def _clip_segs(v: str, max_words: int) -> str:
+    """【#419】按**逗号段**裁剪到 max_words 词：宁可少一段，不给半句残词。"""
+    segs = [x.strip() for x in re.split(r"[,，、;；]", str(v or "")) if x.strip()]
+    out, used = [], 0
+    for s in segs:
+        w = len(s.split())
+        if used + w > max_words:
+            break
+        out.append(s)
+        used += w
+    res = ", ".join(out)
+    # 单段就超预算时不要整段消失（那是服装/头部锚，丢了一层就丢一组词）
+    return res or _clip_words(v, max(2, max_words))
+
+
+def _skin_short(v) -> str:
+    """【#419】肤色槽 → 短肤色词（截到"skin/complexion/tone"为止，最多 4 词）。
+
+    "pearl-white skin with a faint luminous sheen" 在 28 词的镜头预算里是 8 词，
+    把发冠与眉挤掉。肤色锚只需要颜色+皮肤，肤质细节留给资产三视图。
+    """
+    words = str(v or "").split()
+    out: list[str] = []
+    for w in words:
+        out.append(w)
+        if re.search(r"skin|complexion|tone|肤色", w, re.I) or len(out) >= 4:
+            break
+    return " ".join(out)
+
+
 def _char_short(slots: dict, budget: int = 22) -> str:
     """角色短外观（≤22 词）：性别年龄 + 发型 + 服装 + 关键道具体征。
     角色名（林越）底模不认，一律用外观短语指代；服装必须是带颜色/材质的形制描述，
@@ -1181,13 +1276,20 @@ def _char_short(slots: dict, budget: int = 22) -> str:
     # 提示词里"light warm skin tone"与"sun-tanned"对冲，首帧脸比资产板白两档。
     # 槽位写了晒黑/橄榄/古铜/风霜，就按槽位写，只有完全没写时才用中性浅暖色。
     _skin_blob = (_face + " " + str(slots.get("appearance") or "") + " "
-                  + str(slots.get("makeup") or "")).lower()
+                  + str(slots.get("makeup") or "") + " "
+                  + str(slots.get("skin") or "")).lower()
     for _k, _en in (("sun-tanned", "sun-tanned skin"), ("tanned", "sun-tanned skin"),
                     ("bronze", "bronze skin"), ("olive", "olive skin"),
                     ("weathered", "weathered skin"), ("dark skin", "dark tan skin")):
         if _k in _skin_blob:
             _skin = _en
             break
+    # 【#419】槽位里单独写了 skin（"珍珠冷白 / 冷月白通透 / 暖瓷白"）就直接用它的第一段，
+    # 不再走上面那套五选一。旧口径只有 face 一整句时可推断的肤色太少，
+    # 于是默认给 `light warm skin tone`——穿白衣的冷白角色被画成暖皮，脸一眼是另一个人。
+    _skin_col = _seg_first(slots.get("skin"))
+    if _skin_col:
+        _skin = _skin_short(_skin_col)
     _mk.append(_skin)
     marks = ", ".join(_mk)
     if budget < 22:
@@ -1219,12 +1321,20 @@ def _char_short(slots: dict, budget: int = 22) -> str:
     # 服装排第二，任何裁剪都不会先把衣服扔掉。
     sex_age = [x for x in ident if _GENDER_RE.search(x)]
     head = _clip_words(sex_age[0] if sex_age else (ident[0] if ident else ""), 3)
+    # 【#419】五官段改读 face_detail（六项顺序串），按**逗号分段**取前三段（脸型/眉/眼），
+    # 不用词数截断：按词截会把"soft oval face, straight dark-blue eyebrows, clear sea-blue"
+    # 半句残词写进提示词（#321 踩过）。没有 face_detail 时退回老的 face_visual。
+    _fd_short = _face_anchor_segs(slots.get("face_detail"), 3) or _clip_words(
+        _clean(slots.get("face_visual")), 5)
     quota = [
         (head, 3),
         (_costume_short(slots.get("clothing"), 10), 10),
-        (marks, 6),
+        (marks, 5),
+        (_fd_short, 8),
         (_clip_words(_clean(slots.get("hair")).split(",")[0], 3), 3),
-        (_clip_words(_clean(slots.get("face_visual")), 5) if budget >= 22 else "", 5),
+        # 【#419】发冠是独立槽（不是随身配饰）：图里 5 张男主卡都写在发型之后。
+        # 混进 accessories 会被"特写只留头面部锚"那道闸门连带摘掉。
+        (_clip_words(_clean(slots.get("headdress")), 3), 3),
         (_clip_words(_clean(slots.get("accessories")), 3), 3),
     ]
     cap = budget + 6
@@ -1236,9 +1346,11 @@ def _char_short(slots: dict, budget: int = 22) -> str:
         w = len(seg.split())
         if used + w > cap:
             # 还剩余量就截断塞进去（宁可只留半个服装句，也不能一件不写）
+            # 【#419】按段裁，不按词裁：`_clip_words` 会把"clear sea-blue peach-blossom"
+            # 这种半句留给模型，等于把瞳色写丢。
             room = cap - used
-            if room >= 2:
-                seg = _clip_words(seg, room)
+            if room >= 3:
+                seg = _clip_segs(seg, room)
                 w = len(seg.split())
             else:
                 continue
@@ -4796,9 +4908,17 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "- characters/scene/props 只能引用资产清单中的名字；清单没有的新实体放入 new_*（同样格式）\n"
         # 【#387】P26 现场：拆解只回 name + description，下游 `_char_short` 拼不出外观，
         # 26 镜的 char_looks 实质为空，人物的脸和肤色跨镜漂移。槽位必须当场写满。
-        "- **new_characters 的槽位必填**：identity / appearance / face / hair / clothing 五项一个都不能留空"
-        "（英文短语，如 `male, mid thirties, detective, 178cm` / `oval face, sharp brows, mole under left eye`），"
-        "accessories / expression / pose / palette 按需填；只给 name + description 的角色下游会变成「没有长相的人」\n"
+        # 【#419】槽位顺序按用户给的 5 张男主形象卡（见 look_library.FIGURE_SEQ）。
+        "- **new_characters 的槽位必填（按下面这个顺序逐项写）**：\n"
+        + _figure_slots_block() + "\n"
+        "  identity / appearance / skin / face_detail / hair / clothing 六项一个都不能留空"
+        "（英文短语，如 `22-year-old male, male-lead handsome` / `slender build, graceful neck, "
+        "clean collarbone` / `pearl-white skin with a faint luminous sheen` / "
+        "`soft oval face, straight dark-blue eyebrows, clear sea-blue peach-blossom eyes with watery "
+        "iris texture, slender nose bridge, thin coral lips, refined jawline` / "
+        "`mist-blue waist-length hair fading to silver at the tips, silky wet texture, loosely tied low`），"
+        "headdress / makeup / aura / accessories / expression / pose / palette 按需填；"
+        "只给 name + description 的角色下游会变成「没有长相的人」\n"
         "- new_props 只列核心叙事道具（推动剧情的信物/武器）与角色连接道具（与人物强绑定的随身物），"
         "并给 category=core/bond；货架、门窗等环境陈设一律不列（它们属于场景槽位 elements）\n"
         "- **带字的纸一律列进 props（硬性要求，2026-12-09 用户口径）**：名单 / 名册 / 车票 / 票据 / "
@@ -8649,7 +8769,10 @@ def _umbrella_guard(prompt: str, cn_text: str) -> str:
             "the shaft gripped in one raised hand")
 
 
-_CAND_LOOK_KEYS = ("identity", "appearance", "face", "hair", "clothing")
+# 【#419】补上 skin/face_detail/headdress：老项目里某角色写了 identity+clothing 就算"不弱"，
+# 于是"肤/六项五官"永远是空的；这两项是跨镜锁脸的主锚，缺了就等于没有脸。
+_CAND_LOOK_KEYS = ("identity", "appearance", "skin", "face_detail", "face", "hair",
+                   "headdress", "clothing")
 
 
 def cand_slots_weak(c: dict) -> bool:

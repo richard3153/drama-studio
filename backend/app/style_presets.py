@@ -2066,9 +2066,15 @@ def assemble_character_prompt(slots: dict, preset_key: str, mode: str = "sheet",
     parts = [s["style_lock"]]
     # 国家/地区形象：紧跟 identity 段（权重顺序第二位）
     eth = ethnicity_token(slots)
-    for key in ("identity", "appearance", "face", "hair", "clothing", "makeup",
-                "accessories"):
+    # 【#419】槽序按用户给的 14 张形象卡：身份→身材→肤→六项五官→发型→发冠→服装→妆造→饰品。
+    # 新增的 skin/face_detail/headdress 三段原来是空的（槽位都没有），所以老项目输出不变。
+    for key in ("identity", "appearance", "skin", "face", "face_detail", "hair",
+                "headdress", "clothing", "makeup", "accessories"):
         v = _take(slots, key)
+        if key == "face_detail" and v:
+            # 六项顺序串：加一句"按此顺序、逐项不得改"，否则模型只取其中两三项
+            v = (f"facial features in this exact order (face shape, brows, eyes, nose, "
+                 f"lips, jaw): {v}")
         if v:
             parts.append(v)
         if key == "identity" and eth:

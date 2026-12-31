@@ -1,4 +1,78 @@
-## 2026-12-31 运镜库：30 种运镜从"名词"落成"成片里看得见的镜头"（#418）
+## 2026-12-31 形象/服饰提示词库：把"人物卡 13 槽 + 服饰卡 15 键"做成有顺序的卡面（#419）
+
+用户给了 14 张参考图：9 张「AI漫剧古风女子服饰」（云鹤仙袍 / 游方郎中 / 药谷仙子 / 雪域贵女 /
+书院才女 / 女帝冕服 / 魔道圣女 / 皇商女少主 / 边关女将）+ 5 张「AI漫剧仙侠玄幻男主形象提示词」
+（沧海鲛人 / 青丘妖仙 / 太虚星神 / 九霄剑仙 / 百花灵医）。读完蒸馏出两套**顺序固定**的模板：
+
+**人物形象卡（13 段）**：年龄性别+颜值档 → 体型 → 肤色肤质 → 脸型 → 眉 → 眼(眼型+瞳色+瞳孔纹理)
+→ 鼻 → 唇 → 下颌 → 发(色+长度+**发尾渐变**+质感+束法+刘海) → 发冠 → 妆 → 服装 →
+氛围灵光 → 约束句(不持物/无武器/无伤) → 风格 → 构图 → 白底。
+
+**服饰卡（15 项）**：形制 → 领型 → 袖型 → **层次** → **腰束** → 下装 → **裙型** → 鞋 → 材质 →
+主色 → 辅色 → 纹样(带载体) → 配饰 → **气质** → 禁止。
+
+对照代码找到三个真问题，这就是本轮的修复对象：
+
+1. 人物只有一句 `face`，图里是 脸型/眉/眼/鼻/唇/下颌**六项**——一句话里没有"哪几处不能改"，
+   这正是"脸每镜都漂"的根源；`makeup` 槽早就有，但 `character_bible.bible_of` 从来不收它；
+   肤色也没有独立槽，程序只能靠 `_char_short` 里"五选一"猜（默认 `light warm skin tone`，
+   冷白角色被画成暖皮）。
+2. 服饰卡 11 键缺 **层次 / 腰束 / 裙型 / 气质**——这四项正是"同一套衣服漂成另一套"的高发点
+   （外披当内搭、腰封漂成布带、塔裙漂成直筒）。
+3. 图里把「双手不持物 / 无伤 / 不出实体武器」写在**正向**提示词里，程序全靠负向词；
+   负向只在与正向打架时生效，正向句每次都生效。
+
+### 一、新增 `backend/app/services/look_library.py`（零模型调用的纯函数库）
+
+- `FIGURE_SEQ`（13 段，每段带中文名/英文前缀/是否必填）、`FIGURE_TAIL_ZH/EN`、
+  `CONSTRAINT_BITS/ZH`（no_props / no_weapon / no_injury / no_crowd / white_bg）、
+  `figure_clause()` / `figure_fields()` / `figure_template()`。
+- `OUTFIT_SEQ`（15 项）/ `OUTFIT_KEYS` / `OUTFIT_REQUIRED` / `OUTFIT_TAIL_ZH/EN`、
+  `outfit_clause()` / `outfit_template()`。
+- `KEY_ALIASES` + `card_val()`：图里标题写「腰封/外罩/裙摆型」，模型也自造同义键，
+  首轮验证里 `腰封` 整条丢失导致卡面缺"腰束"——现在标准键取不到就按别名回退。
+- `OUTFIT_EN`（61 条）+ `en_plain()` / `en_of()`：整值命中直接英文；否则扫关键词，
+  英文锚点在前、中文原句在后（Qwen-Image 认中文服装词，原句保住颜色层数材质）。
+  命中做**区间抑制**（"塔形轻纱裙"里不再多冒一个 skirt）。
+  「形制/下装/主色」走 `en_plain`（只整值翻译）：首轮验证里"外罩**无袖**长褂"扫出
+  `sleeveless`，与独立键「袖型=羽状长袖」直接打架。
+- `audit_figure()` / `audit_outfit()` / `format_audit()`：缺项、人设里混进剧情脏污/武器、
+  卡面混进"人物/人脸"、主色写成渐变、裙无裙型——命中就进日志。
+
+### 二、六处接线
+
+| 位置 | 改动 |
+| --- | --- |
+| `script_service.CANDIDATE_SCHEMA["characters"]` | 新增 `skin` / `face_detail`（六项固定顺序）/ `headdress` / `aura`；`identity` 要带数字年龄；`face` 降级为"痣/疤等记忆点" |
+| 拆解 prompt | 注入 `figure_template()`（13 段顺序），六项必填，举例改成形象卡原文 |
+| `script_service._char_short` | **镜头提示词这一层**：肤色改读 `skin`（`_skin_short` 截到 skin/complexion 为止，最多 4 词）；五官改读 `face_detail` 并**把"眼"提到第二位**（`_face_anchor_segs`，28 词预算下按原顺序取三段正好在眼上被裁）；新增发冠；配额截断改按**逗号段**裁（`_clip_segs`），不再留半句残词 |
+| `character_bible` | `bible_of` 收 skin/face_detail/headdress/makeup/aura；`bible_prompt` 输出 `skin:` / `facial features in fixed order (…)` / `headpiece on the head` / `makeup:`；`bible_neg` 的肤色/脸型/眉型判据改读 skin+face_detail（原来只读 face） |
+| `style_presets.assemble_character_prompt` | 槽序改为 身份→身材→**肤**→五官→**六项**→发→**发冠**→服装→妆→饰品 |
+| `asset_service._wardrobe_prompt` | 两通道都补正向约束句（不持物/无武器/无伤）+ 肤/发冠/妆三段；`generate_character_wardrobe`、`generate_character_library` 出图前打体检日志 |
+| `costume_card` | `CARD_KEYS` 11→15、`CARD_PROMPT` 15 键并写明"层次写清外穿在什么上面、腰束写清什么束的+挂了什么"、`clause_of` 改走 `outfit_clause`、`_EN` 改为引用 `OUTFIT_EN`（单一来源）、`_norm_card` 别名归一、`LOOK_PROMPT`/`LOOK_WINS` 补层次/腰束/裙型（读图读数补上这三项） |
+
+### 三、零 LLM 验收（`backend/data/_verify_look.py` / `_verify_look2.py`）
+
+- 纯函数：旧 11 键卡 `clause_of` 输出与旧版**逐词一致**（不含 outer/waist/tiered/temperament），
+  新卡多出 `outer layer / wide waist sash / tiered gauze skirt / … overall temperament`；
+  5 张男主卡喂进 `assemble_character_prompt` / `bible_prompt`，skin、六项顺序声明、发冠、
+  妆造四段全部命中；体检对缺项卡/带血带剑人设各自报警、对合规卡静默。
+- 真实链路（P45 ep1 s2 近景，角色 id=12）：注入四槽 → `POST /api/episodes/65/rebuild-prompts`
+  → `image_prompt` 出现
+  `pearl-white skin, soft oval face, clear sea-blue peach-blossom eyes with watery iris texture,
+  straight dark-blue eyebrows, short, silver-white shell coronet`；
+  沈鹤年单独出镜的 s10 不含沈砚任何一个词；还原后 29 镜三字段与备份**逐字节一致**。
+- 期间修掉两个"验证才暴露"的真 bug：`en_of` 扫关键词把「无袖」当袖型（已改 `en_plain`）、
+  `_clip_words` 对无逗号长串不生效导致肤色吃满预算（已改 `_skin_short`）。
+
+### 四、未做 / 边界
+
+- 服饰图里「仅服饰本体、无人头无手」的**人台展示卡**是另一种用途（不是"人穿着衣服锁脸"），
+  本轮按"不新增造图通道"处理：只把层次/腰束/裙型/气质并进既有卡面，`OUTFIT_TAIL_*` 先留库未接。
+- 既有项目（P44/P45/P46）的角色槽位是旧口径，要吃新库需重跑拆解与建卡；本轮未重跑。
+- `card_ok` 判据保持"形制/领型/袖型/鞋"四项（老卡继续有效），新四项只在体检里提示。
+
+
 
 用户给的 12 张运镜方法论图（远蓝乐 AIGC《30 种运镜大全》6 页 + PixTV 六页实战：
 人物出场 / 动作戏 / 情绪 / 关系推进 / 高阶补充 / 操作流程）读完后，对照代码发现一个

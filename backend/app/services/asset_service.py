@@ -1434,6 +1434,12 @@ def _wardrobe_prompt(slots: dict, preset: str, outfit_en: str, palette: str, era
             "whole figure in frame with space above the head and below the feet",
             "soft even lighting, the face is clearly rendered with natural eyes, nose and mouth",
         ]
+        # 【#419】用户给的 14 张形象/服饰卡都把这些写进**正向**（程序原来只有负向）：
+        # 不持物 / 无武器 / 无伤。定妆照带武器或血迹，后续所有镜头都要背这个包袱。
+        parts.append(_look_constraints())
+        _extra = _look_detail(slots)
+        if _extra:
+            parts.append(_extra)
         try:
             from .costume_card import clause_of
             _c = clause_of((slots or {}).get("costume_card") or {})
@@ -1472,7 +1478,46 @@ def _wardrobe_prompt(slots: dict, preset: str, outfit_en: str, palette: str, era
             parts.insert(4, f"garment spec (must match item by item): {_c}")
     except Exception:
         pass
+    # 【#419】正向约束句 + 肤/发冠/妆造三段（形象卡口径）。老项目这三段为空时不加词。
+    parts.append(_look_constraints())
+    _extra = _look_detail(slots)
+    if _extra:
+        parts.insert(5, _extra)
     return ", ".join(x for x in parts if x)
+
+
+def _look_audit(ch, slots: dict) -> None:
+    """【#419】形象/服饰卡体检（只打日志，不改数据）。`look_library.format_audit` 无问题返回空串。"""
+    try:
+        from .look_library import audit_figure, audit_outfit, format_audit
+        for rep in (audit_figure(slots),
+                    audit_outfit((slots or {}).get("costume_card") or {})):
+            line = format_audit(rep)
+            if line:
+                print(f"  {getattr(ch, 'name', '')} {line}", flush=True)
+    except Exception as e:
+        print(f"[#419] 体检跳过：{e}", flush=True)
+
+
+def _look_constraints() -> str:
+    """【#419】定妆照的正向约束：不持物 / 无武器 / 无伤（图里写正向，程序原来只写负向）。"""
+    try:
+        from .look_library import CONSTRAINT_BITS
+        return ", ".join(CONSTRAINT_BITS[k] for k in ("no_props", "no_weapon", "no_injury"))
+    except Exception:
+        return ""
+
+
+def _look_detail(slots: dict) -> str:
+    """【#419】肤 / 发冠 / 妆造 三段拼句（形象卡里有、旧槽位里没有的三处锚点）。"""
+    slots = slots if isinstance(slots, dict) else {}
+    bits = []
+    for key, label in (("skin", "skin"), ("headdress", "headpiece on the head"),
+                       ("makeup", "makeup")):
+        v = str(slots.get(key) or "").strip()
+        if v:
+            bits.append(f"{label}: {v}, keep exactly the same")
+    return ", ".join(bits)
 
 
 async def generate_character_wardrobe(db, task, params: dict) -> dict:
@@ -1502,6 +1547,7 @@ async def generate_character_wardrobe(db, task, params: dict) -> dict:
 
     era = _era_of(db, pid, slots, ch.name)
     table = WARDROBE_ANCIENT if era == "ancient" else WARDROBE_MODERN
+    _look_audit(ch, slots)  # 【#419】出图前体检：缺项/武器/层次腰束裙型缺失，只打日志不动数据
     palette = _palette_of(slots)
     only = params.get("keys") or []
     if isinstance(only, str):
@@ -2122,6 +2168,7 @@ async def generate_character_library(db, task, params: dict) -> dict:
         preset = "anime_2d"
 
     era = _era_of(db, pid, slots, ch.name)
+    _look_audit(ch, slots)  # 【#419】锚点图出图前同一套体检
     if lib == "expr_lib":
         # 公式库条目自带中英文，不用按时代挑表（59 条本身已是通用表演）
         from .expression_lib import cn_of, en_of

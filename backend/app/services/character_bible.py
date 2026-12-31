@@ -85,6 +85,11 @@ def _split_cn(s: str, n: int) -> str:
     return ", ".join(parts[:n])
 
 
+def _s(v: str, n: int = 0) -> str:
+    """【#419】单段槽位的干净取值（n>0 时同样只取前 n 个逗号分段）。"""
+    return _split_cn(v, n) if n else str(v or "").strip()
+
+
 def _age_clause(age: str, gender: str, build: str) -> str:
     """年龄/体态锚（#248）：**多人合成本身不认年龄**，第二个人只吃到脸图 + 外观词，
     模型默认按二三十岁画。老陈设定 50 岁，s21/s22 里被画成小伙子就是这个原因。
@@ -235,19 +240,23 @@ def bible_neg(bible: dict) -> str:
         return ""
     out: list[str] = []
     face = str(bible.get("face") or "").lower()
+    # 【#419】皮肤是独立槽位后，"肤"要从 skin + face_detail 一起判：
+    # 否则「珍珠冷白」写在 skin 里、face 只写"细长桃花眼"，肤色负面一条都不生效。
+    _face_all = " ".join(str(bible.get(k) or "") for k in ("face", "skin", "face_detail")).lower()
     hair = str(bible.get("hair") or "").lower()
     top = str(bible.get("top") or "").lower()
     shoe = str(bible.get("shoe") or "").lower()
-    if any(k in face for k in _SKIN_TAN_WORDS):
+    if any(k in _face_all for k in _SKIN_TAN_WORDS):
         out.append("pale porcelain skin, fair white skin, translucent glowing skin, "
                    "airbrushed flawless face, beauty filter")
     # 【P44·2026-12-29 第三轮】脸型/眉型也会被"美型先验"顶掉：资产板是方宽脸 + 平直粗眉，
     # 首帧出的是**尖下巴 + 上扬怒眉**（同一套行头，但一眼是另一个人）。这两句是负向，
     # 成本为零，且只在槽位真的写了方脸/平眉时生效。
-    if any(k in face for k in ("square", "round face", "square rounded", "wide jaw")):
+    if any(k in _face_all for k in ("square", "round face", "square rounded", "wide jaw")):
         out.append("sharp pointed chin, narrow triangular face, long thin face, "
                    "V-shaped jawline")
-    if any(k in face for k in ("straight eyebrow", "straight thick eyebrow", "flat eyebrow")):
+    if any(k in _face_all for k in ("straight eyebrow", "straight thick eyebrow",
+                                    "flat eyebrow", "平眉", "平缓长眉")):
         out.append("slanted angry eyebrows, arched thin eyebrows, raised one eyebrow")
     if "sandal" in shoe:
         out.append("closed leather shoes, cloth slippers, modern sneakers, tall boots")
@@ -349,6 +358,16 @@ def bible_of(slots) -> dict:
         "palette": _split_cn(slots.get("palette"), 2),
         "build": _split_cn(slots.get("appearance"), 2),
         "expression": _split_cn(slots.get("expression"), 1),
+        # 【#419】用户给的 14 张形象/服饰卡里的四段，原来圣经里一段都没有：
+        #   skin        —— 珍珠冷白 / 暖瓷白 / 冷月白通透（肤质是锁脸第二锚点）
+        #   face_detail —— 脸型→眉→眼→鼻→唇→下颌的六项顺序串
+        #   headdress   —— 发冠/发簪（不是随身配件，位置在头上，混进 accessory 会跑位）
+        #   makeup      —— 眼妆/内线/面颊光/唇妆（槽位早就有，圣经从来不读）
+        "skin": _s(slots.get("skin")),
+        "face_detail": _s(slots.get("face_detail")),
+        "headdress": _s(slots.get("headdress")),
+        "makeup": _s(slots.get("makeup")),
+        "aura": _s(slots.get("aura")),
     }
 
 
@@ -369,7 +388,12 @@ def bible_looks(bible: dict, *, wide: bool = False) -> str:
     bits = [bible.get("age") or ""]
     if not wide:
         bits.append(bible.get("face") or "")
+        # 【#419】六项面部顺序串（脸型→眉→眼→鼻→唇→下颌）只取前 3 段：
+        # 短外观串是放进合成图/多人画面的，全塞会把服装与动作词顶掉。
+        bits.append(_split_cn(bible.get("face_detail"), 3))
+        bits.append(bible.get("skin") or "")
         bits.append(bible.get("hair") or "")
+        bits.append(bible.get("headdress") or "")
     else:
         bits.append(bible.get("hair") or "")
     bits += [bible.get("top") or "", bible.get("bottom") or "", bible.get("shoe") or ""]
@@ -400,8 +424,20 @@ def bible_prompt(bible: dict, ref_label: str = "image_1", *, wide: bool = False)
                     "do not rejuvenate the face")
     if not wide and bible.get("face"):
         bits.append(f"face: {bible['face']}")
+    # 【#419】肤/六项面部/发冠/妆造四层：来自用户给的 14 张形象与服饰卡。
+    # 顺序照卡面（脸型→眉→眼→鼻→唇→下颌，肤在前），因为这串顺序本身就是
+    # "哪里不能改"的清单——旧版只有一整句 face，改没改都判不出来。
+    if not wide and bible.get("skin"):
+        bits.append(f"skin: {bible['skin']}")
+    if not wide and bible.get("face_detail"):
+        bits.append(f"facial features in fixed order (face shape, brows, eyes, nose, "
+                    f"lips, jaw): {bible['face_detail']}, keep every one of them unchanged")
     if bible.get("hair"):
         bits.append(f"hair: {bible['hair']}")
+    if bible.get("headdress"):
+        bits.append(f"headpiece worn on the head: {bible['headdress']}")
+    if not wide and bible.get("makeup"):
+        bits.append(f"makeup: {bible['makeup']}")
     # 【P44·2026-12-29 第四轮】服装两层过一遍 `upgrade_colors`：
     # 笼统色名（brown）→ 染料色名（chestnut-brown），上衣再加一个 `dyed`。
     # 依据见 `_COLOR_TO_DYE` 上方那段探针记录：Qwen 对 hemp/coarse 的原色先验很强，
