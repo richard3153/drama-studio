@@ -128,7 +128,10 @@ SHOT_SCHEMA = {
     "shots": [{
         "duration": 4, "shot_size": "远景/全景/中景/近景/特写",
         "camera": "固定/缓推/拉/横摇/移/跟/升降/环绕/手持（中文）",
-        "camera_move": "固定|推|拉|横摇|竖摇|移|跟|升降|环绕|手持",
+        "camera_move": ("固定|推|拉|移|跟|升|降|摇|环绕|旋转|甩镜|抖动|呼吸|俯仰|斜移|"
+                        "遮挡|变焦眩晕|升降旋转|POV|穿梭|追随平移|背后跟拍|侧向平移|"
+                        "仰拍推进|低位前冲|横向甩移|快速拉远|俯冲|环绕升空|静止特写|越肩|"
+                        "对角站位|分离到同框|双人环绕|多维运动"),
         "camera_speed": "slow|normal|fast|whip",
         "camera_dir": "left|right|up|down|in|out（无位移则空串）",
         "framing_start": "起幅景别（中文，如全景）",
@@ -202,7 +205,11 @@ SHOT_SCHEMA = {
 }
 
 # 判定“这个镜头必须出尾帧”的运镜集合（位移型）
-MOVING_CAMERA = {"推", "拉", "横摇", "竖摇", "移", "跟", "升降", "环绕", "手持"}
+# 【#418】30 种运镜里凡会移动机位/改变构图的都算位移型，否则尾帧不会出，
+# 视频只能靠首帧硬推（甩镜/俯冲/穿梭这类尤其明显）。集合由 camera_library 派生。
+from . import camera_library as _cam_lib  # noqa: E402  （放在常量前，供下面派生）
+
+MOVING_CAMERA = set(_cam_lib.MOVING) | {"推", "拉", "横摇", "竖摇", "移", "跟", "升降", "环绕", "手持"}
 
 # 景别/角度中→英（v2v/i2v 模型只认英文，避免中文残留）。
 # 2026-11-22 影视语法强化：每条=「术语 + 可见构图后果」双锚点（Domer/AeliaVision
@@ -339,20 +346,14 @@ def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
         # 【#323】线控 rig 存在但渲染不出可用段（空 rig / 只有默认值）时，
         # 旧版直接把整段运镜吞掉 —— 现场 s6/s13 都是"写了推、视频提示词里没有 camera"。
         # 这里退回向量版，宁可给一句常规推镜，也不要让镜头语言凭空消失。
-    if not move or move == "固定":
+    if not move or _cam_lib.resolve(move) in ("", "固定"):
         return ""
-    d = {"推": "dolly in / push in", "拉": "dolly out / pull back",
-         "横摇": "pan", "竖摇": "tilt", "移": "truck / track sideways",
-         "跟": "follow the subject",
-         # 升降不带方向时旧写法是 "crane up-down"——模型读到"上下都动"就两头晃（s15/s18 现场）
-         "升降": ("crane down" if direction == "down" else "crane up"),
-         "环绕": "orbit around the subject (under 45 degrees)",
-         "手持": "handheld follow with subtle drift"}.get(move, move)
-    dr = {"left": "to the left", "right": "to the right", "up": "upward",
-          "down": "downward", "in": "closer", "out": "wider"}.get(direction, "")
-    sp = {"slow": "slow and steady", "normal": "normal pace",
-          "fast": "fast", "whip": "whip-fast"}.get(speed, "")
-    seg = f"{d} {dr} {sp}".strip()
+    # 【#418】运镜向量统一走 camera_library：30 种运镜（含甩镜/旋转/俯仰/斜移/遮挡/
+    # 希区柯克变焦/POV/穿梭/低位前冲/环绕升空/越肩/双人环绕…）都在那里有英文口径，
+    # 旧 10 词的写法由 LEGACY_EN 原样保留，避免既有镜头卡的提示词整体变脸。
+    seg = _cam_lib.motion_en(move, speed, direction)
+    if not seg:
+        return ""
     # #323：中文动机在英文模板里是噪音（实测 s13 输出 "triggered by 开场先交代空间"），
     # 而且"开场"这套动机被中段镜头复用时解释不了任何事——有 CJK 就换成本镜真由头。
     if motivation and re.search(r"[\u4e00-\u9fff]", motivation):
@@ -5027,13 +5028,18 @@ _CAMERA_MOVE_EN2CN = {
 
 def _normalize_camera_values(shots: list[dict]) -> None:
     """运镜值域归一：LLM 偶发输出英文（fixed/push/follow…）映射回中文枚举，
-    否则前端下拉与视频提示词的运镜映射双双失配。"""
+    否则前端下拉与视频提示词的运镜映射双双失配。
+
+    【#418】改走 `camera_library.resolve`：原来只认 10 个值，模型写「甩镜 / 跟拍 /
+    环绕升空 / 希区柯克变焦 / POV」全被降级成「固定」——用户给的 30 种运镜在成片里
+    一个都不会出现。现在先按别名表认（含图里被误写成「眼镜」的跟镜），认不出的才固定。
+    """
     for s in shots:
-        mv = (s.get("camera_move") or "").strip()
-        low = mv.lower()
-        if low in _CAMERA_MOVE_EN2CN:
-            s["camera_move"] = _CAMERA_MOVE_EN2CN[low]
-        elif mv and mv not in ("固定", "推", "拉", "横摇", "竖摇", "移", "跟", "升降", "环绕", "手持"):
+        mv = str(s.get("camera_move") or "").strip()
+        got = _cam_lib.resolve(mv)
+        if got:
+            s["camera_move"] = got
+        elif mv:
             s["camera_move"] = "固定"
         sp = (s.get("camera_speed") or "").strip().lower()
         if sp not in ("slow", "normal", "fast", "whip"):
@@ -7931,6 +7937,20 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     except Exception as _e:
         print(f"[#335] 审计跳过：{type(_e).__name__}: {_e}", flush=True)
 
+    # 【#418】运镜审计：故事板审计只看"运镜占比"，判断不了"是不是 14 刀全在缓推"。
+    # 这里按 30 种运镜的分布看三件事：连用同款、全片静止、炫技超标。
+    try:
+        _crep = _cam_lib.audit(all_shots)
+        _ctxt = _cam_lib.format_audit(_crep)
+        if _ctxt:
+            print(_ctxt, flush=True)
+        if _crep:
+            _audit_res["camera"] = {k: _crep.get(k) for k in
+                                    ("dist", "longest_run", "still_ratio",
+                                     "premium_ratio", "warnings")}
+    except Exception as _e:
+        print(f"[#418] 运镜审计跳过：{type(_e).__name__}: {_e}", flush=True)
+
     ep.status = "broken_down"
     db.commit()
     prop_notes = {k: sorted(set(v)) for k, v in prop_notes.items()}
@@ -9849,6 +9869,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         print(f"[#329] rebuild 闸门跳过：{_e}", flush=True)
     _enforce_axis(dicts)           # #174 轴线执法（rebuild 路径）
     _enforce_light(dicts)          # #175 光影执法（同一位置、同一理由：要赶在翻译之前）
+    # 【#418】运镜值归一也要跑：库里/hand 填的「希区柯克变焦」「跟拍」「pov」这类写法，
+    # 不归一会让 rebuild 出来的 video_prompt 拿到一个 resolve 不出的词、运镜段直接消失。
+    _normalize_camera_values(dicts)
     director_pass.apply(dicts)     # #323 导演执法：运镜弧线/转场/光位/落地（同一位置）
     # 【#335】重建链路同样要收口：不跑这一步，rebuild 出来的 framing/运镜仍是执法前的状态
     from . import post_pipeline as _pp2

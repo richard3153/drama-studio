@@ -36,7 +36,13 @@ ANGLES = [
     {"v": "POV", "zh": "第一人称POV", "hint": "主观视角，环境贴脸", "group": "机位"},
 ]
 
-MOVES = [
+# 【#418】运镜按钮补齐到 30+ 种：原来只给 10 个值，用户在运镜图里学到的
+# 甩镜/旋转/俯仰/斜移/遮挡/希区柯克变焦/POV/穿梭/越肩/对角站位等，前端根本没有入口，
+# 手填也会被归一化成「固定」。这里以 camera_library.MOVES 为准派生，旧 10 条保留在最前
+# （既有项目里的镜头值不变脸），dir 由该运镜绑定的机位 preset 推断。
+from .services import camera_library as _camlib  # noqa: E402
+
+_LEGACY_MOVES = [
     {"v": "固定", "zh": "固定机位", "dir": "", "hint": "三脚架静观，靠人物动"},
     {"v": "推", "zh": "推进", "dir": "in", "hint": "逼近主体，情绪收紧"},
     {"v": "拉", "zh": "拉远", "dir": "out", "hint": "退开交代环境"},
@@ -47,6 +53,18 @@ MOVES = [
     {"v": "升降", "zh": "升降", "dir": "down", "hint": "机位上下，改高低关系"},
     {"v": "环绕", "zh": "环绕", "dir": "", "hint": "绕主体转，空间立体"},
     {"v": "手持", "zh": "手持", "dir": "", "hint": "微抖纪实，紧张真实"},
+]
+
+_RIG_DIR = {"track_in": "in", "track_out": "out", "lateral_left": "left",
+            "lateral_right": "right", "crane_up": "up", "crane_down": "down",
+            "handheld_follow": "in", "push_zoom": "in"}
+
+_HAVE = {m["v"] for m in _LEGACY_MOVES}
+
+MOVES = _LEGACY_MOVES + [
+    {"v": m["v"], "zh": m["v"], "dir": _RIG_DIR.get(m.get("rig") or "", ""),
+     "hint": m["zh"], "group": m["group"]}
+    for m in _camlib.MOVES if m["v"] not in _HAVE
 ]
 
 SPEEDS = [
@@ -226,6 +244,9 @@ def meta() -> dict:
             "shot_size": SHOT_SIZES, "angle": ANGLES, "move": MOVES,
             "speed": SPEEDS, "lens": LENSES, "focus": FOCUSES,
             "transition": TRANSITIONS,
+            # 【#418】30 种运镜的可读速查表（值＝作用｜常用场景），与拆解 prompt 同源
+            "move_table": _camlib.table_zh(),
+            "move_groups": sorted({m.get("group") or "" for m in MOVES if m.get("group")}),
         },
         # 反向词表给前端做"当前值是否被模型认识"的校验提示
         "known": {"shot_size": list(SHOT_SIZE_EN), "angle": list(ANGLE_EN),

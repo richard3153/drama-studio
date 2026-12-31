@@ -1,3 +1,65 @@
+## 2026-12-31 运镜库：30 种运镜从"名词"落成"成片里看得见的镜头"（#418）
+
+用户给的 12 张运镜方法论图（远蓝乐 AIGC《30 种运镜大全》6 页 + PixTV 六页实战：
+人物出场 / 动作戏 / 情绪 / 关系推进 / 高阶补充 / 操作流程）读完后，对照代码发现一个
+**结构性缺口**：`camera_move` 只有 10 个值，`_normalize_camera_values` 会把表里没有的
+写法一律降级成「固定」——图里最讲究的甩镜 / 旋转 / 俯仰 / 斜移 / 遮挡 / 希区柯克变焦 /
+POV / 穿梭 / 低位前冲 / 环绕升空 / 越肩 / 对角站位，**一个都落不到成片**，拆解模型只能
+反复"推/拉/固定"，成片自然像 PPT。
+
+### 一、新增 `backend/app/services/camera_library.py`（运镜主表）
+
+| 分组 | 运镜 |
+| --- | --- |
+| 基础（慢稳、方向明确） | 推 拉 移 跟 升 降 |
+| 氛围（快准、有动机） | 摇 环绕 旋转 甩镜 |
+| 情绪与特殊（控幅度、匹配情绪） | 抖动 呼吸 俯仰 斜移 |
+| 高级（服务叙事不炫技） | 遮挡 变焦眩晕 升降旋转 POV 穿梭 追随平移 多维运动 |
+| 关系（PixTV 实战） | 背后跟拍 侧向平移 由远到近 仰拍推进 低位前冲 横向甩移 快速拉远 俯冲 环绕升空 静止特写 越肩 对角站位 分离到同框 双人环绕 |
+
+每条带 5 个字段：`v`（落库值）/ `en`（视频提示词英文向量）/ `group` / `rig`（对应
+`camera_rig.PRESETS` 的机位轨迹）/ `speed`（推荐速度）/ `scenes`（常用场景）。
+另含 ~90 条别名（`whip pan` / `dolly zoom` / `over-the-shoulder` / 图里误写成「眼镜」的
+跟镜……）、`LEGACY_EN`（手持/横摇/竖摇旧口径原样保留，既有镜头卡提示词不变脸）、
+`MOVING` / `PREMIUM` 集合、`recommend()`（按拍点/台词/人数/是否动作给选镜）、
+`audit()` + `format_audit()`（连用同款 / 全片静止 / 炫技超标三条判据）、`NEG_ZH`/`NEG_EN`。
+
+### 二、五处接线（原来只有注释、没有代码）
+
+- `script_service._normalize_camera_values` → 走 `camera_library.resolve`：**不再把新运镜
+  降级成固定**（这是本轮的核心修复）。
+- `script_service._camera_motion_seg` → 运镜段由 `motion_en()` 出英文向量，动机/景别拼接逻辑保留。
+- `script_service.MOVING_CAMERA` / `shot_pipeline` 同源派生：从 9 个旧值扩到 **38 项**，
+  甩镜 / 俯冲 / 穿梭 / 环绕升空这些位移镜终于会出尾帧。
+- `_plan_system`（层 2 切镜）注入「运镜按戏选」六条映射 + 高档运镜 ≤20%、不许连续 4 刀；
+  `SHOT_SCHEMA` / `PLAN_SCHEMA` 的 `camera_move` 值域 10 → 35 个值。
+- `director.MOVES` 由运镜库派生：导演台运镜按钮 **10 → 40 项**，`director/meta` 另给
+  `move_table` 速查表与 `move_groups` 分组。
+
+### 三、顺手修掉一个"语义反转"
+
+`prompt_clean._soften_camera` 为了防 4 步蒸馏模型整屏拖影，会把 camera 段里的
+`fast/rapid/whip` 一律换成 `steady` —— 于是 `whip pan` 被写成 **`steady pan`**（正好相反）。
+用户图里最讲究的"快速切换、短暂运动模糊"整段作废。现按 `camera_library.FAST_ANCHORS`
+（whip pan / lateral whip / fast dash / dive down / rapid pull out / multi-axis）放行：
+这些运镜的语义就是快，不参与软化。
+
+### 四、验收（零 LLM，P46 ep5 = episode 129）
+
+- 别名 48 条全部命中主表，无一条落「固定」；35 条主表 `resolve` 自洽。
+- `motion_en` 抽样：甩镜/whip/right → `whip pan, strong motion blur to the right whip-fast`；
+  希区柯克变焦 → `dolly zoom, subject stays the same size while the background compresses`。
+- 真实链路（`POST /api/episodes/129/rebuild-prompts`，改 1 镜再还原）：
+  `甩镜` → video_prompt 出现 `camera: whip pan, strong motion blur to the right whip-fast` ✅
+  `希区柯克变焦` → 落库归一为 `变焦眩晕`，prompt 出现 `dolly zoom` ✅
+  还原后该镜回到 `固定`、`whip pan` 消失 ✅
+- `director/meta` 返回 40 项运镜 + 速查表；后端重启后 `/api/health` 200。
+
+### 五、仍未做（用户已知）
+
+- P46 十集的镜头数据是旧 10 词口径，要用新库得重跑拆解（本轮不重跑）。
+- `recommend()` 目前只在库内可用，还没接进"拆解模型写了固定但戏里明显该动"的兜底位。
+
 ## 2026-12-31 冒烟收口：单场超长剧本归零 → 子场切分与失败可见化（#417）
 
 P46 游戏CG 10 集冒烟的第二轮：ep1~ep4、ep6~ep8、ep10 都正常出镜（25~37 镜），

@@ -108,6 +108,12 @@ def _soften_camera(seg: str) -> str:
     body = m.group(2)
     if not _SPEED_SOFT.search(body):
         return seg
+    # 【#418】甩镜 / 横向甩移 / 低位前冲 / 俯冲 / 快速拉远 这些运镜的语义**就是快**：
+    # 软化会把 "whip pan" 改写成 "steady pan"（正好相反），用户在运镜图里学到的
+    # "快速切换、短暂运动模糊"整段作废。这些锚点跳过软化。
+    from . import camera_library as _camlib
+    if _camlib.is_fast_seg(body):
+        return seg
     body = _SPEED_SOFT.sub("steady", body)
     body = re.sub(r"\bsteady\s+steady\b", "steady", body, flags=re.I)
     return f"{m.group(1)}{body.strip().rstrip(',')}"
