@@ -584,6 +584,93 @@ def _has_audio(path: Path) -> bool:
     return "audio" in (r.stdout or "")
 
 
+# 画面转场分档（#424）：拆解阶段每镜已经产出了 transition_in（hard_cut / match_cut /
+# light_flash / dissolve），但成片导出以前**完全没读这个字段**——除了项目级
+# transition_fx= fadeblack/fadewhite 的跨场景边界，其余一律 concat 硬切。结果就是用户
+# 看到的现象："每一镜都脱节、像翻幻灯片"。
+# 现在按"同场景 / 跨场景 + transition_in"给每个边界定一个叠化时长与曲线：
+#   同场景 hard_cut 也给 0.12s 极短叠化（视觉上仍是硬切，但缝合了 AI 独立出镜的构图跳变）
+#   场景切换给 0.22s 起步，dissolve 0.45s、light_flash 用 fadewhite
+# 这些时长会从总时长里扣掉（真叠化，不是插卡），所以时间轴/配音/字幕/SRT 全部按
+# `dur - ov` 重算——三者错位是成片最致命的错，必须同源。
+_TRANS_MIN = 0.04          # 任何边界至少 40ms 交叉（消爆音，肉眼仍是切）
+_TRANS_CAP = 0.60
+_TRANS_BY_TIN = {
+    "dissolve": (0.45, "fade"),
+    "crossfade": (0.45, "fade"),
+    "soft_dissolve": (0.45, "fade"),
+    "light_flash": (0.28, "fadewhite"),
+    "flash": (0.28, "fadewhite"),
+    "fadewhite": (0.28, "fadewhite"),
+    "fadeblack": (0.40, "fadeblack"),
+    "fade_black": (0.40, "fadeblack"),
+    "match_cut": (0.18, "fade"),
+}
+
+
+def _plan_transitions(segs: list) -> None:
+    """给每个 seg 写 `ov`（与前段的叠化秒数）与 `xf`（xfade 曲线）。原地修改。
+
+    第一段 ov=0（没有前段）。卡片段（片头集数卡/片尾卡）用 fade，别用闪白。
+    """
+    for i, s in enumerate(segs):
+        if i == 0:
+            s["ov"], s["xf"] = 0.0, "fade"
+            continue
+        prev = segs[i - 1]
+        tin = (s.get("tin") or "").strip().lower()
+        same_scene = (s.get("scene") or "") == (prev.get("scene") or "")
+        card = bool(s.get("card")) or bool(prev.get("card"))
+        if card:
+            d, fx = 0.24, "fade"
+        elif tin in _TRANS_BY_TIN:
+            d, fx = _TRANS_BY_TIN[tin]
+            if same_scene and d > 0.45:
+                d = 0.45
+        elif same_scene:
+            d, fx = 0.16, "fade"      # 同场景没写转场：短缝合（比 0.12 更能压住构图跳变）
+        else:
+            d, fx = 0.26, "fade"      # 跨场景：给一点时间让观众换空间
+        # 叠化不能吃掉整段：取两段里较短那段的 35%，再压到上限
+        short = min(float(prev.get("dur") or 1.0), float(s.get("dur") or 1.0))
+        d = max(_TRANS_MIN, min(d, short * 0.35, _TRANS_CAP))
+        s["ov"], s["xf"] = round(d, 3), fx
+
+
+def _xfade_concat(segs: list, out: Path, fps: float = 24.0) -> float:
+    """按每段的 ov 做 xfade 链拼接，返回新总时长（= Σ(dur - ov)）。"""
+    base = _video_probe(segs[0]["video"])
+    w = int(base.get("w") or 768)
+    h = int(base.get("h") or 1344)
+    w, h = (w // 2 * 2), (h // 2 * 2)
+    args = [str(FFMPEG), "-y"]
+    for s in segs:
+        args += ["-i", str(s["video"])]
+    parts = []
+    for i, s in enumerate(segs):
+        # 统一到首段的画幅/帧率/像素格式：H3 新片与静图段（6M/24fps）能混；xfade 要求
+        # 两输入时间基一致，settb=AVTB 是必须的，否则 offset 会按各自的 1/24 或 1/12288 解释
+        parts.append(
+            f"[{i}:v]fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,"
+            f"settb=AVTB,setpts=PTS-STARTPTS[v{i}]")
+    acc = float(segs[0].get("dur") or 1.0)
+    last = "[v0]"
+    for i in range(1, len(segs)):
+        s = segs[i]
+        ov = float(s.get("ov") or 0.0)
+        off = max(acc - ov, 0.0)
+        parts.append(f"{last}[v{i}]xfade=transition={s.get('xf') or 'fade'}"
+                     f":duration={ov:.3f}:offset={off:.3f}[x{i}]")
+        last = f"[x{i}]"
+        acc = off + float(s.get("dur") or 1.0)
+    args += ["-filter_complex", ";".join(parts), "-map", last,
+             "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "8M",
+             "-pix_fmt", "yuv420p", "-an", str(out)]
+    _run_ff(args, "拼接（xfade 叠化）")
+    return acc
+
+
 def _build_ambient(segs: list, out: Path) -> Path | None:
     """按镜头顺序把各段原生环境音拼成一条与成片等长的音轨，无音轨段补静音。
 
@@ -602,17 +689,24 @@ def _build_ambient(segs: list, out: Path) -> Path | None:
         if _has_audio(s["video"]):
             args += ["-i", str(s["video"])]
         else:
-            # 静图段/转场段：补一段等长静音，否则 concat 会把后面的音轨整体前移
+            # 静图段/转场段：补一段等长静音，否则拼起来会把后面的音轨整体前移
             args += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=44100:cl=stereo"]
         chains.append(f"[{i}:a]aresample=44100,"
                       f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
                       f"apad,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS[a{i}]")
-    fc = ";".join(chains) + ";" + \
-        "".join(f"[a{i}]" for i in range(len(segs))) + \
-        f"concat=n={len(segs)}:v=0:a=1[aout]"
-    args += ["-filter_complex", fc, "-map", "[aout]",
+    # 【#424】环境音必须跟着画面的叠化一起交叉淡入淡出：以前是 concat（段段硬贴），
+    # 画面改成 xfade 后每处叠化会吃掉 ov 秒，音频若还按原时长 concat，18 段能漂 2–4 秒，
+    # 海浪拍岸会与画面错开。这里逐对 acrossfade=d=ov，d 与视频 xfade 完全同源。
+    last = "[a0]"
+    for i in range(1, len(segs)):
+        ov = float(segs[i].get("ov") or 0.0)
+        ov = max(ov, 0.02)      # acrossfade 不接受 d=0
+        chains.append(f"{last}[a{i}]acrossfade=d={ov:.3f}:c1=tri:c2=tri[ax{i}]")
+        last = f"[ax{i}]"
+    fc = ";".join(chains)
+    args += ["-filter_complex", fc, "-map", last,
              "-c:a", "aac", "-b:a", "192k", str(out)]
-    _run_ff(args, "拼接原生环境音")
+    _run_ff(args, "拼接原生环境音（随叠化交叉）")
     return out
 
 
@@ -815,6 +909,8 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
                          "dur": _ffprobe_duration(Path(sh.video_path)),
                          "scene": sh.scene_name or "",
                          "first_frame": sh.first_frame_path or "",
+                         "tin": (getattr(sh, "transition_in", "") or ""),
+                         "card": bool(getattr(sh, "card_kind", "")),
                          "lines": _dialogue_jobs(sh.dialogue or "")})
         elif sh.first_frame_path and Path(sh.first_frame_path).is_file():
             # 还没出视频但有首帧：补一段静图，保证成片覆盖到这一镜
@@ -829,6 +925,8 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
                              "dur": _ffprobe_duration(made) or dur,
                              "scene": sh.scene_name or "",
                              "first_frame": sh.first_frame_path,
+                             "tin": (getattr(sh, "transition_in", "") or ""),
+                             "card": _card,
                              "lines": _dialogue_jobs(sh.dialogue or "")})
                 stills += 1
             else:
@@ -901,49 +999,53 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
     # 识别字幕 `*_asr.srt` 只作"外录音轨 / 校对"用，任何情况下都不参与烧录——
     # 两边混用会让同一集出现"字幕比声音早 2.7 秒"这种整体错位。
 
-    # 1) 拼接：先探测各段参数。wan 旧片(480x832@16fps)与 H3 新片(768x1344@24fps)混拼时
-    #    concat demuxer（copy 或重编码）都会因流参数不一致坏掉——走 concat filter
-    #    统一 scale/pad 到首段分辨率 + fps 归一后 NVENC 重编码一次。
-    #    全段一致才走 -c copy 无损快路。
-    mixed_params = not _segments_uniform(segs)
-    update_progress(db, t, 0.1, f"拼接 {len(segs)} 段" +
-                    ("（混合分辨率/帧率，统一缩放重编码）" if mixed_params
-                     else "（含转场段，重编码）" if inserts else "（无损 copy）"))
+    # 1) 拼接（#424）：每处边界按 transition_in 定叠化，统一 xfade 链重编码一次。
+    #    以前这里三个分支（混合参数 concat filter / 含转场段 copy / 无损 copy）全是硬切，
+    #    "每一镜都脱节、像翻幻灯片"就是这条路径造成的：拆解明明写了 match_cut / light_flash /
+    #    dissolve，成片却一个都没用上。叠化失败时退回硬切，保证一定有可用产物。
+    _plan_transitions(segs)
+    _ov_sum = sum(float(s.get("ov") or 0) for s in segs)
+    update_progress(db, t, 0.1,
+                    f"拼接 {len(segs)} 段（{len(segs) - 1} 处叠化，共 {_ov_sum:.2f}s）")
     lst = export_dir / "concat_list.txt"
     lst.write_text("".join(f"file '{s['video'].as_posix()}'\n" for s in segs),
                    encoding="utf-8")
-    if mixed_params:
-        # 【#204h】基准画幅取**面积最大**的段，不再取首段：短镜头现在会落到 LTX
-        # 448×768，若它刚好排在第一位，整片会被压到 448 宽（H3 的 544×960 全白瞎）。
-        # 缩放策略也从 pad 改成 crop：`increase` 先放大到两个方向都覆盖基准画幅，
-        # 再居中裁掉多出来的部分——1% 的画幅差（448/768=0.583 vs 544/960=0.567）
-        # 换成左右各 3.7% 的裁切，好过上下留黑边（黑边在竖屏成片里很显眼，
-        # 裁掉的又都是边缘）。
-        probes = [_video_probe(s["video"]) for s in segs]
-        base = max(probes, key=lambda p: (p["w"] or 0) * (p["h"] or 0))
-        base_w, base_h = base["w"] or 544, base["h"] or 960
-        base_fps = _video_probe(segs[0]["video"])["fps"] or 24.0
-        chains = []
-        for i, s in enumerate(segs):
-            chains.append(
-                f"[{i}:v]scale={base_w}:{base_h}:force_original_aspect_ratio=increase,"
-                f"crop={base_w}:{base_h},setsar=1,"
-                f"fps={base_fps},format=yuv420p[v{i}]")
-        fc = ";".join(chains) + ";" + \
-            "".join(f"[v{i}]" for i in range(len(segs))) + \
-            f"concat=n={len(segs)}:v=1:a=0[vout]"
-        _run_ff([str(FFMPEG), "-y"] +
-                [x for s in segs for x in ("-i", str(s["video"]))] +
-                ["-filter_complex", fc, "-map", "[vout]",
-                 "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "8M",
-                 "-pix_fmt", "yuv420p", "-an", str(novoice)], "拼接（混合参数，concat filter）")
-    elif inserts:
-        _run_ff([str(FFMPEG), "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
-                 "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "8M",
-                 "-pix_fmt", "yuv420p", "-an", str(novoice)], "拼接（含转场段）")
-    else:
-        _run_ff([str(FFMPEG), "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
-                 "-c", "copy", "-an", str(novoice)], "无损拼接")
+    try:
+        total_dur = _xfade_concat(segs, novoice) or total_dur
+    except Exception as e:
+        print(f"[export_final] 叠化拼接失败，退回硬切 concat：{e}", flush=True)
+        for s in segs:
+            s["ov"] = 0.0
+        mixed_params = not _segments_uniform(segs)
+        if mixed_params:
+            # 【#204h】基准画幅取**面积最大**的段，不再取首段：短镜头现在会落到 LTX
+            # 448×768，若它刚好排在第一位，整片会被压到 448 宽（H3 的 544×960 全白瞎）。
+            probes = [_video_probe(s["video"]) for s in segs]
+            base = max(probes, key=lambda p: (p["w"] or 0) * (p["h"] or 0))
+            base_w, base_h = base["w"] or 544, base["h"] or 960
+            base_fps = _video_probe(segs[0]["video"])["fps"] or 24.0
+            chains = []
+            for i, s in enumerate(segs):
+                chains.append(
+                    f"[{i}:v]scale={base_w}:{base_h}:force_original_aspect_ratio=increase,"
+                    f"crop={base_w}:{base_h},setsar=1,"
+                    f"fps={base_fps},format=yuv420p[v{i}]")
+            fc = ";".join(chains) + ";" + \
+                "".join(f"[v{i}]" for i in range(len(segs))) + \
+                f"concat=n={len(segs)}:v=1:a=0[vout]"
+            _run_ff([str(FFMPEG), "-y"] +
+                    [x for s in segs for x in ("-i", str(s["video"]))] +
+                    ["-filter_complex", fc, "-map", "[vout]",
+                     "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "8M",
+                     "-pix_fmt", "yuv420p", "-an", str(novoice)], "拼接（混合参数，concat filter）")
+        elif inserts:
+            _run_ff([str(FFMPEG), "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+                     "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "8M",
+                     "-pix_fmt", "yuv420p", "-an", str(novoice)], "拼接（含转场段）")
+        else:
+            _run_ff([str(FFMPEG), "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+                     "-c", "copy", "-an", str(novoice)], "无损拼接")
+        total_dur = _ffprobe_duration(novoice) or total_dur
     total_dur = _ffprobe_duration(novoice) or total_dur
     sub_w, sub_h = _video_size(novoice)   # 字幕单行容量基准（成片实际分辨率）
 
@@ -962,13 +1064,17 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
     shot_starts: list[float] = []
     for s in segs:
         shot_starts.append(cursor)
-        shot_end = cursor + s["dur"]
-        cur_line = cursor + 0.15     # 台词从镜头起点略延后开始
+        shot_end = cursor + max(s["dur"] - float(s.get("ov") or 0), 0.04)
+        # 【#424】J-cut（声音先行）：除第一段外，台词起点提前 0.22s——上一镜的画面还没走完，
+        # 下一镜的声音已经进来，观众被声音带着跨过切点，这是"切换不突兀"最便宜的一招
+        # （剪过片的人叫 J-cut；单纯靠叠化反而会显得黏）。字幕与 ducking 区间同源跟随。
+        _jcut = 0.22 if shot_starts[-1] > 0.01 else 0.0
+        cur_line = cursor + max(0.15 - _jcut, 0.0)
         for j, (who, tone, text) in enumerate(s["lines"]):
             mp3 = audio_dir / f"p{pid}_e{eid}_s{s['idx']}_vo{j}.mp3"
             adur = _ffprobe_duration(mp3) or 2.0
             # 行开始按实际音频时长顺序排布（不再是镜内平分），越过镜尾则贴到镜尾
-            start = min(cur_line, max(cursor, shot_end - adur))
+            start = max(min(cur_line, max(cursor, shot_end - adur)), 0.0)
             remain = max(shot_end - start, 0.5)
             # 【#328】这里以前写的是 atrim=0:remain —— 先 adelay 再按"镜内可用时长"
             # 从 0 开始截。镜头起点在 0.15s 之后的台词，adelay 出来的前 N 秒是静音，
@@ -998,7 +1104,9 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
                     cur = end_k
             cur_line = start + adur + 0.35   # 行间 0.35s 呼吸间隔
             duck_iv.append((start, min(start + adur, shot_end)))
-        cursor += s["dur"]
+        # 【#424】叠化吃掉的时长必须从时间轴里扣：配音 adelay、字幕区间、SRT 全部按
+        # 这个 cursor 算，若还按原 dur 累加，18 段后会整体错位 2–4 秒（字幕比声音早/晚）。
+        cursor += max(s["dur"] - float(s.get("ov") or 0), 0.04)
 
     # 分轨：BGM 铺底（整集循环 + 首尾淡入淡出）+ 每镜动作音/环境音（贴镜头起点）。
     # 台词轨是上面 n 条 adelay 输入；这里追加的输入排在它们之后，索引按顺序算。
