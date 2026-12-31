@@ -2840,6 +2840,18 @@ def _empty_shot_framing(framing: str, n_people: int, props=None, action: str = "
         # "臂长距离"被底模读成"有人在举着它"，于是空镜特写里长出一只巨手/一条手臂
         # （QC：本镜是空镜，画面却有 1 人；手部尺度失真：左手比正常大两倍以上）。
         # 空镜应该只承诺"这块表面自己占满画面"，并显式把人和手排除在画面外。
+        # 【P47·2026-12-31】兜底句原来只有 "the detail that carries this beat" 这种泛称。
+        # P47 ep1 s2/s8/s9 三镜（瞳孔血光/符文浮现/巨浪拍崖）都落到这条分支：
+        # 提示词里没有任何具体主体，出图只能瞎猜，等于白烧一次 GPU。
+        # 这里把本镜动作原文补成"这拍的主体"，让兜底也有内容可画。
+        _act = str(action or "").strip().rstrip("。.")
+        if _act and len(_act) <= 140:
+            return ("extreme close-up on the subject of this beat, namely "
+                    + _act +
+                    ", that subject fills the whole frame edge to edge, its surface is legible, "
+                    "no hands, no arms, no fingers, no person in the frame, the space behind it "
+                    "dissolves into soft out-of-focus depth, no wide view of the room, "
+                    "no readable architecture beyond the immediate foreground")
         return ("extreme close-up on the detail that carries this beat, that detail fills the "
                 "whole frame edge to edge, its surface is legible, no hands, no arms, no fingers, "
                 "no person in the frame, the space behind it dissolves into soft out-of-focus "
@@ -3808,6 +3820,59 @@ def _trim_degenerate_tail(text: str) -> tuple[str, int]:
     return text, 0
 
 
+# 【P47·2026-12-31】空台词行：形如「林霄:(虚弱地喘息)」——只有表演提示、没有说话正文。
+# 本地 4B 写 60 秒短集时高频出现（P47 ep1 第 1 场、ep2 第 2 场各一处）。
+# 落进拆解后变成一镜 `dialogue="林霄:(虚弱地喘息)"`：TTS 没有可念的正文，
+# 分镜台词表多出一条"只有括号"的假台词，正反打也少一个说话人。
+# 判据只认"整行 = 角色名 + 冒号 + 一个括号块"，且括号后没有正文；
+# 有正文的（「林霄:(低声)我不会就这样结束！」）一律不动。
+_EMPTY_DLG_RE = re.compile(
+    r"^(?P<role>[^\s:：()（）△【】]{1,12})\s*[:：]\s*[（(](?P<hint>[^（()）]{1,40})[)）]\s*$")
+
+
+def fix_empty_dialogue_lines(text: str) -> tuple[str, int]:
+    """把"只有表演提示、没有台词"的角色行改成 △ 动作行。返回 (新文本, 改写行数)。
+
+    改成动作行而不是删掉：括号里的提示（虚弱地喘息 / 呼吸一滞）本身就是可拍的动作，
+    交给拆解当动作镜处理；直接删会丢掉这拍表演，剧本节奏会断。
+
+    两行式台词（角色行 + 下一行台词正文）**不能动**：
+    「林霄:(低沉地嘶吼)\\n我不会就这样结束！」是标准写法，
+    判据必须看下一非空行——只有下一行是空行/△/【/题头/另一个角色行时才算空台词。
+    """
+    lines = (text or "").splitlines()
+
+    def _next_meaningful(i: int) -> str:
+        for j in range(i + 1, len(lines)):
+            s = lines[j].strip()
+            if s:
+                return s
+        return ""
+
+    def _is_empty_dlg_follower(s: str) -> bool:
+        if not s:
+            return True
+        if s.startswith("△") or s.startswith("【"):
+            return True
+        if _SCENE_HDR_RE.match(s):
+            return True
+        # 紧跟另一个"角色:台词"行，说明本条没有正文
+        return bool(re.match(r"^[^\s:：()（）△【】]{1,12}\s*[:：]", s))
+
+    n = 0
+    for i, l in enumerate(lines):
+        m = _EMPTY_DLG_RE.match(l.strip())
+        if not m:
+            continue
+        if not _is_empty_dlg_follower(_next_meaningful(i)):
+            continue          # 下一行就是台词正文，属于合法两行式，跳过
+        hint = m.group("hint").strip()
+        role = m.group("role").strip()
+        lines[i] = f"△{role}（{hint}）"
+        n += 1
+    return ("\n".join(lines), n) if n else (text or "", 0)
+
+
 async def write_episode_script(db, task, params: dict) -> dict:
     """分集大纲 → 本集剧本正文（标准格式）。params: {episode_id, model?}"""
     from ..scheduler.queue import update_progress
@@ -3909,6 +3974,9 @@ async def write_episode_script(db, task, params: dict) -> dict:
             print(f"[#359] 剧本补写失败，沿用短版：{type(e).__name__}: {e}", flush=True)
     text, degenerate_cut = _trim_degenerate_tail(text)
     text, age_fixed = _age_repair(text, _m.group(1) if _m else "")
+    # 【P47】空台词行（只有括号提示没有说话正文）落库前转成动作行，
+    # 否则 TTS 与台词表都会多出一条念不出来的假台词。
+    text, empty_dlg_fixed = fix_empty_dialogue_lines(text)
     # 【#388-J】落库前就把题头规范化：前端显示干净，拆解不再因畸形题头 0 场
     _ep_idx = 0
     try:
@@ -3922,6 +3990,7 @@ async def write_episode_script(db, task, params: dict) -> dict:
     return {"episode_id": ep.id, "script_length": len(text),
             "degenerate_cut_lines": degenerate_cut,
             "age_fixed": age_fixed,
+            "empty_dialogue_fixed": empty_dlg_fixed,
             "headings_normalized": hdr_fixed,
             "scenes_found": len(parse_script(text))}
 
@@ -6423,7 +6492,12 @@ _EN_PROP_SYN = {
 }
 
 # 中文角色名 ←→ 英文动作句里的代称（英文 action 不会写中文名）
-_ROLE_EN = {
+# 【P47·2026-12-31】这个表原来也叫 `_ROLE_EN`，与 8400 行那版「职业名→英文称谓」
+# 同名。Python 里后定义覆盖前定义，运行时 `_chars_in_text` 拿到的是**后一版**
+# （值从 tuple 变成 str）：`"司机" → "driver"` 被当序列迭代成 d/r/i/v/e/r 六个单字母，
+# `"陈默"` 直接查不到。表现为"动作句里的英文代称认不出本镜角色"，静默退化。
+# 改名 `_ROLE_ALIAS` 并让两处用途各自独立。
+_ROLE_ALIAS = {
     "司机": ("driver",),
     "陈默": ("chen mo", "chen", "the man"),
     "乘客": ("passenger",),
@@ -6537,14 +6611,14 @@ def _prop_hit(name: str, text: str, prop_pool: dict) -> bool:
 
 
 def _chars_in_text(seg: str, char_pool: list[str]) -> list[str]:
-    """从动作句里认出角色：中文名直接匹配，英文代称走 `_ROLE_EN`。"""
+    """从动作句里认出角色：中文名直接匹配，英文代称走 `_ROLE_ALIAS`。"""
     out = []
     low = seg.lower()
     for nm in char_pool:
         if nm and nm in seg:
             out.append(nm)
             continue
-        for alias in _ROLE_EN.get(nm, ()):
+        for alias in _ROLE_ALIAS.get(nm, ()):
             if re.search(rf"\b{re.escape(alias)}\b", low):
                 out.append(nm)
                 break
@@ -8315,13 +8389,27 @@ def _zh2en_cache_save(cache: dict) -> None:
         pass
 
 
-def _zh2en_key(text: str) -> str:
+def _zh2en_key(text: str, name_sig: str = "") -> str:
     # 【#355】加版本盐：翻译规则变了（人名走占位符）就整体失效一次旧缓存，
     # 否则 `阿俊` 被译成 `A Xian` 的旧译文会一直命中缓存，改代码也修不动画面。
     # 【#363 升到 n2】职业化角色名改走 `_ROLE_EN`（警察 A → police officer A）：
     # 缓存的**整句译文**里已经把 "Jing Cha A" 烘进去了，光改人名表不生效，
     # 必须换盐让这些句子重新翻一遍。
-    return hashlib.sha1(("n2|" + text.strip()).encode("utf-8")).hexdigest()[:16]
+    # 【P47·2026-12-31】盐不能整体再升一版：那会把 3000+ 条与角色名无关的译文
+    # 全部作废，在纯 CPU 的 4B 上重翻一集就是半小时。改成**只给含人名的句子**
+    # 追加人名指纹（`name_sig`）——人名表一变，只有受影响的那几句换 key，
+    # 其余句子继续命中旧缓存。P47 现场：`_ROLE_EN` 补了古装身份词之后，
+    # "长老甲" 该是 "Elder A"，但整句译文仍从旧缓存里拿 "Zhang Lao"，画面修不动。
+    salt = "n2|" + (f"{name_sig}|" if name_sig else "")
+    return hashlib.sha1((salt + text.strip()).encode("utf-8")).hexdigest()[:16]
+
+
+def _name_sig(text: str, name_en: dict) -> str:
+    """句子里出现的角色名 → "中文=英文" 指纹（不含人名时返回空串，缓存不受影响）。"""
+    if not text or not name_en:
+        return ""
+    hit = sorted(f"{k}={v}" for k, v in name_en.items() if k and k in text)
+    return ",".join(hit)
 
 
 _NAME_PH_RE = re.compile(r"[@＠]+\s*N\s*(\d+)\s*[@＠]+", re.I)
@@ -8376,8 +8464,13 @@ def _unmask_names(text: str, idx2name: dict, name_en: dict) -> str:
         # 【#391】占位符被模型直接粘在下一个词上（`@@N0@@stares`）时，还原后是
         # "Lao Chenstares fixedly"——一个不存在的词，模型按字母去理解这句动作。
         # 还原时若右侧紧跟字母/数字，补一个空格。
+        # 【P47·2026-12-31】撇号不能算"粘连"：右侧是 `'` 时是在写所有格（'s / 're），
+        # 补空格会拼出 "Zhang Lao 's lips open" / "Elder A 's" —— 英文里这是病句，
+        # 底模会把它当成"一个叫 Lao 的人 + 另一个东西"。撇号必须紧贴人名。
         tail = text[m.end():m.end() + 1]
-        if tail and (tail.isalnum() or tail in "_'"):
+        if tail == "'":
+            return nm
+        if tail and (tail.isalnum() or tail == "_"):
             return nm + " "
         return nm
     return _NAME_PH_RE.sub(_rep, text)
@@ -8398,8 +8491,28 @@ _ROLE_EN = {
     "快递员": "courier", "外卖员": "delivery rider", "工人": "worker", "士兵": "soldier",
     "军官": "officer", "路人": "bystander", "群众": "bystander", "学生": "student",
     "老师": "teacher", "同学": "classmate", "同事": "colleague", "邻居": "neighbour",
+    # 【P47·2026-12-31】古装/仙侠/玄幻身份词。P47 ep1 现场：剧本里「长老甲 / 长老乙」
+    # 走 LLM 拼音，双双被译成 "Zhang Lao" —— 英文提示词里两个不同的人同名同拼，
+    # 出图必然被画成同一张脸，正反打变成一个人的独角戏；台词也跟着串了人。
+    # 这批词按「前缀 + 编号」直译：长老甲 → Elder A、长老乙 → Elder B。
+    "外门弟子": "outer-sect disciple", "内门弟子": "inner-sect disciple",
+    "长老": "Elder", "掌门": "sect leader", "宗主": "sect master",
+    "师尊": "Master", "师父": "Master", "弟子": "disciple", "护法": "guardian",
+    "执事": "steward", "侍卫": "guard", "家丁": "servant", "宫人": "palace attendant",
+    "师兄": "senior brother", "师姐": "senior sister",
+    "师弟": "junior brother", "师妹": "junior sister",
+    "修士": "cultivator", "散修": "rogue cultivator", "剑修": "sword cultivator",
+    "丹师": "alchemy master", "魔修": "demonic cultivator", "刺客": "assassin",
+    "黑衣人": "figure in black", "黑影": "shadowy figure", "蒙面人": "masked figure",
+    "掌柜": "shopkeeper", "小二": "waiter", "镖师": "escort guard",
+    "将军": "general", "王爷": "prince", "公主": "princess", "太子": "crown prince",
+    "御医": "imperial physician", "太监": "eunuch", "信使": "messenger",
 }
 _ROLE_TAIL_RE = re.compile(r"^[\s\-_·]*([A-Za-z0-9甲乙丙丁一二三四五])?$")
+# 中文序号 → 英文编号：长老甲 → Elder A、弟子二 → disciple 2。
+# 不映射的话会拼出 "Elder 甲"，英文提示词里等于一个名字里带汉字的陌生人。
+_CN_ORD = {"甲": "A", "乙": "B", "丙": "C", "丁": "D",
+           "一": "1", "二": "2", "三": "3", "四": "4", "五": "5"}
 
 
 def _role_en(name: str) -> str:
@@ -8417,6 +8530,7 @@ def _role_en(name: str) -> str:
         en = _ROLE_EN[zh]
         tag = (m.group(1) or "").strip()
         if tag:
+            tag = _CN_ORD.get(tag, tag)
             en = f"{en} {tag.upper() if tag.isascii() else tag}"
         return en
     return ""
@@ -8541,7 +8655,7 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
                 if _nm and name_en.get(_nm):
                     sh.setdefault("_en", {})[f] = name_en[_nm]
                     continue
-            k = _zh2en_key(v)
+            k = _zh2en_key(v, _name_sig(v, name_en))
             if cache.get(k):
                 # 【#391】缓存里的老译文可能带着"人名粘连"（见 _repair_glued_names）
                 sh.setdefault("_en", {})[f] = _repair_glued_names(
@@ -8626,7 +8740,7 @@ async def _translate_shot_slots(shots: list[dict], model: str = "") -> None:
                 v2 = _repair_glued_names(v2, list(name_en.values()))
                 if v2 and not _has_cn(v2) and len(v2.split()) >= 2:
                     shots[int(i_s)].setdefault("_en", {})[f] = v2
-                    cache[_zh2en_key(orig.get(k) or zh)] = v2
+                    cache[_zh2en_key(orig.get(k) or zh, _name_sig(orig.get(k) or zh, name_en))] = v2
                     continue
             still[k] = zh
         items = still

@@ -489,9 +489,44 @@ def _ffprobe_duration(path: Path) -> float:
         return 0.0
 
 
-def _run_ff(args: list, stage_hint: str):
-    """ffmpeg 调用统一包装：失败时把 stderr 尾部带进异常，避免黑盒。"""
-    r = subprocess.run(args, capture_output=True, text=True)
+_AAC_FAST = ["-aac_coder", "fast"]
+
+
+def _norm_ff_args(args: list) -> list:
+    """给 `-c:a aac` 补 `-aac_coder fast`（本机 ffmpeg 的默认 twoloop 会死循环）。
+
+    实测（2026-12-31，ffmpeg N-128273 / 2026-11-01 自编译版）：
+      `-i final_ep135_ambient.m4a -c:a aac -b:a 192k` → 稳定停在 time=00:00:02.97，
+      CPU 空转 20 分钟不结束，输出文件 44 字节；进度 fps 一路从 5.5 掉到 2.8 说明
+      主循环在等编码器。同一输入换 `-aac_coder fast` → 30 秒内出 1.4 MB 正常文件；
+      `-c:a copy`、`-c:a pcm_s16le` 都不卡，`-threads 1/2` 都不解，所以问题只在
+      aac 的 twoloop 实现，与线程数无关。
+    成片导出（混音 → 烧字幕）原来会卡在「混入台词配音」0.35 永不返回，根因就是它。
+    """
+    if not isinstance(args, list) or "-aac_coder" in args:
+        return args
+    out = []
+    for i, a in enumerate(args):
+        out.append(a)
+        if a == "aac" and i >= 1 and str(args[i - 1]) in ("-c:a", "-codec:a", "-acodec"):
+            out += _AAC_FAST
+    return out
+
+
+def _run_ff(args: list, stage_hint: str, timeout: int = 1800):
+    """ffmpeg 调用统一包装：失败时把 stderr 尾部带进异常，避免黑盒。
+
+    超时同样带 stderr 尾部——"挂死"和"真失败"要能一眼区分：挂死的 stderr 会停在
+    某一帧的进度行上（正是这次 twoloop 卡死的症状）。
+    """
+    args = _norm_ff_args(list(args))
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        tail = e.stderr or ""
+        if isinstance(tail, bytes):
+            tail = tail.decode("utf-8", "ignore")
+        raise RuntimeError(f"ffmpeg {stage_hint} 超时（{timeout}s 未结束），stderr 尾部：{tail[-800:]}")
     if r.returncode != 0:
         tail = (r.stderr or "")[-800:]
         raise RuntimeError(f"ffmpeg {stage_hint} 失败(rc={r.returncode}): {tail}")
