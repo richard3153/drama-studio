@@ -296,6 +296,11 @@ ANGLE_EN = {
     "仰拍": "slight low angle looking up, subject visually dominant",
     "过肩": "over-the-shoulder framing, viewer placed behind the character",
     "斜角": "dutch angle, horizon tilted about 20 degrees, unease",
+    # 【#425d】贴脸镜专用：同场景连出多张近景/特写时，全给"平视正脸"等于一叠证件照。
+    # 这一档把人物转过去 45 度，并要求头后仍有环境（定妆照是棚拍白底，转过去才逼得出来）。
+    "侧45": "three-quarter view, face turned about 45 degrees from camera, cheekbone and "
+           "jawline visible, head and shoulders angled away from the lens, environment "
+           "visible behind the head, not a plain studio backdrop",
     "航拍": "bird's-eye view from directly above, geographic clarity",
     "POV": "first-person POV shot, immediate surroundings at frame edge",
     "主观": "first-person POV shot, immediate surroundings at frame edge",
@@ -308,6 +313,7 @@ ANGLE_SHORT = {
     "仰拍": "low-angle shot",
     "过肩": "over-the-shoulder shot",
     "斜角": "dutch angle",
+    "侧45": "three-quarter view, head turned 45 degrees, environment behind the head",
     "航拍": "aerial view from directly above",
     "POV": "POV shot",
     "主观": "POV shot",
@@ -2673,7 +2679,12 @@ _SIZE_ANCHOR = {
              "below the feet, {fill}, natural "
              "life-size body length in real proportion, never stretched or elongated to reach the "
              "frame edges"),
-    "特写": "the subject fills the frame edge to edge, no empty room around it",
+    # 【#425e】原句 "the subject fills the frame edge to edge, no empty room around it"
+    # 是为"特写被画成全景"写的（#306）。但配上「定妆照当 init」这条链路之后，它把
+    # 背景也一起抹掉了：P47 ep1 s3/s7/s12/s23 四镜全是灰底正面大头，接成片像证件照翻页。
+    # 现在保留"头肩占满"的构图指令，但**要求头后的空间仍在**，并显式否掉棚拍白底。
+    "特写": ("the head and shoulders fill the frame, the space behind the subject stays "
+             "visible in soft focus, natural depth of field, not a plain studio backdrop"),
 }
 
 
@@ -2844,8 +2855,13 @@ def _empty_shot_framing(framing: str, n_people: int, props=None, action: str = "
         # P47 ep1 s2/s8/s9 三镜（瞳孔血光/符文浮现/巨浪拍崖）都落到这条分支：
         # 提示词里没有任何具体主体，出图只能瞎猜，等于白烧一次 GPU。
         # 这里把本镜动作原文补成"这拍的主体"，让兜底也有内容可画。
+        # 【#425c P47 ep1 s6/s9/s22 现场】上面这条"把动作原文当主体"的补丁，前提是
+        # 动作槽已经是**英文**。实际这三镜的动作槽是中文原文（"巨浪拍击断魂崖岩壁"、
+        # "无主体动作"），于是英文提示词里长出 "namely 中景/居中 巨浪拍击断魂崖岩壁"——
+        # Qwen 见到中文原样照抄，出图既不是浪也不是崖。含中日韩字符一律不注入，
+        # 宁可退回通用兜底句，也不让中文污染提示词。
         _act = str(action or "").strip().rstrip("。.")
-        if _act and len(_act) <= 140:
+        if _act and len(_act) <= 140 and not _CJK_RE.search(_act):
             return ("extreme close-up on the subject of this beat, namely "
                     + _act +
                     ", that subject fills the whole frame edge to edge, its surface is legible, "
@@ -4345,7 +4361,13 @@ CUTTING_RULES = (
     "手机/屏幕、环境细节之一，独占 1.5-3s。它的作用不是叙事，是让眼睛换气、"
     "并用“看→物”把前后镜缝起来\n"
     "13. 【视线即连接】人物“看向/盯着某物”之后，下一镜必须切到该物的插入镜或主观镜；"
-    "反过来，插入镜之后回到人物反应镜。这条比任何转场特效都管用"
+    "反过来，插入镜之后回到人物反应镜。这条比任何转场特效都管用\n"
+    "14. 【动作可见性·硬约束】每一镜的 subject_action 里必须有一个**拍得出来**的可见动作："
+    "位移（走/转身/退后/跪下/起身/靠近）、大肢体（抬手/推门/拔剑/递物/按住）、"
+    "或可读的物件变化（灯灭/门开/纸落）。只写“胸部起伏 / 瞳孔收缩 / 嘴唇微张 / 咬牙 / "
+    "眼神变冷”这类亚秒级微表情**不算动作**——视频模型画不出来，只能让人物站定摆姿势，"
+    "成片就变成一张张定妆照在切。微表情只能作为可见动作的伴随（“他按住剑柄，指节泛白，"
+    "瞳孔骤缩”），且这类镜的景别必须是近景/特写，不许用中景以上\n"
 )
 
 # 竖屏留存波形（猫斯卡/DramaCanvas/Lollipop 方法论）：单集情绪蓄压释放循环。
@@ -8200,11 +8222,20 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         update_progress(db, task, 0.947, _pp_msg)
         print(f"[#335] {_pp_msg}", flush=True)
 
+    # 【#425】finalize 改过景别（面部动作收近 / 位移动作放远 / 同景别拉档），
+    # 而转场判定依据里就有"尺度差"这一项：必须重标一遍，否则 match_cut / 硬切
+    # 是按旧尺度算出来的。apply 幂等（每次按当前语义重算，不在旧值上累加）。
+    grammar = shot_grammar.apply(all_shots)
+
     update_progress(db, task, 0.95, "组装每镜头首帧/尾帧/视频提示词（风格锁+运动向量+活人感）")
     lip = bool(project.lifelike) if project else True
     lfull = bool(getattr(project, "lifelike_full", 0)) if project else False
     await _assemble_shot_prompts(db, ep.project_id, preset, all_shots, new_chars, new_scenes,
                                  lifelike=lip, lifelike_full=lfull, episode_id=ep.id)
+    # 【#425c】必须放在组装之后：这里改的是拼好的 image_prompt 文本本身。
+    _face_var = _vary_face_framing(all_shots)
+    if _face_var:
+        print(f"[#425c] 近景/特写换机位 {_face_var} 镜（防证件照连排）", flush=True)
     persist_shots(db, ep.id, ep.project_id, all_shots)
 
     # 【#333】整集 QA：单场 QA 看不出的"全片都在动 / 全是特写"在这层才暴露。
@@ -9930,6 +9961,80 @@ def _deps_global(raw, base: int, n_local: int, self_local: int) -> list[int]:
     return out
 
 
+# 【#425c】P47 ep1 重出首帧现场：把「中景拍微表情」收成近景/特写之后，21 张首帧里
+# 有 7 张是同一个人正面平视的胸像（背景还退化成灰底）——景别对了，构图却成了证件照连排，
+# 观众看到的仍然是"一张脸接一张脸"。根因不在景别，在**机位**：整场 camera_angle 全是"平视"，
+# 提示词里又写着 clear readable facial features + no empty room around it。
+# 所以贴脸镜必须强制换机位：3/4 侧 → 侧脸 → 过肩 → 略仰，并保留一句"环境仍在焦外"，
+# 既解决正面重复，也不让背景被抹成纯色。
+_FACE_ANGLE_VARIANTS = (
+    # 【#425d】第一档改走 `camera_angle="侧45"`（词表见 ANGLE_EN）：**只改字段、不拼句子**。
+    # 原因：单镜出图时后端会按镜头卡重新组装提示词，往 `image_prompt` 里追加的句子
+    # 会在下一次出图时被覆盖（P47 s3 实测：改完库再出图，变体句整个消失）。
+    # 机位字段是结构化入参，组装时会翻译成英文并稳定进提示词，不会被洗掉。
+    ("侧45", ""),
+    ("斜角", "; profile view, head turned to the side, eye line off camera, "
+             "environment kept in soft focus behind the shoulder"),
+    ("过肩", "; three-quarter back view shot from just behind the shoulder, "
+             "near shoulder soft and out of focus"),
+    ("仰拍", "; slight low angle, camera just below eye level looking up at the face, "
+             "environment kept in soft focus"),
+)
+
+
+def _vary_face_framing(shots: list[dict]) -> int:
+    """同场景第 2 个起的贴脸镜（近景/特写 + 平视）换机位，返回改动镜数。
+
+    必须跑在提示词组装之后（改的是拼好的 image_prompt 文本），落库之前。
+    只动 `camera_angle` 为空/平视的镜——已经写了俯拍/仰拍/过肩的是导演有意为之，不覆盖。
+    """
+    by_scene: dict = {}
+    for s in shots:
+        by_scene.setdefault(str(s.get("scene_no") or s.get("scene_name") or ""), []).append(s)
+    changed = 0
+    for group in by_scene.values():
+        group = sorted(group, key=lambda x: x.get("idx") or 0)
+        k = 0
+        for s in group:
+            if str(s.get("card_kind") or "").strip():
+                k = 0
+                continue
+            if str(s.get("shot_size") or "").strip() not in ("近景", "特写"):
+                continue                   # 尺度拉开的镜不参与编号，但也不重置（同场景累计）
+            if not [x for x in (s.get("characters") or []) if str(x).strip()]:
+                continue                   # 空镜不算贴脸镜
+            if str(s.get("camera_angle") or "").strip() not in ("", "平视"):
+                continue
+            k += 1
+            new_ang, suffix = _FACE_ANGLE_VARIANTS[(k - 1) % len(_FACE_ANGLE_VARIANTS)]
+            p = str(s.get("image_prompt") or "")
+            if suffix and p and not any(t in p for t in ("three-quarter view", "profile view",
+                                                         "just behind the shoulder")):
+                head = "AAA game cinematic CG, "
+                if p.startswith(head):
+                    s["image_prompt"] = head + suffix.lstrip("; ") + ", " + p[len(head):]
+                else:
+                    s["image_prompt"] = p.rstrip() + suffix
+            if new_ang:
+                s["camera_angle"] = new_ang
+            note = str(s.get("qc_note") or "")
+            tag = "机位:防证件照(%s)" % (new_ang or "平视")
+            if tag not in note:
+                s["qc_note"] = (note + " | " + tag).strip(" |")
+            changed += 1
+    return changed
+
+
+def _shot_signature(action, size) -> str:
+    """重拆继承判据：动作（去标点前 12 字）+ 景别。
+
+    只比动作不比景别是不够的——把「中景拍微表情」改成「近景拍微表情」时动作没变，
+    但构图必须重画，继承旧图等于把缺陷焊死。所以景别进签名。
+    """
+    a = re.sub(r"[\s，,。；;：:、“”\"'（）()！!？?、…—\-]", "", str(action or ""))
+    return "%s|%s" % (a[:12], str(size or "").strip())
+
+
 def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
     """镜头卡落库（故事板数据层）：重建本集 shots（重拆即覆盖，保留已生成首尾帧路径）。"""
     from ..db import Shot
@@ -9951,6 +10056,7 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
         print(f"[#186] 场景逻辑闸门失败（原样落库）：{e}", flush=True)
     old = db.scalars(select(Shot).where(Shot.episode_id == episode_id)).all()
     keep = {(o.idx): o for o in old}
+    _dropped: list[int] = []          # 【#425b】内容变了、旧资产不能继承的镜号
     for o in old:
         db.delete(o)
     db.flush()
@@ -10011,8 +10117,13 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             needs_end_frame=int(sh.get("needs_end_frame", 0)))
         # 闭环保护：同序号镜头已生成过首帧/尾帧/视频 → 继承成果引用与状态。
         # 重拆是"回退重走流程"，不是丢弃已生成的产物；提示词变了用户可手动重新生成。
+        # 【#425b】但只在该镜"还真的是同一镜"时继承：P47 重拆把 18 镜变 25 镜，
+        # 旧 s3（全景·林霄站立）的立绘视频被挂到新 s3（近景·脸部特写）上——
+        # 16 条旧片全错配，成片里人人对错镜。判据用「动作签名 + 景别」，
+        # 只改提示词不动动作的常规重拆照旧继承，内容变了就当新镜重出。
         prev = keep.get(sh["idx"])
-        if prev is not None:
+        if prev is not None and _shot_signature(prev.subject_action, prev.shot_size) == \
+                _shot_signature(sh.get("action", ""), sh.get("shot_size", "")):
             if prev.first_frame_path and Path(prev.first_frame_path).exists():
                 row.first_frame_path = prev.first_frame_path
             if prev.end_frame_path and Path(prev.end_frame_path).exists():
@@ -10021,8 +10132,13 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
                 row.video_path = prev.video_path
             if row.first_frame_path:
                 row.status = "video_ready" if row.video_path else "first_ready"
+        elif prev is not None:
+            _dropped.append(int(sh["idx"]))
         db.add(row)
     db.commit()
+    if _dropped:
+        print(f"[#425b] 重拆后画面不再匹配，已丢弃 {len(_dropped)} 镜旧资产"
+              f"（{','.join('s%d' % i for i in _dropped)}），需重出首帧/视频", flush=True)
 
     # 【#345】镜头账本：三字段旁挂到 shot_ledger（(episode_id, idx) 主键，重拆后按 idx 自动对上）。
     # 落库失败不能挡住拆解——账本只是"约束的载体"，丢了等于没有约束，不影响出图。

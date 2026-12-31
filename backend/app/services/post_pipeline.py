@@ -177,11 +177,161 @@ def implied_move(text: str) -> str:
     return ""
 
 
+# ===================== #425 动作↔景别契约 + 尺度阶梯 =====================
+# 现场（P47 ep1，用户反馈"每一镜都像脱节独立存在"）：抽样 8 镜里 6 个中景，
+# 动作写的是「胸部起伏 / 瞳孔收缩 / 嘴唇微张 / 咬牙」——全是亚秒级微表情。
+# 中景里拍微表情，i2v 画不出来，模型只能让人物"站定摆姿势"，于是每一镜都成了
+# 定妆照定格；再接起来就是幻灯片。反过来，位移动作写成特写也一样废（身体不在画内）。
+#
+# 所以这里立一条**双向契约**（确定性、可单测，不靠 LLM 自觉）：
+#   位移/全身动作 → 景别必须 ≥ 中景（否则看不到身体怎么动）；
+#   纯面部/呼吸级微表情 → 景别必须 ≤ 近景（否则看不到表情）。
+# 叠一层尺度阶梯：同场景相邻两镜不许同景别，按动作类型定向拉一档
+# （面部镜往近拉、肢体镜往远拉），一次只动一档，改动全部写进 qc_note。
+
+# 位移 / 大肢体：这些动作只有在中景及更松的景别里才成立
+_BODY_MOVE_KW = (
+    "走", "跑", "奔", "冲进", "冲出", "退后", "退出", "转身", "回身", "侧身", "离开",
+    "走进", "走出", "踏入", "迈进", "跨步", "跨过", "越过", "跳", "跃", "纵身",
+    "跪", "跪地", "站起", "起身", "坐下", "落座", "扑", "跌", "倒地", "爬", "攀", "登",
+    "追", "逃", "飞", "掠过", "窜", "逼近", "退开", "俯身", "弯腰", "躬身", "低头", "抬头",
+    "伸手", "抬手", "举手", "挥手", "摆手", "挥剑", "挥袖", "拂袖", "拔剑", "出剑", "收剑",
+    "劈", "斩", "刺", "推门", "推开", "拉开", "掀开", "揭开", "扛", "背起", "抱起",
+    "搀", "扶住", "拖", "拽", "扯", "扔", "掷", "抛", "接住", "递", "按在", "按向",
+    "踹", "踢", "抱拳", "拱手", "作揖", "打坐", "盘坐", "翻身", "翻滚", "拍", "击", "掌掴",
+    "抽出", "取出", "放下", "举起", "挂上", "塞进", "插进", "拔出", "收好",
+)
+# 只有局部部位在动（手/指/掌……）：既不算位移，也不该被强行收成特写
+_PART_KW = ("手指", "指尖", "指节", "掌心", "手掌", "手腕", "拳", "拇指", "食指", "手背")
+# 纯面部 / 呼吸级：这些动作必须贴着拍，中景里等于没有
+_FACE_ONLY_KW = (
+    "瞳孔", "眼神", "目光", "眼睛", "眼眶", "眼皮", "睫毛", "嘴唇", "嘴角", "唇角",
+    "眉头", "眉心", "眉梢", "表情", "脸色", "神情", "面色", "呼吸", "胸部起伏",
+    "胸口起伏", "胸膛起伏", "颤抖", "发抖", "冷汗", "屏息", "喘息", "咬牙", "牙关",
+    "咬紧", "僵住", "愣住", "沉默", "哽咽", "吞了口", "喉咙", "喉结",
+    "注视", "凝视", "盯着", "望去", "垂眼", "闭眼",
+)
+
+_SIZE_LADDER = ["远景", "全景", "中景", "近景", "特写"]      # 由远到近，只排这五级
+
+
+def action_kind(shot: dict) -> str:
+    """这一镜的动作是"能看见身体"的还是"只有脸能动"的。
+
+    返回 `body`（位移/大肢体，需要中景及更松）、`part`（只有局部部位，不受契约约束）、
+    `face`（面部/呼吸级，必须近景或特写）、``（无动作可判，不动）。
+    """
+    act = str(shot.get("subject_action") or shot.get("action") or "")
+    if not act.strip():
+        return ""
+    # 位移/大肢体优先：一句里同时有"瞳孔收缩"和"转身离开"，动作是后者
+    if any(k in act for k in _BODY_MOVE_KW):
+        return "body"
+    if any(k in act for k in _PART_KW) and not any(k in act for k in _FACE_ONLY_KW):
+        return "part"
+    if any(k in act for k in _FACE_ONLY_KW):
+        return "face"
+    return ""
+
+
+def _shift_size(size: str, step: int) -> str:
+    """在五级阶梯上移 step 级（+1 更近，-1 更松）；不在阶梯上的景别原样返回。"""
+    if size not in _SIZE_LADDER:
+        return size
+    i = _SIZE_LADDER.index(size) + step
+    return _SIZE_LADDER[max(0, min(len(_SIZE_LADDER) - 1, i))]
+
+
+def _tag_size(shot: dict, new: str, why: str) -> None:
+    old = str(shot.get("shot_size") or "").strip()
+    if not new or new == old:
+        return
+    shot["shot_size"] = new
+    note = str(shot.get("qc_note") or "").strip()
+    tag = f"景别:{why}({old}→{new})"
+    if tag not in note:
+        shot["qc_note"] = (note + " | " + tag).strip(" |")
+
+
+def enforce_scale_contract(shots: list[dict]) -> dict:
+    """动作↔景别契约 + 同场景尺度阶梯，就地改 shot_size。
+
+    只在"确实对不上"时动手：
+    - 面部级动作（瞳孔/嘴唇/咬牙/呼吸…）给了中景及更松 → 收到 **近景**（一步到位，
+      慢吞吞一档一档挪只会让这一集依旧废掉）；
+    - 位移/大肢体动作（走/转身/跪下/拔剑…）给了特写 → 放到 **中景**（身体必须进画）。
+    卡片镜、插入镜、换场镜、场景定场镜不参与（它们的景别是设定，不是表演）。
+    总改动量设上限（≤ 半集），防止某类动作扎堆时把整集重排掉。
+    """
+    by_scene: dict = {}
+    for s in shots:
+        by_scene.setdefault(str(s.get("scene_no") or s.get("scene_name") or ""), []).append(s)
+
+    budget = max(int(len(shots) * 0.5), 2)
+    fixed_face = fixed_body = ladder = 0
+    for group in by_scene.values():
+        group = sorted(group, key=lambda x: x.get("idx") or 0)
+        # ① 契约：动作类型与景别对不上
+        for i, s in enumerate(group):
+            if fixed_face + fixed_body >= budget:
+                break
+            if str(s.get("card_kind") or "").strip():
+                continue
+            task = str(s.get("task") or "").strip().lower()
+            if task in ("insert", "transition"):
+                continue
+            size = str(s.get("shot_size") or "").strip()
+            if size not in _SIZE_LADDER:
+                continue
+            # 定场镜的景别是"空间交代"，不是表演：只有它真的用着全景/远景时才豁免。
+            # P47 s5（全景·崖上颤抖）豁免保留；s15 标着 establish 却是「中景+嘴唇张开说话」，
+            # 那根本不是定场，是标错了任务——照查，别让标签挡下真缺陷。
+            if task == "establish" and _SIZE_LADDER.index(size) <= _SIZE_LADDER.index("全景"):
+                continue
+            kind = action_kind(s)
+            if kind == "face" and bool(visual_has_people(s)) and \
+                    _SIZE_LADDER.index(size) < _SIZE_LADDER.index("近景"):
+                _tag_size(s, "近景", "面部动作贴身")
+                fixed_face += 1
+            elif kind == "body" and _SIZE_LADDER.index(size) > _SIZE_LADDER.index("中景"):
+                _tag_size(s, "中景", "位移动作放远")
+                fixed_body += 1
+        # ② 阶梯：同场景相邻两镜同景别 → 按动作类型定向拉一档。
+        # 用"上一镜的最终景别"作游标：三连中景不会把第 2、3 镜一起拉成同一档。
+        prev = ""
+        for b in group:
+            if str(b.get("card_kind") or "").strip():
+                prev = ""
+                continue
+            sb = str(b.get("shot_size") or "")
+            if sb not in _SIZE_LADDER:
+                prev = ""
+                continue
+            if sb != prev:
+                prev = sb
+                continue
+            kind = action_kind(b)
+            step = +1 if kind in ("face", "part") else (-1 if kind == "body" else 0)
+            new = _shift_size(sb, step) if step else sb
+            if step and new != sb and ladder < budget:
+                _tag_size(b, new, "同场景同景别")
+                ladder += 1
+                prev = new
+            else:
+                prev = sb
+    return {"size_action_fixed": fixed_face + fixed_body,
+            "size_face_fixed": fixed_face, "size_body_fixed": fixed_body,
+            "size_ladder": ladder}
+
+
 def finalize(shots: list[dict]) -> dict:
     """运镜终审 + 景别单一权威 + 开场景别闸。在所有"改字段"的层之后、组装提示词之前调用一次。"""
     # 先做开场镜放开：它改的是 shot_size，必须在下方"framing_start 由 shot_size 派生"之前跑，
     # 否则派生出来的还是旧景别。
     opened = open_first_size(shots)
+    # 【#425】动作↔景别契约 + 尺度阶梯：必须在 ③ 派生 framing_start、⑤ 同步槽位之前，
+    # 否则提示词与落库读到的还是旧景别，执法等于没发生。
+    scale = enforce_scale_contract(shots)
     cam_stripped, frame_fixed, end_cleared = 0, 0, 0
     slot_synced, cam_text_synced = 0, 0
     for s in shots:
@@ -228,7 +378,8 @@ def finalize(shots: list[dict]) -> dict:
                 slot_synced += 1
     return {"cam_clause_stripped": cam_stripped, "frame_aligned": frame_fixed,
             "end_cleared": end_cleared, "size_opened": opened,
-            "slot_synced": slot_synced, "cam_text_synced": cam_text_synced}
+            "slot_synced": slot_synced, "cam_text_synced": cam_text_synced,
+            **(scale or {})}
 
 
 def report(r: dict) -> str:
@@ -247,4 +398,10 @@ def report(r: dict) -> str:
         bits.append(f"运镜文本回写 {r['cam_text_synced']} 镜")
     if r.get("slot_synced"):
         bits.append(f"槽位同步 {r['slot_synced']} 镜")
+    if r.get("size_face_fixed"):
+        bits.append(f"面部动作收近 {r['size_face_fixed']} 镜")
+    if r.get("size_body_fixed"):
+        bits.append(f"位移动作放远 {r['size_body_fixed']} 镜")
+    if r.get("size_ladder"):
+        bits.append(f"同景别拉档 {r['size_ladder']} 镜")
     return "后处理仲裁：" + " / ".join(bits) if bits else ""
