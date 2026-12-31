@@ -2248,24 +2248,17 @@ async def confirm_candidates(pid: int, body: ConfirmIn):
             占位文案「剧本新角色（拆解自动发现，需补全槽位）」在槽位其实已经补全
             之后仍留在卡片上（2026-12-11 冒烟 P10 现场：两张角色卡都写着"需补全槽位"，
             用户会以为补全失败了）。这里只改占位文案，用户手写过的描述一律不动。
+
+            【#422】槽位名单与拼接逻辑收到 `script_service.asset_desc_from_slots`：
+            原来这里内联的五项白名单把 skin / face_detail / headdress / aura 全部漏掉，
+            卡面上永远看不到"肤/五官/发冠"，是 #419 的遗留。
             """
             d = (row.description or "").strip()
             if d and "需补全槽位" not in d and "拆解自动发现" not in d:
                 return
-            keymap = {
-                "character": ("identity", "appearance", "hair", "clothing", "accessories"),
-                "scene": ("space", "elements", "light", "mood"),
-                "prop": ("subject", "details", "material"),
-            }.get(etype, ())
-            parts = []
-            for k in keymap:
-                v = slots.get(k)
-                if isinstance(v, str) and v.strip():
-                    parts.append(v.strip())
-                elif isinstance(v, list) and v:
-                    parts.append("，".join(str(x) for x in v if str(x).strip()))
-            if parts:
-                row.description = "，".join(parts)[:90]
+            desc = script_service.asset_desc_from_slots(etype, slots)
+            if desc:
+                row.description = desc
 
         # ---------- 别名归并：同一个人不许建两张脸 ----------
         # 【#359】P23 现场：人物表写「镇魔司少将」，剧本对白头写「少将:(傲慢)」，

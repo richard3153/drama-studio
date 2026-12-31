@@ -10794,6 +10794,44 @@ def link_sub_scenes(items: list, all_names: list | None = None) -> list:
     return items
 
 
+# 【#422】资产卡描述摘要的槽位名单。放在模块级是为了能被零 LLM 脚本直接调，
+# 也避免"新增槽位只改提示词、忘改卡面"这种再犯一次（#419 就是这么漏的）。
+_DESC_SLOT_KEYS = {
+    # 槽序同 #419 的 14 张形象卡：身份→身材→肤→六项五官→发型→发冠→服装→饰品→灵光
+    "character": ("identity", "appearance", "skin", "face_detail", "hair",
+                  "headdress", "clothing", "accessories", "aura"),
+    "scene": ("space", "elements", "light", "mood"),
+    "prop": ("subject", "details", "material"),
+}
+
+
+def asset_desc_from_slots(etype: str, slots: dict, limit: int = 90) -> str:
+    """槽位 → 资产卡上的可读描述摘要（返回空串表示"没东西可写"）。
+
+    【#419 遗留 / #422】确认候选时这张卡只认 identity / appearance / hair /
+    clothing / accessories 五项，新拆出来的 skin / face_detail / headdress 写了也
+    进不了卡面——用户看到的是"补全没生效"，实际提示词里早就有。
+    这里把名单收进 `_DESC_SLOT_KEYS`，并允许 list 值（配饰/道具常是数组）。
+    超长从尾部截：描述只是索引，完整槽位在提示词里。
+    """
+    keys = _DESC_SLOT_KEYS.get(str(etype or ""), ())
+    if not isinstance(slots, dict) or not keys:
+        return ""
+    parts = []
+    for k in keys:
+        v = slots.get(k)
+        if isinstance(v, str):
+            if v.strip():
+                parts.append(v.strip())
+        elif isinstance(v, list) and v:
+            j = "，".join(str(x).strip() for x in v if str(x).strip())
+            if j:
+                parts.append(j)
+    if not parts:
+        return ""
+    return "，".join(parts)[:limit] if limit else "，".join(parts)
+
+
 def sanitize_asset_slots(etype: str, slots: dict, evidence: str = "") -> dict:
     """槽位的**代码侧兜底清洗**（提示词写了规则，模型照样会违反）。
 
@@ -11425,20 +11463,13 @@ async def rebuild_slots(db, task, params: dict):
                                                fallback_subject=row.name)
     # 占位描述（"剧本新角色（拆解自动发现，需补全槽位）"）在槽位真正补全后必须换掉，
     # 否则资产卡永远显示"需补全槽位"，用户以为补全没生效。
+    # 【#422】这份 keymap 原来在 api.py 的 confirm_candidates 和这里各抄了一份，
+    # 改一处漏一处（skin/face_detail/headdress/aura 就是这么漏的）→ 统一走纯函数。
     d = (row.description or "").strip()
     if not d or "拆解自动发现" in d or "需补全槽位" in d:
-        keymap = {"character": ("identity", "appearance", "hair", "clothing", "accessories"),
-                  "scene": ("space", "elements", "light", "mood"),
-                  "prop": ("subject", "details", "material")}.get(etype, ())
-        parts = []
-        for k in keymap:
-            v = slots.get(k)
-            if isinstance(v, str) and v.strip():
-                parts.append(v.strip())
-            elif isinstance(v, list) and v:
-                parts.append("，".join(str(x) for x in v if str(x).strip()))
-        if parts:
-            row.description = "，".join(parts)[:90]
+        _desc = asset_desc_from_slots(etype, slots)
+        if _desc:
+            row.description = _desc
     db.commit()
     update_progress(db, task, 1.0, "槽位重铸完成")
     return {"entity_type": etype, "entity_id": row.id, "slots": slots,
