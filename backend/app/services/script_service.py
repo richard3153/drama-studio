@@ -87,6 +87,24 @@ def _figure_slots_block() -> str:
         return ""
 
 
+def _consistency_block() -> str:
+    """【#420】三张一致性图的纪律，直接写进拆解 prompt（图 03 / 图 01 / 图 04）。
+
+    为什么放在拆解而不是只放在组装：这三个约束都是**写设定时**就该定的——
+    拆解写歪了，后面组装再修也只能修字面，修不回"这个人本来该长什么样"。
+    """
+    return (
+        "【角色一致性纪律（必须遵守）】\n"
+        "1) 换场景时按三段式写：人物固定（脸型/五官/发缝刘海/肤色/服装单品/固定配饰）"
+        "→ 镜头变化（景别/角度/动作/情绪/运镜）→ 场景变化（地点/时间/天气/光线/氛围色调）。"
+        "人物描述放最前、权重最高，场景词放后半段，别让场景覆盖人物固定项。\n"
+        "2) accessories 只填「每一镜都靠它认出这个人」的那一件配饰（如金色吊坠项链），"
+        "每条镜头都要能写进提示词；武器/道具（剑柄、刀、令牌、灯笼、卷轴）**一律不许**填在这里。\n"
+        "3) 同一角色跨镜只变表情、动作与镜头，脸型/发型/服装/配饰四项不动；"
+        "真要修偏差也**一次只改一项**（定位问题 → 对照定妆 → 重出 → 再核验）。\n"
+    )
+
+
 CANDIDATE_SCHEMA = {
     "characters": [{        "name": "角色名（简体中文，如「陈默」）", "description": "身份定位+性格反差点（中文）",
         "identity": "性别,年龄段,职业/身份（英文填写，带数字年龄，如 22-year-old male, outer disciple）",
@@ -103,7 +121,9 @@ CANDIDATE_SCHEMA = {
         "headdress": "发冠/发簪/头饰（英文填写，无则空串）",
         "clothing": "按上身-下装-鞋三段描述（英文填写，如 olive open coat over black tank top; dark pleated skirt; black boots）",
         "makeup": "妆造特点：眼妆/内眼线/面颊光泽/唇妆（英文填写，无则空串）",
-        "accessories": "1-2个标志性配件（英文填写，无则空串，宁缺勿多）",
+        "accessories": "**固定识别点**：1 件每一镜都靠它认人的配饰（项链/玉佩/扳指/耳饰），"
+                       "英文写成冠词+材质/颜色+名词（如 a gold pendant necklace）；"
+                       "武器道具（剑柄、刀、令牌、灯笼）**不许**填这里；无则空串",
         "aura": "角色固有灵光/光效意象（英文，如 translucent water ribbons and tiny bubbles around him；"
                 "**不是**剧情特效，无则空串）",
         "expression": "常见表情与气质（英文填写，写成五官动作如 lips pressed, gaze lowered）",
@@ -582,7 +602,12 @@ def _flatten_slots(entity: dict) -> str:
 
 _NONHUMAN_RE = re.compile(
     r"monster|creature|faceless|no face|no facial|undead|corpse|claw|bony|"
-    r"pale skin|灰色皮肤|怪物|灰人|无脸|无五官|骨爪|无皮|非人|"
+    # 【#420】原来是裸 `pale skin`——它把"冷白皮的人类"整类打成非人：图 45 男主的
+    # 身份锚点第一条就是"冷白肤色"，喂进 `_char_short` 后整段被换成
+    # "the claws and hands are bare bone… no robotic arm…"（实测），人直接变成骨爪怪物。
+    # 非人的苍白必须是**带灰/蓝/绿的无血色**，普通冷白皮不算。
+    r"pale (?:grey|gray|blue|green|dead) skin|灰白皮肤|灰皮肤|"
+    r"灰色皮肤|怪物|灰人|无脸|无五官|骨爪|无皮|非人|"
     # 【P45·2026-12-29】英文 identity 写 `non-human, ageless, sea spirit` 时旧表一处都不命中，
     # 于是走了人类模板：P45 ep1 s1 的水鬼被配上 `light warm skin tone` 画成一个有皮肤的女人。
     r"\bnon-?human\b|\bspirit\b|\bghost\b|\bwraith\b|\bapparition\b|\bphantom\b|"
@@ -1238,6 +1263,51 @@ def _skin_short(v) -> str:
     return " ".join(out)
 
 
+def _hair_short(v, max_words: int = 4) -> str:
+    """【#420】发型锚：取到"含 hair/发"的那一段为止，最多 max_words 词。
+
+    【现场】旧写法是 `_clean(slots["hair"]).split(",")[0]`——只取第一段。
+    P45 沈砚的 hair 槽是 `short, silver-white hair, half-tied ...`，第一段就是
+    "short"，于是 29 镜的提示词里发型锚只有 **一个 "short"**：
+    它既没说是发色也没说是发长（"short" 还能被读成"个子矮"），
+    正是图 45「发型：发缝/发长/蓬松度」这一项判不动的直接原因。
+    """
+    segs = [x.strip() for x in re.split(r"[,，、;；]", str(v or "")) if x.strip()]
+    if not segs:
+        return ""
+    pick = [segs[0]]
+    if not re.search(r"hair|发", segs[0], re.I) and len(segs) > 1:
+        pick.append(segs[1])
+    # 用空格而不是逗号连接：`_clip_segs` 是按逗号段裁的，"long" 与 "dark hair tied back"
+    # 分成两段时，余量只够 3 词就会把后一段整段扔掉，发型锚又只剩一个 "long"。
+    return _clip_words(" ".join(pick), max_words)
+
+
+def _carry_short(slots: dict) -> str:
+    """【#420】固定识别点（配饰）→ 英文短语。图 01「每镜必带」。
+
+    认不出配饰（槽位为空 / 写的其实是武器道具 / 只有"无"）一律返回空，
+    不占预算——旧版是"accessories 有任何字就排进配额最后一位"，两个后果都不对：
+    真配饰被裁掉，道具（如 `broken sword hilt`）反而被当成配饰每镜带上。
+    """
+    try:
+        from .consistency_lib import carry_clause
+        return _clip_words(carry_clause(slots or {}, 4), 4)
+    except Exception:
+        return ""
+
+
+def _rest_accessories(slots: dict) -> str:
+    """【#420】识别点之外的其它配饰（同一件东西不在同一句里写两遍）。"""
+    try:
+        from .consistency_lib import carry_of, carry_rest
+        if carry_of(slots or {}):
+            return _clip_words(_clean(carry_rest(slots or {})), 3)
+    except Exception:
+        pass
+    return _clip_words(_clean((slots or {}).get("accessories")), 3)
+
+
 def _char_short(slots: dict, budget: int = 22) -> str:
     """角色短外观（≤22 词）：性别年龄 + 发型 + 服装 + 关键道具体征。
     角色名（林越）底模不认，一律用外观短语指代；服装必须是带颜色/材质的形制描述，
@@ -1296,8 +1366,11 @@ def _char_short(slots: dict, budget: int = 22) -> str:
         sex_age = [x for x in ident if _GENDER_RE.search(x)]
         head = _clip_words(sex_age[0] if sex_age else (ident[0] if ident else ""), 2)
         clothing = _costume_short(slots.get("clothing"), max(4, min(8, budget - 6)))
-        hair = _clip_words(_clean(slots.get("hair")).split(",")[0] if _clean(
-            slots.get("hair")) else "", 2)
+        hair = _hair_short(slots.get("hair"), 2)
+        # 【#420】多人同框也带固定识别点：图 01 写的是"每镜必带"，没有"人多就不算"的例外。
+        # 只给 3 词（"a pendant necklace" 正好 3 词），排在服装之后、痣疤之前——
+        # 多人镜里脸小，配饰反而是最快认出"还是这个人"的那一处。
+        carry = _clip_words(_carry_short(slots), 3)
         # 多人同框预算只有 12 词，痣/疤/肤色用短形也要在场：
         # 「small mole under left eye」压成「mole under left eye」，「light warm skin tone」压成「warm skin」。
         _mk_short = []
@@ -1310,7 +1383,7 @@ def _char_short(slots: dict, budget: int = 22) -> str:
         # 阿俊只剩 "male, messy black hair"，底模按先验给他套了灰西装+领带，
         # 一个 17 岁校服学生在同一集里换了三套衣服。函数自己的 docstring 写的是
         # "服装优先"，装配顺序却没照做——这里改成 head > clothing > marks > hair。
-        out = ", ".join(x for x in (head, clothing, ", ".join(_mk_short), hair) if x)
+        out = ", ".join(x for x in (head, clothing, carry, ", ".join(_mk_short), hair) if x)
         return _clip_words(out, budget + 6)
     # 【#306 现场·写实玄幻 P14】旧版是「先拼再硬裁 24 词」，而 #302 把 marks 插在
     # 发型之后、服装之前 → 发型 + 五官 + 痣/疤/肤色 已经吃掉 24 词，**服装整段被裁掉**。
@@ -1329,13 +1402,18 @@ def _char_short(slots: dict, budget: int = 22) -> str:
     quota = [
         (head, 3),
         (_costume_short(slots.get("clothing"), 10), 10),
+        # 【#420】固定识别点（项链/玉佩/戒指…）紧跟穿搭锚点：图 05 的"穿搭锚点"
+        # 一栏里就有金色吊坠项链，图 01 更写明"固定识别点每镜必带"。
+        # 旧版把它排在配额最后一位（quota 末尾的 accessories），前面几段一占满就被
+        # 整套裁掉——等于"锁"了个不存在的东西。
+        (_carry_short(slots), 4),
         (marks, 5),
         (_fd_short, 8),
-        (_clip_words(_clean(slots.get("hair")).split(",")[0], 3), 3),
+        (_hair_short(slots.get("hair"), 4), 4),
         # 【#419】发冠是独立槽（不是随身配饰）：图里 5 张男主卡都写在发型之后。
         # 混进 accessories 会被"特写只留头面部锚"那道闸门连带摘掉。
         (_clip_words(_clean(slots.get("headdress")), 3), 3),
-        (_clip_words(_clean(slots.get("accessories")), 3), 3),
+        (_rest_accessories(slots), 3),
     ]
     cap = budget + 6
     out, used = [], 0
@@ -4919,6 +4997,8 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "`mist-blue waist-length hair fading to silver at the tips, silky wet texture, loosely tied low`），"
         "headdress / makeup / aura / accessories / expression / pose / palette 按需填；"
         "只给 name + description 的角色下游会变成「没有长相的人」\n"
+        # 【#420】三张一致性图的纪律（图 03 三段式 / 图 01 配饰识别点 / 图 04 一次只改一项）
+        + _consistency_block() + "\n"
         "- new_props 只列核心叙事道具（推动剧情的信物/武器）与角色连接道具（与人物强绑定的随身物），"
         "并给 category=core/bond；货架、门窗等环境陈设一律不列（它们属于场景槽位 elements）\n"
         "- **带字的纸一律列进 props（硬性要求，2026-12-09 用户口径）**：名单 / 名册 / 车票 / 票据 / "
@@ -9404,6 +9484,22 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                         _sv, _OBJ_SCENE_EN)
         shot["image_prompt"] = _empty_prompt_clean(shot["image_prompt"],
                                                    len(shot.get("characters") or []))
+        # 【#420】顺序闸门（图 03 规则②「场景词放后半段，避免覆盖人物固定项」）：
+        # 模板是前端可改的，有人把 scene_short 提到 char_short 前面没人拦得住。
+        # 这里每镜比一次"人物段/场景段"的先后，**只报不改**——擅自重排会推翻
+        # 2026-12-05 那次"景别前移"的验收结论（CLIP 77 token 截断顺序很敏感）。
+        if _has_cast:
+            try:
+                from .consistency_lib import order_gate as _order_gate
+                _g = _order_gate(shot["image_prompt"],
+                                 str(vars_ff.get("char_short") or ""),
+                                 str(vars_ff.get("scene_short") or ""))
+                if not _g.get("ok"):
+                    print(f"[#420] 顺序闸门违序：s{shot.get('idx')} {_g.get('why')}"
+                          f"（人物段@{_g.get('at_figure')} 场景段@{_g.get('at_scene')}）",
+                          flush=True)
+            except Exception:
+                pass
         # 【#355】纸面文字：有人的镜也要把"该写什么字"写死
         _pt = _paper_text_seg(shot.get("props") or [], props_db)
         if _pt and "the paper reads" not in shot["image_prompt"]:

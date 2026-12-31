@@ -1,3 +1,107 @@
+## 2026-12-31 人物一致性锁定 + 合规检查：三锚点 / 六项矩阵 / 四类偏差做成可执行闸门（#420）
+
+用户给的 5 张方法论图读完后蒸馏成四类零件：**锁什么**（三锚点 + 「固定识别点」配饰每镜必带）、
+**怎么查**（出图前四项 + 出图后四项 + 六项矩阵）、**怎么修**（四类偏差各带
+why / fix / touch / keep / neg）、**怎么写**（人物固定→镜头变化→场景变化三段式 + 顺序闸门）。
+
+- 图 45「男主角色一致性检查清单」：脸型/发型/肤色三锚点 → 六项矩阵（脸、发、肤、服装、配饰、氛围）
+  → 出图前查（提示词、参考图、动作、变量）→ 出图后查（同脸、同发、同衣、同配饰）
+  → 快速修正原则「定位 → 对照定妆 → 重出 → 核验，**一次只改一项**」。
+- 图 46「角色变样怎么修」：脸型变化 / 服装跑色 / 发型变化 / 换景变脸四类，各有一条修法。
+- 图 47「换场景时提示词怎么写」：三段式；**角色描述放最前、场景词放后半段**；
+  公式「固定男主描述 + 动作情绪 + 景别 + 场景 + 时间光线氛围」。
+- 图 48「建立表情动作库」：固定机位与光线、每次只换一种；表情 6 档 / 头部角度 3 档
+  （正视·转头·侧面，只改转向不改发型与面部比例）/ 手势 3 档 / 全身动作 3 档。
+- 图 49「同一角色如何保持一致」：标准四视图；**配饰是固定识别点，每镜必带**；镜头气质、配色、
+  动作参考、细节特写；底下一句「统一角色档案卡，在每一段分镜生成时直接调用」。
+
+对照代码查到的三个真缺口，都不是"缺文档"而是"缺执行"：
+
+1. **固定识别点在程序里等于零**。`_char_short` 的配额把 `accessories` 排在最后一位
+   （cap = budget + 6 = 28 词，前面 head 3 + clothing 10 + marks 5 + face_detail 8 + hair 3 +
+   headdress 3 早已超额），真配饰每次都被整套裁掉；而 P45 沈砚的 `accessories` 写的是
+   `broken sword hilt`（断剑剑柄 = 道具），被当成随身配饰逐镜带上。QC 侧
+   `frame_qc._look_expect` 也把 `accessory` 塞进 `layers` 后**无人读取**——写了没人查。
+2. **发型锚只有一个词**。`_char_short` 取的是 `_clean(hair).split(",")[0]`，沈砚
+   `short, dark hair` → 提示词里只剩 `short`（29 镜里 14 镜如此），图 45 说的
+   「发缝 / 发长 / 蓬松度」根本判不动。
+3. **冷白肤色被当成非人**。`_NONHUMAN_RE` 里含裸 `pale skin` → 图 49 男主的「冷白肤色」
+   一旦建卡，整段外观会被换成 `the claws and hands are bare bone…`。
+
+### 一、新增 `backend/app/services/consistency_lib.py`（535 行，纯函数、不碰 DB 与 LLM）
+
+| 分组 | 符号 |
+| --- | --- |
+| 锁什么 | `ANCHORS`（三锚点，carry 栏=硬约束）、`CHECK_ITEMS`（六矩阵）、`PRE_ITEMS` / `POST_ITEMS`（出图前后各四项） |
+| 怎么写 | `THREE_PART`、`ORDER_RULES`、`order_gate(prompt, figure_seg, scene_seg)`、`three_part()` |
+| 姿态三轴 | `HEAD_ANGLES` / `GESTURES` / `BODY_POSES` / `POSE_RULES` / `pose_tokens(head, gesture, body)`（中英文标签入参都认） |
+| 怎么修 | `DEVIATIONS`（face_shape / costume_color / hair_change / scene_face_drift，各带 why·fix·touch·keep·neg）、`DEV_BY_KEY`、`diagnose()`、`SELF_CHECK`、`diff_slots()`、`single_variable()` |
+| 怎么查 | `coverage()`、`preflight(changed=None)`、`post_audit()`、`vl_text_of()`、`report_line()` |
+| 配饰子系统 | `carry_of()` / `carry_en()` / `carry_clause()` / `carry_rest()` / `_carry_hit()`，词表 `_CARRY_BAD` / `_CARRY_GOOD` / `_CARRY_EN` / `_CARRY_MODS` / `_NONHUMAN_HINT` |
+
+关键设计取舍：
+
+- **配饰必须先分类再使用**。`_CARRY_BAD`（sword / blade / hilt / dagger / 剑 / 刀 / 匕首 / 令牌…）
+  判为道具、不算识别点；`_CARRY_GOOD`（necklace / pendant / choker / earring / bracelet / ring /
+  项链 / 吊坠 / 璎珞 / 玉佩 / 腰佩 / 腰牌 / 香囊 / 扳指 / 步摇…）才算；两者共现按配饰处理。
+- 中文→英文走 `_CARRY_EN`，颜色**前置**（"金色吊坠项链"→`gold pendant necklace`），
+  表里已带颜色的不叠加（修掉过 `jade jade pendant`）。
+- `carry_of` 支持 `carry_accessory` 显式覆盖（空串 = 该角色不锁配饰），并有
+  `costume_card["配饰"]` / `["accessory"]` 回退。
+- `coverage()` 严格区分「缺」与「不适用」：配饰槽为空 = 不锁配饰，不算缺；写了但被
+  `_CARRY_BAD` 拦下 = 真缺（报"配饰槽写的是道具/武器"）；非人角色缺妆容 = 不适用。
+  这一条把 P45 ep1 的 `pre_fails` 从 13 条噪声降到 0。
+- `post_audit()` 的配饰判据用 VL 描述文本做关键词比对（绕过 `frame_qc` 没有配饰判据），
+  `_carry_hit` 三级回退：整串 → 去颜色与冠词 → 名词核心（末两词）；**没有 VL 文本时记
+  `unknown` 而不是 fail**（守 2026-12-29「没查 ≠ 没问题」口径）。
+- `preflight(changed=None)`：没有上一版可比时，变量控制项记 unknown 而非 pass——不让
+  "没查过"冒充"查过没问题"。
+- `order_gate` 按**传入的两段原文比位置**，不猜词性（否则动作句顺嘴提到场景就会被误判）。
+
+### 二、五处接线
+
+| 位置 | 改动 |
+| --- | --- |
+| `script_service._hair_short(v, max_words)` | 取到含 hair / 发 的那一段，用**空格**连接而非逗号——`_clip_segs` 逐段裁，`short, dark hair` 会被裁成 `short` |
+| `script_service._carry_short` / `_rest_accessories` | 固定识别点单独成段、单独吃配额：大预算插 `(_carry_short, 4)` 在 clothing 之后 marks 之前，末尾 `(_rest_accessories, 3)`；小预算（budget < 22 的多人镜）也保证 3 词 |
+| `script_service._NONHUMAN_RE` | `pale skin` 收窄为 `pale (?:grey\|gray\|blue\|green\|dead) skin` 或 灰白/灰皮肤——冷白肤色不再被判非人 |
+| `script_service._assemble_shot_prompts` | 加顺序闸门：`order_gate(prompt, char_short, scene_short)`，违序**只告警不重排**（重排会推翻 2026-12-05「景别前移」的 77 token 验收结论） |
+| `script_service` 拆解 prompt | `CANDIDATE_SCHEMA.characters.accessories` 改写成「固定识别点」口径并**明确禁填武器道具**；新增 `_consistency_block()`（三段式 / 配饰只填那一件 / 跨镜只变表情动作、修也一次只改一项），注入在「六项必填」之后、`new_props` 之前 |
+| `asset_service._look_audit` | 追加六项缺项日志（`六项一致性缺：…`）与 `固定识别点：X → en（每镜必带）` |
+| `api.py` | 新增 `GET /api/episodes/{eid}/consistency-audit`：`summary{pre_ok,pre_bad,post_ok,post_bad,no_qc,no_cast}` / `chars{carry,carry_en,missing,coverage,locked}` / `pre_fails` / `post_fails` / `deviations`（同类只留一条修法示例 + shots）/ `checklist` / `rules`。生成侧核验用"识别点英文串是否出现在 image_prompt"（比看图便宜），出图后走 `post_audit` |
+
+### 三、验收（三轮，全部零 LLM / 可复现）
+
+- `backend/data/_verify_consistency.py`：配饰 7 例（`金色吊坠项链`→`gold pendant necklace`、
+  `broken sword hilt`→空、`a silver necklace` 原样、空→空、`carry_accessory=""` 显式关闭生效、
+  `costume_card.配饰=黑玉扳指`→`jade thumb ring`）；同一份"图 49 男主"槽位 budget=22 出 22 词
+  含 `gold pendant necklace`，budget=12（多人镜）也带；发型锚 `short dark hair` /
+  `long dark hair tied back`；顺序闸门正序 ok、违序 False；六项齐备全 True；出图前四项
+  prompt/ref/action 过、vars 记 unknown；出图后四项在 VL 文本提到项链时 `accessory` 命中；
+  四类诊断各自落到 face_shape / costume_color / hair_change / scene_face_drift 并给出 touch/keep；
+  单变量 1 项通过、3 项报"同时改了 3 项"；姿态三轴中英文入参都能拼。
+- `backend/data/_verify_consist2.py`（真实链路）：备份 29 镜 → `POST /api/episodes/65/rebuild-prompts`
+  → **21/29 镜 image_prompt 变化**，全部是发型锚修复；含 `short` 残缺的镜头 **14 → 0**；
+  水鬼镜挂 `bare bone` 的仍 4 镜（非人角色正确保留）；还原后 29/29 镜三字段**逐字节一致**。
+- `backend/data/_verify_consist3.py`（拆解注入）：`_consistency_block()` 五条判据全 PASS
+  （三段式 / 人物在前 / 武器禁填 / 一次只改一项 / 四项不动），注入位置在「六项必填」之后、
+  `new_props` 之前，新增 310 字符。
+- API 实测 `GET /api/episodes/65/consistency-audit`：`pre_ok 22 / pre_bad 0`，
+  `post_ok 19 / post_bad 3`（s2/s16/s18 判 identity fail，全部归入"脸型变化"），`no_cast 7`；
+  chars 里沈砚 / 沈鹤年 / 水鬼三张卡六项 coverage 全 True、`locked=true`、carry 均为空
+  （P45 确实没有真配饰，此时"不锁配饰"是正确结论而不是漏填）。
+
+### 四、未做 / 边界
+
+- 图 48 的头部角度 / 手势 / 全身动作三轴，目前只提供 `pose_tokens()` 等纯函数，
+  **未接进拆解 schema、分镜面板与提示词组装**（没有 `pose_axis` 字段），要接需先定"谁来选轴"。
+- 图 49 的「标准四视图」程序侧已有 `orbit_check` / 六帧表链路，本轮未核对两者口径是否一致。
+- #419 遗留：`api.py` 资产候选确认的 slot 白名单仍只有
+  identity / appearance / hair / clothing / accessories，新槽 skin / face_detail / headdress /
+  aura 在"确认候选"时不会被采纳，需单独一轮补齐。
+- 既有项目的角色槽位是旧口径：要吃到新库需重跑拆解或点一次整集重组装
+  （P45 ep1 实测 rebuild 会让 21/29 镜变好，但验证后已还原，生产数据未被改写）。
+
 ## 2026-12-31 形象/服饰提示词库：把"人物卡 13 槽 + 服饰卡 15 键"做成有顺序的卡面（#419）
 
 用户给了 14 张参考图：9 张「AI漫剧古风女子服饰」（云鹤仙袍 / 游方郎中 / 药谷仙子 / 雪域贵女 /

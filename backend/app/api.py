@@ -4739,6 +4739,136 @@ def rebuild_episode_prompts(eid: int):
         return {"ok": True, "shots": n}
 
 
+@router.get("/episodes/{eid}/consistency-audit")
+def consistency_audit(eid: int):
+    """#420 角色一致性体检（纯规则、零 LLM、秒级）：出图前四项 + 出图后四项 + 四类偏差修法。
+
+    来源：用户给的 5 张 CHARACTER CONSISTENCY 图（见 `services/consistency_lib.py` 抬头）。
+    这个端点不生成任何东西，只回答三个问题：
+      1. **出图前**：每个角色的六项锚点齐不齐、固定识别配饰有没有真的写进本镜提示词、
+         有没有镜头的角色根本没脸锁参考图；
+      2. **出图后**：已跑过 QC 的镜，脸/服装/配饰/镜头比例四项各自什么结论；
+      3. **怎么修**：判失败的镜归到四类偏差之一，并给出「只改这一处、其余不动」的修法。
+    修图前先跑这个，比逐镜重出便宜得多（一次查询 vs 一次 8 分钟出图）。
+    """
+    from .services import consistency_lib as cl
+    with SessionLocal() as db:
+        ep = db.get(Episode, eid)
+        if not ep:
+            raise HTTPException(404, "剧集不存在")
+        chars = db.scalars(select(Character)
+                           .where(Character.project_id == ep.project_id)).all()
+        slots_by, lock_of = {}, {}
+        for c in chars:
+            try:
+                slots_by[c.name] = json.loads(c.prompt_json or "{}")
+            except Exception:
+                slots_by[c.name] = {}
+            lock_of[c.name] = str(getattr(c, "face_lock_path", "") or "") or \
+                str(getattr(c, "base_prompt", "") or "")
+        shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
+                           .order_by(Shot.idx)).all()
+
+        # 角色卡：识别点 + 六项齐备度（整集共用，只出一次）
+        char_card = {}
+        for nm, sl in slots_by.items():
+            cov = cl.coverage(sl)
+            char_card[nm] = {
+                "carry": cl.carry_of(sl) or "",
+                "carry_en": cl.carry_clause(sl, 4) or "",
+                "missing": [v["cn"] for v in cov.values() if not v["ok"]],
+                "coverage": {k: v["ok"] for k, v in cov.items()},
+                "locked": bool(lock_of.get(nm)),
+            }
+
+        pre_fail, post_fail, devs, summary = [], [], [], {"pre_ok": 0, "pre_bad": 0,
+                                                          "post_ok": 0, "post_bad": 0,
+                                                          "no_qc": 0, "no_cast": 0}
+        for s in shots:
+            try:
+                names = json.loads(s.characters_json or "[]")
+            except Exception:
+                names = []
+            names = [str(x) for x in (names or []) if str(x).strip()]
+            if not names:
+                summary["no_cast"] += 1
+                continue
+            try:
+                looks = json.loads(s.char_looks_json or "[]")
+            except Exception:
+                looks = []
+            looks = [str(x) for x in (looks or []) if str(x).strip()]
+            prompt = str(s.image_prompt or "")
+            # 识别点是否**真的写进了**本镜提示词（生成侧核验，比看图便宜）
+            carry_terms = [cl.carry_clause(slots_by.get(n) or {}, 4) for n in names]
+            carry_terms = [c for c in carry_terms if c]
+            missing_carry = [c for c in carry_terms if c.lower() not in prompt.lower()]
+            _act = " ".join(str(getattr(s, k, "") or "")
+                            for k in ("subject_action", "blocking")).strip()
+            rep = cl.preflight(
+                char_names=names, slots_by_name=slots_by,
+                prompt=prompt, figure_seg=(looks[0] if looks else ""), scene_seg="",
+                has_ref=bool(s.first_frame_path) or all(lock_of.get(n) for n in names),
+                changed=None,
+                has_action=bool(_act))
+            if missing_carry:
+                rep["items"] = [dict(i) for i in rep["items"]]
+                rep["items"][0] = dict(rep["items"][0])
+                rep["items"][0]["ok"] = False
+                rep["items"][0]["why"] = (rep["items"][0].get("why", "")
+                                          + f"；缺固定识别点：{'、'.join(missing_carry)}").strip("；")
+            for it in rep["items"]:
+                if not it["ok"]:
+                    pre_fail.append({"idx": s.idx, "k": it["k"], "why": it.get("why", "")})
+            summary["pre_ok" if rep["ok"] else "pre_bad"] += 1
+
+            # 出图后：只对已经有 QC 结论的镜做（没跑过质检的镜不编结论）
+            try:
+                qc = json.loads(s.qc_json or "{}")
+            except Exception:
+                qc = {}
+            if not qc or not str(s.qc_status or "").strip():
+                summary["no_qc"] += 1
+                continue
+            post = cl.post_audit(qc, vl_text="", carry_terms=tuple(carry_terms))
+            for it in post["items"]:
+                if not it["ok"]:
+                    post_fail.append({"idx": s.idx, "k": it["k"], "why": it.get("why", "")})
+            summary["post_ok" if post["ok"] else "post_bad"] += 1
+            if not post["ok"]:
+                d = cl.diagnose(post["fail_cats"], changed=(), vl_text=str(s.qc_note or ""))
+                d.pop("changed", None)
+                d["idx"] = s.idx
+                devs.append(d)
+
+        # 同类偏差只留一条修法示例，避免 30 镜刷 30 行同样的话
+        seen, dev_brief = set(), []
+        for d in devs:
+            if d["key"] in seen:
+                continue
+            seen.add(d["key"])
+            dev_brief.append({"key": d["key"], "cn": d["cn"], "why": d["why"],
+                              "fix": d["fix"], "touch": list(d["touch"]),
+                              "keep": list(d["keep"]), "neg": d["neg"],
+                              "shots": [x["idx"] for x in devs if x["key"] == d["key"]][:20]})
+        return {
+            "episode_id": eid, "idx": ep.idx, "project_id": ep.project_id,
+            "shots": len(shots), "summary": summary,
+            "chars": char_card,
+            "pre_fails": pre_fail[:200], "post_fails": post_fail[:200],
+            "deviations": dev_brief,
+            "checklist": {
+                "pre": [{"k": k, "cn": cn, "how": how} for k, cn, how in cl.PRE_ITEMS],
+                "post": [{"k": k, "cn": cn, "how": how} for k, cn, how in cl.POST_ITEMS],
+                "matrix": [{"k": k, "cn": cn, "how": how} for k, cn, how, _s in cl.CHECK_ITEMS],
+                "self_check": list(cl.SELF_CHECK),
+            },
+            "rules": {"three_part": [f"{k}：{v}" for k, v in cl.THREE_PART],
+                      "order": list(cl.ORDER_RULES),
+                      "pose": list(cl.POSE_RULES)},
+        }
+
+
 # ---------- 导演台（对齐 RunningHub RHTV 的可视化控件，2026-11-27） ----------
 
 @router.get("/director/meta")

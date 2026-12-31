@@ -1487,7 +1487,11 @@ def _wardrobe_prompt(slots: dict, preset: str, outfit_en: str, palette: str, era
 
 
 def _look_audit(ch, slots: dict) -> None:
-    """【#419】形象/服饰卡体检（只打日志，不改数据）。`look_library.format_audit` 无问题返回空串。"""
+    """【#419】形象/服饰卡体检（只打日志，不改数据）。`look_library.format_audit` 无问题返回空串。
+
+    【#420】补图 05 的出图前清单：六项一致性矩阵缺哪项、固定识别点是什么。
+    只打日志——出图前发现缺锚点，比出图后被质检判 identity fail 便宜得多。
+    """
     try:
         from .look_library import audit_figure, audit_outfit, format_audit
         for rep in (audit_figure(slots),
@@ -1497,6 +1501,17 @@ def _look_audit(ch, slots: dict) -> None:
                 print(f"  {getattr(ch, 'name', '')} {line}", flush=True)
     except Exception as e:
         print(f"[#419] 体检跳过：{e}", flush=True)
+    try:
+        from .consistency_lib import carry_clause, carry_of, coverage
+        miss = [v["cn"] for v in coverage(slots or {}).values() if not v["ok"]]
+        if miss:
+            print(f"  {getattr(ch, 'name', '')} 六项一致性缺：{'、'.join(miss)}", flush=True)
+        _c = carry_of(slots or {})
+        if _c:
+            print(f"  {getattr(ch, 'name', '')} 固定识别点：{_c} → {carry_clause(slots, 4)}"
+                  f"（每镜必带）", flush=True)
+    except Exception as e:
+        print(f"[#420] 一致性清单跳过：{e}", flush=True)
 
 
 def _look_constraints() -> str:
