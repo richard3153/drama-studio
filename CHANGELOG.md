@@ -1,3 +1,60 @@
+## 2026-12-31 姿态三轴接进生成链路 + 四视图口径核对（#421）
+
+#420 收尾时留下两处"零件有了但没接线"，本轮补完。
+
+### 一、姿态三轴（图 48 头部角度 3 档 / 手势 3 档 / 全身动作 3 档）
+
+三轴复用每镜已有的 `motion_json`（键 `head_angle` / `gesture_tier` / `body_stance`），
+不新增 DB 列；值非法即丢弃，自由文本键（`posture` 等）照旧保留。
+
+| 层 | 改动 |
+| --- | --- |
+| 词表/纯函数 | `consistency_lib`：`POSE_KEYS`、`POSE_TABLES`、`POSE_CN`、`POSE_HEAD_LOCK`、`pose_resolve` / `pose_of` / `pose_clause(with_lock)` / `pose_miss` / `pose_axis_options` / `pose_norm` |
+| 拆解 schema | `SHOT_SCHEMA` 增 `pose_axis`（短名 `head/gesture/body`，可空对象），`all_shots` 透传，落库写 `motion_json` |
+| 提示词组装 | **两条路都要改**（见下），三轴并进首帧 `action` 段——`shot_first_frame` 模板没有 `{motion}` 槽，写 `vars_ff["motion"]` 会被直接丢掉 |
+| 视频 | `shot_service._motion_static_tokens` 末尾追加 `pose_clause`，视频提示词同口径 |
+| API | `PATCH /shots/{sid}` 的 motion 白名单增三轴枚举校验；`GET /api/pose-axes` 供 UI 取档位（前端不自己抄档位名）；`consistency-audit` 增 `pose{filled,landed,miss}` 与 `pose_axes` |
+| 前端 | 分镜面板「🎬 运动动作控制」弹窗增「姿态三轴」三个下拉（空选项 = 不指定），保存后照旧 `rebuild-prompts` |
+
+**本轮最关键的一条教训：这个程序有两条提示词组装路径。**
+`_assemble_shot_prompts`（拆解后落库前）和 `reassemble_episode_prompts`（点「重组装提示词」/rebuild 走这条）。
+第一版只在前者注入，结果真实链路实测：给 ep125 s1 挂上三轴后过 rebuild，提示词**一字不变**，
+`pose_miss` 仍报三轴全缺、新增词数 0。补在重组装路径（`v["action"]` 的 join 里、`_posture_ok(...)` 之后）
+之后同一镜重跑：新增 39 词，四个特征串全部命中，`pose_miss` 返回 `[]`。改任何"进提示词"的东西都得同时看这两处。
+
+另一处细节：非正脸档位自动补一句 `same hairstyle and facial proportions, only the head direction changes`
+（图 48 的"头部只改转向，发型与面部比例不动"），正脸档不补，避免无意义token。
+
+### 二、四视图口径核对（图 49 正面 / 3-4 侧 / 侧面 / 背面）
+
+结论是"核对并声明"，**不新增出图通道**：
+
+- 现有 `orbit_check` 六帧表 = 三视图立绘（front / left / right）+ 斜角实拍帧 + 环绕帧，
+  已覆盖正面、侧面、背面；3/4 侧由六帧表的**斜角实拍帧**承担。
+- 2026-12-28 已拍板「斜角立绘彻底不合成」（Qwen-Edit 逐帧转视角必留半透明叠影），
+  所以这里再开一个 3/4 侧合成通道等于推翻那条决定。
+- 落成可查口径：`FOUR_VIEW`（四格定义，3/4 格注明由实拍帧覆盖）+
+  `four_view_audit(views, oblique_shots)`，每格返回 `ready / covered_by_shot / missing`，
+  写进 `consistency_sheet()` 的返回与 note，界面打开「导演自检」就能看到哪一格还缺。
+
+### 三、验收（全部零 LLM，写库前后逐字节比对）
+
+- `backend/data/_verify_pose.py`（A–G 段，纯函数）：7 种档位入参解析、三轴拼接、锁句只在非正脸出现、
+  中文混填归一（`转头/抬手/侧身` → 三个枚举 key）、`pose_miss` 三轴齐返回空、
+  `pose_axis_options` 三轴各 3 档、`four_view_audit` 四种情形判定正确。
+- `backend/data/_verify_pose2.py`（真实链路，本地同步调 `reassemble_episode_prompts`，不走 HTTP）：
+  ep125 33 镜（跳过 2 张卡片镜 → 31 镜），耗时 70~97s；目标镜新增 39 词、
+  `head turned to one side` / `raised to the chin` / `angled to one side` /
+  `same hairstyle and facial proportions` 全部命中；**还原后与备份完全一致（33 镜 × 4 字段）**。
+- `backend/data/_verify_pose3.py`（HTTP）：`/pose-axes` 返回 3 轴 × 3 档；
+  PATCH 合法三轴全收下且自由文本 `posture` 保留；`head_angle: NOT_A_TIER` 被丢弃而 `gesture_tier` 保留；
+  `consistency-audit` 的 `pose` 段在"motion 有三轴、提示词是旧版"的镜上正确报出 `miss`。
+- 前端 `npm run build` 通过（dist 已更新，界面可见三个下拉）。
+
+顺带说明两个已知现象，不是本轮引入的：reassemble 返回 31 而库里 33 镜（`card_kind` 非空的片头/片尾卡
+不参与重算）；ep125 里有一镜（idx 13）在 rebuild 时提示词会自己变一次，与该镜 `motion` 无关，
+属既有非幂等行为，未在本轮修。
+
 ## 2026-12-31 人物一致性锁定 + 合规检查：三锚点 / 六项矩阵 / 四类偏差做成可执行闸门（#420）
 
 用户给的 5 张方法论图读完后蒸馏成四类零件：**锁什么**（三锚点 + 「固定识别点」配饰每镜必带）、

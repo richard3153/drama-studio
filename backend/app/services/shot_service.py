@@ -30,6 +30,7 @@ from .dialects import clamp_duration, negative_for as dialect_negative, wrap_vid
 from .prompt_templates import neg_for
 from . import character_bible as cbible
 from . import h3_embeds, h3_extras
+from . import consistency_lib   # #421 姿态三轴（与组装侧同源，避免两处拼法漂移）
 
 logger = logging.getLogger(__name__)
 
@@ -1107,6 +1108,11 @@ def _motion_static_tokens(shot: Shot) -> str:
         parts.append(f"facial state: {m['expression'].strip()}")
     if (m.get("gaze") or "").strip():
         parts.append(f"gaze: {m['gaze'].strip()}")
+    # 【#421】图 02 三轴：头部角度 / 手势 / 全身动作（枚举档位）。
+    # 与上面的自由文本并列，不互相覆盖——档位定"哪一格"，自由句定"具体什么样"。
+    _pose = consistency_lib.pose_clause(m, with_lock=True)
+    if _pose:
+        parts.append(_pose)
     return ", ".join(parts)
 
 

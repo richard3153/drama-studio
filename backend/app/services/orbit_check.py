@@ -719,8 +719,16 @@ def consistency_sheet(db, pid: int, cid: int, shots: int = 3,
     if why:
         note += f"；{why}"
     note += "。全部是现成图，读数只作横向比较，判定看眼睛（实拍换了光/景别，套不了定妆照阈值）"
+    # 【#421】图 01「标准四视图」核对：正面/3-4 侧/侧面/背面四格各是什么状态。
+    # 只是读数：3/4 侧那一格由本表的斜角实拍帧承担（不合成，2026-12-28 口径），
+    # 所以 pick 到 0 张实拍帧时它会如实报"缺"，而不是假装有。
+    from . import consistency_lib as _cl
+    _fv = _cl.four_view_audit(have, oblique_shots=n_shots)
+    if not _fv["ok"]:
+        note += f"；四视图 {_fv['why']}"
     return {"character_id": cid, "name": ch.name, "base": base,
             "frames": frames, "sheet": str(sheet) if sheet else "",
             "score": None, "note": note,
             "views": {k: v for k, v in have.items()},
+            "four_view": _fv,
             "n_views": n_views, "n_shots": n_shots}

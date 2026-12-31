@@ -31,6 +31,7 @@ from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx, vid
 from .services import edit_export, edit_scopes
 from .services import craft_rules
 from .services import motion_graphics
+from .services import consistency_lib
 from .services.script_service import MOVING_CAMERA, build_candidate_prompts
 from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
                             assemble_character_prompt,
@@ -4475,6 +4476,17 @@ def update_shot(sid: int, body: ShotUpdate):
                         cur[mk] = mv[:200]
                     else:
                         cur.pop(mk, None)
+                # 【#421】图 02 三轴：枚举档位，只收表里有的档（写错就丢弃）。
+                # 与上面六个自由文本键分开处理——文本键是"照收"，档位键必须校验，
+                # 否则一个手误的英文串会原样进提示词，等于没锁。
+                for mk in consistency_lib.POSE_KEYS:
+                    mv = str(v.get(mk) or "").strip()
+                    _hit = next((row[0] for row in consistency_lib.POSE_TABLES[mk]
+                                 if row[0] == mv.lower() or row[1] == mv), "")
+                    if _hit:
+                        cur[mk] = _hit
+                    else:
+                        cur.pop(mk, None)
                 s.motion_json = json.dumps(cur, ensure_ascii=False)
             elif hasattr(s, k):
                 setattr(s, k, v)
@@ -4784,6 +4796,8 @@ def consistency_audit(eid: int):
         pre_fail, post_fail, devs, summary = [], [], [], {"pre_ok": 0, "pre_bad": 0,
                                                           "post_ok": 0, "post_bad": 0,
                                                           "no_qc": 0, "no_cast": 0}
+        # 【#421】姿态三轴：填了几镜、几镜真的进了提示词（"填了"不等于"进画面"）
+        pose_stat = {"filled": 0, "landed": 0, "miss": []}
         for s in shots:
             try:
                 names = json.loads(s.characters_json or "[]")
@@ -4799,6 +4813,18 @@ def consistency_audit(eid: int):
                 looks = []
             looks = [str(x) for x in (looks or []) if str(x).strip()]
             prompt = str(s.image_prompt or "")
+            # 【#421】三轴落地核验：motion_json 里填了档位，提示词里没出现 → 报缺
+            try:
+                _mj = json.loads(s.motion_json or "{}")
+            except Exception:
+                _mj = {}
+            if cl.pose_of(_mj):
+                pose_stat["filled"] += 1
+                _pmiss = cl.pose_miss(prompt, _mj)
+                if _pmiss:
+                    pose_stat["miss"].append({"idx": s.idx, "axes": _pmiss})
+                else:
+                    pose_stat["landed"] += 1
             # 识别点是否**真的写进了**本镜提示词（生成侧核验，比看图便宜）
             carry_terms = [cl.carry_clause(slots_by.get(n) or {}, 4) for n in names]
             carry_terms = [c for c in carry_terms if c]
@@ -4857,6 +4883,8 @@ def consistency_audit(eid: int):
             "chars": char_card,
             "pre_fails": pre_fail[:200], "post_fails": post_fail[:200],
             "deviations": dev_brief,
+            "pose": pose_stat,
+            "pose_axes": cl.pose_axis_options(),
             "checklist": {
                 "pre": [{"k": k, "cn": cn, "how": how} for k, cn, how in cl.PRE_ITEMS],
                 "post": [{"k": k, "cn": cn, "how": how} for k, cn, how in cl.POST_ITEMS],
@@ -4870,6 +4898,17 @@ def consistency_audit(eid: int):
 
 
 # ---------- 导演台（对齐 RunningHub RHTV 的可视化控件，2026-11-27） ----------
+
+@router.get("/pose-axes")
+def pose_axes():
+    """#421 图 02 的三轴选项表（头部角度 / 手势 / 全身动作）。
+
+    前端动作控制弹窗用它渲染下拉，避免 UI 自己再抄一份档位名——
+    抄一份就会出现"库里改了档位名、界面还是旧的、写进去的值后端不认"。
+    """
+    return {"axes": consistency_lib.pose_axis_options(),
+            "keys": list(consistency_lib.POSE_KEYS),
+            "rules": list(consistency_lib.POSE_RULES)}
 
 @router.get("/director/meta")
 def director_meta():

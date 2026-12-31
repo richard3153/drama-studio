@@ -1937,7 +1937,12 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   // 运动动作控制编辑窗：身体部位级动作描述（静态姿态锚 + 视频运动 token）
   const [motionFor, setMotionFor] = useState(null)
   const [motionDraft, setMotionDraft] = useState({})
-  const openMotion = (s) => { setMotionFor(s.id); setMotionDraft({ ...(s.motion || {}) }) }
+  // 【#421】图 02 三轴（头部角度/手势/全身动作）：选项从后端取，不在 UI 里抄一份
+  const [poseAxes, setPoseAxes] = useState(null)
+  const openMotion = (s) => {
+    setMotionFor(s.id); setMotionDraft({ ...(s.motion || {}) })
+    if (!poseAxes) get('/pose-axes').then(r => setPoseAxes(r.axes || [])).catch(() => setPoseAxes([]))
+  }
   // 导演台（摄像机控制 / 运镜预设）
   const [directorFor, setDirectorFor] = useState(null)
   const saveMotion = async () => {
@@ -2604,8 +2609,25 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     onPick={x => setMotionDraft(d => ({ ...d, expression: x.en }))} />
                 )}
               </div>))}
-            <div style={{ marginTop: 8, color: 'var(--dim)' }}>动作幅度（视频运动强度）</div>
-            <select value={motionDraft.intensity || ''} style={{ fontSize: 12, marginTop: 2 }}
+            {/* 【#421】图 02 三轴：固定机位、只换一格，其余不动。档位由 /pose-axes 提供，
+                与上面六个自由文本键并列存放，互不覆盖（档位定"哪一格"，文本定"什么样"） */}
+            <div style={{ marginTop: 10, borderTop: '1px solid #2a3a4a', paddingTop: 8 }}>
+              <b style={{ fontSize: 12 }}>姿态三轴</b>
+              <span style={{ color: 'var(--dim)', fontSize: 10, marginLeft: 6 }}>
+                只换一格、人不变；填了才进提示词，空着不占预算
+              </span>
+              {(poseAxes || []).map(ax => (
+                <div key={ax.key} style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 6 }}>
+                  <div style={{ width: 68, color: 'var(--dim)', fontSize: 11 }}>{ax.cn}</div>
+                  <select value={motionDraft[ax.key] || ''} style={{ fontSize: 12, flex: 1 }}
+                    onChange={e => setMotionDraft(d => ({ ...d, [ax.key]: e.target.value }))}>
+                    <option value="">（不指定）</option>
+                    {ax.options.map(o => <option key={o.v} value={o.v}>{o.cn}｜{o.en}</option>)}
+                  </select>
+                </div>))}
+              {!poseAxes && <div style={{ fontSize: 11, color: 'var(--dim)' }}>读取中…</div>}
+            </div>
+            <div style={{ marginTop: 8, color: 'var(--dim)' }}>动作幅度（视频运动强度）</div>            <select value={motionDraft.intensity || ''} style={{ fontSize: 12, marginTop: 2 }}
               onChange={e => setMotionDraft(d => ({ ...d, intensity: e.target.value }))}>
               <option value="">（默认，不限定）</option>
               <option value="subtle">subtle 轻微（对话/凝视）</option>

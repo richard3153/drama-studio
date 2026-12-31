@@ -281,6 +281,128 @@ def pose_tokens(head: str = "", gesture: str = "", body: str = "") -> str:
                                  _pick(BODY_POSES, body)) if x)
 
 
+# ── 三轴在 motion_json 里占的三个键 ─────────────────────────────────────
+# 为什么不复用既有的 `posture` / `gesture`：那两个是**自由文本**（"seated, leaning
+# forward" / "hands clasped"），这里是**枚举档位**。混用一个键会出现"用户在 UI 里
+# 选了档位，把原来手写的自由句覆盖掉"这种静默丢数据的情况，而自由句往往更精确。
+# 所以并列存放：档位负责"这一镜是哪一格"，自由句负责"具体到什么样子"。
+POSE_KEYS: tuple[str, ...] = ("head_angle", "gesture_tier", "body_stance")
+POSE_TABLES = {"head_angle": HEAD_ANGLES, "gesture_tier": GESTURES,
+               "body_stance": BODY_POSES}
+POSE_CN = {"head_angle": "头部角度", "gesture_tier": "手势", "body_stance": "全身动作"}
+# 图 02 的纪律：头部只改转向、手势可多人不变——所以英文里要明确"其余不动"
+POSE_HEAD_LOCK = "same hairstyle and facial proportions, only the head direction changes"
+
+
+def pose_resolve(key: str, value) -> str:
+    """档位值 → 英文 token。
+
+    三种入参都认（同一份数据会被 LLM、UI、老数据分别写入）：
+      · 枚举 key：`face_on` / `pocket` / `upright`
+      · 中文档位名：`正视` / `插兜站立` / `挺拔站姿`
+      · 英文自由句（≥3 词或以大写开头）：原样透传，不做映射
+    """
+    v = str(value or "").strip()
+    if not v:
+        return ""
+    table = POSE_TABLES.get(key) or ()
+    hit = _pick(table, v)
+    if hit:
+        return hit
+    if len(v.split()) >= 3:          # 用户手写的英文句子，别动它
+        return v
+    return ""
+
+
+def pose_of(motion) -> dict:
+    """从 motion（或整条 shot）里取三轴 → {key: 英文 token}，空的键不出现。"""
+    m = motion if isinstance(motion, dict) else {}
+    out = {}
+    for k in POSE_KEYS:
+        tok = pose_resolve(k, m.get(k))
+        if tok:
+            out[k] = tok
+    return out
+
+
+def pose_clause(motion, with_lock: bool = False) -> str:
+    """三轴 → 一段英文（可直接拼进首帧/视频提示词）。空 motion 返回空串。
+
+    `with_lock=True` 时在头部转向档后补一句"发型与面部比例不变"——图 02 的
+    纪律「头部只改转向，发型物质与面部比例不动」，不写这句模型会把侧头
+    理解成换了个角度重新画脸。
+    """
+    got = pose_of(motion)
+    parts = []
+    head = got.get("head_angle")
+    if head:
+        parts.append(head)
+        if with_lock and head != _pick(HEAD_ANGLES, "face_on"):
+            parts.append(POSE_HEAD_LOCK)
+    for k in ("gesture_tier", "body_stance"):
+        if got.get(k):
+            parts.append(got[k])
+    return ", ".join(parts)
+
+
+def pose_miss(prompt: str, motion) -> list[str]:
+    """生成侧核验：motion 里填了档位，但提示词里没有落地 → 返回缺的轴名。
+
+    存在的意义：模板槽位是会被裁的（77 token），"填了"不等于"进了画面"。
+
+    判据不能拿 token 的前两个词比：档位英文里大量 "one hand…" / "both feet…" 这类
+    通用词，旧提示词本来就含 hand / feet，比了等于恒过（第一版实测就是这样假通过）。
+    改成取 token 去停用词后**最长的那个实词**——`pocket` / `shoulders` / `turned` /
+    `profile` 这种词不会在别处顺嘴出现，出现即证明这一轴真的进了串。
+    """
+    p = str(prompt or "").lower()
+    got = pose_of(motion)
+    if not p or not got:
+        return []
+    miss = []
+    for k, tok in got.items():
+        words = [w for w in re.split(r"[^a-z]+", str(tok).lower()) if len(w) >= 4]
+        key = max(words, key=len) if words else ""
+        if key and key not in p:
+            miss.append(POSE_CN.get(k, k))
+    return miss
+
+
+def pose_axis_options() -> list[dict]:
+    """给 UI / API 的三轴选项表（单一来源：UI 不再自己抄一份档位名）。"""
+    out = []
+    for k in POSE_KEYS:
+        out.append({"key": k, "cn": POSE_CN[k],
+                    "options": [{"v": v, "cn": cn, "en": en}
+                                for v, cn, en in POSE_TABLES[k]]})
+    return out
+
+
+def pose_norm(raw) -> dict:
+    """LLM 给的 pose_axis（中文名/key 混杂）→ 存库用的 {motion_json 键: 枚举key}。
+
+    认两套键名：拆解 schema 里的短名 `head/gesture/body`（LLM 写这个），
+    以及 `motion_json` 里的长名 `head_angle/gesture_tier/body_stance`（存这个）。
+    短名 `gesture` 与 motion_json 里的自由文本 `gesture` **同名但不同物**——
+    这里只解析 `pose_axis` 对象，不会碰 motion_json 那段自由文本。
+
+    认不出来的一律丢弃（不猜），空 dict 表示这一镜没指定档位。
+    """
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k in POSE_KEYS:
+        short = k.split("_")[0] if k != "body_stance" else "body"
+        v = str(raw.get(k) or raw.get(short) or "").strip()
+        if not v:
+            continue
+        table = POSE_TABLES[k]
+        hit = next((row[0] for row in table if row[0] == v.lower() or row[1] == v), "")
+        if hit:
+            out[k] = hit
+    return out
+
+
 # ════════════════════════════════════════════════════════════════════
 # 五、四类偏差与修法（图 04）+ 单变量纪律（图 04/05）
 # ════════════════════════════════════════════════════════════════════
@@ -533,3 +655,51 @@ def report_line(rep: dict) -> str:
     """一张清单压成一行日志。"""
     bad = [f"{i['k']}:{i['why']}" for i in rep.get("items") or [] if not i["ok"]]
     return "；".join(bad) if bad else "全过"
+
+
+# ════════════════════════════════════════════════════════════════════
+# 七、标准四视图（图 01「标准四视图：正面·四分之三侧·侧面·背景」）
+# ════════════════════════════════════════════════════════════════════
+# 图里第四格写的是「背景」，看缩略图是**背面**（back view），不是"背景图"。
+# 四格与程序现有产物的对应关系（这一栏是"核对"而不是"新增出图"）：
+#   · 正面   ← `_view_index.json` 的 `front` 立绘
+#   · 侧面   ← `side` 立绘（90°）
+#   · 背面   ← `back` 立绘（180°）
+#   · 3/4 侧 ← **不合成立绘**：2026-12-28 用户拍板"斜角彻底不合成"（Qwen-Edit 逐帧
+#     转视角必留半透明叠影），改由六帧表里的**斜角实拍帧**承担。所以这一格不是"缺"，
+#     而是"另一条腿出"——但它必须真的存在（项目里得先有足够的 3/4 侧镜头）。
+FOUR_VIEW: tuple[dict, ...] = (
+    {"k": "front", "cn": "正面", "en": "front view", "src": "view", "view_key": "front"},
+    {"k": "three_quarter", "cn": "四分之三侧", "en": "front three-quarter view",
+     "src": "shot", "view_key": "",
+     "note": "斜角立绘不合成（2026-12-28 口径），由成片里的斜角实拍帧承担"},
+    {"k": "side", "cn": "侧面", "en": "side profile", "src": "view", "view_key": "side"},
+    {"k": "back", "cn": "背面", "en": "back view", "src": "view", "view_key": "back"},
+)
+
+
+def four_view_audit(views: dict, oblique_shots: int = 0) -> dict:
+    """四视图核对：每格是「已有 / 由实拍承担 / 缺」。
+
+    `views` 传角色已有立绘键（front/side/back/left）；`oblique_shots` 传六帧表
+    挑到的斜角实拍帧数。**只出读数，不改出图行为**——要不要补 3/4 侧立绘是
+    另一个决定（见上面口径：用户已否掉合成）。
+    """
+    have = set(x for x in (views or {}) if views.get(x)) if isinstance(views, dict) else set(views or ())
+    cells, miss = [], []
+    for v in FOUR_VIEW:
+        if v["src"] == "view":
+            ok = v["view_key"] in have
+            st = "ready" if ok else "missing"
+        else:
+            ok = int(oblique_shots or 0) > 0
+            st = "covered_by_shot" if ok else "missing"
+            if not ok:
+                st = "missing"
+        if not ok:
+            miss.append(v["cn"])
+        cells.append({"k": v["k"], "cn": v["cn"], "en": v["en"], "st": st,
+                      "note": v.get("note", "")})
+    return {"cells": cells, "ok": not miss, "missing": miss,
+            "why": ("四视图齐备" if not miss
+                    else f"缺 {'、'.join(miss)}（3/4 侧由斜角实拍帧承担，不合成立绘）")}

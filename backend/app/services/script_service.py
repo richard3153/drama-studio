@@ -33,6 +33,7 @@ from . import director_vocab  # 2026-12-30 导演级分镜词表 + 台词/音效
 from . import shot_language   # #324 逐秒叙事 / 施法编排 / 动作分层 / 运动模糊 / 自发光分层
 from . import director_thinking   # #332 导演思维：写本集/结构化拆解/切镜/单镜四层 prompt
 from . import prompt_optimizer as _po0   # #350 接地比例句的唯一真源（无反向导入，不会循环）
+from . import consistency_lib   # #420/#421 人物一致性：三锚点/识别点/三段式/姿态三轴
 
 LLM_TEMP = 0.3
 
@@ -217,6 +218,16 @@ SHOT_SCHEMA = {
         # （项目 7 s2 该坐着被门声惊到，反复重跑都是站姿/扭身）。文字描述进 action
         # 会被动作从句淹没，必须单独占一个字段，组装时前置到动作之前当构图约束。
         "posture": "每个入镜角色在这一镜的体位（对象，键=角色名，值只能取 sit|stand|kneel|crouch|lie|run|walk|lean 之一，如 {\"林默\": \"sit\", \"乘客\": \"stand\"}；多人镜每人都要写）",
+        # 【#421】图 02「建立表情动作库」的三轴。与 posture 分工：
+        # posture 是"坐着还是站着"（体位，跨题材通用），这三轴是"站着的时候是哪一格"
+        # （转向/手势/站法，刻画人物性格）。**可以留空**——不是每镜都需要强调，
+        # 填了就会进首帧动作段；空着程序不注入，也不会退回默认档硬塞。
+        "pose_axis": "人物姿态三轴（对象，三个键都可空串，不填就留空对象 {}）："
+                     "head=头部角度（face_on 正视 / head_turn 转头 / profile 侧面，"
+                     "只在需要侧脸或回头的镜头填）；"
+                     "gesture=手势（pocket 插兜 / chin 抬手思考 / explain 摆手说明）；"
+                     "body=全身动作（upright 挺拔站姿 / observe 侧身观察 / gaze 优雅凝视）。"
+                     "如 {\"head\": \"head_turn\", \"gesture\": \"pocket\", \"body\": \"upright\"}",
         "character_path": "人物活动轨迹（中文，如 从左边缘走到柜台前再转向镜头；无位移则空串）",
         "end_action": "动作结束时的姿态（中文，供尾帧使用）",
         "characters": ["入镜角色名，必须引用资产清单或新增候选"],
@@ -7904,6 +7915,9 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 # 落进 all_shots 时被丢掉，组装阶段只能靠 `_norm_posture` 猜；
                 # 流水线的层 2 明确产出体位，丢了等于白问一次。
                 "posture": shot.get("posture") if isinstance(shot.get("posture"), dict) else {},
+                # 【#421】图 02 三轴透传：与 posture 同一个道理——存在 LLM 原始结果里、
+                # 落进 all_shots 时被丢掉，组装阶段就再也拿不到（只能硬塞默认档）。
+                "pose_axis": shot.get("pose_axis") if isinstance(shot.get("pose_axis"), dict) else {},
                 "axis_left": _s(shot.get("axis_left"))[:40],
                 "axis_right": _s(shot.get("axis_right"))[:40],
                 "axis_cross": _s(shot.get("axis_cross"))[:120],
@@ -9343,8 +9357,15 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
             _en_of(shot, "composition", slots_en.get("composition", "")),
             shot.get("composition_anchor", "")] if x))
         _comp = _strip_hand_macro(_comp, slots_en.get("shot_size", ""))
+        # 【#421】图 02 三轴（头部角度/手势/全身动作）：填了才注入，空着不占预算。
+        # 位置在体位之后、动作之前——体位与姿态是"构图约束"，动作是"这一镜在干什么"，
+        # 约束先立住，动作才不会把姿态带跑。
+        # 首帧模板没有 {motion} 槽（`vars_ff["motion"]` 实际不会渲染），
+        # 所以三轴必须并进 action 段才能真正落进画面。
+        _pose_seg = consistency_lib.pose_clause(motion_ctl, with_lock=True)
         vars_ff = dict(common)
         _act_ff = ", ".join(x for x in (_posture_phrase(_posture, shot.get("characters") or [], slots_en.get("shot_size", "")),
+                                        _pose_seg,
                                         _bind_subject(
             _shot_action(_best_action(pick_beat(beats, "trigger"),
                                       _en_of(shot, "action", slots_en.get("subject_action", ""))),
@@ -9820,6 +9841,7 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
         db.delete(o)
     db.flush()
     for sh in shots:
+        _pose_mj = consistency_lib.pose_norm(sh.get("pose_axis"))
         row = Shot(
             project_id=project_id, episode_id=episode_id, idx=sh["idx"],
             scene_no=sh["scene_no"], scene_name=sh["scene_name"],
@@ -9848,6 +9870,9 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             posture_json=json.dumps(_norm_posture(
                 sh.get("posture"), _uniq_names(sh.get("characters", []) or []),
                 sh.get("action", ""), sh.get("blocking", "")), ensure_ascii=False),
+            # 【#421】三轴落进 motion_json（与用户在 UI 里手改的动作控制同一个容器，
+            # 这样既有的 PATCH /shots/{id} 白名单一扩就能改，不需要再加一列）。
+            motion_json=json.dumps(_pose_mj, ensure_ascii=False) if _pose_mj else "{}",
             subject_action=sh.get("action", ""), light=sh.get("image_slots", {}).get("light", ""),
             composition=sh.get("image_slots", {}).get("composition", ""),
             characters_json=json.dumps(_uniq_names(sh.get("characters", [])), ensure_ascii=False),
@@ -10271,6 +10296,10 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "state_short": _state_short,
         }
         v = dict(common)
+        # 【#421】图 02 三轴：**重组装这条路才是 rebuild-prompts 真正走的那一条**，
+        # 只在 `_assemble_shot_prompts`（拆解后组装）里加等于没加——实测挂了三轴的
+        # 镜头过 rebuild 后提示词一字不变，就是漏在这里。
+        _pose_seg2 = consistency_lib.pose_clause(d.get("motion") or {}, with_lock=True)
         _handish2 = bool(_HAND_RE.search(" ".join([
             str(r.composition or ""), str(d.get("action") or ""),
             str(r.subject_action or ""), str(r.composition_anchor or "")]))
@@ -10286,6 +10315,7 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                             _en_of(d, "action", d.get("action") or "")
                             + " " + _en_of(d, "subject_action", ""),
                             " ".join(str(x or "") for x in (d.get("action"), r.subject_action))),
+                                             _pose_seg2,
                                              _bind_subject(
                 _shot_action(_best_action(pick_beat(d["action_beats"], "trigger"),
                                           _en_of(d, "action", d["action"])),
