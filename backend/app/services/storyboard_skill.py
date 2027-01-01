@@ -140,15 +140,20 @@ def audit(shots: list[dict], total_sec: float = 0.0, name: str = "") -> dict:
     """
     r = qa(shots, total_sec)
     empty, weak = [], []
+    cam_warn: list[str] = []
     try:
         from .director_thinking import plan_lint
         _l = plan_lint(shots)
         empty, weak = list(_l.get("empty") or []), list(_l.get("weak") or [])
+        cam_warn = list(_l.get("camera") or [])
     except Exception:
         pass
     no_why = sorted(set(r.get("no_why") or []) | set(empty))
     r["no_why"] = no_why
     r["weak_why"] = weak
+    # 【#429j4】运镜检查只报告，不进 ok：ok 现在是"这刀有没有写理由/景别是否失衡"，
+    # 把运镜偏好并进去会让 ok 常 False，反而没人认真看。
+    r["camera_warn"] = cam_warn
     r["name"] = name
     r["ok"] = not (no_why or weak or r["dup_briefs"] or r["size_skew"] or r["move_over"])
     return r
@@ -172,6 +177,8 @@ def format_report(r: dict, name: str = "") -> str:
     if r["move_over"]:
         lines.append(f"  · 运镜占比 {r['move_ratio']:.0%} 过高（上限 {_MOVE_CAP:.0%}）："
                      "全片都在动 = 没有一处动是重要的")
+    for w in (r.get("camera_warn") or []):
+        lines.append(f"  · {w}")
     if r["budget"]["over"]:
         lines.append(f"  · 镜数超出预算上限 {r['budget']['expect'][1]}（实际 {r['shots']}）")
     return "\n".join(lines)

@@ -183,6 +183,31 @@ MOVING = {m["v"] for m in MOVES if m["v"] != "静止特写"} | {"手持", "横�
 # 高档运镜：用多了就是"为炫技而炫技"，审计要盯住占比
 PREMIUM = {"旋转", "甩镜", "变焦眩晕", "升降旋转", "多维运动", "俯冲", "穿梭", "横向甩移", "低位前冲"}
 
+# 【#429j4】按组看运镜，比"用了几种 / 35"有意义。
+# 35 种里「高级」7 种是特定特效镜（穿梭/变焦眩晕/俯冲），正经叙事集本来就不该全用；
+# 拿 3/35 报"拆解在偷懒"会误导人去硬凑（#172 治的就是这种装饰性运动）。
+# 真正该查的是"是不是只在基础组里打转"——实测 P47 三集与 P48 ep1 的运镜
+# 全部落在「基础」（推/拉/固定），「关系」组 15 种一次没用过。
+GROUPS = ("基础", "氛围", "情绪", "高级", "关系")
+
+
+def group_of(name: str) -> str:
+    """运镜 → 所属组；认不出返回 ""（"固定"不在表里，也算 ""）。"""
+    return str(meta(name).get("group") or "")
+
+
+def groups_used(shots: list[dict]) -> dict[str, list[str]]:
+    """每个组被用到了哪些运镜（排好序，便于日志直接读）。"""
+    out: dict[str, list[str]] = {}
+    for s in shots or []:
+        v = resolve((s or {}).get("camera_move") or "")
+        g = group_of(v) if v else ""
+        if g:
+            out.setdefault(g, [])
+            if v not in out[g]:
+                out[g].append(v)
+    return out
+
 
 def resolve(name: str) -> str:
     """任意写法 → 主表值；认不出返回 ""（调用方自行决定兜底）。"""
@@ -373,6 +398,18 @@ def audit(shots: list[dict]) -> dict:
     still = cnt.get("固定", 0) / n
     premium = sum(cnt.get(k, 0) for k in PREMIUM) / n
     coverage = len(cnt) / max(1, len(MOVES))
+    # 【#429j4】覆盖率改分组口径（旧口径是 len(cnt)/35 < 25%）。
+    # 35 种里「高级」7 种是特定特效镜，「关系」14 种是大关系调度——正经叙事集
+    # 本来就不该全用，拿 3/35 报"偷懒"会把人逼去向画面里凑运动（#172 的病）。
+    # 按组查才有可执行含义：基础组撑住"能动"、关系组撑住"对话戏有调度"、
+    # 氛围组撑住"不要一路直线推"。
+    _gu = groups_used(shots_used)
+    _dial = sum(1 for s in shots_used if str((s or {}).get("dialogue") or "").strip())
+    _is_dialog_ep = _dial >= max(3, round(n * 0.3))     # 三成以上是说话镜＝对话戏
+    _need = {"基础": 3, "关系": 2 if _is_dialog_ep else 1, "氛围": 1}
+    group_cov = {g: len(_gu.get(g, [])) for g in GROUPS}
+    _lack = [(g, need, group_cov.get(g, 0)) for g, need in _need.items()
+             if group_cov.get(g, 0) < need]
     msg: list[str] = []
     if longest >= 4:
         msg.append(f"连续 {longest} 刀同一运镜，建议中间换一刀或改固定")
@@ -391,9 +428,11 @@ def audit(shots: list[dict]) -> dict:
     elif still >= 0.55 and n >= 8:
         msg.append(f"固定机位占 {still:.0%}，以静止为主、运动感不足；"
                    f"对话戏可用越肩/内反拍轮换，动作处至少给一刀推或跟")
-    if coverage < 0.25 and n >= 8:
-        msg.append(f"只用到 {len(cnt)}/{len(MOVES)} 种运镜（{coverage:.0%}），"
-                   f"不是风格统一而是拆解在偷懒；组合运镜（camera_move2，≤2 种）可用")
+    if _lack and n >= 8:
+        _used = "、".join(f"{g}:{'/'.join(_gu.get(g, [])) or '—'}" for g in GROUPS)
+        _lack_s = "；".join(f"{g}组 {got} 种（要 {need} 种）" for g, need, got in _lack)
+        msg.append(f"运镜只在这些组里打转（{_used}），{_lack_s}。"
+                   f"对话戏用越肩/双人对角/分离到同框，情绪转折处给一刀推或跟，别一路固定平视对切")
     if premium >= 0.25 and n >= 8:
         msg.append(f"高档运镜占 {premium:.0%}，有炫技风险（图里：服务叙事，不为炫技而炫技）")
     if len(cnt) == 1 and n >= 6:
@@ -404,6 +443,8 @@ def audit(shots: list[dict]) -> dict:
             "motif_repeat": motif_repeat,           # 运镜理由同一句重复次数
             "skipped_cards": skipped_cards,         # 被排除的片头/片尾卡片镜
             "still_ratio": round(still, 3), "coverage": round(coverage, 3),
+            "group_cov": group_cov,                 # 每组各用了几种（分组口径，见上）
+            "dialog_ep": bool(_is_dialog_ep),       # 是否按对话戏要求关系组 ≥2
             "premium_ratio": round(premium, 3), "warnings": msg}
 
 
@@ -411,9 +452,13 @@ def format_audit(rep: dict) -> str:
     if not rep:
         return ""
     top = "、".join(f"{k}×{v}" for k, v in list(rep["dist"].items())[:6])
+    _gc = rep.get("group_cov") or {}
+    _gcs = "/".join(f"{g}{_gc.get(g, 0)}" for g in GROUPS) if _gc else ""
     line = (f"[#418] 运镜分布：{top}（固定 {rep['still_ratio']:.0%}，"
             f"高档 {rep['premium_ratio']:.0%}，最长连用 {rep['longest_run']}，"
-            f"同场景连固定 {rep.get('still_run', 0)}，覆盖 {rep.get('coverage', 0):.0%}）")
+            f"同场景连固定 {rep.get('still_run', 0)}"
+            + (f"，分组覆盖 {_gcs}" if _gcs else f"，覆盖 {rep.get('coverage', 0):.0%}")
+            + ")")
     if rep.get("skipped_cards"):
         line += f"｜已排除卡片镜 {rep['skipped_cards']} 个"
     for w in rep.get("warnings") or []:

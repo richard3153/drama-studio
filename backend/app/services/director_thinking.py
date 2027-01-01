@@ -95,15 +95,14 @@ DETAIL_BLOCK = (
 # 批的"纯静态描述，缺少运动过程"。运镜库 35 种都在 prompt 枚举里，模型仍然只挑最熟的
 # 三个——枚举给得再多，不设红线它就不会用。
 CAMERA_VARIETY_BLOCK = (
-    "【#429j 运镜不得退化】实测现场：一集 49 镜里固定 30 刀（61%）、只用到 3 种运镜、"
-    "连 6 刀固定排在同一场景——剪出来像 PPT。三条红线：\n"
-    "① 固定镜（含「静止特写」）全片不超过 40%；对话戏用越肩/内反拍/骑轴轮换，"
-    "不要一路固定平视对切；\n"
-    "② 同一场景内不许连续 3 镜用同一运镜，至少要换一样（运镜 / 景别 / 角度）；\n"
-    "③ 允许组合运镜，但**一镜最多两段**：`camera_move` + `camera_move2`，"
-    "两段必须是同一动机的延续（推+右摇＝边靠近边转向），不许出现第三个值。\n"
-    "镜头不动时，画面里的动作必须自己动起来（起始→过程→结束），"
-    "不要用「站着一动不动」占时长。"
+    "【#429j 运镜不得退化】实测：一集固定占 61%、只用推/拉/固定三种，剪出来像 PPT。三条红线：\n"
+    "① 固定镜多不算错（对话戏本来就静），但**同场景不许连着 3 刀既不运动、机位和景别也不换**"
+    "——过肩/侧45/仰拍轮着来，至少换一样；\n"
+    "② 运镜别只在推拉里挑：对话戏用越肩、双人对角、分离到同框，情绪转折与动作处给一刀推或跟；"
+    "基础/关系/氛围三组至少用到两组；\n"
+    "③ 允许组合运镜但**一镜最多两段**：`camera_move`+`camera_move2`，"
+    "须同一动机的延续（推+右摇＝边靠近边转向），不许第三个值。\n"
+    "镜头不动时画面里的动作要自己动起来（起始→过程→结束），别站着不动占时长。"
 )
 
 
@@ -116,7 +115,54 @@ def plan_lint(shots: list[dict]) -> dict:
             empty.append(i)
         elif any(w in why for w in _CLICHE) and len(why) <= 8:
             weak.append(i)
-    return {"empty": empty, "weak": weak,
+
+    # 【#429j4】运镜检查前置到拆解阶段。
+    # 以前只有拆完之后 camera_library.audit() 才报，而那时候要改就得重拆一整集（25 分钟）。
+    # 这三条与 audit 同口径，但**只报告不改写**，也不参与上面的 ok
+    # （ok 管的是"每刀有没有写切镜理由"，混进来会把两件事搅成一个）。
+    cam_warn: list[str] = []
+    try:
+        from collections import Counter
+        from . import camera_library as _cl
+        body = [s for s in (shots or [])
+                if not str((s or {}).get("card_kind") or "").strip()]
+        # ① 同场景连着固定、且机位与景别都不换 —— 这才是"画面不动"
+        ar, ak, asc = 0, None, ""
+        for s in body:
+            v = str((s or {}).get("camera_move") or "固定").strip()
+            sc = str((s or {}).get("scene_no") or "")
+            k = (str((s or {}).get("camera_angle") or "").strip(),
+                 str((s or {}).get("shot_size") or "").strip())
+            if v == "固定" and sc == asc and k == ak:
+                ar += 1
+            elif v == "固定":
+                ar, ak, asc = 1, k, sc
+            else:
+                ar, ak, asc = 0, None, sc
+            if ar >= 3 and len(body) >= 6:
+                cam_warn.append(f"同场景连着 {ar} 刀固定，机位和景别也没换，观众看到的是同一个画面")
+                break
+        if len(body) >= 6:
+            # ② 关系组缺失：对话戏只会平视对切，是最省事也最平的一种
+            gu = _cl.groups_used(body)
+            dial = sum(1 for s in body if str((s or {}).get("dialogue") or "").strip())
+            need_rel = 2 if dial >= max(3, round(len(body) * 0.3)) else 1
+            got_rel = len(gu.get("关系", []))
+            if got_rel < need_rel:
+                cam_warn.append(
+                    f"关系组运镜只用了 {got_rel} 种（对话戏建议 ≥{need_rel}）："
+                    f"越肩/双人对角/分离到同框/双人环绕，一直平视对切最平")
+            # ③ 动机同一句复用
+            mots = Counter(str((s or {}).get("camera_motivation") or "").strip() for s in body)
+            mots.pop("", None)
+            if mots:
+                top, times = mots.most_common(1)[0]
+                if times >= 3:
+                    cam_warn.append(f"运镜理由同一句用了 {times} 次（{top[:18]}…），等于没写动机")
+    except Exception:
+        cam_warn = []
+
+    return {"empty": empty, "weak": weak, "camera": cam_warn,
             "ok": not empty and not weak,
             "total": len(shots or [])}
 
