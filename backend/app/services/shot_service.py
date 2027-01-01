@@ -9499,13 +9499,14 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
             from .frame_qc import qc_frame as _qc_again
             cands: list[dict] = []
 
-            def _rec(p, r, sel=False):
+            def _rec(p, r, sel=False, locked=False):
                 return {"path": str(p), "score": int((r or {}).get("score") or 0),
                         "verdict": (r or {}).get("verdict") or "error",
                         "note": (r or {}).get("note") or "", "selected": sel,
-                        "_res": r}
+                        "_res": r, "_locked": locked}
 
-            cands.append(_rec(path, result.get("qc"), True))
+            # 第 1 张走的是主路径，已经过 _apply_frame_locks（锁脸 + 修手）
+            cands.append(_rec(path, result.get("qc"), True, locked=True))
             for k in range(2, _n_cand + 1):
                 update_progress(db, task, 0.96, f"候选 {k}/{_n_cand}（换种子重出，逐张质检）")
                 pk = dict(params)
@@ -9518,10 +9519,35 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                 _r = await _qc_again(db, shot, str(_p))
                 cands.append(_rec(_p, _r, False))
             best = max(cands, key=lambda c: (c["score"], c["verdict"] == "pass"))
+            # 【#429h】候选 2..N 是裸图（逐张上锁会 N 倍成本），所以当选中的是裸图时，
+            # 只对**选中的这一张**补一次锁脸/修手，再重新质检一次。
+            # 不这么做的话最终落库的是没修手的图——#429g 修掉的那个病在这里同样存在。
+            # 已知偏差：候选分数仍是在裸图上打的，上锁后可能变（所以补一次 qc 并覆盖分数）；
+            # 要让 N 张分数完全可比就得多付 N-1 次上锁，不值得。
+            if not best.get("_locked"):
+                update_progress(db, task, 0.962,
+                                f"选中候选补锁（锁脸 + 修手）→ 重新质检")
+                _bp, _fm4 = await _apply_frame_locks(
+                    db, task, shot, Path(best["path"]), params, frame_type,
+                    prog_face=0.965, prog_hand=0.968,
+                    prog_face_sub=0.970, prog_hand_sub=0.972)
+                best["path"] = str(_bp)
+                _record_frame(db, shot, frame_type, _bp, extra_meta=_fm4)
+                try:
+                    _r4 = await _qc_again(db, shot, str(_bp))
+                    if _r4:
+                        best["score_bare"] = best["score"]
+                        best["score"] = int((_r4 or {}).get("score") or 0)
+                        best["verdict"] = (_r4 or {}).get("verdict") or "error"
+                        best["note"] = (_r4 or {}).get("note") or ""
+                        best["_res"] = _r4
+                        best["qc_after_lock"] = True
+                except Exception as _e4:
+                    print(f"[#429h] 补锁后复检失败（保留原分数）：{_e4}", flush=True)
             for c in cands:
                 c["selected"] = (c["path"] == best["path"])
             shot.candidates_json = json.dumps(
-                [{kk: vv for kk, vv in c.items() if kk != "_res"} for c in cands],
+                [{kk: vv for kk, vv in c.items() if kk not in ("_res", "_locked")} for c in cands],
                 ensure_ascii=False)
             shot.first_frame_path = best["path"]
             shot.qc_status = (best["verdict"] or "error")[:12]

@@ -6387,12 +6387,12 @@ function SettingsModal({ open, onClose }) {
                     </label>
                   </div>
                 </CfgField>
-                <CfgField label="首帧修手（局部重绘）" hint="【#429e/#429f】首帧出完后，把「hand_qc 报出瑕疵」或「指缝窄于 0.16 的可疑手」按手框裁片重画一遍（20 步、不挂蒸馏）。可疑档是为「3 根手指被 21 点套成 5 指」这类几何上抓不到的手补的：它们不改变质检判死结论（不会触发重出），只决定值不值得花这 25 秒。代价：每只手 +20~30 秒，一集 24 镜通常 6~10 镜要修 ≈ 多 4~7 分钟。只修手框短边 ≥30px 的手（更小的手关键点不可信，重绘等于让模型凭空编指节）">
+                <CfgField label="首帧修手（局部重绘）" hint="【#429e/#429f】首帧出完后，把「hand_qc 报出瑕疵」或「指缝窄于 0.16 的可疑手」按手框裁片重画一遍（20 步、不挂蒸馏）。可疑档是为「3 根手指被 21 点套成 5 指」这类几何上抓不到的手补的：它们不改变质检判死结论（不会触发重出），只决定值不值得花这 25 秒。代价按「手数」算（#429h 实测）：约 2 只/镜 × 25 秒 = +50 秒/镜，一集 24 镜最多 +20 分钟，实测 ep2 整集 9 镜里 5 镜触发、共 12 只手。这一项的开销会被「质检不合格换种子重出」的波动掩盖（ep2 实测带修手 21.2 分钟 / 不带 27.7 分钟），所以别指望关掉它就能省下固定时长。只修手框短边 ≥30px 的手（更小的手关键点不可信，重绘等于让模型凭空编指节）">
                   <div className="cfg-switch-row">
                     <label className="cfg-switch">
                       <input type="checkbox" checked={cfg.accel?.hand_lock ?? false}
                         onChange={e => set('accel', 'hand_lock', e.target.checked)} />
-                      <span>{cfg.accel?.hand_lock ?? false ? '已启用（每手 +20~30s，含可疑手）' : '已关闭（手只出草图精度）'}</span>
+                      <span>{cfg.accel?.hand_lock ?? false ? '已启用（约 2 只/镜 × 25s ≈ +50s/镜，含可疑手）' : '已关闭（手只出草图精度）'}</span>
                     </label>
                   </div>
                 </CfgField>
