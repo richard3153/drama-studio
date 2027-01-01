@@ -132,7 +132,9 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
     # 【#403】开了脸区锁脸就不走链式接力：接力走的是 `chain_shot_frame`（另一条路径，
     # 以本镜上一版为底图），不会经过锁脸那一步，等于"批量里一半镜头没锁"。
     # 宁可慢一点，也保证口径一致：锁脸批次全部走独立生成。
-    if params.get("face_lock"):
+    # 【#429f】修手同理——`chain_shot_frame` 也不经过 hand_lock，开了修手还走接力
+    # 就是"一半镜头修、一半没修"。同一条理由，一并关掉链式。
+    if params.get("face_lock") or params.get("hand_lock"):
         use_chain = False
     # redo=True：不跳过已有首帧（换新管线/换模型后整集重出时用）
     redo = bool(params.get("redo"))
@@ -192,6 +194,9 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
                                                   "ipa_weight": params.get("ipa_weight"),
                                                   "face_lock": bool(params.get("face_lock")),
                                                   "face_lock_denoise": params.get("face_lock_denoise"),
+                                                  "hand_lock": bool(params.get("hand_lock")),
+                                                  "hand_lock_denoise": params.get("hand_lock_denoise"),
+                                                  "hand_lock_max": params.get("hand_lock_max"),
                                                   "candidates": n_cand}))
             else:
                 chained += 1
@@ -203,6 +208,16 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
                                               "ipa_weight": params.get("ipa_weight"),
                                               "face_lock": bool(params.get("face_lock")),
                                               "face_lock_denoise": params.get("face_lock_denoise"),
+                                              # 【#429f】这三项以前在这里被丢掉了：
+                                              # api 收下了 body.hand_lock、也写进了 task params，
+                                              # 但逐镜调用只搬了 face_lock 那几项，于是**批量
+                                              # 路径下修手开关是死的**（ep2 smoke 27.7 分钟
+                                              # 一次"手部局部重绘"都没出现过，9 镜 meta 里连
+                                              # hand_lock 键都没有）。单镜出图那条路是好的，
+                                              # 所以 #429e 的端到端验收没暴露它。
+                                              "hand_lock": bool(params.get("hand_lock")),
+                                              "hand_lock_denoise": params.get("hand_lock_denoise"),
+                                              "hand_lock_max": params.get("hand_lock_max"),
                                               "candidates": n_cand}))
         if err:
             failed.append({"shot_idx": sh.idx, "error": err})
