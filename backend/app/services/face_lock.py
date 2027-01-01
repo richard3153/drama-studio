@@ -249,6 +249,28 @@ def _square_crop(img: Image.Image, box, factor: float = FACE_CROP_FACTOR):
     return img.crop((x0, y0, x0 + side, y0 + side)), (x0, y0, side)
 
 
+def _edge_fade(mask: Image.Image, side: int, band_ratio: float = 0.12) -> Image.Image:
+    """给蒙版叠一层"到裁片边界的渐隐"，解决贴回后的**方块接缝**（#429b）。
+
+    为什么会出接缝：蒙版椭圆的纵向范围是"眉上 0.55h → 下巴下 1.42h"，脸框一大或机位一低，
+    椭圆的上下沿就会超过 768 的裁片高度，被裁片边界**截成直边**；贴回时那条直边两侧
+    分别是"重绘过的脸"和"原帧"，明暗/锐度不同 → 额头上一道横线、锁骨下一道横线，
+    整块脸像贴上去的。P47 ep2 s4 第二轮首帧（脸框 412×522）就是这么暴露的。
+
+    做法：乘一张边长 12% 的线性斜坡权重，让任何贴到裁片边缘的蒙版自己淡出到 0。
+    """
+    import numpy as np
+    band = max(4, int(side * band_ratio))
+    m = np.asarray(mask, dtype=np.float32) / 255.0
+    ramp = np.linspace(0.0, 1.0, band, dtype=np.float32)
+    w = np.ones((side, side), dtype=np.float32)
+    w[:band, :] *= ramp[:, None]
+    w[-band:, :] *= ramp[::-1][:, None]
+    w[:, :band] *= ramp[None, :]
+    w[:, -band:] *= ramp[::-1][None, :]
+    return Image.fromarray((m * w * 255.0).clip(0, 255).astype(np.uint8))
+
+
 def _paste_back(frame: Image.Image, info, gen: Image.Image, box=None) -> Image.Image:
     x0, y0, side = info
     # 【#403i】脸区只有一两百像素，重绘是在 848 上做的，等于把 5–7× 放大后的图又缩回去：
@@ -263,17 +285,26 @@ def _paste_back(frame: Image.Image, info, gen: Image.Image, box=None) -> Image.I
     # 改成按**脸框**画椭圆：横向 ±0.42w，纵向从"眉上 0.55h"到"下巴下 0.42h"，只在头上。
     if box:
         bx, by, bw, bh = box
-        ex0 = bx - bw * 0.42 - x0
-        ex1 = bx + bw * 1.42 - x0
-        ey0 = by - bh * 0.55 - y0
-        ey1 = by + bh * 1.42 - y0
-        ImageDraw.Draw(mask).ellipse((ex0, ey0, ex1, ey1), fill=255)
+        # 【#429b】椭圆必须**整个装进裁片**，否则会被裁片边界截成直线，贴回就出现方块接缝。
+        # 旧写法直接按脸框算 (bx±0.42w, by-0.55h..by+1.42h)：脸框 412×522 时椭圆高 1.97h≈1029px，
+        # 远超 768 的裁片 → 上下都被截平，P47 ep2 s4 第 2 轮首帧额头与锁骨各出现一条横线。
+        # 现在按比例收到裁片内（脸本来就在裁片中央，缩一点仍盖住五官），中心再夹进安全区。
+        pad = max(4, int(side * 0.06))
+        ew = min(bw * 1.84, side - 2 * pad)
+        eh = min(bh * 1.97, side - 2 * pad)
+        cx = (bx + bw / 2) - x0
+        cy = (by + bh / 2) - y0
+        cx = min(max(cx, pad + ew / 2), side - pad - ew / 2)
+        cy = min(max(cy, pad + eh / 2), side - pad - eh / 2)
+        ImageDraw.Draw(mask).ellipse((cx - ew / 2, cy - eh / 2, cx + ew / 2, cy + eh / 2), fill=255)
         mask = mask.filter(ImageFilter.GaussianBlur(max(1.5, bh * 0.16)))
     else:
-        ImageDraw.Draw(mask).ellipse(
-            (int(side * FACE_MASK_PAD), int(side * FACE_MASK_PAD),
-             side - int(side * FACE_MASK_PAD), side - int(side * FACE_MASK_PAD)), fill=255)
+        ImageDraw.Draw(mask).ellipse((int(side * FACE_MASK_PAD), int(side * FACE_MASK_PAD),
+                                      side - int(side * FACE_MASK_PAD),
+                                      side - int(side * FACE_MASK_PAD)), fill=255)
         mask = mask.filter(ImageFilter.GaussianBlur(max(1, side * FACE_MASK_BLUR)))
+    # 【#429b】贴到裁片边缘的蒙版一律淡出，否则大脸框/低机位时会留下方块接缝
+    mask = _edge_fade(mask, side)
     base = frame.convert("RGB").copy()
     softened = g.filter(ImageFilter.UnsharpMask(radius=1.0, percent=100, threshold=3))
     # 【#403j】留一点点原脸进结果（12%）：抹掉的是放大带来的点噪声，但**不加权的全替换**
