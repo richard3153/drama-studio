@@ -5076,6 +5076,16 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
             "10. 每镜头3-6秒（用户口径，3-8 秒已废）；",
             "10. 每镜头6-8秒（慢节奏档：每分钟 6-10 镜，宁少勿碎）；",
         )
+        # 【#427】台词密集的场次：允许一镜两句台词（同一场景内衔接对话），
+        # 写成两行（每行一条「角色（语气）：台词」）即被配音/字幕按两句处理。
+        # 不写这条，LLM 会为每句台词各开一镜，18 镜/集根本装不进 60 秒。
+        _cut_rules += (
+            "\n16. 【慢节奏·一镜两句】同一场景里的连续对话可以并进一镜："
+            "dialogue 写成两行（换行分隔），每行一条「角色（语气）：台词」，"
+            "整镜时长按两句词的总字数算（3 字/秒 + 1 秒起拍）。"
+            "两句由不同角色说出时，景别用中景（两人同框），不要用特写/近景；"
+            "一镜最多两句，不许三句以上。\n"
+        )
     asset_lines = (
         "【已确认角色资产（镜头 characters 只能引用以下名字或列入 new_characters）】\n" +
         ("\n".join(f"- {c['name']}: {c['look']}" for c in assets["characters"]) or "（无）") +
@@ -8242,7 +8252,8 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     # 放在组装提示词之前，否则提示词读到的是没收口的旧值。
     from . import post_pipeline
     _ppr = post_pipeline.finalize(all_shots, pace=str(params.get("pace") or ""),
-                                  target_sec=int(params.get("target_seconds") or 0))
+                                  target_sec=int(params.get("target_seconds") or 0),
+                                  target_shots=int(_tsh or 0))
     # 【#388】切镜理由兜底：必须在审计之前，否则 no_why 仍是 25/25 的无效报告
     _why_n = _backfill_why(all_shots)
     if _why_n:

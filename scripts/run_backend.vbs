@@ -7,10 +7,12 @@
 ' traceback and no Windows Application Error event - the queue then sits on
 ' "running" until someone restarts by hand.
 '
-' 2026-11-28: 这里**不要**用 WMI 查进程来判断"是否正在启动"——实测从计划任务
-' 里跑 wscript 时那条查询会把脚本卡住 5 分钟（任务状态 Running、后续每分钟的
-' 触发全被 IgnoreNew 拒掉，后端始终没人拉起）。改用纯文件时间戳：启动后 90 秒
-' 内的重复触发直接退出。两次触发挤在一起时，抢输的那个也不会变成僵尸实例。
+' 2026-11-28: Do NOT use WMI process queries to detect "starting up".
+' From a scheduled-task wscript context that query hung for 5 minutes
+' (task stuck Running, later per-minute triggers dropped by IgnoreNew,
+' backend never came up). Use the file timestamp instead: exit if a trigger
+' lands within the marker grace window. The loser of two concurrent
+' triggers does not become a zombie instance either.
 Option Explicit
 
 Dim sh, fso, base, logPath, marker, http, cmd
@@ -31,7 +33,7 @@ Function IsUp()
 End Function
 
 Function PortBusy()
-  ' 只看端口有没有人在听，不问它答得快不快。
+  ' Only check whether the port is listening; do not care if it answers fast.
   Dim e
   On Error Resume Next
   Set e = sh.Exec("cmd /c netstat -ano -p TCP | findstr LISTENING | findstr :8766")
@@ -47,12 +49,14 @@ If IsUp() Then
   WScript.Quit 0
 End If
 
-' 2026-12-29（P45 现场）：**活着但忙**的后端不能被当成死的。
-' 出图/出视频时 uvicorn 事件循环被同步任务占住，/api/system 可能几百毫秒到几秒不答，
-' IsUp() 于是判 false，watchdog 每分钟起一个新实例；新实例绑 8766 必然失败退出，
-' 但它在**启动阶段**会做「把遗留 running 任务标成 interrupted」——于是正在跑的任务
-' 被自家人一分钟杀一次（P45 首帧批量连挂三次、每次都停在 s2 合成就是这个）。
-' 端口在听 = 有实例活着 → 直接退出，绝不落 startup 逻辑。
+' 2026-12-29 (P45 incident): a live-but-busy backend must not be treated as dead.
+' During image/video generation the uvicorn event loop is held by a synchronous
+' task and /api/system may take hundreds of ms to several seconds to answer;
+' IsUp() then returns false and the watchdog spawns a new instance every minute.
+' The new instance fails to bind 8766 and exits, but during its startup it marks
+' leftover running tasks as interrupted - a live task gets killed once a minute
+' by our own watchdog (P45 first-frame batch hung three times, stuck at s2).
+' Port listening = an instance is alive -> exit now, do not run startup logic.
 If PortBusy() Then
   WScript.Quit 0
 End If
@@ -63,13 +67,13 @@ If fso.FileExists(marker) Then
   End If
 End If
 
-' 打时间戳（已存在就改写内容，mtime 随之刷新）
+' Touch the marker (rewrite content if it exists; mtime refreshes).
 Dim f
 Set f = fso.OpenTextFile(marker, 2, True)
 f.Write Now
 f.Close
 
-' 日志超过 8MB 就轮转一次，避免无限增长拖慢写入
+' Rotate the log once it exceeds 8MB so it does not grow forever.
 If fso.FileExists(logPath) Then
   If fso.GetFile(logPath).Size > 8 * 1024 * 1024 Then
     fso.MoveFile logPath, base & "\uvicorn_out.log.old"

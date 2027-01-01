@@ -4179,8 +4179,14 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
             _n = len(json.loads(shot.characters_json or "[]"))
         except Exception:
             _n = 1
-        _comp = ("extreme close-up on the face, the face fills most of the frame, "
-                 "shallow depth of field, no full body" if _n <= 1 else
+        # 【#425f】原句 "extreme close-up on the face, the face fills most of the frame,
+        # no full body" 会把背景一起抹掉：P47 ep1 s3/s7（近景·林霄）出来就是一张灰底
+        # 正脸胸像，接在 s1/s2 的悬崖全景后面，像翻证件照。现在只保留"脸是主体"，
+        # 但明确要求头后的空间仍在，并否掉棚拍白底——近景本来就不该是无环境的大头。
+        _comp = ("close-up framing, the face is the subject, shallow depth of field, "
+                 "the space behind the head stays readable in soft focus, "
+                 "natural environment behind the character, not a plain studio backdrop, "
+                 "no full body" if _n <= 1 else
                  "tight close-up, both characters large in frame, upper bodies only, "
                  "no full body")
         prompt = _insert_comp(prompt, _comp)
@@ -4819,7 +4825,25 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         "one hand only", "hand only"))
     _local_shot = (any(k in _sz_raw for k in ("特写", "close", "detail")) and _nchar_all < 2) \
         or _partframe
+    # 【#427】合镜会系统性地造出"一镜两人对话"的镜，而"先出单人再合成"这条通道
+    # 要求**每个角色都有立绘参考图**，缺一个就直接抛
+    # 「角色「弟子」没有面部/立绘参考图，无法先出单人」——整镜首帧失败。
+    # 合镜本身不丢内容，不该因为一个新配角还没配图就整镜出不来：缺图就降级成
+    # 整镜单图（该角色只靠文字描述），并留一条日志说明质量代价。
+    _mc_ok = True
     if _nchar_all >= 2 and frame_type == "first" and not init and not _local_shot \
+            and _p.get("multi_compose") is not False and _p.get("multi_compose") != False:
+        try:
+            _nm_all = [str(x).strip() for x in json.loads(shot.characters_json or "[]")
+                       if str(x).strip()]
+        except Exception:
+            _nm_all = []
+        _no_ref = [nm for nm in _nm_all[:2] if nm and not _refs_for_name(db, shot, nm)]
+        if _no_ref:
+            _mc_ok = False
+            print(f"[#427] s{shot.idx} 跳过双人合成：{'、'.join(_no_ref)} 还没有立绘参考图"
+                  f"（新角色先出立绘才能上双人镜；本镜降级为整镜单图）", flush=True)
+    if _mc_ok and _nchar_all >= 2 and frame_type == "first" and not init and not _local_shot \
             and _p.get("multi_compose") is not False and _p.get("multi_compose") != False:
         return await _qwen_multi_compose(db, task, shot, project, prompt=prompt, neg=neg,
                                          frame_type=frame_type, save_root=save_root,

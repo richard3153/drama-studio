@@ -324,7 +324,8 @@ def enforce_scale_contract(shots: list[dict]) -> dict:
             "size_ladder": ladder}
 
 
-def finalize(shots: list[dict], pace: str = "", target_sec: int = 0) -> dict:
+def finalize(shots: list[dict], pace: str = "", target_sec: int = 0,
+             target_shots: int = 0) -> dict:
     """运镜终审 + 景别单一权威 + 开场景别闸。在所有"改字段"的层之后、组装提示词之前调用一次。"""
     # 先做开场镜放开：它改的是 shot_size，必须在下方"framing_start 由 shot_size 派生"之前跑，
     # 否则派生出来的还是旧景别。
@@ -378,7 +379,7 @@ def finalize(shots: list[dict], pace: str = "", target_sec: int = 0) -> dict:
                 slot_synced += 1
     # 【#426】节奏档：慢节奏档在这里把每镜时长按景别抬到 6-8 秒（附件 6-10 镜/分钟口径）。
     # 必须放在景别执法之后——抬时长按最终景别取值，else 会按被改之前的景别算。
-    _pace = apply_pace(shots, pace, target_sec=target_sec)
+    _pace = apply_pace(shots, pace, target_sec=target_sec, target_shots=target_shots)
     return {"cam_clause_stripped": cam_stripped, "frame_aligned": frame_fixed,
             "end_cleared": end_cleared, "size_opened": opened,
             "slot_synced": slot_synced, "cam_text_synced": cam_text_synced,
@@ -403,17 +404,207 @@ def _cn_len(text: str) -> int:
     return len(s)
 
 
-def apply_pace(shots: list[dict], pace: str = "", target_sec: int = 0) -> dict:
+# ---------------------------------------------------------------- 合镜（#427）
+#
+# 慢节奏档把每镜抬到 6-8 秒后，台词密集的集根本装不进 60 秒：P47 ep2 有 9 句台词
+# （9 个台词镜一个都不能删，删了配音和字幕就错位）+ 9 个无台词镜，抬完 18 镜 = 108 秒，
+# 删过场镜只能删到 14 镜，仍超。而附件口径要的是「6-10 镜/分钟」——**镜数**得下来。
+#
+# 唯一不丢内容的解法是合镜：把相邻两镜并成一镜，让两句台词装进同一个镜里。
+# 下游链路本来就是支持的，不用改配音/字幕：
+#   - voice_service._parse_lines 按 [\n；;] 切分 → 一镜写两行台词 = 两句词；
+#   - edit_edl._lines_of 用行号 j 生成 p{pid}_e{eid}_s{idx}_vo{j}.mp3 → 天然一镜两条 vo；
+#   - 字幕 line_plan 逐行累加 → 两句词在同一镜里先后上屏。
+# 所以合镜只是"少切一刀"，声音、字幕、时长都对得上。
+_MERGE_MAX_SEC = 12      # 合镜后单镜上限：两句台词 ≈ 9-12 秒，再长就成了"一镜到底"
+_MERGE_MAX_LINES = 2     # 合镜后单镜台词行数上限：两句一镜，三句以上观众会觉得"人在自言自语"
+_MERGE_ACT_MAX = 46      # 合并后的动作句上限（提示词预算里动作槽的长度）
+
+# 景别从近到远的序（数字越大越近）。两句不同角色的台词并进一镜时要退到中景，
+# 否则一镜里"执事说完林霄接话"全落在一张近景脸上，另一个说话的人根本没入画。
+_SIZE_RANK = {"大特写": 5, "特写": 4, "近景": 3, "中近景": 3, "中景": 2, "全景": 1, "远景": 0}
+
+
+def _speaker(line: str) -> str:
+    """台词行的说话人（去掉语气括号与冒号）。"""
+    head = line.split("：", 1)[0] if "：" in line else ""
+    return re.sub(r"[（(][^）)]*[）)]", "", head).strip()
+
+
+def _dlg_lines(dialogue: str) -> list[str]:
+    """按下游 TTS 的口径拆台词行（与 voice_service._parse_lines 一致）。"""
+    return [x.strip() for x in re.split(r"[\n；;]+", dialogue or "") if x.strip()]
+
+
+def _dlg_body(line: str) -> str:
+    return line.split("：", 1)[-1] if "：" in line else line
+
+
+def _merged_sec(dialogue: str) -> int:
+    """合并后时长：正文 3 字/秒 + 1 秒起拍 + 每多一句 1 秒呼吸，夹 6~12 秒。"""
+    lines = _dlg_lines(dialogue)
+    if not lines:
+        return 7
+    chars = sum(_cn_len(_dlg_body(x)) for x in lines)
+    sec = -(-chars // 3) + 1 + (len(lines) - 1)
+    return max(6, min(_MERGE_MAX_SEC, sec))
+
+
+def _is_scene_edge(shots: list[dict], i: int, which: str) -> bool:
+    """i 是不是本场第一个/最后一个正片镜（建置镜与落点镜不许被合并掉）。"""
+    scene = str(shots[i].get("scene_no"))
+    peers = [k for k, s in enumerate(shots)
+             if str(s.get("scene_no")) == scene
+             and not str(s.get("card_kind") or "").strip()]
+    if not peers:
+        return False
+    return i == (peers[0] if which == "first" else peers[-1])
+
+
+def _pick_merge_pair(shots: list[dict]):
+    """挑一对最该合的相邻镜 → (宿主, 被并入的镜, 代价, 省下的秒数)。
+
+    代价排序（小者优先）：两镜都无台词 0 < 一有一无 1 < 两镜都有台词 2。
+    先合"没词的"是因为零风险；台词镜只在前面都合不动时才动，且两句词都留着。
+    宿主永远是**有台词的那一镜**：台词必须落在看得见说话人的景别上，
+    把词塞进远景空镜，观众只会觉得口型对不上。
+    """
+    best = None
+    for i in range(len(shots) - 1):
+        a, b = shots[i], shots[i + 1]
+        if str(a.get("card_kind") or "").strip() or str(b.get("card_kind") or "").strip():
+            continue
+        # 不跨场：跨场合镜等于把两个空间缝进一镜，转场语感全没了
+        if str(a.get("scene_no")) != str(b.get("scene_no")):
+            continue
+        la, lb = _dlg_lines(a.get("dialogue")), _dlg_lines(b.get("dialogue"))
+        if la and lb:
+            cost = 2
+            host, victim = (a, b) if int(a.get("duration") or 0) >= int(b.get("duration") or 0) else (b, a)
+        elif la:
+            cost, host, victim = 1, a, b
+        elif lb:
+            cost, host, victim = 1, b, a
+        else:
+            cost, host, victim = 0, a, b
+        # 台词行数上限：两句台词一镜是设计上限。再往上合就成一镜四句，
+        # 画面十几秒不动、声音一直说，比"碎切"更难看（P47 ep2 预演实测过）。
+        if len(_dlg_lines(host.get("dialogue")) + _dlg_lines(victim.get("dialogue"))) > _MERGE_MAX_LINES:
+            continue
+        # 只有「本场首镜被合并掉」要禁：那等于把这场怎么进来的建置镜吃了，
+        # 场与场之间立刻变成硬跳。本场末镜可以并进去——动作会跟着留在这镜里，
+        # 时间点和"这一场怎么收"都没丢，只是少切了一刀。
+        vi = next(k for k, s in enumerate(shots) if s is victim)
+        if _is_scene_edge(shots, vi, "first"):
+            continue
+        dlg = "\n".join(_dlg_lines(host.get("dialogue")) + _dlg_lines(victim.get("dialogue")))
+        sec = _merged_sec(dlg)
+        if sec > _MERGE_MAX_SEC:
+            continue
+        gain = int(host.get("duration") or 0) + int(victim.get("duration") or 0) - sec
+        if gain < 0:
+            continue
+        key = (cost, -gain)
+        if best is None or key < best[0]:
+            best = (key, host, victim)
+    return (best[1], best[2]) if best else None
+
+
+def _merge_two(host: dict, victim: dict) -> dict:
+    """把 victim 并进 host：台词两行、动作接续、角色取并集。原地改 host。"""
+    la, lb = _dlg_lines(host.get("dialogue")), _dlg_lines(victim.get("dialogue"))
+    lines = la + lb
+    if lines:
+        host["dialogue"] = "\n".join(lines)
+        host["duration"] = _merged_sec(host["dialogue"])
+        # 两句词不是同一个人说的 → 退到中景（越肩双人），让两个说话人都在画里；
+        # 同一个人连说两句则保持原景别（近景/特写都成立）。
+        spk = {_speaker(x) for x in lines if _speaker(x)}
+        if len(spk) > 1:
+            size = str(host.get("shot_size") or "").strip()
+            if _SIZE_RANK.get(size, 2) > 2 or not size:
+                host["shot_size"] = "中景"
+                if str(host.get("framing_start") or "").strip():
+                    host["framing_start"] = "中景"
+    else:
+        host["duration"] = _merged_sec("")
+    ha = str(host.get("subject_action") or host.get("action") or "").strip()
+    va = str(victim.get("subject_action") or victim.get("action") or "").strip()
+    if va and va != ha:
+        joined = (ha.rstrip("。；; ") + "；随后 " + va) if ha else va
+        host["subject_action"] = joined[:_MERGE_ACT_MAX]
+    _cv: list[str] = []
+    for x in list(host.get("characters") or []) + list(victim.get("characters") or []):
+        if x and x not in _cv:
+            _cv.append(x)
+    if _cv:
+        host["characters"] = _cv
+    note = str(host.get("qc_note") or "").strip()
+    tag = f"合镜:s{host.get('idx')}+s{victim.get('idx')}"
+    host["qc_note"] = (note + " / " + tag).strip(" /") if note else tag
+    return host
+
+
+def _merge_for_pace(shots: list[dict], target_sec: int, target_shots: int = 0) -> int:
+    """反复合镜，直到**时长和镜数都装得下**（或再也合不动）。返回合掉几刀。
+
+    两个指标要一起看：只压时长的话，短句镜合完了、长句镜一秒不让，
+    结果时长刚好 59 秒却有 12 镜——每镜只有 5 秒，还是"碎"。附件口径要的是
+    「每分钟 6-10 镜」，所以镜数也得进停止条件（`target_shots` 取 9 时上限放到 10）。
+    """
+    tgt = int(target_sec or 0)
+    if tgt <= 0:
+        return 0
+    cap = max(2, int(round(int(target_shots) * 1.15))) if int(target_shots or 0) > 0 else 0
+    merged = 0
+    for _ in range(60):           # 安全上限：一集不可能合 60 刀
+        body = [s for s in shots if not str(s.get("card_kind") or "").strip()]
+        if not body:
+            break
+        sec_ok = sum(int(s.get("duration") or 0) for s in body) <= tgt * 1.02
+        shot_ok = (not cap) or len(body) <= cap
+        if sec_ok and shot_ok:
+            break
+        pair = _pick_merge_pair(shots)
+        if not pair:
+            break
+        host, victim = pair
+        _merge_two(host, victim)
+        shots[:] = [s for s in shots if s is not victim]
+        merged += 1
+    return merged
+
+
+def _renumber(shots: list[dict]) -> None:
+    """合镜后镜号重排：正片从 1 开始、片头卡固定 0（`episode_cards` 的约定）。
+
+    两点都不能省：
+    - 不重排会跳号（s4 合进 s3 → 空号），首帧/配音文件名按 idx 生成，
+      前端分镜表里会显示成"少了一镜"，排查时全是噪音；
+    - 起点必须是 1，不能是 0：片头集数卡固定占 idx=0（episode_cards.ensure），
+      正片若也从 0 起就会和卡撞号，落库变两条同 idx 的记录。
+    """
+    nxt = 1
+    for s in shots:
+        if str(s.get("card_kind") or "").strip() == "open":
+            s["idx"] = 0
+            continue
+        s["idx"] = nxt
+        nxt += 1
+
+
+def apply_pace(shots: list[dict], pace: str = "", target_sec: int = 0,
+               target_shots: int = 0) -> dict:
     """节奏档校正（#426）。std = 现状不动；slow = 每镜按景别抬到 6-8 秒。
 
     台词镜按 3 字/秒 + 1 秒呼吸（与既有 TTS 口径一致），下限 6 秒、上限 10 秒。
     集数卡（card_kind 非空）不参与——卡面时长由 episode_cards 自己管。
 
     `target_sec`（目标集长，秒）：慢节奏档把镜抬长之后**很容易冲破一集时长**
-    （P47 ep2 实测：18 镜 × 6s = 108s，一集两分钟）。给了目标时长就在这里兜底——
-    先删「无台词的过场镜」（insert / transition / atmosphere，且不是本场首末镜），
-    删到装得下为止；台词镜一律不动（删一句台词，配音和字幕立刻对不上）。
-    仍装不下就按比例收敛到 4 秒下限，并把欠账如实写进返回值。
+    （P47 ep2 实测：18 镜 × 6s = 108s，一集两分钟）。给了目标时长就在这里兜底，顺序是
+    「先合镜 → 再删无台词过场镜 → 最后才压时长」，因为合镜不丢内容，压时长会把节奏压回碎切。
+    台词镜永远排最后压：删一句台词，配音与字幕立刻对不上。
+    `target_shots`（目标镜数）：合镜的第二个停止条件（#427），不给就只按时长收。
     """
     if (pace or "").strip().lower() != PACE_SLOW:
         return {}
@@ -447,6 +638,15 @@ def apply_pace(shots: list[dict], pace: str = "", target_sec: int = 0) -> dict:
     except (TypeError, ValueError):
         tgt = 0
     if tgt > 0 and total > tgt * 1.10:
+        # ① 合镜（最优先）：两镜并一镜，台词一句不丢、动作一句不丢，只是少切一刀。
+        merged = _merge_for_pace(shots, tgt, target_shots)
+        if merged:
+            out["pace_merged"] = merged
+            out["pace_total_sec"] = sum(
+                int(s.get("duration") or 0) for s in shots
+                if not (str(s.get("card_kind") or "")).strip())
+            out["pace_target_sec"] = tgt
+        # ② 删无台词的过场镜
         trimmed, cut_sec = _slim_for_pace(shots, tgt)
         if trimmed:
             out["pace_trimmed"] = trimmed
@@ -466,11 +666,20 @@ def apply_pace(shots: list[dict], pace: str = "", target_sec: int = 0) -> dict:
             if total2 > tgt * 1.05:
                 out["pace_over_sec"] = total2 - tgt
             out["pace_target_sec"] = tgt
+        # 合过镜或删过镜之后统一重排镜号（正片 1 起、片头卡 0）：中间跳号会让
+        # 首帧/配音文件名对不上号，分镜表也会显示成"少了几个镜"。
+        if out.get("pace_merged") or out.get("pace_trimmed"):
+            _renumber(shots)
     return out
 
 
 def _shrink_to_target(shots: list[dict], target_sec: int) -> int:
-    """把超长的一集压回目标时长：先压无台词镜（下限 3s），再压台词镜（下限 4s）。"""
+    """把超长的一集压回目标时长：先压无台词镜（下限 3s），再压台词镜。
+
+    【#427】台词镜的下限不再写死 4 秒：合镜之后一镜里可能有两句词（30 字以上），
+    硬压到 4 秒就等于让演员 7 字/秒念台词，配音一定会溢出画面。下限改成
+    「按字数念得完的时长」（4 字/秒 + 1 秒起拍 + 每多一句 1 秒），压不动就如实报欠账。
+    """
     body = [s for s in shots if not (str(s.get("card_kind") or "")).strip()]
     if not body:
         return 0
@@ -502,11 +711,24 @@ def _shrink_to_target(shots: list[dict], target_sec: int) -> int:
             keep = room / float(dsec)
             for s in dlg:
                 cur = int(s.get("duration") or 0)
-                new = max(4, min(cur, int(round(cur * keep))))
+                new = max(_dlg_min_sec(s), min(cur, int(round(cur * keep))))
                 if new != cur:
                     s["duration"] = new
                     changed += 1
     return changed
+
+
+def _dlg_min_sec(shot: dict) -> int:
+    """台词镜的压缩下限：按字数算"这句词念得完"的最短时长（4 字/秒，已比 3 字/秒紧）。
+
+    合镜之后一镜可能有两句词，4 秒根本念不完；压过了配音会溢出到下一镜，
+    声音和画面对不上比"超时长"严重得多。
+    """
+    lines = _dlg_lines(shot.get("dialogue"))
+    if not lines:
+        return 3
+    chars = sum(_cn_len(_dlg_body(x)) for x in lines)
+    return max(4, -(-chars // 4) + 1 + (len(lines) - 1))
 
 
 # 慢节奏档兜底时可以丢的过场镜（task 取值见 shot_pipeline 的镜头表口径）
@@ -577,6 +799,8 @@ def report(r: dict) -> str:
     if r.get("pace_shot_changed"):
         bits.append(f"慢节奏抬时长 {r['pace_shot_changed']} 镜"
                     f"（合计 {r.get('pace_total_sec', 0)}s）")
+    if r.get("pace_merged"):
+        bits.append(f"合镜 {r['pace_merged']} 刀（两句台词并进一镜，不删词）")
     if r.get("pace_trimmed"):
         bits.append(f"慢节奏删过场镜 {r['pace_trimmed']} 镜")
     if r.get("pace_shrunk"):

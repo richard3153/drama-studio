@@ -41,9 +41,16 @@ def edl_path(pid: int, eid: int) -> Path:
 # ---------------------------------------------------------------- 构建
 
 def _lines_of(pid: int, eid: int, shot) -> list[dict]:
-    """台词行 + 对应配音文件名。配音没生成时 vo_dur 留空，渲染阶段会报缺文件。"""
+    """台词行 + 对应配音文件名。配音没生成时 vo_dur 留空，渲染阶段会报缺文件。
+
+    【#427】改用 `_dialogue_jobs` 而不是 `_parse_lines`：TTS 是按 `_dialogue_jobs`
+    （已经滤掉「（无）」和纯标点行）编号 `vo{j}.mp3` 的，这里若用 `_parse_lines`
+    的原始行号去要文件就会错位——P47 ep2 s9 的台词是「执事（审视）：...」，
+    TTS 跳过不生成 vo0，成片却来要 s9#vo0，直接报"缺少配音文件"。
+    合镜之后一镜会有两行台词，这条口径更不能错。
+    """
     out = []
-    for j, (who, _tone, text) in enumerate(vs._parse_lines(shot.dialogue or "")):
+    for j, (who, _tone, text) in enumerate(vs._dialogue_jobs(shot.dialogue or "")):
         out.append({
             "who": who, "text": text,
             "vo": f"p{pid}_e{eid}_s{shot.idx}_vo{j}.mp3",
