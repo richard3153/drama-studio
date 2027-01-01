@@ -4545,6 +4545,72 @@ def update_shot(sid: int, body: ShotUpdate):
         return _shot_dict(s)
 
 
+@router.get("/shots/{sid}/camera-suggest")
+def camera_suggest(sid: int, alt: int = 0, apply: bool = False):
+    """运镜建议（纯规则、零 LLM）：把「组合运镜」从死字段变成点一下就能用。
+
+    【#429l】模型两轮实拆 26 镜从不填 `camera_move2`，而相邻字段没有可信派生源，
+    硬凑就是臆造。故改为人在镜头上点一下，由 `camera_suggest.suggest()` 出候选：
+    语境（有无台词/人数/景别/拍点/时长/是否场首镜）→ 主运镜 + 第二段，附中文由头。
+
+    - `alt`  ：0=推荐，1..n=备选（前端连点换一个）
+    - `apply`：True 时直接写回镜头卡（camera_move/camera_move2/camera_speed），
+              并按位移型运镜重算 needs_end_frame，再重算本集提示词
+    """
+    from .services import camera_suggest as cs
+    with SessionLocal() as db:
+        s = db.get(Shot, sid)
+        if not s:
+            raise HTTPException(404, "镜头不存在")
+        rows = (db.query(Shot).filter(Shot.episode_id == s.episode_id)
+                .order_by(Shot.idx.asc(), Shot.id.asc()).all())
+        ep_shots = [_shot_dict(r) for r in rows]
+        i = next((k for k, r in enumerate(rows) if r.id == s.id), 0)
+        prev = ep_shots[i - 1] if i > 0 else None
+        rep = cs.suggest(_shot_dict(s), ep_shots=ep_shots, prev_shot=prev)
+
+    # 备选切换：只换主运镜，第二段按新主运镜重算（前端"再点一下"走这条）
+    alts = rep.get("alts") or []
+    if alt > 0 and alts:
+        pick = alts[(alt - 1) % len(alts)]
+        with SessionLocal() as db:
+            d2 = _shot_dict(db.get(Shot, sid))
+        d2["camera_move"] = pick["v"]
+        rep2 = cs.suggest(d2, ep_shots=[{**x, "camera_move": (pick["v"] if x["id"] == sid
+                                                            else x["camera_move"])}
+                                        for x in ep_shots], prev_shot=prev)
+        rep2["why"] = [f"备选：{pick['v']}（{pick['why']}）"] + rep2.get("why", [])
+        rep = rep2
+
+    if not apply:
+        return rep
+
+    with SessionLocal() as db:
+        s3 = db.get(Shot, sid)
+        a = rep["applied"]
+        s3.camera_move = a["camera_move"]
+        s3.camera_move2 = a["camera_move2"] or ""
+        if a.get("speed"):
+            s3.camera_speed = a["speed"]
+        s3.needs_end_frame = 1 if ((s3.camera_move or "固定") in MOVING_CAMERA
+                                   or (s3.character_path or "").strip()) else 0
+        db.commit()
+        ep = db.get(Episode, s3.episode_id)
+        n = 0
+        if ep and not rep.get("noop"):     # 已经是这个值就别白跑一次重算
+            p = db.get(Project, ep.project_id)
+            # 【#429l】只重算本镜：整集重算实测 33s（P48 26 镜），而"点一下"是交互动作。
+            # 单镜走同一套 render，结果与整集重算的该镜逐字一致（探针 H 段断言）。
+            n = script_service.reassemble_episode_prompts(
+                db, ep.id, ep.project_id, (p.style_preset if p else "") or "anime_2d",
+                bool(p.lifelike), bool(p.lifelike_full), only_shot_id=s3.id)
+        db.refresh(s3)
+        out = _shot_dict(s3)
+        out["reassembled"] = n
+        out["suggest"] = rep
+        return out
+
+
 @router.get("/shots/{sid}/refs")
 def shot_refs(sid: int):
     """镜头参考溯源：本镜首帧/视频生成时实际引用的资产图 + 全部候选（调整窗口用）。

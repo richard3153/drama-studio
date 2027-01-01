@@ -1736,6 +1736,10 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
   // 留在界面上等于骗人。九宫格拼版仍走 SDXL，锁脸强度因此保留。
   const [refsFor, setRefsFor] = useState(null)   // 正在看参考溯源的 shotId
   const [refsData, setRefsData] = useState(null)
+  // 【#429l】运镜建议：shotId -> {primary, combo, why[], alt}
+  // 模型两轮 26 镜从不填 camera_move2，且没有可信派生源，所以改成"人点一下"：
+  // 后端纯规则出候选并直接写回，这里的 state 只负责把由头显示出来。
+  const [camSug, setCamSug] = useState({})
   const isAnime = !styleLock || /anime|paint|国潮|动漫|水墨|美漫|日系|古风/.test(styleLock)
 
   const gen = async (id, kind, body) => {
@@ -1762,8 +1766,24 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
       setGenMsg(`接力任务 #${r.task_id} 已入队（本镜 → 下一镜首帧，denoise 0.35 保留构图光影），完成后点「刷新」`)
     } catch (e) { setGenMsg('接力失败：' + e.message) }
   }
-  const extendVideo = async (id) => {
+  // 【#429l】点一下出运镜：纯后端规则（零 LLM），apply=1 直接写回镜头卡并重算本集提示词。
+  // 连点同一按钮 = 换下一个备选（alt 递增），由头显示在镜头卡的灰字里。
+  const suggestCam = async (id) => {
+    const prev = camSug[id]
+    const alt = prev ? ((prev.alt || 0) + 1) % Math.max(1, (prev.alts || []).length + 1) : 0
     try {
+      const r = await get(`/shots/${id}/camera-suggest?apply=1&alt=${alt}`)
+      const rep = r.suggest || r
+      setShots(rows => rows.map(x => x.id === id ? {
+        ...x, camera_move: r.camera_move, camera_move2: r.camera_move2,
+        camera_speed: r.camera_speed, needs_end_frame: r.needs_end_frame,
+      } : x))
+      setCamSug(m => ({ ...m, [id]: { ...rep, alt } }))
+      setGenMsg(`运镜已套用：${rep.primary}${rep.combo ? ' + ' + rep.combo : ''}`
+        + `（${(rep.why || [])[0] || '按语境规则'}）｜再点一次换备选`)
+    } catch (e) { setGenMsg('运镜建议失败：' + e.message) }
+  }
+  const extendVideo = async (id) => {    try {
       const r = await post(`/shots/${id}/extend-video`, { seconds: 3 })
       setGenMsg(`续写任务 #${r.task_id} 已入队（提视频末帧 → 续写 3 秒 → 无损拼接），完成后点「刷新」`)
     } catch (e) { setGenMsg('续写失败：' + e.message) }
@@ -2332,6 +2352,19 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                     <option value="">+运镜</option>
                     {CAMERA_MOVES.filter(m => m !== '固定' && m !== s.camera_move).map(m => <option key={m} value={m}>{m}</option>)}
                   </select>
+                  {/* 【#429l】模型从不填第二段运镜（两轮 26 镜 0 填），相邻字段也没有可信派生源，
+                      所以不指望拆解，改成人工点一下：后端按语境（台词/人数/景别/拍点/时长/场首镜）
+                      给主运镜+第二段并直接写回。连点=换备选。 */}
+                  <button className="small ghost" style={{ marginLeft: 4 }}
+                    title="按本镜语境给出主运镜+第二段运镜并直接写回（纯规则，不调模型）。再点一次换备选"
+                    onClick={() => suggestCam(s.id)}>⚡建议</button>
+                  {camSug[s.id] && (
+                    <span style={{ fontSize: 11, color: 'var(--dim)', marginLeft: 6 }}
+                      title={(camSug[s.id].why || []).join('\n')}>
+                      建议 {camSug[s.id].primary}{camSug[s.id].combo ? '+' + camSug[s.id].combo : ''}
+                      {camSug[s.id].alts?.length ? `（备选 ${camSug[s.id].alt || 0}/${camSug[s.id].alts.length}）` : ''}
+                    </span>
+                  )}
                   <select value={s.camera_speed} onChange={e => onChange(s.id, { camera_speed: e.target.value })} style={{ width: 70, fontSize: 12, marginLeft: 4 }}>
                     {CAMERA_SPEEDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                   </select>

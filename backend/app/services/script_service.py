@@ -10380,11 +10380,17 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
 # ---------- 6. 就地重组装提示词（不重跑 LLM，改模板/改运镜后秒级生效） ----------
 
 def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str,
-                               lifelike: bool = True, lifelike_full: bool = False) -> int:
+                               lifelike: bool = True, lifelike_full: bool = False,
+                               only_shot_id: int | None = None) -> int:
     """从已有镜头卡重建首帧/尾帧/关键帧/视频提示词（零 LLM 调用）。
 
     改提示词模板、改运镜向量、勾尾帧之后，用这个接口让结果立刻重算，
     不必再等一次 2 分钟的拆解——这是压住随机性的关键操作。
+
+    【#429l】`only_shot_id`：只重算指定镜头。界面上"点一下给运镜"是交互动作，
+    整集重算实测 33s（P48 26 镜）——用户点完按钮要等半分钟，体验上等于没有。
+    单镜过滤后走的是同一套 render 逻辑，结果与整集重算的该镜逐字一致
+    （`_probe_cam429l.py` H1/H2 对比断言）。
     """
     from ..db import Character, Prop, Scene, Shot
     from .continuity import apply_continuity, beats_text, pick_beat, split_beats
@@ -10408,6 +10414,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
     # 【#369】集数卡不参与提示词重算：它们没有角色/场景/运镜，重算只会把
     # "程序绘制卡面：剧名/第 N 集"这句说明覆盖成一串无意义的风味词。
     rows = [r for r in rows if not (getattr(r, "card_kind", "") or "").strip()]
+    if only_shot_id:            # 【#429l】单镜重算（点一下给运镜用），见函数 docstring
+        rows = [r for r in rows if r.id == int(only_shot_id)]
     if not rows:
         return 0
     # 【#356】道具名归一：镜头卡里写「收录机」、道具库叫「双卡收录机」，名字对不上，
