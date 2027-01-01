@@ -34,6 +34,7 @@ from . import shot_language   # #324 逐秒叙事 / 施法编排 / 动作分层 
 from . import director_thinking   # #332 导演思维：写本集/结构化拆解/切镜/单镜四层 prompt
 from . import prompt_optimizer as _po0   # #350 接地比例句的唯一真源（无反向导入，不会循环）
 from . import consistency_lib   # #420/#421 人物一致性：三锚点/识别点/三段式/姿态三轴
+from . import direction_rules as _dr  # #428 轴线/视线/顺接：视线方向由轴位确定性派生
 
 LLM_TEMP = 0.3
 
@@ -5196,6 +5197,23 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "要拍'手在挖土'就把挖土的人写进 characters，人和手一起出现；\n"
         "  ④ 同一场戏的转场用 match_cut 而不是 hard_cut：只有真的换时间/换空间/跳切才用 hard_cut；"
         "连续动作被切断会让观众觉得'跳片了'\n"
+        # 【#428b】实测教训：光在 SHOT_SCHEMA 里加 screen_direction 键不够——
+        # ep136 慢档重拆 9 个正片镜只填了 1 个。模型把 schema 里的值当"示例"，不点名就不写。
+        # 所以必须在"要求"里像 carry_accessory 那样点名 + 给正例 + 给反例。
+        "- **screen_direction 每镜必填（硬性要求，2027-01-01 用户口径）**：它写的是"
+        "『本镜人物的眼睛朝画面哪一侧看』。**有人的镜头一个都不许空**——空着等于让模型自己猜，"
+        "猜出来的常态是『直视镜头』，于是两个人明明在对话，画面却像各自对着观众讲话：\n"
+        "  ① 一个人对着画外的另一个人说话 → facing_left / facing_right"
+        "（对方在轴线哪一侧，他就看哪一侧；同一场里 A 看左、B 就必须看右）；\n"
+        "  ② 两人同框对视 → both_face_each_other（左看右、右看左），"
+        "**不要**写成单方向（双人镜写 facing_left 会被审计判缺陷）；\n"
+        "  ③ 背身、走远、只给背影 → away；\n"
+        "  ④ 同一场里同一角色朝哪边看必须前后一致；真要换边，必须在 axis_cross 写清由头；\n"
+        "  ⑤ 空镜（characters 为空）不填\n"
+        "- **beat 里的 hook 只许给本集最后一镜（硬性要求，2027-01-01）**：hook 是『留扣』，"
+        "一集只有一个，必须落在集末那一镜；中间的加压写 escalation、翻盘写 turn、"
+        "铺垫写 pressure。**中间镜用 hook 会把后面变成『加压之后又回铺垫』**，"
+        "观众看到的就是原地打转（审计会逐场报 beat 回退）\n"
         "- subject_action/light/composition **一律用中文**（英文由后台统一转换，不需要你写）、"
         "客观具体、可视觉化，禁止抽象形容词（帅气/霸气）\n"
         "- subject_action 必须写到身体部位级（谁+身体部位+做什么+朝向），"
@@ -10178,7 +10196,13 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             atmosphere=sh.get("atmosphere", ""),
             mood_tags_json=json.dumps(sh.get("mood_tags", []), ensure_ascii=False),
             vfx_type=sh.get("vfx_type", "none"), vfx_note=sh.get("vfx_note", ""),
-            screen_direction=sh.get("screen_direction", ""),
+            # 【#428b】视线方向：模型整集不填（ep136 慢档重拆两次都只有 1/9 有值，
+            # 原始输出里连这个键都不出现），但轴位 axis_left/axis_right 是稳定的 9/9。
+            # "谁在画面左、谁在画面右"本身就把视线定死了，所以这里由轴位确定性派生，不再等模型。
+            screen_direction=((sh.get("screen_direction") or "").strip()
+                              or _dr.derive_screen_direction(sh.get("characters") or [],
+                                                             sh.get("axis_left") or "",
+                                                             sh.get("axis_right") or "")),
             composition_anchor=sh.get("composition_anchor", ""),
             prev_summary=sh.get("prev_summary", ""), next_goal=sh.get("next_goal", ""),
             continuity_guidance=sh.get("continuity_guidance", ""),
@@ -10360,7 +10384,12 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "axis_cross": (getattr(r, "axis_cross", "") or "").strip(),
             # 【#428】视线方向：单人镜的"朝画面哪边看"要靠它，重组装时才写得出
             # 「他在跟画外的人说话」——没有这句，单人镜会被画成直视镜头（像在对观众讲话）。
-            "screen_direction": (getattr(r, "screen_direction", "") or "").strip(),
+            # 【#428b】库里为空时（#428 之前拆的集）同样按轴位派生，否则老数据永远缺这一句。
+            "screen_direction": ((getattr(r, "screen_direction", "") or "").strip()
+                                 or _dr.derive_screen_direction(
+                                     json.loads(getattr(r, "characters_json", "") or "[]"),
+                                     getattr(r, "axis_left", "") or "",
+                                     getattr(r, "axis_right", "") or "")),
             # 光影连续性（#175）：本镜光 + 本场基线，都要带进来，否则重组装看不到库里已定的基线
             "light": (getattr(r, "light", "") or "").strip(),
             "light_baseline": (getattr(r, "light_baseline", "") or "").strip(),

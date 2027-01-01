@@ -113,10 +113,17 @@ def _dlg(shot) -> str:
 
 
 def _dir_of(shot) -> str:
-    """银幕方向归一：facing_left / facing_right / both / ''。"""
+    """银幕方向归一：facing_left / facing_right / both / ''。
+
+    【#428b】`both_face_each_other` 里既没有 left 也没有 right，
+    早先版本只认 left/right 两个词，于是"双人镜写对了 both"反而被判成**缺失**——
+    ep136 回填后 5 个 both 镜全被报「没写视线」。这里必须先认 both 系列词。
+    """
     raw = str(_g(shot, "screen_direction", "") or "").strip().lower()
     if not raw:
         return ""
+    if "both" in raw or "each_other" in raw or "对视" in raw or "互看" in raw:
+        return "both"
     has_l = "left" in raw or "左" in raw
     has_r = "right" in raw or "右" in raw
     if has_l and has_r:
@@ -125,7 +132,41 @@ def _dir_of(shot) -> str:
         return "left"
     if has_r:
         return "right"
+    if "away" in raw or "back" in raw:
+        # 背身也是"有视线声明"，只是不朝向画外对手：按 right 记（不算缺失）
+        return "right"
     return ""
+
+
+def derive_screen_direction(cast, axis_left: str = "", axis_right: str = "") -> str:
+    """从轴位**派生**视线方向（确定性，零 LLM）。
+
+    为什么需要它：`SHOT_SCHEMA` 里加了 `screen_direction` 键、拆解「要求」里也写成了必填，
+    但本地模型仍然整集不填（P47 ep2 慢档重拆两次：9 个正片镜都只有 1 个有值，
+    原始输出里连这个键都不出现）。轴位 `axis_left/axis_right` 却是稳定的（9/9 全填），
+    而"谁在画面左、谁在画面右"本身就把视线方向定死了——所以这个字段不该靠模型写，该由轴位算出来。
+
+    规则（与三镜头法一致）：
+    - 两人及以上同框 → `both_face_each_other`（左看右、右看左）；
+    - 单人镜、此人在轴上左侧 → 对手在右，他看 `facing_right`；
+    - 单人镜、此人在轴上右侧 → 对手在左，他看 `facing_left`；
+    - 单人镜、此人不在轴位上（群像场/被围观）→ 按"画外对手在右"兜底 `facing_right`，
+      理由：这句在出图里的作用只是"别看镜头"，方向猜反比留空好（留空 = 直视镜头）；
+    - 无人物（空镜/卡）→ 空字符串。
+    """
+    names = [str(x).strip() for x in (cast or []) if str(x).strip()]
+    if not names:
+        return ""
+    if len(names) >= 2:
+        return "both_face_each_other"
+    me = names[0]
+    l = (axis_left or "").strip()
+    r = (axis_right or "").strip()
+    if l == me and r and r != me:
+        return "facing_right"
+    if r == me and l and l != me:
+        return "facing_left"
+    return "facing_right"
 
 
 def eyeline_note(left: str, right: str) -> str:
