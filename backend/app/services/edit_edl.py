@@ -96,11 +96,38 @@ def _clip_from_shot(pid: int, eid: int, shot) -> dict | None:
     }
 
 
+def hook_first(clips: list[dict]) -> list[dict]:
+    """【#426】开场钩子：把片头集数卡挪到第 1 个正片镜**之后**。
+
+    附件《AI 漫剧 28 天流程》步骤五的口径是"前 3 秒必须抓人、开场抛冲突"，
+    而旧做法把最贵的前 3 秒给了"第 N 集"剧名卡，观众第一眼看到的是字幕板。
+    这里只调**顺序**，不动任何 idx：台词与字幕的落点是按 clips 顺序累加算出来的
+    （`edit_render.line_plan`），所以卡后移之后整条音轨与字幕会自动跟着后移，
+    不需要再单独做 audio offset（卡段本身 dur=1 秒，正好当一个 1 秒的气口）。
+
+    幂等：已经在正确位置 / 没有片头卡 / 后面没有正片段 → 原样返回。
+    """
+    if len(clips) < 2:
+        return clips
+    if (clips[0].get("card") or "") != "open":
+        return clips
+    nxt = next((i for i, c in enumerate(clips[1:], 1) if not (c.get("card") or "")), None)
+    if nxt is None:
+        return clips
+    out = [c for i, c in enumerate(clips) if i != 0]
+    out.insert(nxt, clips[0])          # 钩子镜在第 1 位，卡紧跟其后
+    if out and (out[0].get("xfade") or 0):
+        out[0] = {**out[0], "xfade": 0.0}   # 新的第一镜前面没有东西可交叉
+    return out
+
+
 def build(db, pid: int, eid: int) -> dict:
     """从分镜重建 EDL（覆盖式）。用户在手改过的字段会被冲掉，所以界面只在「重置」时调。"""
     shots = db.scalars(select(Shot).where(Shot.episode_id == eid)
                        .order_by(Shot.idx)).all()
     clips = [c for c in (_clip_from_shot(pid, eid, s) for s in shots) if c]
+    # 【#426】钩子镜先行、集数卡随后（详见 hook_first 注释）
+    clips = hook_first(clips)
     # 【#339】画布按项目画幅算，不再写死 544×960。P20 是 16:9 + 960 长边，成片渲染端
     # 本来就会按视频真实尺寸出 960×544，但剪辑页预览按 544×960 竖屏画框——
     # 页面上看到的是竖条、导出的却是横幕，两边对不上，用户没法在时间线上判断构图。

@@ -1939,16 +1939,21 @@ async def write_script(eid: int, model: str | None = None, target_seconds: int =
 
 @router.post("/episodes/{eid}/breakdown")
 async def breakdown(eid: int, model: str | None = None, target_seconds: int = 0,
-                    target_shots: int = 0):
+                    target_shots: int = 0, pace: str = ""):
     """拆解本集。`target_seconds` / `target_shots`（#416）：把目标时长或目标镜数
-    下发成每场镜数预算，超产/欠产都由 prompt 侧收口；都不传 = 沿用旧行为。"""
+    下发成每场镜数预算，超产/欠产都由 prompt 侧收口；都不传 = 沿用旧行为。
+    `pace`（#426）：`slow` = 慢节奏档（6-8 秒/镜、每分钟 6-10 镜），默认 std 不变。"""
+    _pace = (pace or "").strip().lower()
+    if _pace not in ("", "std", "slow"):
+        raise HTTPException(400, "pace 只支持 std / slow")
     with SessionLocal() as db:
         ep = db.get(Episode, eid)
         if not ep or not ep.script_text:
             raise HTTPException(400, "分集不存在或剧本正文为空")
         t = task_queue.create_task(db, "breakdown", {"episode_id": eid, "model": model,
                                                      "target_seconds": int(target_seconds or 0),
-                                                     "target_shots": int(target_shots or 0)})
+                                                     "target_shots": int(target_shots or 0),
+                                                     "pace": _pace})
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id}
 
@@ -7342,6 +7347,9 @@ class BatchIn(BaseModel):
     # （8G 实测 +50~70s/镜），整集 24 镜大概多 20~28 分钟。多人镜/脸太小自动跳过。
     face_lock: bool = False
     face_lock_denoise: float | None = None
+    # 【#426】场景基准样张门控：每场只先出 1 张样张，人看过再放量。默认关——
+    # 开了会把"一次跑完整集"变成"跑一轮停一轮"，批量半自动就不成立了。
+    gate_per_scene: bool = False
 
 
 @router.post("/episodes/{eid}/batch-frames")
@@ -7359,6 +7367,8 @@ async def episode_batch_frames(eid: int, body: BatchIn = None):
         if body and body.face_lock:
             params["face_lock"] = True
             params["face_lock_denoise"] = body.face_lock_denoise
+        if body and body.gate_per_scene:
+            params["gate_per_scene"] = True
         t = task_queue.create_task(db, "batch_frames", params)
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id, "task_type": "batch_frames"}

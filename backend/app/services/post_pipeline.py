@@ -324,7 +324,7 @@ def enforce_scale_contract(shots: list[dict]) -> dict:
             "size_ladder": ladder}
 
 
-def finalize(shots: list[dict]) -> dict:
+def finalize(shots: list[dict], pace: str = "", target_sec: int = 0) -> dict:
     """运镜终审 + 景别单一权威 + 开场景别闸。在所有"改字段"的层之后、组装提示词之前调用一次。"""
     # 先做开场镜放开：它改的是 shot_size，必须在下方"framing_start 由 shot_size 派生"之前跑，
     # 否则派生出来的还是旧景别。
@@ -376,10 +376,180 @@ def finalize(shots: list[dict]) -> dict:
             slots["framing_end"] = s.get("framing_end") or ""
             if (slots.get("shot_size"), slots.get("framing_end")) != before:
                 slot_synced += 1
+    # 【#426】节奏档：慢节奏档在这里把每镜时长按景别抬到 6-8 秒（附件 6-10 镜/分钟口径）。
+    # 必须放在景别执法之后——抬时长按最终景别取值，else 会按被改之前的景别算。
+    _pace = apply_pace(shots, pace, target_sec=target_sec)
     return {"cam_clause_stripped": cam_stripped, "frame_aligned": frame_fixed,
             "end_cleared": end_cleared, "size_opened": opened,
             "slot_synced": slot_synced, "cam_text_synced": cam_text_synced,
-            **(scale or {})}
+            **(scale or {}), **(_pace or {})}
+
+
+# ---------------------------------------------------------------- 节奏档（#426）
+
+PACE_STD = "std"
+PACE_SLOW = "slow"
+
+# 慢节奏档每镜目标秒数（按景别）。附件《AI 漫剧 28 天流程》口径：
+# 「每分钟先做 6-10 个镜头」→ 60 秒一集 ≈ 6-10 镜，均镜长 6-10 秒。
+# 旧口径「单镜 3~6 秒、镜数不设限」在 60 秒里会拆出 18 镜左右，每镜没有完整动作弧，
+# 接起来就是"一镜一张定妆照"——这是"每镜脱节"的生成层根因之一。
+_PACE_SEC = {"远景": 8, "全景": 7, "中景": 7, "近景": 6, "特写": 6, "大特写": 6}
+
+
+def _cn_len(text: str) -> int:
+    """可读字数：去掉标点与空白，中文按字、英文按词粗算。"""
+    s = "".join(ch for ch in (text or "") if ch.strip() and ch not in "，。！？、；：…—-·「」“”‘’()（）")
+    return len(s)
+
+
+def apply_pace(shots: list[dict], pace: str = "", target_sec: int = 0) -> dict:
+    """节奏档校正（#426）。std = 现状不动；slow = 每镜按景别抬到 6-8 秒。
+
+    台词镜按 3 字/秒 + 1 秒呼吸（与既有 TTS 口径一致），下限 6 秒、上限 10 秒。
+    集数卡（card_kind 非空）不参与——卡面时长由 episode_cards 自己管。
+
+    `target_sec`（目标集长，秒）：慢节奏档把镜抬长之后**很容易冲破一集时长**
+    （P47 ep2 实测：18 镜 × 6s = 108s，一集两分钟）。给了目标时长就在这里兜底——
+    先删「无台词的过场镜」（insert / transition / atmosphere，且不是本场首末镜），
+    删到装得下为止；台词镜一律不动（删一句台词，配音和字幕立刻对不上）。
+    仍装不下就按比例收敛到 4 秒下限，并把欠账如实写进返回值。
+    """
+    if (pace or "").strip().lower() != PACE_SLOW:
+        return {}
+    changed, total, skipped = 0, 0, 0
+    for s in shots:
+        if (str(s.get("card_kind") or "")).strip():
+            skipped += 1
+            continue
+        size = str(s.get("shot_size") or "").strip()
+        base = _PACE_SEC.get(size, 7)
+        dlg = str(s.get("dialogue") or "").strip()
+        if dlg:
+            # 只算台词正文（去掉「角色名（语气）：」前缀与 (O.S.) 标记）
+            body = dlg.split("：", 1)[-1] if "：" in dlg else dlg
+            sec = max(6, min(10, -(-_cn_len(body) // 3) + 1))
+        else:
+            sec = base
+        old = int(s.get("duration") or 0)
+        if old != sec:
+            s["duration"] = sec
+            changed += 1
+            note = str(s.get("qc_note") or "").strip()
+            tag = f"节奏:慢节奏({old}→{sec})"
+            if tag not in note:
+                s["qc_note"] = (note + " / " + tag).strip(" /") if note else tag
+        total += sec
+    out = {"pace_shot_changed": changed, "pace_total_sec": total,
+           "pace_cards_skipped": skipped}
+    try:
+        tgt = int(target_sec or 0)
+    except (TypeError, ValueError):
+        tgt = 0
+    if tgt > 0 and total > tgt * 1.10:
+        trimmed, cut_sec = _slim_for_pace(shots, tgt)
+        if trimmed:
+            out["pace_trimmed"] = trimmed
+            out["pace_total_sec"] = sum(
+                int(s.get("duration") or 0) for s in shots
+                if not (str(s.get("card_kind") or "")).strip())
+            out["pace_target_sec"] = tgt
+        # 删完还是装不下：先压**无台词镜**（下限 3s），仍不够才压台词镜（下限 4s）。
+        # 顺序不能反：台词镜压短就等于让演员念不完词，配音与画面立刻打架。
+        shrunk = _shrink_to_target(shots, tgt)
+        if shrunk:
+            out["pace_shrunk"] = shrunk
+            out["pace_total_sec"] = sum(
+                int(s.get("duration") or 0) for s in shots
+                if not (str(s.get("card_kind") or "")).strip())
+            total2 = out["pace_total_sec"]
+            if total2 > tgt * 1.05:
+                out["pace_over_sec"] = total2 - tgt
+            out["pace_target_sec"] = tgt
+    return out
+
+
+def _shrink_to_target(shots: list[dict], target_sec: int) -> int:
+    """把超长的一集压回目标时长：先压无台词镜（下限 3s），再压台词镜（下限 4s）。"""
+    body = [s for s in shots if not (str(s.get("card_kind") or "")).strip()]
+    if not body:
+        return 0
+    changed = 0
+
+    def _tot() -> int:
+        return sum(int(s.get("duration") or 0) for s in body)
+
+    # 第一轮：无台词镜按比例压到"目标 - 台词总长"，下限 3s（无台词 3 秒是既有红线）
+    sil = [s for s in body if not str(s.get("dialogue") or "").strip()]
+    dlg_sec = sum(int(s.get("duration") or 0) for s in body if str(s.get("dialogue") or "").strip())
+    sil_sec = sum(int(s.get("duration") or 0) for s in sil)
+    room = max(target_sec - dlg_sec, 0)
+    if sil and sil_sec > room > 0:
+        keep = room / float(sil_sec)
+        for s in sil:
+            cur = int(s.get("duration") or 0)
+            new = max(3, min(cur, int(round(cur * keep))))
+            if new != cur:
+                s["duration"] = new
+                changed += 1
+    # 第二轮：还不够就压台词镜，但守 4 秒
+    if _tot() > target_sec * 1.05:
+        dlg = [s for s in body if str(s.get("dialogue") or "").strip()]
+        rest = sum(int(s.get("duration") or 0) for s in body if s not in dlg)
+        dsec = sum(int(s.get("duration") or 0) for s in dlg)
+        room = max(target_sec - rest, 0)
+        if dlg and dsec > room > 0:
+            keep = room / float(dsec)
+            for s in dlg:
+                cur = int(s.get("duration") or 0)
+                new = max(4, min(cur, int(round(cur * keep))))
+                if new != cur:
+                    s["duration"] = new
+                    changed += 1
+    return changed
+
+
+# 慢节奏档兜底时可以丢的过场镜（task 取值见 shot_pipeline 的镜头表口径）
+_PACE_DROPPABLE = ("insert", "transition", "atmosphere")
+
+
+def _slim_for_pace(shots: list[dict], target_sec: int) -> tuple[int, int]:
+    """慢节奏档删过场镜：只删「无台词 + 过场类 + 非本场首末」的镜（就地改 shots 列表）。
+
+    返回 (删掉几镜, 省下多少秒)。台词镜、动作镜、本场首末镜一律不动——
+    删掉它们戏就断了，而且台词镜删了配音/字幕就对不上。
+    """
+    body = [s for s in shots if not (str(s.get("card_kind") or "")).strip()]
+    total = sum(int(s.get("duration") or 0) for s in body)
+    if total <= target_sec * 1.10:
+        return 0, 0
+    # 每场首末镜保护
+    by_scene: dict[str, list[dict]] = {}
+    for s in body:
+        by_scene.setdefault(str(s.get("scene_no") or ""), []).append(s)
+    protected = set()
+    for rows in by_scene.values():
+        if rows:
+            protected.add(id(rows[0]))
+            protected.add(id(rows[-1]))
+    cut, cut_sec = 0, 0
+    for s in list(body):
+        if total <= target_sec * 1.05:
+            break
+        if id(s) in protected:
+            continue
+        if str(s.get("dialogue") or "").strip():
+            continue
+        if str(s.get("task") or "").strip().lower() not in _PACE_DROPPABLE:
+            continue
+        total -= int(s.get("duration") or 0)
+        cut_sec += int(s.get("duration") or 0)
+        cut += 1
+        shots.remove(s)
+    if cut:
+        print(f"[#426] 慢节奏兜底：删过场镜 {cut} 镜（省 {cut_sec}s），"
+              f"剩 {total}s / 目标 {target_sec}s", flush=True)
+    return cut, cut_sec
 
 
 def report(r: dict) -> str:
@@ -404,4 +574,14 @@ def report(r: dict) -> str:
         bits.append(f"位移动作放远 {r['size_body_fixed']} 镜")
     if r.get("size_ladder"):
         bits.append(f"同景别拉档 {r['size_ladder']} 镜")
+    if r.get("pace_shot_changed"):
+        bits.append(f"慢节奏抬时长 {r['pace_shot_changed']} 镜"
+                    f"（合计 {r.get('pace_total_sec', 0)}s）")
+    if r.get("pace_trimmed"):
+        bits.append(f"慢节奏删过场镜 {r['pace_trimmed']} 镜")
+    if r.get("pace_shrunk"):
+        bits.append(f"超集长按比例收敛 {r['pace_shrunk']} 镜")
+    if r.get("pace_over_sec"):
+        bits.append(f"仍超目标 {r['pace_over_sec']}s"
+                    f"（目标 {r.get('pace_target_sec', 0)}s，台词镜不可删）")
     return "后处理仲裁：" + " / ".join(bits) if bits else ""

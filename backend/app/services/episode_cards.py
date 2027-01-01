@@ -26,8 +26,9 @@ from pathlib import Path
 
 from ..aspect import frame_dims
 
-# 卡片时长（秒）：片头 3s 够读完"第 N 集"，片尾 3s 够读完"未完待续"。都可在项目级覆盖。
-OPEN_SEC = 3
+# 卡片时长（秒）：片头 1s（#426 起：前 3 秒要留给钩子镜，卡只当一个气口）、
+# 片尾 3s 够读完"未完待续"。都可在项目级覆盖。
+OPEN_SEC = 1
 END_SEC = 3
 
 KIND_OPEN = "open"       # 片头：集数卡
@@ -186,9 +187,37 @@ def _cn_count(n: int) -> str:
     return f"{n} 集" if n else ""
 
 
+def _hook_line(shot) -> str:
+    """【#426】片尾钩子句：只从**本集已有的文字**里取一句悬念，不另编剧情。
+
+    优先末镜台词（观众刚听到的那句最勾人），没有台词就取末镜的可见动作；
+    截到 18 字并补省略号，做成"未完待续 + 你刚才看到的最后一件事"。
+    """
+    if shot is None:
+        return ""
+    dlg = (getattr(shot, "dialogue", "") or "").strip()
+    src = ""
+    if dlg:
+        # 台词可能是"林霄：你也想来试试？" 形式，去掉说话人前缀
+        for sep in ("：", ":"):
+            if sep in dlg:
+                dlg = dlg.split(sep, 1)[1]
+                break
+        src = dlg
+    if not src:
+        src = (getattr(shot, "subject_action", "") or "").strip()
+    src = src.strip().strip("。！？…，, ")
+    if not src:
+        return ""
+    if len(src) > 18:
+        cut = max(src.rfind("，", 0, 18), src.rfind("；", 0, 18), src.rfind(" ", 0, 18))
+        src = src[:cut] if cut >= 8 else src[:18]
+    return src + "……"
+
+
 def plan_text(project, episode, *, is_last: bool, total_eps: int,
               next_episode=None, open_sec: int = OPEN_SEC,
-              end_sec: int = END_SEC) -> dict:
+              end_sec: int = END_SEC, hook_line: str = "") -> dict:
     """按项目/剧集算出两张卡的全部文案（纯函数，便于自检与前端预览）。"""
     name = (getattr(project, "name", "") or "").strip() or "未命名项目"
     idx = int(getattr(episode, "idx", 0) or 0)
@@ -221,7 +250,9 @@ def plan_text(project, episode, *, is_last: bool, total_eps: int,
             "title_line": name,
             "big": "未完待续",
             "sub": f"下集 · {nxt}",
-            "foot": "",
+            # 【#426】片尾钩子句：附件步骤五要求"结尾留钩子"，旧版只有"未完待续"，
+            # 观众没有"必须看下一集"的理由。这里用末镜原句当钩子，不编新剧情。
+            "foot": (hook_line or ""),
             "sec": end_sec,
         }
     return {"open": head, "end": tail}
@@ -261,6 +292,7 @@ def ensure(db, episode_id: int, force: bool = False) -> dict:
         return {}
     real = db.scalars(select(Shot).where(Shot.episode_id == episode_id)).all()
     body = [s for s in real if not (getattr(s, "card_kind", "") or "")]
+    body.sort(key=lambda s: int(s.idx or 0))   # 末镜钩子句取 idx 最大的正片镜
     if not body:
         return {}
 
@@ -270,7 +302,8 @@ def ensure(db, episode_id: int, force: bool = False) -> dict:
     is_last = int(ep.idx or 0) >= last_idx
     next_ep = next((e for e in eps if int(e.idx or 0) == int(ep.idx or 0) + 1), None)
 
-    text = plan_text(proj, ep, is_last=is_last, total_eps=last_idx, next_episode=next_ep)
+    text = plan_text(proj, ep, is_last=is_last, total_eps=last_idx, next_episode=next_ep,
+                     hook_line="" if is_last else _hook_line(body[-1]))
     aspect = (getattr(proj, "aspect_ratio", "") or "9:16")
     w, h = frame_dims(aspect)
     tail_idx = max([int(s.idx or 0) for s in body] or [0]) + 1

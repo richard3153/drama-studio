@@ -146,6 +146,32 @@ async def batch_frames(db, t: TaskRecord, params: dict) -> dict:
             s.qc_status, s.qc_note, s.qc_json = "", "", ""
         db.commit()
     update_progress(db, t, 0.02, f"批量首帧：待生成 {len(todo)}/{len(body)} 镜")
+    # 【#426】同场景一次生成（附件步骤四）：同一场次的镜头连着出，模型的场景语感
+    # 不用在场景之间来回切。只在**不走链式接力**时分组——接力本身依赖 idx 相邻，
+    # 打散顺序会让"上一镜还没出"从而退化成独立生成，反而更差。
+    scene_grouped = 0
+    if not use_chain and len(todo) > 1:
+        scenes = {str(s.scene_no or "") for s in todo}
+        if len(scenes) > 1:
+            todo.sort(key=lambda s: (str(s.scene_no or ""), int(s.idx or 0)))
+            scene_grouped = len(scenes)
+            print(f"[#426] 批量首帧按场景分组：{scene_grouped} 场", flush=True)
+    # 【#426】场景基准样张门控（默认关）：每场只先出 1 张，人看过再放量。
+    gate = bool(params.get("gate_per_scene"))
+    if gate:
+        seen, gate_todo = set(), []
+        for s in todo:
+            k = str(s.scene_no or "")
+            if k in seen:
+                continue
+            seen.add(k)
+            gate_todo.append(s)
+        if 0 < len(gate_todo) < len(todo):
+            print(f"[#426] 样张门控：本批只出 {len(gate_todo)} 张场景样张"
+                  f"（{len(todo)} 镜里每场取首镜）", flush=True)
+            update_progress(db, t, 0.03,
+                            f"场景样张门控：先出 {len(gate_todo)} 张（每场首镜），验完再批量")
+            todo = gate_todo
     failed, chained, standalone = [], 0, 0
     prev_by_idx = {s.idx: s for s in body}
     for i, sh in enumerate(todo):

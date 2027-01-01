@@ -911,6 +911,7 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
                          "first_frame": sh.first_frame_path or "",
                          "tin": (getattr(sh, "transition_in", "") or ""),
                          "card": bool(getattr(sh, "card_kind", "")),
+                         "card_kind": (getattr(sh, "card_kind", "") or ""),
                          "lines": _dialogue_jobs(sh.dialogue or "")})
         elif sh.first_frame_path and Path(sh.first_frame_path).is_file():
             # 还没出视频但有首帧：补一段静图，保证成片覆盖到这一镜
@@ -927,6 +928,7 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
                              "first_frame": sh.first_frame_path,
                              "tin": (getattr(sh, "transition_in", "") or ""),
                              "card": _card,
+                             "card_kind": (getattr(sh, "card_kind", "") or ""),
                              "lines": _dialogue_jobs(sh.dialogue or "")})
                 stills += 1
             else:
@@ -935,6 +937,14 @@ def export_final(db, t: TaskRecord, params: dict) -> dict:
             skipped.append(sh.idx)
     if not segs:
         raise RuntimeError("本集没有任何可用素材（既没有镜头视频也没有首帧），先去分镜页生成首帧或视频")
+    # 【#426】钩子镜先行：片头集数卡从第 1 位挪到「第 1 个正片段」之后。
+    # 附件《28 天流程》要求前 3 秒抓人，而集数卡占了最贵的三秒。配音/字幕落点
+    # 是按 segs 顺序累加出来的，所以顺序一改，音轨与字幕自动跟着后移。
+    if len(segs) > 2 and segs[0].get("card_kind") == "open":
+        _ni = next((i for i, s in enumerate(segs[1:], 1) if not s.get("card")), None)
+        if _ni:
+            segs.insert(_ni, segs.pop(0))
+            print(f"[#426] 钩子镜先行：片头卡移到第 {_ni + 1} 位", flush=True)
     total_dur = sum(s["dur"] for s in segs)
 
     # 转场插入（方案二/四）：场景切换边界优先用已生成的双帧转场镜；

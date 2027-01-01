@@ -4368,6 +4368,13 @@ CUTTING_RULES = (
     "眼神变冷”这类亚秒级微表情**不算动作**——视频模型画不出来，只能让人物站定摆姿势，"
     "成片就变成一张张定妆照在切。微表情只能作为可见动作的伴随（“他按住剑柄，指节泛白，"
     "瞳孔骤缩”），且这类镜的景别必须是近景/特写，不许用中景以上\n"
+    # 【#426】附件《AI 漫剧 28 天流程》步骤五：前 3 秒一定要抓人、开场抛冲突。
+    # 旧口径把片头卡放在第 0 位，最贵的三秒给了剧名；这条要求全片第 1 镜自己就是钩子。
+    "15. 【开场钩子·硬约束】第 1 镜必须是全片最有冲突/悬念的画面（冷开场）："
+    "不写定场全景、不写人物背身空站、不写环境空镜；"
+    "优先“人物已处在麻烦里”的瞬间（刀已架在脖子上、手已伸向禁物、门已被踹开、"
+    "血已滴在纸上），且必须有一个可见动作正在进行中。"
+    "第 1 镜时长 3 秒（快、狠、不留呼吸），用于在片头卡之前抓住观众\n"
 )
 
 # 竖屏留存波形（猫斯卡/DramaCanvas/Lollipop 方法论）：单集情绪蓄压释放循环。
@@ -5057,8 +5064,18 @@ def _entity_concept(entity_row, fallback_name: str) -> str:
 
 
 async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
-                           model: str, on_chunk=None, constitution: str = "") -> dict:
+                           model: str, on_chunk=None, constitution: str = "",
+                           pace: str = "") -> dict:
     """单场景 → 镜头 JSON + 本场景新增实体候选（槽位化）。"""
+    # 【#426】节奏档：慢节奏档把"每镜头3-6秒"整条替换成"每镜头6-8秒"，
+    # 让 LLM 按 6-10 镜/分钟出戏（附件《28 天流程》步骤三口径），而不是被 3-6 秒
+    # 的老口径逼成 18 镜/分钟的碎切——这是"每镜脱节"的生成层根因之一。
+    _cut_rules = CUTTING_RULES
+    if str(pace or "").lower() == "slow":
+        _cut_rules = _cut_rules.replace(
+            "10. 每镜头3-6秒（用户口径，3-8 秒已废）；",
+            "10. 每镜头6-8秒（慢节奏档：每分钟 6-10 镜，宁少勿碎）；",
+        )
     asset_lines = (
         "【已确认角色资产（镜头 characters 只能引用以下名字或列入 new_characters）】\n" +
         ("\n".join(f"- {c['name']}: {c['look']}" for c in assets["characters"]) or "（无）") +
@@ -5077,7 +5094,7 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         + (f"{constitution}\n\n" if constitution else "")
         # 【#332】导演思维：先定这场戏的意图，再让每一刀都有理由（why）
         + f"{director_thinking.BREAKDOWN_BLOCK}\n\n{director_thinking.CUT_BLOCK}\n\n"
-        f"{CUTTING_RULES}\n\n{RHYTHM_RULES}\n\n{_gram.profile_text()}\n\n"
+        f"{_cut_rules}\n\n{RHYTHM_RULES}\n\n{_gram.profile_text()}\n\n"
         f"{TRANSITION_GUIDE}\n\n{golden.tasks_guide()}\n"
         # 【2026-12-30 用户口径】台词字数/无台词镜 3 秒/动作具象/音效必填/正反打，
         # 见 services/director_vocab.py（四张《小说转分镜·导演级提示词》蒸馏）
@@ -5099,6 +5116,14 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         "`mist-blue waist-length hair fading to silver at the tips, silky wet texture, loosely tied low`），"
         "headdress / makeup / aura / accessories / expression / pose / palette 按需填；"
         "只给 name + description 的角色下游会变成「没有长相的人」\n"
+        # 【#426】随身物锚：附件步骤二要求"每个角色有一个一眼认得出的随身物件"，
+        # 它比脸更抗机位变化（远/背身/侧脸时脸认不出，玉佩还认得出）。走
+        # consistency_lib 的 `carry_accessory` 显式槽——`_char_short` 里 #420 已经把
+        # 它排在服装之后必带。这里是拆解侧的唯一入口：不写，下游就没得带。
+        "- **carry_accessory（随身物锚）**：每个主要角色必须给 1 件**穿过全剧都不换**的"
+        "小物件（玉佩 / 断令牌 / 木簪 / 旧铜镜 / 指环 / 缠腕红绳），写成一句英文短语"
+        "`a cracked jade pendant on a black cord`；不要写武器（那是 props），不要写"
+        "“无”。同一场里两个角色不许用同一件，否则观众会认错人\n"
         # 【#420】三张一致性图的纪律（图 03 三段式 / 图 01 配饰识别点 / 图 04 一次只改一项）
         + _consistency_block() + "\n"
         "- new_props 只列核心叙事道具（推动剧情的信物/武器）与角色连接道具（与人物强绑定的随身物），"
@@ -7827,7 +7852,10 @@ async def breakdown_episode(db, task, params: dict) -> dict:
         except Exception:
             _tsec = 0.0
         if _tsec >= 60:
-            _tsh = int(round(_tsec / 3.3))
+            # 【#426】节奏档：慢节奏按均镜 7.0s 换算（附件「每分钟 6-10 镜」口径）。
+            # 标准档沿用实测值 3.3s（P46 ep1 均镜长）。
+            _avg = 7.0 if str(params.get("pace") or "").lower() == "slow" else 3.3
+            _tsh = int(round(_tsec / _avg))
     _rows_tot = max(1, sum(len(s.get("blocks") or []) for s in scenes))
     if _tsh:
         print(f"[#416] 拆解镜数预算：目标 {_tsh} 镜，动作行 {_rows_tot} 行，"
@@ -7887,7 +7915,8 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                           f"{type(_e).__name__}: {_e}", flush=True)
             return await _breakdown_scene(scene, assets, project.name if project else "",
                                           model, on_chunk=_onchunk,
-                                          constitution=_constitution)
+                                          constitution=_constitution,
+                                          pace=str(params.get("pace") or ""))
 
         try:
             data = await _run_scene()
@@ -8212,7 +8241,8 @@ async def breakdown_episode(db, task, params: dict) -> dict:
     # 固定机位不许在动作句里藏运镜、景别统一以 shot_size 为准、固定镜不留落幅。
     # 放在组装提示词之前，否则提示词读到的是没收口的旧值。
     from . import post_pipeline
-    _ppr = post_pipeline.finalize(all_shots)
+    _ppr = post_pipeline.finalize(all_shots, pace=str(params.get("pace") or ""),
+                                  target_sec=int(params.get("target_seconds") or 0))
     # 【#388】切镜理由兜底：必须在审计之前，否则 no_why 仍是 25/25 的无效报告
     _why_n = _backfill_why(all_shots)
     if _why_n:

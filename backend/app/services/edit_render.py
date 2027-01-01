@@ -733,7 +733,7 @@ def _plan_and_mix(items: list[dict], vo_dir: Path, pid: int, eid: int,
 def render(db, t: TaskRecord, params: dict) -> dict:
     pid, eid = int(params["project_id"]), int(params["episode_id"])
     doc = edit_edl.load(db, pid, eid)
-    clips = doc.get("clips") or []
+    clips = edit_edl.hook_first(list(doc.get("clips") or []))
     if not clips:
         raise RuntimeError("剪辑工程是空的（本集没有任何镜头视频或首帧）")
 
