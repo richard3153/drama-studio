@@ -10,6 +10,7 @@ ComfyUI 三档启动参数、阶段卸载、显存预检熔断、系统页面文
 判据 A~F。
 """
 import asyncio
+import json
 import os
 import sys
 
@@ -162,6 +163,31 @@ check("F1", desc["profile"] == "headroom" and desc["args"][:1] == ["--vram-headr
 check("F2", len(desc["profiles"]) == 4 and desc["dynamic_vram"] is True,
       "四档齐全且标明本机是 DynamicVRAM")
 check("F3", any("重启" in x for x in desc["notes"]), "快照里写明「要点重启 ComfyUI 才生效」")
+
+# ---- G A/B 结论钉进探针（防止后人把 1.5 改回去、或 ComfyUI 升级后行为悄悄变了）----
+check("G1", P.DEFAULT_HEADROOM_GB == 0.5,
+      f"headroom 默认值 {P.DEFAULT_HEADROOM_GB}（A/B 实测 0.5 有效、1.5 净负）")
+check("G2", S.DEFAULTS["server"]["comfy_vram_headroom_gb"] == 0.5,
+      "设置项默认值与档位模块一致（两处别写成不一样）")
+_ab = {}
+for _t in ("auto_warm", "hr05_warm", "hr15_warm"):
+    _p = os.path.join(ROOT, "data", f"_ab429k_{_t}.json")
+    if os.path.exists(_p):
+        _ab[_t] = json.load(open(_p, encoding="utf-8"))
+if len(_ab) == 3:
+    _m0 = _ab["auto_warm"]["free_min_gb"]
+    _m05 = _ab["hr05_warm"]["free_min_gb"]
+    _m15 = _ab["hr15_warm"]["free_min_gb"]
+    _s0 = _ab["auto_warm"]["seconds"]
+    _s05 = _ab["hr05_warm"]["seconds"]
+    check("G3", _m05 > _m0 + 0.2,
+          f"0.5G 把最低空闲从 {_m0}G 抬到 {_m05}G（A/B 的主结论）")
+    check("G4", _m15 < _m0,
+          f"1.5G 反而更低（{_m15}G < {_m0}G）——数值不是越大越好")
+    check("G5", (_s05 - _s0) / _s0 < 0.25,
+          f"0.5G 的耗时代价 {( _s05 - _s0):+.1f}s（上限 25%，实测约 9%）")
+else:
+    check("G3", False, "缺 A/B 结果文件，无法复核 headroom 收益")
 
 # 清理伪造目录
 try:

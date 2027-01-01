@@ -45,7 +45,8 @@ PROFILES: dict[str, dict] = {
         "label": "让路（留显存给 LLM/系统）",
         "args": ["--vram-headroom", "{headroom}"],
         "when": "出图/出视频时 Ollama 或系统被挤得卡死；或想让 ComfyUI 的峰值不把 8G 吃满",
-        "cost": "留得越多，ComfyUI 可用的越少，大模型换页次数变多、单条变慢",
+        "cost": "实测（8G / SDXL 832×1216 / 20 步）：0.5G 单图 +1.8s，采样期最低空闲 0.67→1.07G；"
+                "1.5G 单图 +6.6s 且最低空闲反而掉到 0.60G。别照着大数值填，0.5 起步",
     },
     "disk": {
         "label": "磁盘卸载（内存也紧时）",
@@ -62,7 +63,10 @@ PROFILES: dict[str, dict] = {
 }
 
 DEFAULT_PROFILE = "auto"
-DEFAULT_HEADROOM_GB = 1.5
+# 【#429k A/B】默认 0.5 而不是 1.5：8G 卡上 1.5G 会把 SDXL 挤出驻留临界点，
+# 变成频繁换页——单图 +35%，采样期最低空闲反而从 0.67G 掉到 0.60G。
+# 0.5G 才是"抬高峰值余量、代价可接受"的那个点（+9% 换 0.67→1.07G）。
+DEFAULT_HEADROOM_GB = 0.5
 
 _FLAG_RE = re.compile(r'add_argument\(\s*"(--[a-z0-9][a-z0-9-]*)"')
 _flag_cache: dict[str, set[str]] = {}

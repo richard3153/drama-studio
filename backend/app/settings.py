@@ -57,8 +57,12 @@ DEFAULTS: dict[str, Any] = {
         #   nodynamic --disable-dynamic-vram --lowvram：排障对照档
         # ⚠ 不要照抄网上的 `--lowvram` 单独使用：本机 DynamicVRAM 默认开，
         #   官方 help 写明 "--lowvram doesn't do anything if dynamic vram is enabled"。
+        # ⚠ headroom 的数值不是"留得越多越安全"。#429k A/B 实测（8G 卡 / SDXL 832×1216 /
+        #   20 步 / 热态）：0.5G 把采样期最低空闲从 0.67G 抬到 1.07G、只多花 1.8s（+9%）；
+        #   1.5G 反而掉到 0.60G、单图多花 6.6s（+35%）——超过模型驻留临界点后要靠频繁换页，
+        #   既更慢、低谷也更低。所以默认 0.5，不是 1.5。
         "comfy_vram_profile": "auto",
-        "comfy_vram_headroom_gb": 1.5,
+        "comfy_vram_headroom_gb": 0.5,
     },
     "models": {
         "default_image": "img_qwen_image",

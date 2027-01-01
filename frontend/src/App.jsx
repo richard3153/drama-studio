@@ -6638,9 +6638,9 @@ function SettingsModal({ open, onClose }) {
                   </div>
                 </CfgField>
                 {String(cfg.server?.comfy_vram_profile || 'auto') === 'headroom' &&
-                  <CfgField label="让出多少 GB 给 LLM/系统" hint="headroom 档专用：ComfyUI 会额外保持这么多显存完全空闲（连别的进程占用一起算）">
+                  <CfgField label="让出多少 GB 给 LLM/系统" hint="headroom 档专用：ComfyUI 会额外保持这么多显存完全空闲（连别的进程占用一起算）。实测 8G 卡上 0.5 最优，1.5 反而更慢、最低空闲还更低">
                     <input className="cfg-input" type="number" step="0.5" min="0" max="8"
-                      value={cfg.server?.comfy_vram_headroom_gb ?? 1.5}
+                      value={cfg.server?.comfy_vram_headroom_gb ?? 0.5}
                       onChange={e => set('server', 'comfy_vram_headroom_gb', Number(e.target.value))} />
                   </CfgField>}
               </div>
