@@ -64,8 +64,12 @@ def hand_targets(image_path: str | Path, *, only_bad: bool = True,
                  max_hands: int = HAND_MAX_HANDS) -> tuple[list[dict], dict]:
     """返回 (要修的手, 质检报告)。手框统一转成 (x, y, w, h) 以配合 `_square_crop`。
 
-    `only_bad=True`（默认）只挑 `issues` 非空的手——`hand_qc` 的 `ok` 不可靠（#429d：
-    5 张肉眼全崩的图 ok 全是 True），所以这里按"有没有报具体毛病"筛，不按 ok 筛。
+    `only_bad=True`（默认）只挑 `issues` **或 `suspect`** 非空的手。
+    · `issues`＝hand_qc 报得出来的毛病（判死/告警）——#429d 证明它的 `ok` 不可靠
+      （5 张肉眼全崩的图 ok 全是 True），所以这里按"有没有报具体毛病"筛，不按 ok 筛。
+    · `suspect`＝【#429f】新增的"可疑"档：指缝窄于 0.16 但没窄到判死。它不参与
+      hand_qc 的 ok（不改判死口径、不触发重出），专门用来把"3 根手指被套成 5 指"
+      这类几何上抓不到的手送进重绘。#429e 时 591 的两只手 issues 全空、永远轮不到。
     """
     from . import hand_qc
     rep = hand_qc.analyze(image_path)
@@ -78,10 +82,11 @@ def hand_targets(image_path: str | Path, *, only_bad: bool = True,
         w, h = x2 - x1, y2 - y1
         if min(w, h) < HAND_MIN_PX:
             continue
-        if only_bad and not (m.get("issues") or []):
+        if only_bad and not (m.get("issues") or m.get("suspect") or []):
             continue
         out.append({"box": (int(x1), int(y1), int(w), int(h)),
                     "score": m.get("score"), "issues": list(m.get("issues") or []),
+                    "suspect": list(m.get("suspect") or []),
                     "w_frac": m.get("w_frac")})
     # 大的先修：手越大越显眼，预算不够时优先
     out.sort(key=lambda d: -(d["box"][2] * d["box"][3]))
@@ -212,8 +217,21 @@ async def lock_hands(comfy, image_path: str | Path, *, denoise: float | None = N
     except Exception as e:
         return src, {"skipped": f"手部检测失败：{e}"}
     if not targets:
-        return src, {"skipped": f"没有需要修的手（检出 {qc0.get('hands', 0)} 只，均未报瑕疵）",
-                     "qc_before": qc0.get("why")}
+        # 【#429f】"均未报瑕疵"这句话以前是错的：报了瑕疵但手框短边 < HAND_MIN_PX 的手
+        # 会被 hand_targets 静默丢掉，#429f 端到端（镜 591 新 seed）就撞到过——qc 明确
+        # 报了 gap-index-middle，实际却有瑕疵的 25px 小手一只没修、文案却说"没毛病"。
+        # 按真实原因分开报，别让"修不动"被读成"没问题"。
+        _small = [m for m in (qc0.get("per_hand") or [])
+                  if (m.get("issues") or m.get("suspect"))
+                  and min(float(m["box"][2]) - float(m["box"][0]),
+                          float(m["box"][3]) - float(m["box"][1])) < HAND_MIN_PX]
+        if _small:
+            _why = (f"有 {len(_small)} 只回报瑕疵但太小（短边 "
+                    f"{min(min(m['box'][2] - m['box'][0], m['box'][3] - m['box'][1]) for m in _small):.0f}px"
+                    f" < {HAND_MIN_PX}px），关键点不可信、重绘只会编指节，已跳过")
+        else:
+            _why = f"没有需要修的手（检出 {qc0.get('hands', 0)} 只，均未报瑕疵）"
+        return src, {"skipped": _why, "qc_before": qc0.get("why")}
     with Image.open(src) as _im:
         frame = _im.convert("RGB")
     work = src.parent / "_handlock"

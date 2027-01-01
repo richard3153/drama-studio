@@ -250,6 +250,18 @@ _GAP_MIN = 0.10
 _DUP_SPAN = 0.04
 _DUP_ANG = 10.0
 _DUP_GAP = 0.25
+
+# 【#429f】"可疑"档（suspect）：**只喂 hand_lock，不参与 ok**。
+# 为什么要有第二根线：#429d 拍了 5 张肉眼全崩的多人镜，`ok` 全 True、`issues` 只报得出
+# 2 张；#429e 因此只能修"报得出来的手"，591 那种三指手永远轮不到。而 21 点几何已经
+# 榨干了——全量 113 只手上把 `_GAP_MIN` 收到 0.15 会命中 39 只（34%），把 index/middle
+# 收到 1.03 会命中 99 分位以上，两条都会大面积误报，所以**判死线不能动**。
+# 于是分两级：`_GAP_MIN` 判死（`ok=False` → frame_qc 退回重出，一次 4–8 分钟，必须保守）；
+# 本条判"值得花 25 秒局部重绘"（错了的代价只是 +25s，实测好手重绘后肉眼完全一致）。
+# 阈值 0.16 来自 P47 上肉眼逐只标注的 10 只手：肉眼好的 min(gaps) 是 0.163/0.175/0.247/
+# 0.268，肉眼崩的是 0.157/0.142/0.110/0.113/0.096/0.064 —— 0.16 正落在分界上，
+# 6 只崩手全部命中、4 只好手全部放过。
+_SUSPECT_GAP = 0.16
 # 手占画面宽度超过这个比例且不是"手掌特写"时提示巨手：hand_qc 不知道景别，
 # 所以只记 warn，让 QC 报告里能看见，由景别/构图判据决定要不要判死。
 _BIG_W = 0.55
@@ -416,9 +428,8 @@ def analyze(path: str | Path, *, det_threshold: float = 0.5,
     hands = _detect(img, det_threshold, presence, max_hands,
                     use_yolo=use_yolo, use_tile=use_tile)
     if not hands:
-        return {"ok": True, "hands": 0, "per_hand": [],
-                "why": "未检出手掌（全图+四象限裁片）",
-                "warn": [], "engines": engines(),
+        return {"ok": True, "hands": 0, "per_hand": [], "why": "未检出手掌（全图+四象限裁片）",
+                "warn": [], "suspect": [], "engines": engines(),
                 "ms": round((time.time() - t0) * 1000, 1)}
     per, bad, warn = [], [], []
     ih = float(img.shape[1]) or 1.0
@@ -440,6 +451,8 @@ def analyze(path: str | Path, *, det_threshold: float = 0.5,
         m["w_frac"] = round((h["box"][2] - h["box"][0]) / ih, 3)
         trusted = m["score"] >= _JUDGE_MIN_SCORE and m["w_frac"] >= _MIN_W_FRAC
         m["issues"] = []
+        # 【#429f】"可疑"独立于 bad/warn：它不改变 ok，只告诉 hand_lock 值不值得重绘。
+        m["suspect"] = []
         bucket = bad if trusted else warn
         # ① 指骨比：短侧放宽、长侧收紧（见 _GROSS_SHORT/_GROSS_LONG 注释）
         for f, v in m["spans"].items():
@@ -469,6 +482,11 @@ def analyze(path: str | Path, *, det_threshold: float = 0.5,
             if g and g < _GAP_MIN:
                 bucket.append(f"指缝粘连 {k}（指尖距/掌长 {g} < {_GAP_MIN}）")
                 m["issues"].append(f"gap-{k}")
+        # ④b 【#429f】可疑档：指缝窄于 0.16 但还没窄到判死 → 进 suspect，只触发修手。
+        # 不 append 到 issues（那是 frame_qc 判 fail 的依据），也不改 ok。
+        _gmin = min([g for g in (m.get("gaps") or {}).values() if g] or [1.0])
+        if _gmin < _SUSPECT_GAP:
+            m["suspect"].append(f"narrow-{_gmin}")
         # ⑤ 【#338】疑似重复指：两指长度几乎一样 + 指向几乎平行 + 指尖又挨得近，
         #    很可能是同一根手指被画了两遍（多指）。只记 warn——正常人手的小指与
         #    无名指长度差可以小到 0.004，单看长度差会误杀。
@@ -488,12 +506,14 @@ def analyze(path: str | Path, *, det_threshold: float = 0.5,
     why = "手型正常" if ok else "；".join(bad[:3])
     if ok and warn:
         why = "手型正常（" + "；".join(warn[:2]) + "）"
+    # 【#429f】可疑手汇总（只给 hand_lock，不进 ok、不进 why —— 免得改坏判死口径）
+    suspect = [f"#{i}:{s}" for i, mm in enumerate(per) for s in (mm.get("suspect") or [])]
     if n_tile:
         why += f"［裁片补检 {n_tile} 只］"
     if n_yolo:
         why += f"［YOLO 补检 {n_yolo} 只］"
     return {"ok": ok, "hands": len(per), "per_hand": per, "why": why,
-            "warn": warn[:6], "engines": engines(),
+            "warn": warn[:6], "suspect": suspect[:8], "engines": engines(),
             "tile_hands": n_tile, "yolo_hands": n_yolo,
             "ms": round((time.time() - t0) * 1000, 1)}
 
