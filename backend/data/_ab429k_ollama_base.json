@@ -1,0 +1,19 @@
+{
+ "model": "gemma4:e4b",
+ "runs": [
+  {
+   "state": "空载（ComfyUI 模型已卸载）",
+   "seconds": 26.7,
+   "tokens": 400,
+   "tok_per_s": 14.97,
+   "error": ""
+  },
+  {
+   "state": "连续第二次（LLM 自己已驻留）",
+   "seconds": 7.3,
+   "tokens": 400,
+   "tok_per_s": 54.96,
+   "error": ""
+  }
+ ]
+}

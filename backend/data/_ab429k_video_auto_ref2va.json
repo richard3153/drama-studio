@@ -1,0 +1,24 @@
+{
+ "tag": "auto_ref2va",
+ "workflow": "ref2va",
+ "profile": "auto",
+ "headroom_gb": 0.5,
+ "launch_args": [],
+ "size": [
+  768,
+  1344
+ ],
+ "length": 124,
+ "steps": 4,
+ "seed": 20270102,
+ "free_before_gb": 0.5,
+ "total_gb": 8.0,
+ "seconds": 440.3,
+ "free_min_gb": 0.31,
+ "free_avg_gb": 0.64,
+ "free_after_gb": 1.79,
+ "samples": 697,
+ "nodes": "execution_start,execution_cached,execution_success",
+ "ollama": null,
+ "measured_at": "2027-01-02 03:42:59"
+}

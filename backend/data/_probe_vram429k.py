@@ -189,6 +189,33 @@ if len(_ab) == 3:
 else:
     check("G3", False, "缺 A/B 结果文件，无法复核 headroom 收益")
 
+# ---- H 视频链路与真并行（#429k3）：结论不能靠单图外推，必须由视频实测钉住 ----
+_vid = {}
+for _t in ("auto_warm", "hr05_warm", "auto_ref2va", "hr05_ref2va",
+           "auto_warm_ollama", "hr05_warm_ollama"):
+    _p = os.path.join(ROOT, "data", f"_ab429k_video_{_t}.json")
+    if os.path.exists(_p):
+        _vid[_t] = json.load(open(_p, encoding="utf-8"))
+if len(_vid) >= 6:
+    check("H1", _vid["auto_warm"]["free_avg_gb"] < 1.2,
+          f"视频链路 auto 档平均只剩 {_vid['auto_warm']['free_avg_gb']}G"
+          f"（单图是 {_ab.get('auto_warm', {}).get('free_avg_gb')}G）→ 本来就在换页")
+    check("H2", _vid["hr05_ref2va"]["free_min_gb"] > _vid["auto_ref2va"]["free_min_gb"] + 0.3,
+          f"ref2va 最低空闲 {_vid['auto_ref2va']['free_min_gb']}→"
+          f"{_vid['hr05_ref2va']['free_min_gb']}G，headroom 在视频链路上真的抬余量")
+    check("H3", _vid["hr05_ref2va"]["seconds"] <= _vid["auto_ref2va"]["seconds"] * 1.05,
+          f"ref2va 耗时 {_vid['auto_ref2va']['seconds']}→{_vid['hr05_ref2va']['seconds']}s"
+          f"（视频链路上留余量不该变慢；单图那套'慢 35%'不能外推）")
+    _o_a = (_vid["auto_warm_ollama"].get("ollama") or {}).get("tok_per_s") or 0
+    _o_h = (_vid["hr05_warm_ollama"].get("ollama") or {}).get("tok_per_s") or 0
+    check("H4", _o_h > _o_a * 1.2,
+          f"并行时 LLM 吞吐 auto {_o_a} vs headroom {_o_h} tok/s → headroom 少挨抢")
+    check("H5", _vid["auto_warm_ollama"]["free_min_gb"] < 0.3,
+          f"并行把显存压到 {_vid['auto_warm_ollama']['free_min_gb']}G（OOM 边缘）"
+          "→ GPU 串行锁是前提，不是优化")
+else:
+    check("H1", False, "缺视频 A/B 结果文件，无法复核视频链路结论")
+
 # 清理伪造目录
 try:
     import shutil

@@ -1,0 +1,27 @@
+{
+ "tag": "hr05_ref2va",
+ "workflow": "ref2va",
+ "profile": "headroom",
+ "headroom_gb": 0.5,
+ "launch_args": [
+  "--vram-headroom",
+  "0.5"
+ ],
+ "size": [
+  768,
+  1344
+ ],
+ "length": 124,
+ "steps": 4,
+ "seed": 20270102,
+ "free_before_gb": 6.87,
+ "total_gb": 8.0,
+ "seconds": 408.1,
+ "free_min_gb": 0.89,
+ "free_avg_gb": 1.19,
+ "free_after_gb": 2.1,
+ "samples": 682,
+ "nodes": "execution_start,execution_cached,execution_success",
+ "ollama": null,
+ "measured_at": "2027-01-02 03:58:24"
+}
