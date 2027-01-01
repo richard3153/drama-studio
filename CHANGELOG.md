@@ -1,4 +1,95 @@
-## 2027-01-01 重拆验收：schema 加键 ≠ 模型会填，视线必须由轴位派生（#428b）
+## 2027-01-01 出图提速：先量再改，冷启动才是"二十分钟"的真凶（#429）
+
+### 一、用户的判断和实测对不上，先量
+
+用户口径：**"单张脸锁图画二十多分钟，慢过一切环节"**。先不猜，直接在同一台机器
+（RTX 4070 Laptop 8G / 65154MB RAM / ComfyUI 0.45.2）上把同一条链路拆成四档跑：
+
+`backend/data/_probe_qwen_speed.py`（脸参考 + 同一提示词，只改步数 / NAG / LoRA / 分辨率）
+
+| 档 | 步数 | NAG | Lightning LoRA | 分辨率 | 首次（冷） | 第二次起（热） |
+|---|---|---|---|---|---|---|
+| A 生产现状 | 25 | on | — | 848 | 152.3s | — |
+| E | 25 | on | — | 768 | 132.4s | — |
+| B | 4 | on | ✓ | 848 | **378.3s** | **32.1s** |
+| C | 4 | off | ✓ | 848 | **450.3s** | **20.1s** |
+| D | 4 | off | ✓ | 768 | 40.4s | — |
+| F | 4 | on | ✓ | 768 | 32.1s | — |
+| G | 4 | off | ✓ | 704 | 16.1s | — |
+
+两个反直觉的数字，直接改写了结论：
+
+1. **B/C 第一次 378/450 秒、第二次 32/20 秒** —— 差 14 倍，**同参数、同模型**。
+   差别只是"这一进程里第一张图"。ComfyUI 日志给出了原因：
+   `Model QwenImage prepared for dynamic VRAM loading. 19483MB Staged`
+   —— 19.5GB 的 fp8 底模要塞进 8GB 显存，首次出图要把权重从磁盘读进内存再逐层换页。
+2. **A（25 步 848）只要 152 秒**，不是二十分钟。
+
+所以"单张脸锁二十分钟"是**三笔开销叠加**，不是采样本身慢：
+
+| 开销 | 量级 | 触发条件 |
+|---|---|---|
+| 冷启动 stage 19.5GB | **330~450s** | ComfyUI 刚起 / 崩溃被守护拉起 / 换模型档 |
+| 单张锁脸（旧的 25 步） | 152s/脸 | 两人镜 ×2 |
+| 后端 900s 保护与 GPU 脱钩 | 整单重来 | 任务被标 `interrupted`，ComfyUI 却还在算，再点一次就叠在队尾 |
+
+### 二、改动一：锁脸改走 4 步蒸馏档（默认开）
+
+本机早就有 `loras/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors`，
+只是从没接到锁脸这条链路上。改动在 `backend/app/services/face_lock.py`：
+
+- 新增常量 `FACE_LOCK_STEPS=25`、`FACE_FAST_STEPS=4`、`FACE_FAST_LORA=…Lightning-4steps…`、
+  `FACE_LOCK_FAST=True`；
+- `_lock_one(..., fast=)` 按档位动态挂一个 `LoraLoaderModelOnly`（节点号 `30`，模板里没有这条），
+  把 `KSampler.model` 从 NAG 节点改指到 LoRA 节点，`steps=4`、`cfg=1.0`、摘掉 `NAG` 节点；
+- 成片档（`fast=False`）完全维持旧行为，随时可回退；
+- meta 里多记 `quality=fast|final`、`steps`、`lora`，方便日后回溯某张图是哪档出来的。
+
+**真实链路实测**（`backend/data/_p47_lock429.py`，P47 ep2 s4 = shot 588，
+脸框 340×587、裁片 768、denoise 0.65，同一张底图先后跑两档）：
+
+| 档 | 耗时 | 与成片档的整图像素均差 |
+|---|---|---|
+| 4 步快档 | **27.5s** | **0.72 / 255** |
+| 25 步成片档 | 43.6s | — |
+
+0.72 的均差意味着**肉眼看不出这是两张不同的图**（对比图 `docs/img/_probe429/lock_ab.png`：
+底图 / 快档 / 成片档三格，连额头那道反光瑕疵两档都一起修掉了）。
+所以快档不是"降级凑数"，而是同画质的更短路径。
+
+> 为什么探针 5 倍、真实链路只有 1.6 倍：探针裁片是 848×848，真实链路的脸框经
+> `_square_crop`（1.7 倍脸框）后被原图宽度卡在 768。分辨率越高，8G 卡上的换页惩罚越陡，
+> 848 那档的 5 倍差正好是"显存阈值"的副作用。
+
+### 三、改动二：把冷启动挪到"人不看图的时候"
+
+新增预热能力（只在权重层面付一次钱，不产出成品图）：
+
+- `face_lock.warmup(comfy, side=384)`：上传一张灰图 → 挂 4 步 LoRA 跑一张 384 的小图，
+  让 19.5GB 底模 + TE + VAE + LoRA 全部进显存/内存缓存；
+- `POST /api/comfy/warmup`：派一条 `comfy_warmup` 任务，进度走任务栏；
+- 后台配置弹窗「重启 ComfyUI」旁边加了 **🔥 预热快档** 按钮（`frontend/src/App.jsx`），
+  title 写明"冷启后第一张 330~450 秒、之后 20~30 秒"。
+
+### 四、改动三：别让"视频加速治理"把图像蒸馏 LoRA 一起关掉
+
+`backend/app/adapters/comfyui_adapter.py` 里有一段"加速方法"治理：面板上关掉
+`enable_video_step_lora` 时，会把工作流里所有 `LoraLoaderModelOnly` 的强度置 0 并把
+`KSampler.steps` 抬回 20。它原来只豁免文件名带 `moss` 的文字渲染档——于是图像档的
+Lightning LoRA（Qwen-Image / Qwen-Image-Edit）会被这条治理**静默旁路**，
+刚好把刚做好的提速抹掉。现在按文件名豁免 `moss` / `lightning` / `qwen-image` 三类。
+
+### 五、本轮没做的（说清楚，别当已解决）
+
+- **首帧主通道（`img_qwen_image` int8 13.5GB / Edit-2511 fp8）本身没提速**：本轮只治了
+  "锁脸"这一环。要在首帧也上 4 步档，需要先验 `qwen_image_2.1` 系列的 Lightning LoRA
+  在 9:16 竖图上会不会糊字/糊手。
+- **后端 900 秒保护与 ComfyUI 实际状态仍然脱钩**：任务超时被标 `interrupted` 后
+  ComfyUI 可能还在算，这条"幽灵任务"会拖慢下一单。属既有问题（adapter 里已有
+  `_abort_prompt` 兜底），本轮只记录，未改判定逻辑。
+- **GGUF 量化档没试**：`qwen-image-edit-2511-Q8_0.gguf` 仍在 10GB 级、8G 显存照样换页，
+  真正能"整模驻留"的是 Q4_K_M（约 6~7GB），要下载（走 hf-mirror）并验画质，未做。
+
 
 ### 一、问题：给 schema 加了键，模型两次重拆都不填
 

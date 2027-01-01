@@ -9188,10 +9188,14 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
         try:
             from .face_lock import lock_frame
             from ..adapters.comfyui_adapter import ComfyUIAdapter
+            # 【#429】face_lock_fast 缺省 = 走 4 步蒸馏快档（20 秒/脸，旧 25 步档 152 秒）。
+            # 想回成片档：调用方传 face_lock_fast=False。
+            _fast = params.get("face_lock_fast")
             update_progress(db, task, 0.86, "脸区锁脸（只重绘脸，不动构图）")
             locked, face_lock_info = await lock_frame(
                 db, ComfyUIAdapter(), shot, path,
                 denoise=params.get("face_lock_denoise"),
+                fast=(True if _fast is None else bool(_fast)),
                 on_stage=lambda s: update_progress(db, task, 0.88, s))
             if locked and str(locked) != str(path):
                 path = locked

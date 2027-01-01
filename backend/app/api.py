@@ -210,6 +210,34 @@ def _comfy_gate_status() -> dict:
         return {}
 
 
+async def _run_warmup(db, t, params):
+    """【#429】预热首帧快档：把 19.5GB 主模型 + 4 步 LoRA + TE/VAE stage 好。
+
+    实测依据：ComfyUI 冷启后第一张图 330~450 秒，全在权重换页；之后稳态 20~30 秒。
+    这笔钱让人在图库里干等最没意义，所以单独给一条任务，页面空着时先付掉。
+    """
+    from .adapters.comfyui_adapter import ComfyUIAdapter
+    from .scheduler.queue import update_progress
+    from .services.face_lock import warmup
+    update_progress(db, t, 0.05, "预热 4 步快档（首张会慢，之后每张 20 秒级）")
+    res = await warmup(ComfyUIAdapter(),
+                       on_stage=lambda s: update_progress(db, t, 0.3, s))
+    update_progress(db, t, 1.0, f"预热完成：{res.get('sec', 0)} 秒"
+                               f"（{res.get('steps')} 步 + {Path(str(res.get('lora', ''))).name}）")
+    return res
+
+
+@router.post("/comfy/warmup")
+async def comfy_warmup():
+    """一键预热出图快档（#429）。返回 task_id，进度在任务栏里看。"""
+    with SessionLocal() as db:
+        t = task_queue.create_task(db, "comfy_warmup", {"kind": "warmup"})
+        tid = t.id
+    task_queue.spawn_bg(_run_bg(tid))
+    return {"task_id": tid, "task_type": "comfy_warmup",
+            "hint": "预热只加载权重、不出图成品；首次约 5~7 分钟，之后 20 秒级"}
+
+
 @router.get("/settings")
 async def settings_get():
     from . import settings as S
@@ -1109,6 +1137,8 @@ async def _run_task(task_id: int):
             "full_pipeline": lambda: pipeline_service.full_pipeline(db, t, params),
             "export_jianying": lambda: asyncio.to_thread(pipeline_service.export_jianying, db, t, params),
             "export_fcpxml": lambda: asyncio.to_thread(pipeline_service.export_fcpxml, db, t, params),
+            # 【#429】出图快档预热（只 stage 权重，不产出成品图）
+            "comfy_warmup": lambda: _run_warmup(db, t, params),
         }.get(t.type)
         if fn is None:
             raise RuntimeError(f"未知任务类型 {t.type}")
@@ -5148,6 +5178,9 @@ class ShotGenBody(BaseModel):
     # 默认关：单镜多花 ~1 分钟。多人镜/脸太小自动跳过（meta 里写明原因）。
     face_lock: bool | None = None           # True = 首帧出完再锁一次脸
     face_lock_denoise: float | None = None  # 默认 0.70（0.30/0.40 几乎不改脸型）
+    # 【#429】锁脸快档：True=4 步 Lightning 蒸馏（实测 20 秒/脸），False=25 步成片档（152 秒/脸）。
+    # 缺省（None）按 face_lock.FACE_LOCK_FAST（当前 True）走，前端不传也能享受提速。
+    face_lock_fast: bool | None = None
     # 【#409】多人镜"先出单人再合成"的开关。合成器按半身人像拼，全景双人镜会被拼成
     # 近景（P45 ep1 s21：卡是全景 1/3 画高，合成后 45%）。这类镜改单次多参考生图。
     multi_compose: bool | None = None
@@ -5214,6 +5247,7 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "closeup_denoise": b.closeup_denoise,
                                                "face_lock": bool(b.face_lock),
                                                "face_lock_denoise": b.face_lock_denoise,
+                                               "face_lock_fast": b.face_lock_fast,
                                                "multi_compose": b.multi_compose},
                                               ensure_ascii=False))
         db.add(t)
@@ -7347,6 +7381,8 @@ class BatchIn(BaseModel):
     # （8G 实测 +50~70s/镜），整集 24 镜大概多 20~28 分钟。多人镜/脸太小自动跳过。
     face_lock: bool = False
     face_lock_denoise: float | None = None
+    # 【#429】锁脸快档（4 步蒸馏，20 秒/脸）。None = 按后端默认（当前 True）。
+    face_lock_fast: bool | None = None
     # 【#426】场景基准样张门控：每场只先出 1 张样张，人看过再放量。默认关——
     # 开了会把"一次跑完整集"变成"跑一轮停一轮"，批量半自动就不成立了。
     gate_per_scene: bool = False
@@ -7367,6 +7403,7 @@ async def episode_batch_frames(eid: int, body: BatchIn = None):
         if body and body.face_lock:
             params["face_lock"] = True
             params["face_lock_denoise"] = body.face_lock_denoise
+            params["face_lock_fast"] = body.face_lock_fast
         if body and body.gate_per_scene:
             params["gate_per_scene"] = True
         t = task_queue.create_task(db, "batch_frames", params)

@@ -515,7 +515,12 @@ class ComfyUIAdapter:
             _lora_nodes = (_idx.get("LoraLoaderModelOnly") or []) + (_idx.get("LoraLoader") or [])
             # 文字渲染档的 LoRA 是 MOSS 的 8 步 DMD 蒸馏 LoRA（不是视频加速 LoRA）：
             # 关掉它会直接把 8 步图像烧糊，所以按文件名跳过「加速」这一层治理。
-            _text_lora = any("moss" in str(wf[n].get("inputs", {}).get("lora_name") or "").lower()
+            # 【#429】图像档的步数蒸馏 LoRA（Qwen-Image / Qwen-Image-Edit 的 Lightning 4 步、
+            # 2512 的 Lightning）同理：这是"图像少步出图"的正主，被视频治理按 0 强度旁路
+            # 并抬回 20 步，等于把刚做好的提速直接抹掉。一律豁免，只治理视频加速 LoRA。
+            _text_lora = any(("moss" in str(wf[n].get("inputs", {}).get("lora_name") or "").lower()
+                              or "lightning" in str(wf[n].get("inputs", {}).get("lora_name") or "").lower()
+                              or "qwen-image" in str(wf[n].get("inputs", {}).get("lora_name") or "").lower())
                              for n in _lora_nodes)
             if _lora_nodes and not _text_lora and not _S.get("lora", "enable_video_step_lora", True):
                 for nid in _lora_nodes:

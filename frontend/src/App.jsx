@@ -444,9 +444,9 @@ function BatchBar({ episodeId, onDone }) {
         </select>
         <span className="batch-div" />
         <span className="batch-label">批量补缺</span>
-        <label className="batch-check" title="顺带锁脸（默认勾选）：每镜出完首帧后，只对脸区再做一次同源 Qwen img2img（denoise 0.65，参考图=该角色脸锁特写），把骨相拉回资产板；构图/服装/背景像素不动。代价：+40~70s/镜（24 镜约多 20~28 分钟）；多人镜会先按人脸嵌入做「人脸↔角色」归属再逐张锁（每人 +1 次重绘），脸太小的镜自动跳过；本批不走链式接力，保证口径一致">
+        <label className="batch-check" title="顺带锁脸（默认勾选）：每镜出完首帧后，只对脸区再做一次同源 Qwen img2img（denoise 0.65，参考图=该角色脸锁特写），把骨相拉回资产板；构图/服装/背景像素不动。【#429 提速】已改走 4 步 Lightning 蒸馏快档（实测 20 秒/脸，旧 25 步档 152 秒/脸）：24 镜单人镜约多 8 分钟，两人镜 16 分钟；多人镜会先按人脸嵌入做「人脸↔角色」归属再逐张锁，脸太小的镜自动跳过；本批不走链式接力，保证口径一致">
           <input type="checkbox" checked={faceLock} onChange={e => setFaceLock(e.target.checked)} />
-          顺带锁脸 <span className="dim">(+20~28 分钟)</span>
+          顺带锁脸 <span className="dim">(4 步快档 +8~16 分钟)</span>
         </label>
         <button className="small ghost" disabled={!!busy} title="为所有缺首帧的镜头批量生成首帧（勾了「顺带锁脸」会逐镜再做一次脸区重绘）" onClick={() => go('batch-frames', '批量首帧', faceLock ? { face_lock: true } : {})}>🖼 补首帧</button>
         {/* 【#361】合成图：把角色+场景+道具先合成一张基准图，首帧再以它为底图精修 */}
@@ -6154,6 +6154,16 @@ function SettingsModal({ open, onClose }) {
         : '重启失败，看后端日志。')
     } catch (e) { setMsg('重启被拒或失败：' + e.message) } finally { setBusy('') }
   }
+  /* 【#429】预热出图快档：把 19.5GB 主模型 + 4 步 LoRA 先 stage 好。
+     实测冷启后第一张 330~450 秒、第二张 20~30 秒；重启 ComfyUI 后点一下这个，
+     就能把"第一次出图等到怀疑人生"挪到喝咖啡的时间。 */
+  const warmupComfy = async () => {
+    setBusy('warm')
+    try {
+      const r = await post('/comfy/warmup', {})
+      setMsg(`已派预热任务 #${r.task_id}：${r.hint || '首次约 5~7 分钟'}。进度看任务栏。`)
+    } catch (e) { setMsg('预热派发失败：' + e.message) } finally { setBusy('') }
+  }
   return (
     <div className="cfg-overlay" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
       <div className="cfg-modal">
@@ -6982,6 +6992,10 @@ function SettingsModal({ open, onClose }) {
                 <button className="ghost" disabled={!!busy} onClick={restartComfy}>
                   {busy === 'comfy' ? '重启中…' : '重启 ComfyUI'}
                 </button>
+                <button className="ghost" disabled={!!busy} onClick={warmupComfy}
+                  title="预热出图快档：把 19.5GB 主模型 + 4 步 Lightning LoRA 先加载好。冷启后第一张图要 330~450 秒、之后只要 20~30 秒，点这个把首次等待挪到空闲时间。">
+                  {busy === 'warm' ? '派发中…' : '🔥 预热快档'}
+                </button>
                 <button disabled={!!busy} onClick={save}>{busy === 'save' ? '保存中…' : '保存配置'}</button>
               </div>
             </>}
@@ -7634,12 +7648,12 @@ function CanvasPage({ project }) {
     setBusy(null)
   }
   /* 【#403】只锁脸：以本镜**已有首帧**为底，只重绘脸区（参考图=该角色脸锁特写）。
-     1 分钟量级；多人镜/脸太小会跳过并在任务结果里写明原因。 */
+     【#429】已改走 4 步 Lightning 快档（20 秒/脸）；多人镜/脸太小会跳过并在任务结果里写明原因。 */
   const regenFaceLock = async n => {
     setBusy('l' + n.id)
     try {
-      const r = await post(`/shots/${n.shotId}/frame`, { frame_type: 'first', face_lock: true })
-      setMsg(`已派首帧+锁脸任务 #${r.task_id}（出完首帧再只重绘脸区，约 +1 分钟）`)
+      const r = await post(`/shots/${n.shotId}/frame`, { frame_type: 'first', face_lock: true, face_lock_fast: true })
+      setMsg(`已派首帧+锁脸任务 #${r.task_id}（出完首帧再只重绘脸区，4 步快档约 +20 秒/脸）`)
     } catch (e) { setMsg('锁脸任务派发失败：' + e.message) }
     setBusy(null)
   }
@@ -8014,7 +8028,7 @@ function CanvasPage({ project }) {
                             🎭 参考{shot && (shot.characters || []).length ? ` ${shot.characters.length}` : ''}
                           </button>
                           <button className="cv-chip" title="重出首帧" disabled={!!busy} onClick={() => regenFrame(n)}>↻ 首帧</button>
-                          <button className="cv-chip" title="首帧 + 锁脸：出完首帧后只对脸区再做一次同源 Qwen img2img（denoise 0.65，参考图=本角色脸锁特写），把骨相拉回资产板；构图/服装/背景不动，约 +1 分钟。多人镜按人脸嵌入做「人脸↔角色」归属后逐张锁；脸太小的镜自动跳过" disabled={!!busy} onClick={() => regenFaceLock(n)}>🔒 锁脸</button>
+                          <button className="cv-chip" title="首帧 + 锁脸：出完首帧后只对脸区再做一次同源 Qwen img2img（denoise 0.65，参考图=本角色脸锁特写），把骨相拉回资产板；构图/服装/背景不动。【#429】4 步 Lightning 快档，单脸约 20 秒（旧 25 步档 152 秒）。多人镜按人脸嵌入做「人脸↔角色」归属后逐张锁；脸太小的镜自动跳过" disabled={!!busy} onClick={() => regenFaceLock(n)}>🔒 锁脸</button>
                           <button className="cv-chip" title="Blender previz 重搭体块（真机位，顺带导出 3D 场景 GLB）" disabled={!!busy} onClick={() => regenWhite(n)}>🧱 Previz</button>
                           <button className="cv-chip" title="生成九宫格候选（分镜页选格）" disabled={!!busy} onClick={() => regenGrid(n)}>⊞ 九宫</button>
                         </div>

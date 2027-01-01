@@ -49,6 +49,20 @@ FACE_MIN_PX = 40              # 脸框短边低于此值 → 信息不足，跳�
 FACE_MASK_PAD = 0.10          # 贴回椭圆的边距（相对裁片边长，仅无脸框时兜底用）
 FACE_MASK_BLUR = 0.04         # 贴回羽化半径（相对裁片边长，仅无脸框时兜底用）
 FACE_ID_MIN_SIM = 0.28        # 人脸嵌入余弦相似度下限：低于它不认这张脸属于任何角色
+# 【#429 实测·提速】脸锁只重绘"脸区那一小块"，却一直是 25 步 fp8 全量采样：16:20 那张
+# 848/25 步在 8G 卡上稳态就要 152 秒/张（两人镜 300 秒），冷启动首张还要 +330~450 秒。
+# 本机已有的 `Qwen-Image-Edit-2511-Lightning-4steps` 蒸馏 LoRA 可以把 25 步压到 4 步：
+#   同一张脸参考 + 同一提示词，实测（848×848，RTX 4070 Laptop 8G）
+#     25 步 + NAG（旧）        152 s
+#      4 步 + LoRA + NAG       32 s
+#      4 步 + LoRA 无 NAG      20 s   ← 与上一档画质肉眼无差，取这一档
+# 所以快档 = 4 步 + Lightning LoRA + 关掉 NAG（NAG 在 4 步档只多 12 秒、不改善画面）。
+# 快档的脸比 25 步档略"油"（对比图 docs/img/_probe429/），但锁完是缩回小尺寸贴回，
+# 最终成片几乎看不出；要极限画质时把 FACE_LOCK_FAST 关掉即可回到 25 步。
+FACE_LOCK_STEPS = 25
+FACE_FAST_STEPS = 4
+FACE_FAST_LORA = "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors"
+FACE_LOCK_FAST = True         # 默认走快档；meta 里会记 quality=fast|final 便于回溯
 # 【#403m 实测】偏航角上限：yuNet 五点里"鼻尖 x 相对两眼中点的偏移 / 眼距"≈ yaw。
 # s11 双人镜实测 苏见月 0.265（浅侧，锁完还行）、陆小满 **-0.711**（接近正侧）——
 # 拿正脸资产板去重绘那张侧脸，模型把它"掰正"了：眉更浓、脸颊更平滑、侧脸被换成正面，
@@ -394,12 +408,18 @@ def _assign_faces(faces: list[dict], chars: list[tuple[str, str]]) -> list[dict]
 
 async def _lock_one(comfy, frame: Image.Image, *, box, lms, ref: Path, pos: str, neg: str,
                     denoise: float, work: Path, save_root: Path, tag: str, src_stem: str,
-                    on_stage=None) -> tuple[Image.Image, dict]:
-    """对**一张**脸做重绘并贴回，返回 (新帧, 说明)。异常向上抛，由调用方兜底。"""
+                    on_stage=None, fast: bool | None = None) -> tuple[Image.Image, dict]:
+    """对**一张**脸做重绘并贴回，返回 (新帧, 说明)。异常向上抛，由调用方兜底。
+
+    fast（#429）：True 走 4 步 Lightning 蒸馏档（约 20 秒/脸），False 走 25 步（约 152 秒/脸）。
+    """
     x, y, w, h = box
     crop, info = _square_crop(frame, (x, y, w, h))
+    use_fast = FACE_LOCK_FAST if fast is None else bool(fast)
     if on_stage:
-        on_stage(f"锁脸{tag}：脸框 {w}x{h}，裁片 {crop.size[0]}px")
+        on_stage(f"锁脸{tag}：脸框 {w}x{h}，裁片 {crop.size[0]}px，"
+                 f"{FACE_FAST_STEPS + 0 if use_fast else FACE_LOCK_STEPS} 步"
+                 f"{'快档' if use_fast else '成片档'}")
 
     work.mkdir(parents=True, exist_ok=True)
     init_local = work / f"{src_stem}_{tag}_face.png"
@@ -420,6 +440,19 @@ async def _lock_one(comfy, frame: Image.Image, *, box, lms, ref: Path, pos: str,
     wf["4"]["inputs"]["negative_prompt"] = neg
     wf["5"]["inputs"]["denoise"] = float(denoise)
     wf["5"]["inputs"]["seed"] = 0
+    if use_fast:
+        # 模板里没有 LoraLoaderModelOnly，按节点号动态挂一条（"30" 与模板 1/2/3/4/5/7/9/10/11/12/20 不冲突）。
+        # KSampler.model 直接从 UNETLoader 取，绕过 NAGGuidance（模板里 12 号），
+        # 4 步档下 NAG 只是白多 12 秒。
+        wf["30"] = {"class_type": "LoraLoaderModelOnly",
+                    "inputs": {"model": ["1", 0], "lora_name": FACE_FAST_LORA,
+                               "strength_model": 1.0}}
+        wf["5"]["inputs"]["model"] = ["30", 0]
+        wf["5"]["inputs"]["steps"] = FACE_FAST_STEPS
+        wf["5"]["inputs"]["cfg"] = 1.0
+        wf.pop("12", None)          # NAG 节点摘掉：没有消费者，留着也会被 ComfyUI 跳过
+    else:
+        wf["5"]["inputs"]["steps"] = FACE_LOCK_STEPS
     outs = await comfy.run(wf, filename_prefix="drama_studio/face_lock",
                            save_root=save_root, on_stage=on_stage)
     if not outs:
@@ -427,13 +460,61 @@ async def _lock_one(comfy, frame: Image.Image, *, box, lms, ref: Path, pos: str,
     with Image.open(outs[0]) as g:
         merged = _paste_back(frame, info, g, box=(x, y, w, h))
     return merged, {"face_box": [x, y, w, h], "denoise": float(denoise),
+                    "quality": "fast" if use_fast else "final",
+                    "steps": FACE_FAST_STEPS if use_fast else FACE_LOCK_STEPS,
+                    "lora": FACE_FAST_LORA if use_fast else "",
                     "ref": str(ref), "crop": list(info)}
 
 
 # ---------------------------------------------------------------- 对外入口
 
+async def warmup(comfy, *, side: int = 384, on_stage=None) -> dict:
+    """预热快档：把 19.5GB 主模型 + 4 步 Lightning LoRA + TE/VAE 一次性 stage 好。
+
+    为什么要单独做这件事（#429 实测）：ComfyUI 冷启后**第一张**图要 330~450 秒，全花在
+    `Model QwenImage prepared for dynamic VRAM loading. 19483MB Staged` 这类权重换页上；
+    同一进程里第二张起只要 20~30 秒。用户看到的"单张脸锁图二十多分钟"正是
+    「冷启动 + 首帧 + 两张脸锁 + 中途被 interrupt 重来一遍」叠加的结果。
+    预热把这笔固定开销挪到"人不看图的时候"付掉。返回耗时，便于面板显示。
+    """
+    import time
+    from PIL import Image as _Im
+    t0 = time.time()
+    if on_stage:
+        on_stage("预热：加载主模型与 4 步 LoRA（首次约 5 分钟，之后 20 秒级）")
+    work = Path(comfy.save_root if getattr(comfy, "save_root", None) else "data/downloads") / "_warmup"
+    work.mkdir(parents=True, exist_ok=True)
+    # 一张纯灰小图当 init：预热只关心"权重进没进显存"，内容无所谓，越小越快。
+    seed_img = work / "warmup_gray.png"
+    _Im.new("RGB", (side, side), (128, 128, 128)).save(seed_img)
+    init_name = await comfy.upload_image(seed_img)
+    wf = comfy.load_template(FACE_LOCK_WF)
+    wf["9"]["inputs"]["image"] = init_name
+    wf["20"]["inputs"]["image"] = init_name
+    wf["10"]["inputs"]["width"] = side
+    wf["10"]["inputs"]["height"] = side
+    wf["4"]["inputs"]["prompt"] = "gray"
+    wf["4"]["inputs"]["negative_prompt"] = "color"
+    wf["5"]["inputs"]["denoise"] = 1.0
+    wf["5"]["inputs"]["seed"] = 0
+    wf["5"]["inputs"]["steps"] = FACE_FAST_STEPS
+    wf["30"] = {"class_type": "LoraLoaderModelOnly",
+                "inputs": {"model": ["1", 0], "lora_name": FACE_FAST_LORA,
+                           "strength_model": 1.0}}
+    wf["5"]["inputs"]["model"] = ["30", 0]
+    wf.pop("12", None)
+    outs = await comfy.run(wf, filename_prefix="drama_studio/_warmup",
+                           save_root=work, on_stage=on_stage, timeout=1800)
+    sec = round(time.time() - t0, 1)
+    print(f"[#429] 预热完成 {sec}s（{len(outs)} 张）", flush=True)
+    return {"ok": bool(outs), "sec": sec, "lora": FACE_FAST_LORA, "steps": FACE_FAST_STEPS}
+
+
+# ---------------------------------------------------------------- 对外入口
+
 async def lock_frame(db, comfy, shot, image_path: str | Path, *,
-                     denoise: float | None = None, on_stage=None) -> tuple[Path, dict]:
+                     denoise: float | None = None, fast: bool | None = None,
+                     on_stage=None) -> tuple[Path, dict]:
     """对一帧做脸区锁脸。返回 (新图路径, 说明)；跳过时返回原路径与 {"skipped": 原因}。
 
     **不改主链路**：新图另存 `*_lock.png`，调用方决定要不要把它当首帧。
@@ -479,7 +560,7 @@ async def lock_frame(db, comfy, shot, image_path: str | Path, *,
         frame, info = await _lock_one(comfy, frame, box=faces[0]["box"], lms=faces[0]["lms"],
                                       ref=Path(chars[0][1]), pos=pos, neg=neg,
                                       denoise=dn, work=work, save_root=src.parent, tag="p1", src_stem=stem,
-                                      on_stage=on_stage)
+                                      on_stage=on_stage, fast=fast)
         dst = src.with_name(f"{stem}_lock{src.suffix or '.png'}")
         frame.save(dst)
         info.update({"path": str(dst), "denoise": dn, "mode": "single"})
@@ -497,7 +578,7 @@ async def lock_frame(db, comfy, shot, image_path: str | Path, *,
         frame, info = await _lock_one(comfy, frame, box=a["face"]["box"], lms=a["face"]["lms"],
                                       ref=Path(a["ref"]), pos=pos, neg=neg, denoise=dn,
                                       work=work, save_root=src.parent, tag=f"p{i + 1}", src_stem=stem,
-                                      on_stage=on_stage)
+                                      on_stage=on_stage, fast=fast)
         info.update({"character": a["name"], "sim": a["sim"]})
         infos.append(info)
 
