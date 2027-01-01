@@ -6378,6 +6378,15 @@ function SettingsModal({ open, onClose }) {
                     value={cfg.accel?.video_steps ?? 20}
                     onChange={e => set('accel', 'video_steps', Number(e.target.value))} />
                 </CfgField>
+                <CfgField label="首帧走少步蒸馏" hint="【#429c】首帧按档位里的 lora_weight 挂 4~8 步蒸馏 LoRA。实测 2511 通道 271s→37s、文生图通道 65s→21s；关掉则按模板原步数走（更慢、细节略足）">
+                  <div className="cfg-switch-row">
+                    <label className="cfg-switch">
+                      <input type="checkbox" checked={cfg.accel?.image_distill_lora ?? true}
+                        onChange={e => set('accel', 'image_distill_lora', e.target.checked)} />
+                      <span>{cfg.accel?.image_distill_lora ?? true ? '已启用（4/8 步出图）' : '已关闭（按模板步数）'}</span>
+                    </label>
+                  </div>
+                </CfgField>
                 <CfgField label="注意力后端（加速方法）" hint="sage 需已装 sageattention；改完要重启 ComfyUI">
                   <select className="cfg-select" value={cfg.accel?.attention || 'pytorch'}
                     onChange={e => set('accel', 'attention', e.target.value)}>

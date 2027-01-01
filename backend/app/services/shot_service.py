@@ -262,6 +262,13 @@ END_FRAME_DENOISE = 0.42
 # 环境变量 DS_QWEN_CFG 留着做对照实验，默认不覆盖模板值。
 QWEN_CFG = float(os.getenv("DS_QWEN_CFG", "1.0") or 1.0)
 
+# 【#429c】首帧/帧图的墙钟预算。原来 900 秒，对 8G 卡是**会把正确结果掐掉**的：
+# 2511 编辑档 20 步一测 271s/张，加上冷启动 stage 19.5GB 要 330~450s，一次就顶到
+# 700s 以上；再叠一次排队就直接被标 interrupted，而 ComfyUI 侧刚算完的图被 abort 丢掉，
+# 用户看到的是"又慢又白跑"。放到 1800s，真正的卡死仍由 adapter 里的无进度看门狗
+# （`video_stall_minutes` + ws 心跳）负责判死，墙钟不再是唯一裁判。
+_FRAME_TIMEOUT = float(os.getenv("DS_FRAME_TIMEOUT", "1800"))
+
 # 【#413b】近景空镜锚这一档专用的 img2img CFG。
 # 实测（`scripts/probe_closeup_cfg.py`，同一张无人海畔底板）：
 #   cfg 1.0 / denoise 0.75 → 纯空镜，一个人都不长
@@ -5267,6 +5274,7 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         if (model or {}).get("vae_weight"):
             _ov["VAELoader.vae_name"] = model["vae_weight"]
         wf = comfy.apply_overrides(comfy.load_template(_tpl), _ov)
+        _apply_distill_lora(wf, model)
         if refs:
             idx = comfy.index_by_class(wf)
             enc = (idx.get("TextEncodeQwenImage21")
@@ -5342,7 +5350,8 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         # 复制出来的第 2 个编码器会原样带上 clip/vae/images/resolution。
         if _ptail:
             wf = _append_prompt_tail(wf, _ptail, comfy, shot.idx)
-    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
+    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root,
+                          timeout=_FRAME_TIMEOUT)
     if not out:
         raise ComfyUIError("Qwen 首帧生成没有返回文件")
     if (qw, qh) != (w, h):
@@ -5350,6 +5359,95 @@ async def _qwen_frame(db, task, shot: Shot, project: Project, *, prompt: str, ne
         with Image.open(out[0]) as im:
             im.convert("RGB").resize((w, h), Image.LANCZOS).save(out[0])
     return out[0]
+
+
+_DISTILL_DEFAULTS = {
+    # family → (LoRA 文件名, 步数, cfg)
+    "qwen_image_edit": ("Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors", 4, 1.0),
+    "qwen_image": ("qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors", 8, 1.0),
+}
+
+
+def _distill_of(model: dict | None) -> tuple[str, int, float]:
+    """这一档该挂哪个蒸馏 LoRA、几步、多少 cfg（返回空串=不挂）。
+
+    优先级：`models.yaml` 里显式写的 `lora_weight` > 按 family 的内置默认。
+    内置默认存在的理由：`backend/data/*` 不进 git，换机器/重装后档位上不会有
+    `lora_weight`，只有内置默认才能让提速跟着代码走。**但绝不硬塞**：LoRA 文件不在
+    `lora.dir` 里就直接返回空（否则 ComfyUI 会 400 `lora not found`，整镜失败）。
+    """
+    lora = str((model or {}).get("lora_weight") or "").strip()
+    if lora:
+        return lora, int((model or {}).get("steps") or 4), float((model or {}).get("cfg") or 1.0)
+    fam = str((model or {}).get("family") or "")
+    d = _DISTILL_DEFAULTS.get(fam)
+    if not d:
+        return "", 0, 0.0
+    name, steps, cfg = d
+    try:
+        from .. import settings as _S
+        d0 = Path(str(_S.get("lora", "dir") or ""))
+        if d0.is_dir() and not (d0 / name).exists():
+            print(f"[#429c] 蒸馏 LoRA 不在 {d0}，退回模板原步数：{name}", flush=True)
+            return "", 0, 0.0
+    except Exception:
+        pass
+    return name, steps, cfg
+
+
+def _apply_distill_lora(wf: dict, model: dict | None) -> dict:
+    """【#429c】首帧少步蒸馏 LoRA 接线（默认开，后台 `accel.image_distill_lora` 可关）。
+
+    背景：首帧两条通道（char_portrait_qwen / char_qwen_edit_multi）都不挂 LoRA，
+    一直 20~25 步 + NAG。同机同参实测（832×1216、同一提示词、qwen_image_2.1 int8）：
+
+        25 步 + NAG              64.6s
+        8 步 + 2.1 turbo LoRA    21.5s   细节与 25 步基本同级（发丝/刺绣都在）
+        4 步 + 2.1 turbo LoRA    11.5s   面部结构完整，发丝与刺绣略简
+
+    所以按档位里有没有 `lora_weight` 决定挂不挂：写了就挂上，并把 steps/cfg 换成
+    蒸馏档的（4~8 步 / cfg 1.0），同时**摘掉 NAGGuidance**——cfg 1.0 下负向分支本来
+    就被绕过，NAG 只是白算一遍模型的代价。没写 `lora_weight` 就原样返回，老档位行为不变。
+
+    返回同一个 wf（原地改），调用方无需接返回值。
+    """
+    lora, _steps, _cfg = _distill_of(model)
+    if not lora:
+        return wf
+    try:
+        from .. import settings as _S
+        if not _S.get("accel", "image_distill_lora", True):
+            return wf
+    except Exception:
+        pass
+    kinds = {k: (v.get("class_type") if isinstance(v, dict) else None) for k, v in wf.items()}
+    unets = [k for k, c in kinds.items() if c == "UNETLoader"]
+    samplers = [k for k, c in kinds.items() if c in ("KSampler", "KSamplerAdvanced")]
+    if not unets or not samplers:
+        return wf
+    nags = [k for k, c in kinds.items() if c == "NAGuidance"]
+    # 只接管"当前模型来源确实来自 UNETLoader 或它上面的 NAG"的工作流：
+    # 别的模板（比如已挂了自己 LoRA 的）不硬改，避免把别人的链路接乱。
+    _src_ok = True
+    for s in samplers:
+        src = (wf[s].get("inputs") or {}).get("model")
+        if not (isinstance(src, (list, tuple)) and len(src) > 0
+                and str(src[0]) in set(unets) | set(nags)):
+            _src_ok = False
+    if not _src_ok:
+        return wf
+    nid = str(max([int(k) for k in wf if str(k).isdigit()] or [0]) + 1)
+    wf[nid] = {"class_type": "LoraLoaderModelOnly",
+               "inputs": {"model": [unets[0], 0], "lora_name": lora,
+                          "strength_model": float((model or {}).get("lora_strength") or 1.0)}}
+    for n in nags:
+        wf.pop(n, None)
+    for s in samplers:
+        ins = wf[s].setdefault("inputs", {})
+        ins["steps"] = int(_steps or 4)
+        ins["cfg"] = float(_cfg or 1.0)
+        ins["model"] = [nid, 0]
+    return wf
 
 
 def _split_image_prompt(shot: Shot, prompt: str) -> tuple[str, str]:
@@ -5578,7 +5676,8 @@ async def _qwen_t2i(comfy, model, prompt: str, neg: str, refs: list[str],
         await _inject_ref_nodes(wf, comfy, refs)
     if _ptail:
         wf = _append_prompt_tail(wf, _ptail, comfy, label=prefix)
-    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
+    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root,
+                          timeout=_FRAME_TIMEOUT)
     if not out:
         raise ComfyUIError(f"Qwen 单人图生成没有返回文件（{prefix}）")
     return out[0]
@@ -8606,7 +8705,8 @@ async def _qwen_plate_refine(db, task, shot: Shot, project: Project, *, prompt: 
                 refs.append(p)
     if refs:
         await _inject_ref_nodes(wf, comfy, refs)
-    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root, timeout=900)
+    out = await comfy.run(wf, filename_prefix=prefix, save_root=save_root,
+                          timeout=_FRAME_TIMEOUT)
     if not out:
         raise ComfyUIError(f"合成图精修没有返回文件（{prefix}）")
     print(f"[#361] s{shot.idx} 首帧以合成图为底图精修（denoise 0.32）", flush=True)

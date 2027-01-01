@@ -139,6 +139,10 @@ DEFAULTS: dict[str, Any] = {
         # 只在"关掉步数蒸馏 LoRA"时才用的采样步数：蒸馏 LoRA 旁路后 4 步必糊，
         # 抬到 20 步（16-24 区间实测可用）。开着蒸馏时工作流自带 4 步，这个值不参与。
         "video_steps": 20,
+        # 【#429c】首帧/帧图按档位挂少步蒸馏 LoRA（4~8 步）。实测 2511 编辑通道
+        # 271s/张 → 37s、文生图通道 64.6s → 21s。关掉则按模板原步数走（更慢、细节略足），
+        # 这是排查"画质变差是不是蒸馏档造成的"时的对照开关。
+        "image_distill_lora": True,
     },
     # 【#394】本地 LLM 选型（视觉/拆解/剧本各自一档，见 services/llm_router.py）。
     # 留空或 auto = 交给路由按「角色 + 显存 + 实测分」自己挑；填具体模型名 = 钉死这一档。
@@ -249,7 +253,7 @@ _ALLOWED = {
                "previz_control", "previz_control_patch", "previz_control_strength",
                "previz_control_end"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
-    "accel": {"attention", "video_steps"},
+    "accel": {"attention", "video_steps", "image_distill_lora"},
     "fx": {"enabled", "allow_fire", "rain_density", "fog_density", "strip_video_prompt",
            "impact_enabled", "impact_hold", "impact_flash", "impact_shake", "impact_smear",
            "light_lock", "light_max_gain", "light_slew", "light_tint", "light_segment",

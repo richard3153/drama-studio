@@ -1,3 +1,72 @@
+## 2027-01-01 首帧主通道提速：真凶是 2511 编辑档 271 秒/张（#429c）
+
+#429 只治了"锁脸"这一环，首帧本身没动。这轮把首帧的两条通道都量了一遍，结论比上一轮
+更刺眼：**首帧真正走的不是 65 秒那条，是 271 秒那条**。
+
+### 一、两条通道分开量，别混着算
+
+首帧按"参考图里有没有脸"分两条路（`shot_service._qwen_frame`）：
+
+| 通道 | 什么时候走 | 模板 | 原步数 |
+|---|---|---|---|
+| `char_qwen_edit_multi.json` | 参考图**含脸**（生产绝大多数镜） | Qwen-Image-Edit **2511** fp8 19.1GB | 20 步 / cfg 2.5 |
+| `char_portrait_qwen.json` | 无脸参考图（纯文生图/空镜） | qwen_image_2.1 int8 13.5GB | 25 步 / cfg 2.5 |
+
+探针 `backend/data/_probe_edit429c.py` / `_probe_first429c.py`，只改步数/LoRA/cfg，
+底模、CLIP、VAE、分辨率（832×1216）、参考图、提示词全锁死，每档换 seed 跑两张：
+
+| 通道 | 档 | 实测 |
+|---|---|---|
+| 2511 编辑（**主力**） | 20 步 cfg2.5 | **271s / 273s** |
+| | 8 步 + Lightning | 58.8s / 59.0s |
+| | **4 步 + Lightning** | **36.7s / 40.5s** |
+| 文生图 | 25 步 + NAG | 64.6s |
+| | 8 步 + 2.1 turbo | 21.0s / 21.5s |
+| | 4 步 + 2.1 turbo | 11.5s / 13.6s |
+
+按 60 集 × 25 镜估：主力通道 271s → 37s，首帧总耗时从约 **113 小时压到 15 小时**。
+
+两批 LoRA 本机早就有，只是从没接到首帧链路上：
+`Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16`（锁脸已用它验过 4 步与 25 步像素均差
+0.72/255）、`qwen_image_2.1_turbo_lora_avg_rank_178_bf16`。
+
+### 二、改法：档位上写 `lora_weight`，接线一处收口
+
+- `models.yaml`：`img_qwen_edit_2511` 加 `lora_weight` + `steps: 4` + `cfg: 1.0`；
+  `img_qwen_image` 加 `lora_weight` + `steps: 8` + `cfg: 1.0`（文生图档 8 步的发丝与刺绣
+  细节与 25 步基本同级，4 步的发丝略简，取 8 步）。
+- `shot_service._apply_distill_lora(wf, model)`：**一个函数管两条模板**。档位里有
+  `lora_weight` 就把 `UNETLoader` 直连改成经 `LoraLoaderModelOnly`，改写 `steps/cfg`，
+  并把 `NAGuidance` 摘掉（cfg 1.0 下负向分支本就被绕过，NAG 只是白算一遍模型）。
+  没写 `lora_weight` 的档位原样返回；模型来源不是 `UNETLoader`/`NAGuidance` 的模板不硬改。
+- 后台「加速方法」里加「首帧走少步蒸馏」开关（`accel.image_distill_lora`，默认开）。
+
+### 三、端到端验收（任务是真跑的）
+
+| 任务 | 镜头 | 结果 |
+|---|---|---|
+| 338 | s4 特写（含脸 → 2511 通道） | done，全任务 228s（含冷启 stage + 质检），ComfyUI 侧 `Prompt executed in 61.80s`，日志 `19483MB Staged` + **`720 patches attached`**（LoRA 确实挂上） |
+| 339 | s6 中景（同上通道） | done，全任务 160s，ComfyUI 侧热态 `34.00s` / 前一单 `45.70s` |
+
+对比：同一通道同一分辨率，本轮前是 271s 采样。画质对比图
+`docs/img/_probe429c/edit429c_ab.png`（左 20 步 / 中 4 步 / 右 8 步）、
+`docs/img/_probe429c/first429c_ab.png`（文生图三档），肉眼同级；
+4 步档皮肤高光略硬、头发对比略强，这是蒸馏档固有特征。
+
+### 四、顺手把 900 秒墙钟抬到 1800
+
+原来首帧 `timeout=900`，对 8G 卡是**会把正确结果掐掉**的：271s/张 + 冷启动 stage
+330~450s 一次就顶到 700s 以上，再叠一次排队就被标 `interrupted`，而 ComfyUI 侧刚算完的
+图被 `_abort_prompt` 丢掉——用户看到的是"又慢又白跑"。改成 `_FRAME_TIMEOUT = 1800`
+（`DS_FRAME_TIMEOUT` 可覆盖），三处帧图调用统一走它。真正的卡死仍由 adapter 里的
+无进度看门狗（`video_stall_minutes` + ws 心跳）判死，墙钟不再是唯一裁判。
+
+### 五、本轮没做的
+
+- 4 步档在**多人镜/手部入画**时没有专项验收（本轮两镜都是单人半身），多人镜值得再抽 3~5 镜看手指。
+- 2511 的 8 步档（59s）保留作为"质量优先"的备选，但没有做成前端单选，只能改 `models.yaml`。
+- GGUF Q4_K_M（约 6~7GB，才可能整模驻留 8G 显存）仍未下载、未验画质。
+
 ## 2027-01-01 出图提速：先量再改，冷启动才是"二十分钟"的真凶（#429）
 
 ### 一、用户的判断和实测对不上，先量
