@@ -1,4 +1,36 @@
-## 最新（#429j4，2027-01-02）：运镜覆盖率改按组算 + 拆解当场就能看见运镜问题
+## 最新（#429k，2027-01-02）：ComfyUI 显存档位 + 选档前先腾显存
+
+拿一份外部给的「显存不足就用内存/硬盘替代」清单逐条对本机核了一遍。结论：**六成是程序早有的**
+（`/free` 阶段卸载 25 处、`keep_alive=2m`、`ollama_num_gpu`、`pick_model` 按实况自动降档、
+GPU 串行锁、`free_budget_gb` 按实况选档），vLLM 的 KV offload 与页面文件调参不适用/不该由程序做。
+真正落地的是两块，另外**修掉了清单里两处照抄会出问题的参数**：
+
+1. **`--gpu-memory-utilization` 不是 ComfyUI 的参数**（那是 vLLM 的）。传进去会让 ComfyUI 的
+   argparse 直接退出——进程再也起不来。
+2. **`--lowvram` 在本机是空操作**。本版本 ComfyUI 自带 DynamicVRAM 且默认开，官方 help 写明
+   *"Doesn't do anything if dynamic vram is enabled."* 照抄只会让面板显示"已开低显存档"，
+   实际什么都不变。
+
+### 改了什么
+
+- **ComfyUI 显存档位**（`adapters/comfy_vram_profile.py`，接在 `_launch_spec()` 上）：
+  `auto`（默认，现状）/ `headroom`（`--vram-headroom N`，留显存给 Ollama 与系统）/
+  `disk`（`--fast-disk`，内存也紧时走 NVMe）/ `nodynamic`（`--disable-dynamic-vram --lowvram`，
+  排障对照档——`--lowvram` 只有关掉 DynamicVRAM 后才有意义）。
+  **参数自检**：每次拉起都读本机 `cli_args.py` 抽真实 flag，不支持的不传、记日志，
+  所以 ComfyUI 升级后不会静默失效、也不会把进程起不来。
+- **选档前先腾显存**：`pick_model()` 原来按"上一镜残留的 `vram_free`"判断装不装得下，
+  等于让残留替这一镜选了个更差的档。现在装不下时先 `ensure_room()`——队列**空闲**才
+  `POST /free` 再轮询等显存涨上来；腾出来就保住默认档，腾不出来才降档。队列忙时绝不卸载。
+  它只腾空间、只报数字，**不判定任务该不该跑**（低显存跑得久是正常的，不按预估掐任务）。
+- **看得见**：`/api/settings` 返回 `comfy_vram` 快照（当前档 + 实际会加的参数 + 本机支不支持），
+  前端「服务与路径」加下拉与实时参数说明。
+
+验收 `backend/data/_probe_vram429k.py` **23/23 PASS**（含两条反向断言：不存在的参数被拦、
+队列忙时不卸载）。`--vram-headroom` 的实际收益需重启 ComfyUI（冷启动 7~14 分钟）才量得出来，
+本轮没擅自重启，属已知待验证项。
+
+## 上一版（#429j4，2027-01-02）：运镜覆盖率改按组算 + 拆解当场就能看见运镜问题
 
 #429j 把运镜退化量出来了（P47 三集 49 个叙事镜只用 3 种），但报告只有一句「覆盖率 3/35 = 9%」。
 这个数字有两个毛病：分母不可达（35 种里「高级」7 种是特效镜、「关系」14 种是大关系调度，一集

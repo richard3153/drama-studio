@@ -193,6 +193,19 @@ def _launch_spec() -> tuple[Path, Path, list[str]]:
                  "--preview-size", str(int(srv.get("preview_size") or 384))]
     if str(acc.get("attention") or "").lower() == "sage":
         args.append("--use-sage-attention")
+    # 【#429k】显存档位：低显存时让 ComfyUI 主动让路（见 adapters/comfy_vram_profile.py）。
+    # 只认本机 cli_args.py 里真实存在的参数，不认识的跳过并写日志——
+    # 网上流传的 `--gpu-memory-utilization` 在 ComfyUI 里不存在，传了会让 argparse 直接退出。
+    try:
+        from .comfy_vram_profile import args_for, format_notes
+        _prof = str(srv.get("comfy_vram_profile") or "auto")
+        _hr = srv.get("comfy_vram_headroom_gb")
+        _va, _notes = args_for(_prof, _hr, comfy_dir)
+        if _va:
+            args += _va
+        print(format_notes(_prof, _notes, _va), flush=True)
+    except Exception as _e:
+        print(f"[vram-profile] 档位参数计算失败，按 auto 拉起：{_e}", flush=True)
     return comfy_dir, python, args
 
 

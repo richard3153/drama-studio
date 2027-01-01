@@ -201,6 +201,18 @@ async def _h3_side_advice() -> dict | None:
     }
 
 
+def _comfy_vram_snapshot() -> dict | None:
+    """ComfyUI 显存档位快照（#429k）。算不出来就返回 None，不能因此把设置页打挂。"""
+    try:
+        from . import settings as _S
+        from .adapters.comfy_vram_profile import describe
+        return describe(_S.get("server", "comfy_vram_profile", "auto"),
+                        _S.get("server", "comfy_vram_headroom_gb", 1.5),
+                        _S.get("server", "comfyui_dir", ""))
+    except Exception:
+        return None
+
+
 def _comfy_gate_status() -> dict:
     """ComfyUI 单卡闸门状态（#326）。取不到就返回空表，不能因为排查项把设置页打挂。"""
     try:
@@ -271,6 +283,10 @@ async def settings_get():
         # 8G 卡跑 1344 时 32B 文本编码器与 int8 主模型反复换页，实测一条 3 秒视频
         # 卡在采样 2/4 达 70 分钟。这里读 ComfyUI 实测显存直接给结论，省掉试错。
         "vram_advice": await _h3_side_advice(),
+        # 【#429k】ComfyUI 显存档位快照：当前档、下次拉起会追加什么参数、本机支不支持。
+        # 放在这里的原因：档位只写在 settings 里是看不见的——用户改了 yaml 以为生效，
+        # 实际要重启 ComfyUI；而网上抄来的参数（如 --gpu-memory-utilization）本机根本没有。
+        "comfy_vram": _comfy_vram_snapshot(),
         # 生效方式说明（前端直接展示，避免用户改完不知道为什么没反应）
         "effect_hint": {
             "models": "即时生效（下一次生成任务按新档位选模）",
@@ -282,6 +298,8 @@ async def settings_get():
             "llm.*": "即时生效（下一次剧本/拆解/切镜/质检按新档选模；留空或 auto = 交给路由按显存+实测挑）",
             "server.comfyui_dir": "需重启 ComfyUI 生效（安装目录与 python 解释器按它重算）",
             "server.extra_model_paths": "需重启 ComfyUI 生效（启动参数 --extra-model-paths-config 按它重算）",
+            "server.comfy_vram_profile": "需重启 ComfyUI 生效（显存档位是启动参数：auto / headroom / disk / nodynamic）",
+            "server.comfy_vram_headroom_gb": "需重启 ComfyUI 生效（headroom 档下额外保留的空闲显存 GB 数）",
             "server.comfyui_url": "需重启后端生效（服务地址在进程启动时写入环境变量）",
             "server.ollama_url": "需重启后端生效（服务地址在进程启动时写入环境变量）",
             "queue.light_concurrency": "即时生效（下一条 CPU 任务派出时按新上限排队；已在跑的不受影响）",

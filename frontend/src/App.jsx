@@ -6614,6 +6614,35 @@ function SettingsModal({ open, onClose }) {
                     只在"想写得更像人"的一集手动切过去；日常留空走 gemma，拆解链路不受影响
                   </div>
                 </CfgField>
+                {/* 【#429k】ComfyUI 显存档位：低显存时让 ComfyUI 主动让路。
+                    选项与说明全部来自后端 comfy_vram（它读本机 cli_args.py 判断参数支不支持），
+                    前端不写死——避免出现"面板显示开了低显存、实际参数本机根本没有"。 */}
+                <CfgField label="ComfyUI 显存档位" hint="只影响下一次拉起 ComfyUI；改完要点「重启 ComfyUI」才生效">
+                  <select className="cfg-select" value={cfg.server?.comfy_vram_profile || 'auto'}
+                    onChange={e => set('server', 'comfy_vram_profile', e.target.value)}>
+                    {(data.comfy_vram?.profiles || [{ key: 'auto', label: '自适（默认）' }])
+                      .map(p => <option key={p.key} value={p.key}>{p.label}</option>)}
+                  </select>
+                </CfgField>
+                <CfgField label="当前档位实际会加的参数" hint="后端读本机 cli_args.py 自检后算出来的真实参数，不支持的会被跳过">
+                  <div style={{ fontSize: 12, color: 'var(--muted, #8a93a6)', lineHeight: 1.5 }}>
+                    {(() => {
+                      const cv = data.comfy_vram;
+                      if (!cv) return '取不到（后端未返回快照）';
+                      const args = (cv.args || []).join(' ') || '不追加任何参数';
+                      return <>
+                        <div><b>{args}</b></div>
+                        {!!cv.notes?.length && <div style={{ marginTop: 2 }}>{cv.notes.join('；')}</div>}
+                      </>;
+                    })()}
+                  </div>
+                </CfgField>
+                {String(cfg.server?.comfy_vram_profile || 'auto') === 'headroom' &&
+                  <CfgField label="让出多少 GB 给 LLM/系统" hint="headroom 档专用：ComfyUI 会额外保持这么多显存完全空闲（连别的进程占用一起算）">
+                    <input className="cfg-input" type="number" step="0.5" min="0" max="8"
+                      value={cfg.server?.comfy_vram_headroom_gb ?? 1.5}
+                      onChange={e => set('server', 'comfy_vram_headroom_gb', Number(e.target.value))} />
+                  </CfgField>}
               </div>
             </div>
 

@@ -50,6 +50,15 @@ DEFAULTS: dict[str, Any] = {
         # Blender 可执行文件（真 3D previz 后端）。留空则回退到
         # D:\WFMJ\tools\blender-4.2.23-windows-x64\blender.exe
         "blender_exe": "",
+        # 【#429k】ComfyUI 显存档位（只影响下一次拉起，改完要点「重启 ComfyUI」）：
+        #   auto      什么都不加，交给 ComfyUI 的 DynamicVRAM（默认，本机现状）
+        #   headroom  --vram-headroom N：让 ComfyUI 额外保持 N GB 空闲，给 Ollama/系统让路
+        #   disk      --fast-disk：权重走 NVMe 换页（连系统内存都见底时用，明显更慢）
+        #   nodynamic --disable-dynamic-vram --lowvram：排障对照档
+        # ⚠ 不要照抄网上的 `--lowvram` 单独使用：本机 DynamicVRAM 默认开，
+        #   官方 help 写明 "--lowvram doesn't do anything if dynamic vram is enabled"。
+        "comfy_vram_profile": "auto",
+        "comfy_vram_headroom_gb": 1.5,
     },
     "models": {
         "default_image": "img_qwen_image",
@@ -251,7 +260,9 @@ DEFAULTS: dict[str, Any] = {
 _ALLOWED = {
     "server": {"comfyui_url", "comfyui_dir", "extra_model_paths", "ollama_url", "ollama_model",
                "ollama_num_gpu",
-               "qc_model", "blender_exe", "breakdown_mode", "breakdown_plan_model"},
+               "qc_model", "blender_exe", "breakdown_mode", "breakdown_plan_model",
+               # 【#429k】ComfyUI 显存档位（只影响下一次拉起）
+               "comfy_vram_profile", "comfy_vram_headroom_gb"},
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
                "default_video", "ref_video", "talk_video", "upscale_model",
                "h3_long_side", "video_stall_minutes", "video_sampling", "video_shift",
