@@ -1,3 +1,72 @@
+## 2027-01-01 QC 换种子重出后不再丢修手（#429g）
+
+ep2 整集 smoke（task 355）跑完才发现：**修手白做了**。9 镜里 6 镜触发了 hand_lock、
+共修 8 只手，但最后只有 s1、s2 的修手产物留在 `shots.first_frame_path` 上，
+s3/s5/s6/s7/s9 这五镜的 `*_handlock.png` 生成完又被一张**未修手的新图**覆盖。
+
+### 一、两个 bug，不是三个
+
+第一个 bug（`a6f7fb2` 已修）：`api.py` 的 `BatchIn` 收了 hand_lock 三项、也写进了 task params，
+但 `pipeline_service.batch_frames` 逐镜调 `generate_shot_frame` 时只搬了 `face_lock` 那几项，
+hand_lock 全丢——所以 task 351 那一轮整集连"手部局部重绘"阶段都没出现过。
+
+第二个 bug（本轮）：批量参数通了，但 **QC 不合格换种子重出的分支绕过了上锁**。
+`meta` 里能直接看出来——同一镜有两条记录、间隔约 1 分钟：
+
+```
+s3  21:23:56 (handlock)  →  21:26:33 (无 hl)
+s5/s6/s7/s9  同样形态
+```
+
+结构上的原因：hand_lock 段在 `shot_service.py` 9316 行，QC 在 9354 行之后；
+QC 判 fail 后走 `_produce_frame` + `_record_frame` 重出一张，这条路**不经过 9316 行**，
+于是新图裸着就落库了。锁脸从 #403 起有同样的病，只是之前没人注意。
+
+### 二、把"锁脸 + 修手"抽成一个函数
+
+新增模块级：
+
+```python
+async def _apply_frame_locks(db, task, shot, path, params, frame_type, *,
+                             prog_face=0.86, prog_hand=0.89,
+                             prog_face_sub=0.88, prog_hand_sub=0.89) -> tuple
+```
+
+返回 `(path, meta或None)`。三处调用点：
+
+1. 主路径（原 9284–9337 那段整段搬进来，行为完全不变）
+2. `prop_scale_fixed` 分支（重出后补锁）
+3. **QC 换种子重出分支**（本轮的主修，传 0.951~0.958 的进度值）
+
+好处不只是修 bug：锁脸和修手的顺序、进度文案、meta 组装只剩一份实现，
+下次再动这块不会再出现"某条分支忘了上锁"。
+
+### 三、验收（三镜单镜实跑，含 QC 重试分支）
+
+选 s7/s3/s9 三镜，`{"hand_lock":true,"qc":true,"qc_retry":1}` 单镜出图：
+
+| 镜 | 修复前落库 | 修复后落库 | asset 轨迹 |
+|---|---|---|---|
+| s7 (591) | `p47_s7_first_00014_.png`（未修手） | **`p47_s7_first_00015_handlock.png`** | 00013_handlock(主) → 00014_(qc重出,裸) → **00015_handlock(qc重出后补修)** |
+| s3 (587) | `p47_s3_first_00022_.png` | `p47_s3_first_00023_.png` | 手型本就正常，`hand_lock.skipped`，符合预期 |
+| s9 (593) | `p47_s9_first_00010_.png`（未修手） | **`p47_s9_first_00012_handlock.png`** | 00011_handlock(主) → **00012_handlock(qc重出后补修)** |
+
+s7 那条轨迹最能说明问题：**修复后多出来的就是 `00015_handlock`**——
+如果只修了第一个 bug，这轮它会停在 `00014_`。
+
+### 四、代价
+
+QC 重出后要再锁一次脸、再修一次手，等于重出那一镜的成本翻倍。
+ep2 整集实测：有修手一轮 26.8 分钟 vs 无修手一轮 27.7 分钟——
+修手本身（8 只 × ~25s ≈ 3.3 分钟）被 QC 重试的波动掩盖，**没有观察到额外耗时**。
+真正贵的是"重出后修手"这条路，只在 QC fail 的镜上多花 20~30s/手。
+
+### 五、已知缺口（本轮没做）
+
+**候选制（`candidates > 1`）仍不上锁**（`shot_service.py` 9510–9519）。
+循环里也是 `_produce_frame` + `_record_frame`，给每张候选都上锁是 N 倍成本，
+而且候选的质检分数是在**未上锁**的图上打的，上锁后分数可能变、排名要重算。
+默认 `candidates=1` 走不到，先记着。
 ## 2027-01-01 收严 hand_qc：新增「可疑」档，让漏报的手也进重绘（#429f）
 
 #429e 交付时留了个缺口：**`hand_qc` 漏报的手修不到**。镜 591 肉眼明摆着是 3 指手，

@@ -9247,6 +9247,73 @@ def refresh_prompts_after_looks(db, episode_id: int) -> int:
         return 0
 
 
+async def _apply_frame_locks(db, task, shot, path, params: dict, frame_type: str,
+                             *, prog_face: float = 0.86, prog_hand: float = 0.89,
+                             prog_face_sub: float = 0.88,
+                             prog_hand_sub: float = 0.89) -> tuple:
+    """出图之后的两步"原地重绘"：脸区锁脸 → 手部局部重绘。返回 (新路径, meta 或 None)。
+
+    【#429g】为什么抽成函数：这两步原来只写在 `generate_shot_frame` 的**主路径**里，
+    QC 不合格换种子重出（`_produce_frame` + `_record_frame`）之后不会再走一遍。
+    ep2 整集 smoke 当场抓到后果：6 镜触发修手，其中 4 镜的 `*_handlock.png` 生成之后
+    又被 QC 重出的新图覆盖，最终落库的 `first_frame_path` 指向没修手的那张——
+    修手的时间与显存全白花，且 meta 里连痕迹都没留下。锁脸有同样的问题（#403 起就有）。
+
+    两步都不抛异常：失败只写 meta，绝不让出图本身失败。
+    """
+    face_lock_info = None
+    if frame_type == "first" and params.get("face_lock"):
+        try:
+            from .face_lock import lock_frame
+            from ..adapters.comfyui_adapter import ComfyUIAdapter
+            # 【#429】face_lock_fast 缺省 = 走 4 步蒸馏快档（20 秒/脸，旧 25 步档 152 秒）。
+            # 想回成片档：调用方传 face_lock_fast=False。
+            _fast = params.get("face_lock_fast")
+            update_progress(db, task, prog_face, "脸区锁脸（只重绘脸，不动构图）")
+            locked, face_lock_info = await lock_frame(
+                db, ComfyUIAdapter(), shot, path,
+                denoise=params.get("face_lock_denoise"),
+                fast=(True if _fast is None else bool(_fast)),
+                on_stage=lambda s: update_progress(db, task, prog_face_sub, s))
+            if locked and str(locked) != str(path):
+                path = locked
+        except Exception as _e:
+            face_lock_info = {"error": f"{type(_e).__name__}: {_e}"}
+            print(f"[facelock] 跳过：{_e}", flush=True)
+    # 【#429e】手部局部重绘：`hand_qc` 报 issues（或 suspect）的手，按手框裁片重画（默认**关**）。
+    # 为什么不并进锁脸那条链：手要的是"改结构"（三指→五指），锁脸是"保结构改骨相"，
+    # 两者 denoise 与模型档都不同（手走 20 步不挂蒸馏，脸走 4 步快档）。失败只写 meta。
+    hand_lock_info = None
+    _want_hl = params.get("hand_lock")
+    if _want_hl is None:
+        try:
+            from .. import settings as _S
+            _want_hl = bool(_S.get("accel", "hand_lock", False))
+        except Exception:
+            _want_hl = False
+    if frame_type == "first" and _want_hl:
+        try:
+            from .hand_lock import lock_hands
+            from ..adapters.comfyui_adapter import ComfyUIAdapter
+            update_progress(db, task, prog_hand, "手部局部重绘（只重画手框，不动构图）")
+            _hl, hand_lock_info = await lock_hands(
+                ComfyUIAdapter(), path,
+                denoise=params.get("hand_lock_denoise"),
+                max_hands=int(params.get("hand_lock_max") or 2),
+                on_stage=lambda s: update_progress(db, task, prog_hand_sub, s))
+            if _hl and str(_hl) != str(path):
+                path = _hl
+        except Exception as _e:
+            hand_lock_info = {"error": f"{type(_e).__name__}: {_e}"}
+            print(f"[handlock] 跳过：{_e}", flush=True)
+    _fm = {}
+    if face_lock_info is not None:
+        _fm["face_lock"] = face_lock_info
+    if hand_lock_info is not None:
+        _fm["hand_lock"] = hand_lock_info
+    return path, (_fm or None)
+
+
 async def generate_shot_frame(db, task, params: dict) -> dict:
     """params: shot_id, frame_type=first|end
 
@@ -9281,60 +9348,13 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
         path = await _still_prop_frame(db, task, shot, project, _still)
     else:
         path = await _produce_frame(db, task, shot, project, frame_type, params)
-    # 【#403 方案 A】脸区锁脸：出完首帧后**只**对脸区做一次同源 img2img（Qwen），
-    # 参考图是该角色的脸锁特写。不改构图、不碰服装背景，失败/不适用只写 meta 不报错。
-    face_lock_info = None
-    if frame_type == "first" and params.get("face_lock"):
-        try:
-            from .face_lock import lock_frame
-            from ..adapters.comfyui_adapter import ComfyUIAdapter
-            # 【#429】face_lock_fast 缺省 = 走 4 步蒸馏快档（20 秒/脸，旧 25 步档 152 秒）。
-            # 想回成片档：调用方传 face_lock_fast=False。
-            _fast = params.get("face_lock_fast")
-            update_progress(db, task, 0.86, "脸区锁脸（只重绘脸，不动构图）")
-            locked, face_lock_info = await lock_frame(
-                db, ComfyUIAdapter(), shot, path,
-                denoise=params.get("face_lock_denoise"),
-                fast=(True if _fast is None else bool(_fast)),
-                on_stage=lambda s: update_progress(db, task, 0.88, s))
-            if locked and str(locked) != str(path):
-                path = locked
-        except Exception as _e:
-            face_lock_info = {"error": f"{type(_e).__name__}: {_e}"}
-            print(f"[facelock] 跳过：{_e}", flush=True)
-    # 【#429e】手部局部重绘：`hand_qc` 报 issues 的手，按手框裁片重画（默认**关**）。
-    # 为什么不并进锁脸那条链：手要的是"改结构"（三指→五指），锁脸是"保结构改骨相"，
-    # 两者 denoise 与模型档都不同（手走 20 步不挂蒸馏，脸走 4 步快档）。失败只写 meta。
-    hand_lock_info = None
-    _want_hl = params.get("hand_lock")
-    if _want_hl is None:
-        try:
-            from .. import settings as _S
-            _want_hl = bool(_S.get("accel", "hand_lock", False))
-        except Exception:
-            _want_hl = False
-    if frame_type == "first" and _want_hl:
-        try:
-            from .hand_lock import lock_hands
-            from ..adapters.comfyui_adapter import ComfyUIAdapter
-            update_progress(db, task, 0.89, "手部局部重绘（只重画手框，不动构图）")
-            _hl, hand_lock_info = await lock_hands(
-                ComfyUIAdapter(), path,
-                denoise=params.get("hand_lock_denoise"),
-                max_hands=int(params.get("hand_lock_max") or 2),
-                on_stage=lambda s: update_progress(db, task, 0.89, s))
-            if _hl and str(_hl) != str(path):
-                path = _hl
-        except Exception as _e:
-            hand_lock_info = {"error": f"{type(_e).__name__}: {_e}"}
-            print(f"[handlock] 跳过：{_e}", flush=True)
+    # 【#403 方案 A】脸区锁脸 + 【#429e】手部局部重绘：抽到 `_apply_frame_locks`，
+    # 因为 QC 换种子重出之后**也要再走一遍**（#429g 修复，见该函数的注释）。
+    path, _fm = await _apply_frame_locks(db, task, shot, path, params, frame_type)
+    face_lock_info = (_fm or {}).get("face_lock")
+    hand_lock_info = (_fm or {}).get("hand_lock")
     update_progress(db, task, 0.9, "写入镜头卡")
-    _fm = {}
-    if face_lock_info:
-        _fm["face_lock"] = face_lock_info
-    if hand_lock_info:
-        _fm["hand_lock"] = hand_lock_info
-    _record_frame(db, shot, frame_type, path, extra_meta=_fm or None)
+    _record_frame(db, shot, frame_type, path, extra_meta=_fm)
     result = {"shot_id": shot.id, "frame_type": frame_type, "path": str(path)}
     if face_lock_info is not None:
         result["face_lock"] = face_lock_info
@@ -9396,7 +9416,12 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                         p3 = dict(params)
                         p3["prop_scale_fixed"] = True
                         path = await _produce_frame(db, task, shot, project, frame_type, p3)
-                        _record_frame(db, shot, frame_type, path)
+                        # 【#429g】重出后必须重上锁脸/修手，否则修手白做（见 _apply_frame_locks）
+                        path, _fm3 = await _apply_frame_locks(
+                            db, task, shot, path, params, frame_type,
+                            prog_face=0.951, prog_hand=0.952,
+                            prog_face_sub=0.953, prog_hand_sub=0.954)
+                        _record_frame(db, shot, frame_type, path, extra_meta=_fm3)
                         result["path"] = str(path)
                         result["prop_scale_fixed"] = True
                         continue
@@ -9446,7 +9471,14 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
                                 f"不合格 → 定点修复（{'/'.join(acts) or '换种子'}），"
                                 f"第 {attempt + 1}/{tries} 次：{(res.get('note') or '')[:36]}")
                 path = await _produce_frame(db, task, shot, project, frame_type, p2)
-                _record_frame(db, shot, frame_type, path)
+                # 【#429g】换种子重出的新图同样要上锁脸/修手。原来这一行后面直接
+                # `_record_frame`，于是前面几步花的钱全被这次重出冲掉——ep2 smoke 里
+                # 6 镜触发修手、4 镜最终落库的却是没修手的那张。
+                path, _fm2 = await _apply_frame_locks(
+                    db, task, shot, path, params, frame_type,
+                    prog_face=0.955, prog_hand=0.956,
+                    prog_face_sub=0.957, prog_hand_sub=0.958)
+                _record_frame(db, shot, frame_type, path, extra_meta=_fm2)
                 result["path"] = str(path)
                 result["qc_retry"] = attempt + 1
                 result["repair"] = acts or ["seed"]
