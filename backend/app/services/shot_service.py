@@ -9302,12 +9302,44 @@ async def generate_shot_frame(db, task, params: dict) -> dict:
         except Exception as _e:
             face_lock_info = {"error": f"{type(_e).__name__}: {_e}"}
             print(f"[facelock] 跳过：{_e}", flush=True)
+    # 【#429e】手部局部重绘：`hand_qc` 报 issues 的手，按手框裁片重画（默认**关**）。
+    # 为什么不并进锁脸那条链：手要的是"改结构"（三指→五指），锁脸是"保结构改骨相"，
+    # 两者 denoise 与模型档都不同（手走 20 步不挂蒸馏，脸走 4 步快档）。失败只写 meta。
+    hand_lock_info = None
+    _want_hl = params.get("hand_lock")
+    if _want_hl is None:
+        try:
+            from .. import settings as _S
+            _want_hl = bool(_S.get("accel", "hand_lock", False))
+        except Exception:
+            _want_hl = False
+    if frame_type == "first" and _want_hl:
+        try:
+            from .hand_lock import lock_hands
+            from ..adapters.comfyui_adapter import ComfyUIAdapter
+            update_progress(db, task, 0.89, "手部局部重绘（只重画手框，不动构图）")
+            _hl, hand_lock_info = await lock_hands(
+                ComfyUIAdapter(), path,
+                denoise=params.get("hand_lock_denoise"),
+                max_hands=int(params.get("hand_lock_max") or 2),
+                on_stage=lambda s: update_progress(db, task, 0.89, s))
+            if _hl and str(_hl) != str(path):
+                path = _hl
+        except Exception as _e:
+            hand_lock_info = {"error": f"{type(_e).__name__}: {_e}"}
+            print(f"[handlock] 跳过：{_e}", flush=True)
     update_progress(db, task, 0.9, "写入镜头卡")
-    _record_frame(db, shot, frame_type, path,
-                  extra_meta={"face_lock": face_lock_info} if face_lock_info else None)
+    _fm = {}
+    if face_lock_info:
+        _fm["face_lock"] = face_lock_info
+    if hand_lock_info:
+        _fm["hand_lock"] = hand_lock_info
+    _record_frame(db, shot, frame_type, path, extra_meta=_fm or None)
     result = {"shot_id": shot.id, "frame_type": frame_type, "path": str(path)}
     if face_lock_info is not None:
         result["face_lock"] = face_lock_info
+    if hand_lock_info is not None:
+        result["hand_lock"] = hand_lock_info
     if _still:
         # 固定版没有"生成误差"，质检没有意义；直接记 pass 并在页面说明原因
         shot.qc_status = "pass"

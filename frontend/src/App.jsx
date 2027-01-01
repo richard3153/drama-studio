@@ -6387,6 +6387,15 @@ function SettingsModal({ open, onClose }) {
                     </label>
                   </div>
                 </CfgField>
+                <CfgField label="首帧修手（局部重绘）" hint="【#429e】首帧出完后，把 hand_qc 报出瑕疵的手按手框裁片重画一遍（20 步、不挂蒸馏）。代价：每只手 +20~30 秒，一集 24 镜通常 3~6 镜要修 ≈ 多 3~5 分钟。只修手框短边 ≥36px 的手（更小的手重绘等于让模型凭空编指节）">
+                  <div className="cfg-switch-row">
+                    <label className="cfg-switch">
+                      <input type="checkbox" checked={cfg.accel?.hand_lock ?? false}
+                        onChange={e => set('accel', 'hand_lock', e.target.checked)} />
+                      <span>{cfg.accel?.hand_lock ?? false ? '已启用（每手 +20~30s）' : '已关闭（手只出草图精度）'}</span>
+                    </label>
+                  </div>
+                </CfgField>
                 <CfgField label="注意力后端（加速方法）" hint="sage 需已装 sageattention；改完要重启 ComfyUI">
                   <select className="cfg-select" value={cfg.accel?.attention || 'pytorch'}
                     onChange={e => set('accel', 'attention', e.target.value)}>

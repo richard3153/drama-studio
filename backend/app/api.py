@@ -5184,6 +5184,11 @@ class ShotGenBody(BaseModel):
     # 【#409】多人镜"先出单人再合成"的开关。合成器按半身人像拼，全景双人镜会被拼成
     # 近景（P45 ep1 s21：卡是全景 1/3 画高，合成后 45%）。这类镜改单次多参考生图。
     multi_compose: bool | None = None
+    # 【#429e】手部局部重绘：`hand_qc` 报 issues 的手按手框裁片重画（20 步、不挂蒸馏）。
+    # 缺省（None）走后台 `accel.hand_lock`（当前默认关）。每只手 +20~30 秒。
+    hand_lock: bool | None = None
+    hand_lock_denoise: float | None = None   # 默认 0.55（0.72 留 dup、0.85 直接糊成鬼影）
+    hand_lock_max: int | None = None         # 一镜最多修几只，默认 2
 
 
 @router.post("/shots/{sid}/split-prop")
@@ -5248,6 +5253,9 @@ async def gen_shot_frame(sid: int, body: ShotGenBody | None = None):
                                                "face_lock": bool(b.face_lock),
                                                "face_lock_denoise": b.face_lock_denoise,
                                                "face_lock_fast": b.face_lock_fast,
+                                               "hand_lock": b.hand_lock,
+                                               "hand_lock_denoise": b.hand_lock_denoise,
+                                               "hand_lock_max": b.hand_lock_max,
                                                "multi_compose": b.multi_compose},
                                               ensure_ascii=False))
         db.add(t)
@@ -7386,6 +7394,11 @@ class BatchIn(BaseModel):
     # 【#426】场景基准样张门控：每场只先出 1 张样张，人看过再放量。默认关——
     # 开了会把"一次跑完整集"变成"跑一轮停一轮"，批量半自动就不成立了。
     gate_per_scene: bool = False
+    # 【#429e】批量首帧时顺带修手（hand_qc 报 issues 的手按手框重画）。默认关：
+    # 每只手 +20~30 秒，一集 24 镜里通常 3~6 镜需要修，约多 3~5 分钟。
+    hand_lock: bool = False
+    hand_lock_denoise: float | None = None
+    hand_lock_max: int | None = None
 
 
 @router.post("/episodes/{eid}/batch-frames")
@@ -7406,6 +7419,10 @@ async def episode_batch_frames(eid: int, body: BatchIn = None):
             params["face_lock_fast"] = body.face_lock_fast
         if body and body.gate_per_scene:
             params["gate_per_scene"] = True
+        if body and body.hand_lock:
+            params["hand_lock"] = True
+            params["hand_lock_denoise"] = body.hand_lock_denoise
+            params["hand_lock_max"] = body.hand_lock_max
         t = task_queue.create_task(db, "batch_frames", params)
     task_queue.spawn_bg(_run_bg(t.id))
     return {"task_id": t.id, "task_type": "batch_frames"}

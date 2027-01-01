@@ -143,6 +143,10 @@ DEFAULTS: dict[str, Any] = {
         # 271s/张 → 37s、文生图通道 64.6s → 21s。关掉则按模板原步数走（更慢、细节略足），
         # 这是排查"画质变差是不是蒸馏档造成的"时的对照开关。
         "image_distill_lora": True,
+        # 【#429e】首帧出完后，把 `hand_qc` 报 issues 的手按手框裁片重画一遍（20 步、不挂
+        # 蒸馏）。默认关：每只手 +20~30 秒，一集 24 镜里通常 3~6 镜要修 ≈ 多 3~5 分钟。
+        # 只有手框短边 ≥36px 的才修（30px 级的手重绘等于让模型凭空编指节，贴回还留亮边）。
+        "hand_lock": False,
     },
     # 【#394】本地 LLM 选型（视觉/拆解/剧本各自一档，见 services/llm_router.py）。
     # 留空或 auto = 交给路由按「角色 + 显存 + 实测分」自己挑；填具体模型名 = 钉死这一档。
@@ -253,7 +257,7 @@ _ALLOWED = {
                "previz_control", "previz_control_patch", "previz_control_strength",
                "previz_control_end"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
-    "accel": {"attention", "video_steps", "image_distill_lora"},
+    "accel": {"attention", "video_steps", "image_distill_lora", "hand_lock"},
     "fx": {"enabled", "allow_fire", "rain_density", "fog_density", "strip_video_prompt",
            "impact_enabled", "impact_hold", "impact_flash", "impact_shake", "impact_smear",
            "light_lock", "light_max_gain", "light_slew", "light_tint", "light_segment",
