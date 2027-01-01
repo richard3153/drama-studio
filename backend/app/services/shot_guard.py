@@ -198,6 +198,14 @@ def check(db, episode_id: int, shots=None, strict: bool | None = None) -> dict:
         import json as _json
         import re as _re
 
+        # 【#428】档位自适应：无台词镜红线随节奏档走。
+        # 慢节奏档（#426，用户拍板 6-8 秒/镜）里 6 秒静场镜是合规的，按 std 的 3 秒判会刷出假错误。
+        # 判据只用数据本身：本集非卡镜的**中位镜长 ≥5.5 秒**即视为慢档，红线放到 8 秒且降级为提示。
+        _durs = sorted(float(getattr(s, "duration", 0) or 0) for s in shots
+                       if not (getattr(s, "card_kind", "") or "").strip())
+        _med = _durs[len(_durs) // 2] if _durs else 0.0
+        _silent_max: float = 8.0 if _med >= 5.5 else 0.0
+
         def _props_of(s) -> list[str]:
             """道具名列表（跨镜衔接自检用）：props_json 可能是 dict 列表或纯文本。"""
             raw = getattr(s, "props_json", "") or ""
@@ -232,7 +240,7 @@ def check(db, episode_id: int, shots=None, strict: bool | None = None) -> dict:
             "atmosphere": getattr(s, "atmosphere", "") or "",
             "shot_size": getattr(s, "shot_size", "") or "",
             "camera_move": getattr(s, "camera_move", "") or "",
-        } for s in shots])
+        } for s in shots], silent_max=_silent_max)
         errors.extend(dv["errors"])
         # 提示类会很多（老集几乎每镜都没写 sfx）：只放前 12 条，其余折叠成一行，
         # 完整清单走 /api/episodes/{eid}/director-audit
@@ -245,6 +253,37 @@ def check(db, episode_id: int, shots=None, strict: bool | None = None) -> dict:
     except Exception as _e:      # 自检失败不能把整集结构校验一起带崩
         print(f"[director_vocab] 导演级自检跳过：{_e}", flush=True)
 
+    # ⑨ 导演 / 编剧判据（#428）：轴线与视线、三镜头法覆盖、跳格感、beat 推进、
+    #    集末钩子五型、静音测试。和 ⑧ 的分工：⑧ 查"这张卡写得对不对"（台词字数等红线），
+    #    这里查"这一刀剪出来连不连"——两镜之间观众会不会突然不知道自己在看哪儿。
+    dr_stats: dict = {}
+    try:
+        from . import direction_rules as DR
+        dr = DR.audit([{
+            "idx": s.idx,
+            "scene_no": getattr(s, "scene_no", None),
+            "shot_size": getattr(s, "shot_size", "") or "",
+            "camera_angle": getattr(s, "camera_angle", "") or "",
+            "camera_motivation": getattr(s, "camera_motivation", "") or "",
+            "screen_direction": getattr(s, "screen_direction", "") or "",
+            "axis_cross": getattr(s, "axis_cross", "") or "",
+            "characters_json": getattr(s, "characters_json", "") or "[]",
+            "dialogue": getattr(s, "dialogue", "") or "",
+            "subject_action": getattr(s, "subject_action", "") or "",
+            "atmosphere": getattr(s, "atmosphere", "") or "",
+            "beat": getattr(s, "beat", "") or "",
+            "duration": getattr(s, "duration", 0) or 0,
+        } for s in shots], target_sec=0)
+        errors.extend(dr["errors"])
+        _dw = dr["warns"]
+        warns.extend(_dw[:10])
+        if len(_dw) > 10:
+            warns.append(f"…另有 {len(_dw) - 10} 条导演/编剧提示（轴线/动机/beat/钩子），"
+                         f"完整清单见 /api/episodes/{episode_id}/director-audit")
+        dr_stats = dr["stats"]
+    except Exception as _e:
+        print(f"[direction_rules] 导演/编剧审计跳过：{_e}", flush=True)
+
     stats = {
         "episode_id": episode_id,
         "shots": len(shots),
@@ -255,6 +294,7 @@ def check(db, episode_id: int, shots=None, strict: bool | None = None) -> dict:
         "size_limited": sum(1 for s in shots if (ledger.get(s.idx, {}).get("size_limit") or "").strip()),
         "evidence": sum(1 for s in shots if (ledger.get(s.idx, {}).get("visible_evidence") or "").strip()),
         "director": dv_stats,
+        "direction": dr_stats,
     }
     return {"errors": errors, "warns": warns, "stats": stats}
 
@@ -366,6 +406,14 @@ def report(res: dict, limit: int = 8) -> str:
             f"独白超字数 {dv.get('monologue_over', 0)} 镜 / "
             f"无台词镜超 3 秒 {dv.get('silent_over', 0)} 镜 / "
             f"动作笼统 {dv.get('vague_action', 0)} 镜 / 缺音效 {dv.get('no_sfx', 0)} 镜")
+    dr = st.get("direction") or {}
+    if dr.get("shots"):
+        lines.append(
+            f"  导演/编剧：缺动机 {dr.get('no_motivation', 0)} 镜 / 缺视线 {dr.get('no_screen_direction', 0)} 镜 / "
+            f"跳格 {dr.get('jumpcut', 0)} 处 / 视线冲突 {dr.get('dir_conflict', 0)} 处 / "
+            f"无建置镜场 {dr.get('no_establish', 0)} / 平景别对话场 {dr.get('flat_dialog', 0)}"
+            f"｜开场 {dr.get('story_opening_hit') or '—'} / "
+            f"钩子 {dr.get('story_hook_shot') or '—'}")
     if not errs and not wns:
         lines.append("  ✅ 无结构性错误")
         return "\n".join(lines)

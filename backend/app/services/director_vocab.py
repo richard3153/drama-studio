@@ -237,14 +237,20 @@ def split_dialogue(dialogue: str) -> list[dict]:
     return out
 
 
-def audit_shots(rows: list[dict]) -> dict:
+def audit_shots(rows: list[dict], *, silent_max: float = 0.0) -> dict:
     """零 LLM 的导演级自检。`rows` 里每项取 idx/duration/dialogue/sfx/
     subject_action/composition/atmosphere/shot_size/camera_move。
 
     返回 errors（硬红线：台词超字数、无台词镜超 3 秒）与 warns（应该改但不阻断）。
     只报告，不改写——和 `shot_guard` 同一个原则：替模型改一句台词，
     会把"这一刀本来就没位置"掩盖成"看起来合规"。
+
+    【#428】`silent_max`：无台词镜时长上限。默认 0 = 用 `SILENT_SHOT_MAX_SEC`（3 秒，std 档红线）。
+    **慢节奏档（#426，用户拍板的 6-8 秒/镜）必须传 8**：那一档里 6 秒静场镜是合规形态，
+    再按 3 秒判就是假缺陷（P47 ep2 十镜里会稳定刷出 4 条假错误，把真问题淹掉）。
+    传了大于 3 的值时这条降级为 warn——它是档位口径，不是缺陷。
     """
+    smax = float(silent_max or SILENT_SHOT_MAX_SEC)
     errors: list[str] = []
     warns: list[str] = []
     st = {"shots": 0, "silent_over": 0, "dialogue_over": 0, "monologue_over": 0,
@@ -266,10 +272,12 @@ def audit_shots(rows: list[dict]) -> dict:
         # 【2026-12-30 用户拍板】本项目单镜 3~6 秒与图 03"无台词镜 ≤3 秒"原本打架，
         # 用户在 P45 ep1 上选了**按 3 秒压**（27 镜里 11 镜重排、全片 100s→91s），
         # 所以这条从"警告"升为**红线**，往后拆镜再写出 4 秒静场镜就是缺陷。
-        if not lines and dur > SILENT_SHOT_MAX_SEC:
+        if not lines and dur > smax:
             st["silent_over"] += 1
-            errors.append(f"s{idx} 没有台词也没有独白，却给了 {dur:g} 秒"
-                          f"（红线：无台词镜 ≤{SILENT_SHOT_MAX_SEC} 秒）")
+            _msg = (f"s{idx} 没有台词也没有独白，却给了 {dur:g} 秒"
+                    f"（红线：无台词镜 ≤{smax:g} 秒）")
+            # 慢档（smax > 3）下这是"档位口径"而非缺陷：报 warn 不报 error
+            (warns if smax > SILENT_SHOT_MAX_SEC else errors).append(_msg)
         # ② 台词字数超该镜时长
         cap_t, cap_m = dialogue_cap(dur), monologue_cap(dur)
         if talk > cap_t:

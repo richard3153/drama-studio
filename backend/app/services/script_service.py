@@ -214,6 +214,13 @@ SHOT_SCHEMA = {
         "axis_right": "同 axis_left，画面右侧固定站谁（只在该场第 1 镜填，其余留空）",
         "axis_cross": "越轴由头（中文。只有本镜**故意**让两人左右互换时才填，"
                       "如 切进陈默主观视角/两人关系在这一刻逆转；守轴线一律留空）",
+        # 【#428】视线方向：轴线规律里"两人朝哪边看"必须有字段可落，否则只是提示词里的一句好话。
+        # 实测 P47 56 镜里只有 2 镜有值——因为 schema 里没有这个键，模型无处可写。
+        # 口径：单人镜写 facing_left / facing_right（人物在画面里朝哪边看）；
+        # 双人对话镜写 both_face_each_other（两人对视，左看右、右看左）；
+        # 背对镜头写 away。同场同一角色方向必须前后一致，要改只能靠 axis_cross 声明。
+        "screen_direction": "本镜人物的视线方向（facing_left|facing_right|both_face_each_other|away；"
+                            "单人镜写朝画面哪边看，双人对话镜写 both_face_each_other，背对镜头写 away）",
         # 【2026-12-08】体位硬字段：Qwen 在 wide 镜里对"坐着"这类体位几乎不服从
         # （项目 7 s2 该坐着被门声惊到，反复重跑都是站姿/扭身）。文字描述进 action
         # 会被动作从句淹没，必须单独占一个字段，组装时前置到动作之前当构图约束。
@@ -4395,7 +4402,19 @@ RHYTHM_RULES = (
     "- 镜头语言服务拍点：hook/peak/cliffhanger 用特写+强光比+手持或 fast；"
     "pressure 用中景+平视+normal；atmosphere 用全景+slow\n"
     "- 禁止原地对话堆积：连续3镜以上无新信息/新动作/新冲突即为失败拆解，"
-    "必须合并或砍掉；每个镜头删掉后剧情若不受影响，这个镜头就不该存在"
+    "必须合并或砍掉；每个镜头删掉后剧情若不受影响，这个镜头就不该存在\n"
+    # 【#428】上面已规定 beat 的次序，但实测拆解常把 beat 当"气氛标签"填：
+    # P47 ep1 23 镜里出现 8 次"加压之后又回到 pressure"（beat 回退），一集看下来像原地打转。
+    # 所以这里补三条执法口径 + 验收判据（`direction_rules.audit_story`）。
+    "- 【#428 beat 只许前进】同一场里 beat 必须按 hook→pressure→escalation→turn/peak→"
+    "cliffhanger 单向前进，**不许回退**（写完 escalation 又回到 pressure = 原地打转，"
+    "观众会觉得这一场白看了）。要让矛盾再涨一档，就往上走一格，不要重复上一格\n"
+    "- 【#428 集末钩子必须落一型】集末那镜的钩子要么写在台词里、要么写在动作里，"
+    "并且必须能归到五型之一：动作中断（手刚碰到门把/话没说完）、信息差（观众知道而人物不知道）、"
+    "选择（两个代价二选一）、反转（身份/立场翻面）、证据（关键物件刚出现还没被公开）。"
+    "归不进任何一型的，只是「停下来」，不是钩子——重写\n"
+    "- 【#428 静音测试】第 1 镜关掉声音也要看得懂：画面里必须有一个具体动作或一件出现在"
+    "不该出现位置的物件，让人问出「他要干什么」。只写了「站着看」「沉默」这类状态的，重写"
 )
 
 
@@ -5731,6 +5750,18 @@ def _staging_seg(shot: dict, en_of) -> str:
     # 【#411】单人镜不写轴位：没有相对位置可言，写了 `X on frame left` 只会把主体
     # 推到画面一角、再为了留出右侧空间把画幅拉宽（P45 s2 近景被画成全身的直接原因之一）。
     if len(names) <= 1:
+        # 【#428】不写轴位，但**视线**必须写：单人镜里有画外对手时，"他朝画面哪边看"
+        # 就是"他在跟谁说话"。缺这句，模型默认画成直视镜头（像在对观众讲话）——
+        # 这也是成片里"两个人各演一段"的机制来源之一。
+        sd = (shot.get("screen_direction") or "").strip().lower()
+        if "left" in sd and "right" not in sd:
+            return ("looking toward frame left, the person he is talking to is off-frame "
+                    "on the left, eyes level, not looking at the camera")
+        if "right" in sd and "left" not in sd:
+            return ("looking toward frame right, the person he is talking to is off-frame "
+                    "on the right, eyes level, not looking at the camera")
+        if sd in ("away", "back", "away_from_camera"):
+            return "seen from behind, facing away from the camera, no eye contact with the camera"
         return ""
     if not (l and r):
         return ""
@@ -10327,6 +10358,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "axis_left": (getattr(r, "axis_left", "") or "").strip(),
             "axis_right": (getattr(r, "axis_right", "") or "").strip(),
             "axis_cross": (getattr(r, "axis_cross", "") or "").strip(),
+            # 【#428】视线方向：单人镜的"朝画面哪边看"要靠它，重组装时才写得出
+            # 「他在跟画外的人说话」——没有这句，单人镜会被画成直视镜头（像在对观众讲话）。
+            "screen_direction": (getattr(r, "screen_direction", "") or "").strip(),
             # 光影连续性（#175）：本镜光 + 本场基线，都要带进来，否则重组装看不到库里已定的基线
             "light": (getattr(r, "light", "") or "").strip(),
             "light_baseline": (getattr(r, "light_baseline", "") or "").strip(),
