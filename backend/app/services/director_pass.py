@@ -194,9 +194,17 @@ def _fix_camera_arc(shots: list[dict], stats: dict) -> None:
         if not en_mot and mv and mv != "固定":
             # 会动的镜头必须说清"为什么动"，否则模型按模板惯性乱走（s15/s18 曾无由头升降）
             en_mot = _MOVE_EN_MOTIVE.get(mv, "")
-        if en_mot and en_mot != mot:
+        # 【#429j2】只补空，不改写已有文本。
+        # 旧行为把 LLM 写的中文由头换成 5 个桶里的固定英文句并**落库**。P48 ep1 实测：
+        # 26 镜里只有 4 句不同的话，其中一句重复 6 次。后果三个：
+        #   ① 分镜表里人看到的全是英文套话，看不出这一刀为什么动；
+        #   ② 拆解 SHOT_SCHEMA 明确要求「**中文**」，库里存的却是英文，前后矛盾；
+        #   ③ 运镜审计把这种重复判成"模型在套模板"，其实是程序自己写的噪音。
+        # 渲染层 _camera_motion_seg 本来就会把中文动机换成英文由头（#323），
+        # 所以保留原文不影响视频提示词，只是把"可读性"还给分镜表。
+        if en_mot and not mot:
             s["camera_motivation"] = en_mot
-            stats["motive_fixed"] += 1
+            stats["motive_fixed"] = stats.get("motive_fixed", 0) + 1
 
 
 # ---------------------------------------------------------------- 2. 落地（防原地踏步）

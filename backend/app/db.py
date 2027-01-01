@@ -156,6 +156,10 @@ class Shot(Base):
     shot_size: Mapped[str] = mapped_column(String(20), default="中景")
     # —— 运镜向量 ——
     camera_move: Mapped[str] = mapped_column(String(40), default="固定")  # 固定/推/拉/横摇/移/跟/升降/环绕/手持
+    # 【#429j】组合运镜的第二段。用户给的《剧本转分镜 AI 指令》允许组合运镜但
+    # "单个镜头运镜组合不超过 2 种"——原来 camera_move 是单值，程序根本没有表达
+    # "推 + 右摇"的能力，拆解模型只能退成固定。这里只开一个副位，结构上就锁死 ≤2。
+    camera_move2: Mapped[str] = mapped_column(String(40), default="")
     camera_speed: Mapped[str] = mapped_column(String(20), default="normal")  # slow/normal/fast/whip
     camera_dir: Mapped[str] = mapped_column(String(24), default="")     # left/right/up/down/in/out
     # 动机性运镜（#172）：这一镜"为什么动、往哪动、什么时候动"。
@@ -455,6 +459,8 @@ def _migrate():
             ("qc_note", "TEXT DEFAULT ''"),
             ("qc_json", "TEXT DEFAULT '{}'"),
             ("candidates_json", "TEXT DEFAULT '[]'"),
+            # 【#429j】组合运镜副位（≤2 种），见 Shot.camera_move2 注释
+            ("camera_move2", "VARCHAR(40) DEFAULT ''"),
             ("camera_motivation", "TEXT DEFAULT ''"),
             ("impact_at", "FLOAT DEFAULT 0"),
             ("axis_left", "VARCHAR(40) DEFAULT ''"),

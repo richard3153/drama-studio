@@ -296,10 +296,31 @@ def recommend(beat: str = "", dialogue: str = "", shot_size: str = "",
 
 # ---------------------------------------------------------------- 审计
 def audit(shots: list[dict]) -> dict:
-    """运镜分布审计：单调、扎堆、炫技、全静止，一次说清。"""
+    """运镜分布审计：单调、扎堆、炫技、全静止，一次说清。
+
+    【#429j】三条判据按实测重定（原来太松，P47 现场全部漏报）：
+      · 固定占比原阈值 0.75 —— P47 实测 61% 一声不响。真实成片里 61% 的固定镜
+        已经是"镜头几乎不动"，所以把预警线压到 0.55，0.75 那档保留为更重的话术；
+      · `longest_run` 原来**排除固定**，于是"同场景连着 6 刀固定"完全查不到——
+        而实测 P47 最长就是 6 连固定（scene 1-1），正是图里批的"缺少运动过程"。
+        新增 `still_run`：按场景统计连续固定，≥3 就报；
+      · 新增 `coverage`（用到几种 / 库里共几种）。运镜库 35 种、P47 实跑只用 3 种
+        = 9%，这不是"风格统一"，是拆解模型在偷懒。
+    """
     vals = [str((s or {}).get("camera_move") or "固定") for s in (shots or [])]
     if not vals:
         return {}
+    # 【#429j2】卡片镜（片头集数卡 / 片尾「未完待续」）不是叙事镜头：时长 1–3 秒、
+    # 必然固定、而且按设计就不该有运镜理由。把它们算进分布只会让"固定占比"虚高
+    # （P48 ep1 实测 2/26 = 8%），真正该报警的叙事镜反而被稀释。
+    _all = list(shots or [])
+    body = [s for s in _all if not str((s or {}).get("card_kind") or "").strip()]
+    skipped_cards = len(_all) - len(body)
+    if body:
+        vals = [str((s or {}).get("camera_move") or "固定") for s in body]
+        shots_used = body
+    else:                      # 整集都是卡片（异常数据）→ 退回全量，别把审计弄成空
+        shots_used, skipped_cards = _all, 0
     n = len(vals)
     cnt = Counter(vals)
     # 最长连续同款（除固定外）：连着 4 刀同一个运镜，观众会看出"模板感"
@@ -311,19 +332,78 @@ def audit(shots: list[dict]) -> dict:
             cur_v, cur_n = v, 1
         if v != "固定" and cur_n > longest:
             longest = cur_n
+    # 【#429j】同场景连续固定：固定镜本身不是错（静止特写是合法手段），
+    # 错的是"一场戏里连着好几刀都不动"。
+    scenes = [str((s or {}).get("scene_no") or "") for s in shots_used]
+    # 上游若没带 scene_no（某些旧链路只给 camera_move），连续判断会跨场景连算，
+    # 那种情况把阈值抬到 4，宁可少报也不误报。
+    _still_thr = 3 if any(scenes) else 4
+    still_run, _sr, _sv, _sc = (0, 0, "", "")
+    for i, v in enumerate(vals):
+        sc = scenes[i]
+        if v == "固定" and sc == _sc and _sv == "固定":
+            _sr += 1
+        elif v == "固定":
+            _sr, _sv, _sc = 1, "固定", sc
+        else:
+            _sv, _sr, _sc = v, 0, sc
+        still_run = max(still_run, _sr)
+    # 【#429j2】"固定"≠"画面不动"。对话戏的标准打法是越肩→内反拍→正打，镜头都不运动，
+    # 但机位和景别在换，观众看到的是三个不同的画面。真正该抓的是"连着几刀既不运动、
+    # 机位和景别也没变"——那才是 P47 现场那种"画面几乎不动"。
+    # P48 ep1 实测：同场景连 4 刀固定，但四刀分别是 过肩/仰拍/侧45/平视 → 不该报警。
+    _key = lambda s: (str((s or {}).get("camera_angle") or "").strip(),
+                      str((s or {}).get("shot_size") or "").strip())
+    angle_run, _ar, _ak, _asc = (0, 0, None, "")
+    for i, v in enumerate(vals):
+        sc = scenes[i]
+        k = _key(shots_used[i])
+        if v == "固定" and sc == _asc and k == _ak:
+            _ar += 1
+        elif v == "固定":
+            _ar, _ak, _asc = 1, k, sc
+        else:
+            _ar, _ak, _asc = 0, None, sc
+        angle_run = max(angle_run, _ar)
+    # 【#429j2】运镜理由模板化：同一句动机在整集重复多次，等于没写理由。
+    # P48 ep1 实测 11 个有动机的镜里只有 4 句不同的话，其中一句用了 6 次。
+    _mots = Counter(str((s or {}).get("camera_motivation") or "").strip() for s in shots_used)
+    _mots.pop("", None)
+    motif_repeat = max(_mots.values()) if _mots else 0
     still = cnt.get("固定", 0) / n
     premium = sum(cnt.get(k, 0) for k in PREMIUM) / n
+    coverage = len(cnt) / max(1, len(MOVES))
     msg: list[str] = []
     if longest >= 4:
         msg.append(f"连续 {longest} 刀同一运镜，建议中间换一刀或改固定")
+    if still_run >= _still_thr:
+        if angle_run >= 3:
+            msg.append(f"同场景连着 {still_run} 刀固定，其中 {angle_run} 刀连机位/景别都没换，"
+                       f"这几刀在观众眼里是同一个画面（图里要求：所有画面描述必须含完整运动过程）")
+        else:
+            msg.append(f"同场景连着 {still_run} 刀固定机位；机位/景别有变化，属对话戏正常取舍，"
+                       f"但动作段和情绪转折处至少给一刀推或跟")
+    if motif_repeat >= 3:
+        msg.append(f"运镜理由同一句重复了 {motif_repeat} 次（模板填充），"
+                   f"等于没写动机；每刀的由头要落在本镜具体画面上")
     if still >= 0.75 and n >= 8:
         msg.append(f"固定机位占 {still:.0%}，镜头几乎不动（图里的口诀：镜头动起来才有故事感）")
+    elif still >= 0.55 and n >= 8:
+        msg.append(f"固定机位占 {still:.0%}，以静止为主、运动感不足；"
+                   f"对话戏可用越肩/内反拍轮换，动作处至少给一刀推或跟")
+    if coverage < 0.25 and n >= 8:
+        msg.append(f"只用到 {len(cnt)}/{len(MOVES)} 种运镜（{coverage:.0%}），"
+                   f"不是风格统一而是拆解在偷懒；组合运镜（camera_move2，≤2 种）可用")
     if premium >= 0.25 and n >= 8:
         msg.append(f"高档运镜占 {premium:.0%}，有炫技风险（图里：服务叙事，不为炫技而炫技）")
     if len(cnt) == 1 and n >= 6:
         msg.append("全片只用一种运镜，镜头语言没有层次")
     return {"shots": n, "dist": dict(cnt.most_common()),
-            "longest_run": longest, "still_ratio": round(still, 3),
+            "longest_run": longest, "still_run": still_run,
+            "still_frozen_run": angle_run,          # 连固定且机位/景别也没换
+            "motif_repeat": motif_repeat,           # 运镜理由同一句重复次数
+            "skipped_cards": skipped_cards,         # 被排除的片头/片尾卡片镜
+            "still_ratio": round(still, 3), "coverage": round(coverage, 3),
             "premium_ratio": round(premium, 3), "warnings": msg}
 
 
@@ -332,7 +412,10 @@ def format_audit(rep: dict) -> str:
         return ""
     top = "、".join(f"{k}×{v}" for k, v in list(rep["dist"].items())[:6])
     line = (f"[#418] 运镜分布：{top}（固定 {rep['still_ratio']:.0%}，"
-            f"高档 {rep['premium_ratio']:.0%}，最长连用 {rep['longest_run']}）")
+            f"高档 {rep['premium_ratio']:.0%}，最长连用 {rep['longest_run']}，"
+            f"同场景连固定 {rep.get('still_run', 0)}，覆盖 {rep.get('coverage', 0):.0%}）")
+    if rep.get("skipped_cards"):
+        line += f"｜已排除卡片镜 {rep['skipped_cards']} 个"
     for w in rep.get("warnings") or []:
         line += f"\n  ⚠ {w}"
     return line

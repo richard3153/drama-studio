@@ -241,7 +241,12 @@ function ProjectsPage({ projects, reload, selectProject }) {
 
 /* ---------- P1 剧本工作台 ---------- */
 /* ---------- 镜头卡（故事板数据层，决策 C） ---------- */
-const CAMERA_MOVES = ['固定', '推', '拉', '横摇', '竖摇', '移', '跟', '升降', '环绕', '手持']
+// 【#429j】与后端 backend/app/services/camera_library.py 的 MOVES 同步（35 种）。
+// 旧版只有 10 个值，库里存了「越肩/甩镜」这类 #418 新增值时，下拉会显示成空白/第一项。
+const CAMERA_MOVES = ['固定', '推', '拉', '移', '跟', '升', '降', '摇', '环绕', '旋转',
+  '甩镜', '抖动', '呼吸', '俯仰', '斜移', '遮挡', '变焦眩晕', '升降旋转', 'POV', '穿梭',
+  '追随平移', '背后跟拍', '侧向平移', '由远到近', '仰拍推进', '低位前冲', '横向甩移', '快速拉远', '俯冲',
+  '环绕升空', '静止特写', '越肩', '对角站位', '分离到同框', '双人环绕', '多维运动']
 // #323 承接条用的转场中文名（后端 TRANSITIONS + hard_cut 的展示映射）
 const TRANS_LABEL = {
   match_cut: '匹配剪辑', insert_cut: '插入镜', whip_pan: '甩镜',
@@ -2060,7 +2065,7 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                 </span>
               : null}
             <span className="shot-spec">{Number(s.duration) || 5}s · {s.shot_size}
-              {s.framing_end && s.framing_end !== s.shot_size ? ` → ${s.framing_end}` : ''} · {s.camera_move || '固定'}/{s.camera_speed || 'normal'}
+              {s.framing_end && s.framing_end !== s.shot_size ? ` → ${s.framing_end}` : ''} · {s.camera_move || '固定'}{s.camera_move2 ? '+' + s.camera_move2 : ''}/{s.camera_speed || 'normal'}
               {s.camera_rig && Object.keys(s.camera_rig).length ? <span style={{ color: 'var(--accent-strong)' }} title="线控运镜：本镜机位有数值化轨迹（导演台 🎛 里改）"> · 🎛 线控</span> : null}
               {s.camera_motivation ? <span style={{ color: 'var(--dim)' }} title="运镜动机"> · 动机：{s.camera_motivation}</span> : null}
               {s.axis_left ? <span style={{ color: 'var(--dim)' }} title="180 度轴线：本场固定的左右站位"> · 轴线：左{s.axis_left}{s.axis_right ? ` / 右${s.axis_right}` : ''}{s.axis_cross ? `（越轴：${s.axis_cross}）` : ''}</span> : null}
@@ -2317,7 +2322,15 @@ function ShotsBoard({ episodeId, projectId, styleLock }) {
                 </div>
                 <div className="row" style={{ margin: '6px 0' }}>
                   <select value={s.camera_move} onChange={e => onChange(s.id, { camera_move: e.target.value })} style={{ width: 100, fontSize: 12 }}>
-                    {CAMERA_MOVES.map(m => <option key={m} value={m}>{m}</option>)}
+                    {/* 【#429j】旧版只有 10 个值，而 #418 起后端已扩到 35 种：
+                        库里存「越肩/甩镜/低位前冲」时，下拉里没这一项，浏览器会显示成第一项
+                        「固定」——看着像没设置，实际是没渲染出来。当前值不在表里时动态补进去。 */}
+                    {(CAMERA_MOVES.includes(s.camera_move) ? CAMERA_MOVES : [s.camera_move, ...CAMERA_MOVES])
+                      .map(m => <option key={m} value={m}>{m}</option>)}
+                  </select>
+                  <select value={s.camera_move2 || ''} onChange={e => onChange(s.id, { camera_move2: e.target.value })} style={{ width: 92, fontSize: 12, marginLeft: 4 }} title="第二段运镜（可空，一镜最多两段）">
+                    <option value="">+运镜</option>
+                    {CAMERA_MOVES.filter(m => m !== '固定' && m !== s.camera_move).map(m => <option key={m} value={m}>{m}</option>)}
                   </select>
                   <select value={s.camera_speed} onChange={e => onChange(s.id, { camera_speed: e.target.value })} style={{ width: 70, fontSize: 12, marginLeft: 4 }}>
                     {CAMERA_SPEEDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}

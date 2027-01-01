@@ -177,6 +177,12 @@ SHOT_SCHEMA = {
                         "仰拍推进|低位前冲|横向甩移|快速拉远|俯冲|环绕升空|静止特写|越肩|"
                         "对角站位|分离到同框|双人环绕|多维运动"),
         "camera_speed": "slow|normal|fast|whip",
+        # 【#429j】组合运镜副位：用户口径「允许组合运镜，单个镜头组合不超过 2 种」。
+        # 原来 camera_move 单值，程序根本没有"推+右摇"的表达位，拆解只能退成固定。
+        # 下游 _camera_motion_seg 渲染成 "dolly in, then pan right"；审计在
+        # camera_library.audit（同场景连固定 / 固定占比 / 覆盖率）。
+        "camera_move2": "（可空）第二段运镜，取值同 camera_move；只有一段表达不完时才填，"
+                        "且必须是同一动机的延续（推+右摇＝边靠近边转向）。一镜最多两段",
         "camera_dir": "left|right|up|down|in|out（无位移则空串）",
         "framing_start": "起幅景别（中文，如全景）",
         "framing_end": "落幅景别（中文，如近景；固定镜头可与起幅相同）",
@@ -390,7 +396,8 @@ def _motion_video_tokens(motion: dict) -> str:
 
 def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
                        framing_start: str = "", framing_end: str = "",
-                       motivation: str = "", rig: dict | None = None) -> str:
+                       motivation: str = "", rig: dict | None = None,
+                       move2: str = "") -> str:
     """运镜向量 → 英文段（统一版，两处组装共用）。
 
     环绕默认限幅 <45°（全环绕必甩出参照系）、手持带 subtle drift（手持≠乱晃）。
@@ -401,12 +408,24 @@ def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
     #213：本镜挂了线控 spec 时**整段让位**——spec 里已经有距离/高度/缓动/时长，
     再叠一句 "dolly in" 就是同一件事说两遍，而且"推"这种归类词比数值更含糊，
     模型通常只会抓住它、把精确参数当装饰。动机仍保留（它解释因果，不与参数重复）。
+
+    【#429j】`move2` = 组合运镜的第二段（≤2 种，用户口径见 camera_move2 注释）。
+    上一轮取证发现：运镜库 35 种、真实拆解只用 3 种（固定 61%），
+    根因之一就是 camera_move 单值、程序没有"推+右摇"的表达位。
+    第二段接在主体运动之后、框定之前——先"怎么动"、再"接着怎么动"、最后"停在哪个景别"。
     """
+    def _seg_of(mv: str) -> str:
+        return _cam_lib.motion_en(mv, speed, direction) if mv else ""
+
     if rig:
         from . import camera_rig as _cr
         seg = _cr.prompt_en(rig, framing_start=_en_size(framing_start) if framing_start else "",
                             framing_end=_en_size(framing_end) if framing_end else "")
         if seg:
+            if move2:
+                _s2 = _seg_of(move2)
+                if _s2:
+                    seg += f", then {_s2}"
             if motivation:
                 seg += f", the move is triggered by {motivation}"
             return seg
@@ -414,6 +433,21 @@ def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
         # 旧版直接把整段运镜吞掉 —— 现场 s6/s13 都是"写了推、视频提示词里没有 camera"。
         # 这里退回向量版，宁可给一句常规推镜，也不要让镜头语言凭空消失。
     if not move or _cam_lib.resolve(move) in ("", "固定"):
+        # 主运镜是固定但配了副运镜时，副运镜就是唯一运动来源，不能一起吞掉
+        _only2 = _seg_of(move2) if move2 else ""
+        if _only2:
+            seg = _only2
+            fs0 = _en_size(framing_start) if framing_start else ""
+            fe0 = _en_size(framing_end) if framing_end else ""
+            if fs0 and fe0:
+                seg += (f", framed as {fs0}" if fs0 == fe0 else f", from {fs0} to {fe0}")
+            elif fs0 or fe0:
+                seg += f", framed as {fs0 or fe0}"
+            if motivation and re.search(r"[\u4e00-\u9fff]", motivation):
+                pass  # 主运镜是固定时没有对应的动机表，保留原动机不动
+            if motivation:
+                seg += f", the move is triggered by {motivation}"
+            return seg
         return ""
     # 【#418】运镜向量统一走 camera_library：30 种运镜（含甩镜/旋转/俯仰/斜移/遮挡/
     # 希区柯克变焦/POV/穿梭/低位前冲/环绕升空/越肩/双人环绕…）都在那里有英文口径，
@@ -421,6 +455,11 @@ def _camera_motion_seg(move: str, direction: str = "", speed: str = "",
     seg = _cam_lib.motion_en(move, speed, direction)
     if not seg:
         return ""
+    # 【#429j】组合运镜第二段：接在主体运动后，读作 "dolly in, then pan right"
+    if move2:
+        _s2 = _seg_of(move2)
+        if _s2 and _s2 != seg:
+            seg += f", then {_s2}"
     # #323：中文动机在英文模板里是噪音（实测 s13 输出 "triggered by 开场先交代空间"），
     # 而且"开场"这套动机被中段镜头复用时解释不了任何事——有 CJK 就换成本镜真由头。
     if motivation and re.search(r"[\u4e00-\u9fff]", motivation):
@@ -5124,6 +5163,8 @@ async def _breakdown_scene(scene: dict, assets: dict, project_name: str,
         + (f"{constitution}\n\n" if constitution else "")
         # 【#332】导演思维：先定这场戏的意图，再让每一刀都有理由（why）
         + f"{director_thinking.BREAKDOWN_BLOCK}\n\n{director_thinking.CUT_BLOCK}\n\n"
+        # 【#429j】运镜不得退化：固定≤40% / 同场景不连 3 镜同运镜 / 组合≤2 段
+        f"{director_thinking.CAMERA_VARIETY_BLOCK}\n\n"
         f"{_cut_rules}\n\n{RHYTHM_RULES}\n\n{_gram.profile_text()}\n\n"
         f"{TRANSITION_GUIDE}\n\n{golden.tasks_guide()}\n"
         # 【2026-12-30 用户口径】台词字数/无台词镜 3 秒/动作具象/音效必填/正反打，
@@ -5415,6 +5456,16 @@ def _normalize_camera_values(shots: list[dict]) -> None:
             s["camera_move"] = got
         elif mv:
             s["camera_move"] = "固定"
+        # 【#429j】组合运镜副位同样归一；解决两件事：
+        # ① 模型把副运镜写成英文/别名（pan/right push）也能认出来；
+        # ② 副运镜与主运镜重复（写了"推"当副位）时清空——同一段运镜说两遍是噪音。
+        m2 = str(s.get("camera_move2") or "").strip()
+        if m2:
+            g2 = _cam_lib.resolve(m2)
+            if not g2 or g2 in ("固定", s["camera_move"]):
+                s["camera_move2"] = ""
+            else:
+                s["camera_move2"] = g2
         sp = (s.get("camera_speed") or "").strip().lower()
         if sp not in ("slow", "normal", "fast", "whip"):
             s["camera_speed"] = "normal"
@@ -5453,16 +5504,58 @@ def _enforce_motivated_camera(shots: list[dict]) -> int:
         mot = (s.get("camera_motivation") or "").strip()
         if mv == "固定":
             s["camera_motivation"] = ""
+            # 【#429j】主运镜被复位成固定时，副运镜也不能留着——否则会渲染出
+            # "镜头不动，然后又摇了一下"这种自相矛盾的运镜段。
+            s["camera_move2"] = ""
             continue
         if _motivation_valid(mot):
             continue
         s["camera_move"] = "固定"
+        s["camera_move2"] = ""
         s["camera_dir"] = ""
         s["camera_speed"] = "normal"
         s["camera_motivation"] = ""
         s["framing_end"] = ""       # 固定镜没有落幅景别，留着会写出 "framed as 近景" 的空运镜
         dropped += 1
     return dropped
+
+
+def _motive_anchor(s: dict) -> str:
+    """给兜底运镜挑一个"本镜看得见的东西"当动机锚点。
+
+    【#429j3】拆解模型对 `camera_motivation` 的填充率实测是 **0**
+    （P48 ep1 26 镜全空：11 条非空文案逐字等于本文件兜底那四句）。
+    也就是说整个运镜动机层一直由兜底逻辑代笔，而旧兜底只有 4 条固定句，
+    26 镜里同一句重复 6 次——运镜审计报"理由模板填充"是对的，病根在这里。
+
+    锚点优先级：台词里的动作点 > 人物+状态 > 画面里的人物 > 景别关系。
+    只读已经填好的相邻字段，不编新内容。
+    """
+    dlg = _s(s.get("dialogue")).strip()
+    if dlg:
+        for sep in ("：", ":"):
+            if sep in dlg:
+                dlg = dlg.split(sep, 1)[1]
+                break
+        dlg = dlg.strip().strip("“”\"'「」 ").strip()
+        if 2 <= len(dlg) <= 14:
+            return f"「{dlg}」这句"
+    who = []
+    for c in (s.get("characters") or [])[:2]:
+        n = c if isinstance(c, str) else _s((c or {}).get("name"))
+        if n:
+            who.append(n)
+    st = _s(s.get("state")).strip()
+    if who and st:
+        # 括号而不是"的"：state 常是动宾短语（"攥着手机"/"扶住床栏"），
+        # 写成"林越的攥着手机"读起来是病句，实测 P48 ep1 s2 就是这样。
+        return f"{'、'.join(who)}（{st[:10]}）"
+    if who:
+        return "、".join(who)
+    fs, fe = _s(s.get("framing_start")), _s(s.get("framing_end"))
+    if fs and fe and fs != fe:
+        return f"从{fs}到{fe}的这段空间关系"
+    return _s(s.get("scene_name")).strip() or "这一处画面"
 
 
 def _diversify_cameras(shots: list[dict]) -> None:
@@ -5482,6 +5575,13 @@ def _diversify_cameras(shots: list[dict]) -> None:
     n = len(shots)
     for i, s in enumerate(shots):
         mv = (s.get("camera_move") or "固定").strip()
+        # 【#429j】只填了副运镜、主运镜留固定的镜头：副运镜就是本镜唯一的运动来源，
+        # 直接提上来当主运镜，别再按 hook 补一个——一镜两个运动来源只会互相打架。
+        _m2 = (s.get("camera_move2") or "").strip()
+        if mv == "固定" and _m2:
+            s["camera_move"] = _m2
+            s["camera_move2"] = ""
+            mv = _m2
         if mv != "固定":
             if _motivation_valid(s.get("camera_motivation") or ""):
                 continue
@@ -5490,28 +5590,37 @@ def _diversify_cameras(shots: list[dict]) -> None:
         path = (s.get("character_path") or "").strip()
         if path:
             s.update(camera_move="跟", camera_dir="", camera_speed="normal",
-                     camera_motivation=f"人物在画面里移动（{path[:16]}），镜头跟着走")
+                     camera_motivation=f"{_motive_anchor(s)}在画面里移动（{path[:16]}），镜头按同一速度跟着")
             continue
         if i == 0 and n >= 2:
+            _fs = s.get("framing_start") or s.get("shot_size", "")
+            _fe = _hook_end(_fs, "推")
             s.update(camera_move="推", camera_dir="in", camera_speed="slow",
-                     camera_motivation="开场先交代空间，再从空间缓推进入人物")
-            s["framing_start"] = s.get("framing_start") or s.get("shot_size", "")
+                     camera_motivation=(f"开场先把{_s(s.get('scene_name')).strip() or '这场戏'}的空间立住，"
+                                        f"再从{_fs}{('推到' + _fe) if _fe else '缓推'}带进人物"))
+            s["framing_start"] = _fs
             # #323：落幅必须**更紧**才有"推"可言。旧版一律写死"近景"，
             # 于是特写开场的镜头被写成 "from close-up to medium close-up"——
             # 推近却落到更宽景别，观众看到"推上去又弹回来"（P17 s13/s16）。
-            s["framing_end"] = _hook_end(s["framing_start"], "推")
+            s["framing_end"] = _fe
             continue
         if i == n - 1 and n >= 3:
+            _fs = s.get("framing_start") or s.get("shot_size", "")
+            _fe = _hook_end(_fs, "拉")
             s.update(camera_move="拉", camera_dir="out", camera_speed="slow",
-                     camera_motivation="收尾把人物留在环境里，镜头拉远收场")
-            s["framing_start"] = s.get("framing_start") or s.get("shot_size", "")
-            s["framing_end"] = _hook_end(s["framing_start"], "拉")
+                     camera_motivation=(f"{_s(s.get('scene_name')).strip() or '这场戏'}这一段落定，"
+                                        f"镜头从{_fs}拉开{('到' + _fe) if _fe else '收场'}，把人物留在环境里"))
+            s["framing_start"] = _fs
+            s["framing_end"] = _fe
             continue
         if (s.get("task") or "") == "reveal" or (s.get("beat") or "") in ("turn", "peak"):
+            _fs = s.get("framing_start") or s.get("shot_size", "")
+            _fe = _hook_end(_fs, "推")
             s.update(camera_move="推", camera_dir="in", camera_speed="slow",
-                     camera_motivation="揭出关键信息的瞬间缓推，把注意力压到这处细节")
-            s["framing_start"] = s.get("framing_start") or s.get("shot_size", "")
-            s["framing_end"] = _hook_end(s["framing_start"], "推")
+                     camera_motivation=(f"{_motive_anchor(s)}是本镜的题眼，镜头从{_fs}压"
+                                        f"{('到' + _fe) if _fe else '近'}，让观众看清这一下"))
+            s["framing_start"] = _fs
+            s["framing_end"] = _fe
 
 
 def _hook_end(start_size: str, move: str) -> str:
@@ -8085,6 +8194,9 @@ async def breakdown_episode(db, task, params: dict) -> dict:
                 "shot_size": _s(shot.get("shot_size")) or "中景",
                 "camera": _s(shot.get("camera")) or "固定",
                 "camera_move": move,
+                # 【#429j】组合运镜第二段：LLM 原始结果里带了这个键，
+                # 但这里若不透传，归一化/去重/落库三层都拿不到它（= 字段形同不存在）
+                "camera_move2": _s(shot.get("camera_move2")).strip(),
                 "camera_speed": _s(shot.get("camera_speed")) or "normal",
                 "camera_dir": _s(shot.get("camera_dir")),
                 "camera_motivation": _s(shot.get("camera_motivation"))[:120],
@@ -8355,8 +8467,9 @@ async def breakdown_episode(db, task, params: dict) -> dict:
             print(_ctxt, flush=True)
         if _crep:
             _audit_res["camera"] = {k: _crep.get(k) for k in
-                                    ("dist", "longest_run", "still_ratio",
-                                     "premium_ratio", "warnings")}
+                                    ("dist", "longest_run", "still_run", "still_frozen_run",
+                                     "motif_repeat", "skipped_cards", "still_ratio",
+                                     "coverage", "premium_ratio", "warnings")}
     except Exception as _e:
         print(f"[#418] 运镜审计跳过：{type(_e).__name__}: {_e}", flush=True)
 
@@ -9913,7 +10026,8 @@ async def _assemble_shot_prompts(db, project_id: int, preset: str, shots: list[d
                                      (shot.get("framing_end", "") if shot.get("characters")
                                       else (director_pass.en_size_obj(shot.get("framing_end", "")) if shot.get("framing_end") else "")),
                                      (shot.get("camera_motivation") or ""),   # #323 原样传中文，由 _camera_motion_seg 换成英文由头
-                                     rig=shot.get("camera_rig") or None)
+                                     rig=shot.get("camera_rig") or None,
+                                     move2=(shot.get("camera_move2") or ""))  # #429j 组合运镜第二段
         vars_vd = dict(common)
         vfamily = predict_video_family()
         vars_vd.update({
@@ -10157,6 +10271,7 @@ def persist_shots(db, episode_id: int, project_id: int, shots: list[dict]):
             scene_no=sh["scene_no"], scene_name=sh["scene_name"],
             int_ext=sh["int_ext"], tod=sh["tod"], duration=sh["duration"],
             shot_size=sh["shot_size"], camera_move=sh.get("camera_move", "固定"),
+            camera_move2=sh.get("camera_move2", ""),   # #429j 组合运镜第二段（≤2 段）
             camera_speed=sh.get("camera_speed", "normal"),
             camera_dir=sh.get("camera_dir", ""),
             camera_motivation=sh.get("camera_motivation", ""),
@@ -10412,6 +10527,9 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
             "shot_size": (r.shot_size or "").strip(),
             "camera_angle": (getattr(r, "camera_angle", "") or "").strip(),
             "camera_move": (getattr(r, "camera_move", "") or "").strip(),
+            # 【#429j】重建链也要带第二段运镜，否则 rebuild 渲染出来的视频提示词
+            # 只剩第一段（与 #323 那次「camera 段整段消失」同类：字段在库里、链路没透传）
+            "camera_move2": (getattr(r, "camera_move2", "") or "").strip(),
             "camera_dir": (getattr(r, "camera_dir", "") or "").strip(),
             "camera_speed": (getattr(r, "camera_speed", "") or "").strip(),
             "framing_start": (getattr(r, "framing_start", "") or "").strip(),
@@ -10898,7 +11016,8 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
                                      ((d.get("framing_end") or "") if d.get("characters")
                                       else (director_pass.en_size_obj(d.get("framing_end") or "") if d.get("framing_end") else "")),
                                      (d.get("camera_motivation") or ""),   # #323 同上：不吃翻译缓存（历史上翻成过 Chen Mo）
-                                     rig=_rig_of_row(r))
+                                     rig=_rig_of_row(r),
+                                     move2=(d.get("camera_move2") or ""))  # #429j 组合运镜第二段
         v4 = dict(common)
         vfamily = predict_video_family()
         v4.update({

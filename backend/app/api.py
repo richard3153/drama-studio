@@ -4312,6 +4312,7 @@ def _shot_dict(s: Shot, scene_anchor: str | None = None) -> dict:
         "id": s.id, "idx": s.idx, "scene_no": s.scene_no, "scene_name": s.scene_name,
         "int_ext": s.int_ext, "tod": s.tod, "duration": s.duration,
         "shot_size": s.shot_size, "camera_move": s.camera_move,
+        "camera_move2": getattr(s, "camera_move2", "") or "",
         "camera_speed": s.camera_speed, "camera_dir": s.camera_dir,
         "camera_motivation": getattr(s, "camera_motivation", ""),
         "impact_at": float(getattr(s, "impact_at", 0) or 0),
@@ -4441,6 +4442,7 @@ class ShotUpdate(BaseModel):
     ref_overrides: dict | None = None   # 手动指定参考 {"角色名": path, "__scene__": path}，空值=清除
     motion: dict | None = None     # 运动动作控制 {posture,gesture,expression,gaze,intensity,secondary}
     camera_move: str | None = None
+    camera_move2: str | None = None     # 【#429j】第二段运镜（可空，一镜最多两段）；传空串=清空
     camera_speed: str | None = None
     camera_dir: str | None = None
     camera_motivation: str | None = None   # 运镜动机（中文）：镜头为什么动
