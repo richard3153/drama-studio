@@ -20,6 +20,7 @@
   · 每档至少 cold + warm 各一次，只用 warm 下结论；
   · 切档必须重启 ComfyUI，权重会重新加载，所以 cold 那次一定含加载开销。
 """
+import faulthandler
 import json
 import os
 import statistics
@@ -28,6 +29,22 @@ import threading
 import time
 
 import httpx
+
+# 【#429k4 现场】长镜/慢档跑到 20 分钟以上时，探针进程会静默消失（exit -1073741819
+# 访问冲突），连一行输出都不留——任务在 ComfyUI 侧其实跑成功了，数字却丢了。
+# 所以：① native 崩溃栈写盘；② 采样过程**边跑边落盘**，崩了也还剩半份数据；
+# ③ 采样复用同一个连接（原来每 0.4s 新建一个 Client，26 分钟就是 4000 次握手）。
+try:
+    _fh = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "_ab429k_video_crash.log"), "a", encoding="utf-8")
+    faulthandler.enable(file=_fh, all_threads=True)
+except Exception:
+    pass
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 COMFY = os.getenv("DRAMA_COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
 BACKEND = os.getenv("DRAMA_BACKEND_URL", "http://127.0.0.1:8766").rstrip("/")
@@ -39,7 +56,7 @@ FIRST_FRAME = os.path.join(OUT_DIR, "projects", "47", "shots", "p47_s9_first_000
 PROMPT = ("an ancient chinese swordsman standing on a cliff at dusk, wind moving his robe, "
           "slow camera push in, cinematic, photorealistic")
 SEED = 20270102
-SAMPLE_S = 0.4
+SAMPLE_S = 1.0                   # 0.4s 太密：长镜跑 20 分钟就是 3000+ 次握手，实测会把进程拖崩
 VIDEO_TIMEOUT_S = 3600          # 8G 卡跑一条 124 帧是"很久"的量级，别用短超时误判失败
 
 
@@ -62,13 +79,23 @@ def live_profile() -> dict:
 
 
 def wait_ready(limit_s: float = 900.0) -> bool:
+    """就绪判据不是 `/system_stats`。
+
+    【#429k4 现场】冷启动时 `/system_stats` 早就应答了，但自定义节点还在逐个加载，
+    这时提交的 prompt 会被吞掉（队列空、history 空、显存全程空闲）。所以改成等
+    `/object_info` 里能查到 H3 的两个核心节点——那才是"能接活"的时刻。
+    """
     t0 = time.time()
     while time.time() - t0 < limit_s:
         try:
-            vram()
-            return True
+            with httpx.Client(timeout=30) as c:
+                oi = c.get(f"{COMFY}/object_info").json()
+            if "MiniMaxH3ImageToVideo" in oi and "MiniMaxH3ReferenceToVideo" in oi:
+                vram()
+                return True
         except Exception:
-            time.sleep(5)
+            pass
+        time.sleep(10)
     return False
 
 
@@ -89,16 +116,55 @@ def upload_first_frame() -> str:
 
 def build_graph(wf: str, img_name: str, length: int, steps: int,
                 w: int, h: int) -> dict:
-    """在真实模板上只改这几处：提示词、尺寸、帧数、步数、首帧、seed。"""
+    """在真实模板上只改这几处：提示词、尺寸、帧数、步数、首帧、seed。
+
+    【#429k4】补三档，覆盖用户点名的"没测"部分：
+      · `r2v`        —— 纯 r2v（`video_h3_r2v.json`，ReferenceToVideo 25 步、无 LoRA 无 AddGuide）
+      · `pika6`      —— i2v + pika LoRA + lcm 6 步（`video_h3_pika6.json`）
+      · `pika6_r2v`  —— ref2va + pika LoRA + lcm 6 步（`video_h3_pika6_ref2va.json`）
+    口径与 `shot_service` 一致：r2v 系列模板里**没有 LoadImage**，参考图靠
+    `video_refs.attach` 追加 200+ 节点、`ref_images` 必须是嵌套 dict。
+    """
     path = os.path.join(WF_DIR, f"video_h3_{wf}.json")
     g = json.load(open(path, encoding="utf-8"))
+    # 模板里可能带 `_note` 说明键（不是节点）。留着它提交会 500：
+    # ComfyUI 的 on_prompt_handler 会对每个 value 调 .get()，撞上 str 就炸。
+    g.pop("_note", None)
     if wf == "turbo":
         n = g["104"]["inputs"]
         n.update({"prompt": PROMPT, "width": w, "height": h, "length": length,
                   "first_frame": ["110", 0], "last_frame": None})
         g["110"]["inputs"]["image"] = img_name
         g["105"]["inputs"]["noise_seed"] = SEED
-        g["107"]["inputs"]["steps"] = steps
+        g["107"]["inputs"]["steps"] = steps or 4
+    elif wf == "r2v":
+        # 纯 r2v：参考图当"唯一依据"，不锁首帧。25 步是模板默认（无 4 步蒸馏 LoRA），
+        # 逐档都要跑满，所以默认沿用模板步数——这里只在显式给了 --steps 时覆盖。
+        n = g["104"]["inputs"]
+        n.update({"prompt": "<Picture 1> the swordsman in the reference image. " + PROMPT,
+                  "width": w, "height": h, "length": length})
+        g["200"] = {"class_type": "LoadImage", "inputs": {"image": img_name}}
+        n["ref_images"] = {"ref_image_0": ["200", 0]}
+        g["105"]["inputs"]["noise_seed"] = SEED
+        if steps:
+            g["107"]["inputs"]["steps"] = steps
+        steps = steps or int(g["107"]["inputs"].get("steps") or 25)
+    elif wf in ("pika6", "pika6_ref2va"):
+        # pika6 家族：lcm + ManualSigmas（7 个 sigma = 6 步），步数由 sigmas 决定，
+        # 传 --steps 不生效（这里如实打印实际步数，别让人误以为跑的是 4 步）。
+        n = g["104"]["inputs"]
+        if wf == "pika6":
+            n.update({"prompt": PROMPT, "width": w, "height": h, "length": length,
+                      "first_frame": ["110", 0], "last_frame": None})
+            g["110"]["inputs"]["image"] = img_name
+        else:
+            n.update({"prompt": "<Picture 1> the swordsman in the reference image. " + PROMPT,
+                      "width": w, "height": h, "length": length})
+            g["200"] = {"class_type": "LoadImage", "inputs": {"image": img_name}}
+            n["ref_images"] = {"ref_image_0": ["200", 0]}
+        g["105"]["inputs"]["noise_seed"] = SEED
+        sig = str(g.get("107", {}).get("inputs", {}).get("sigmas") or "")
+        steps = max(0, len([x for x in sig.split(",") if x.strip()]) - 1) or steps
     elif wf == "ref2va":
         # 用项目真实在跑的 ref2va 档：guide_lora4（参考图 + AddGuide 锁首帧 + 4 步蒸馏 LoRA）。
         # 【#385b 现场】ReferenceToVideo 没有 first_frame 输入，首帧要经 MiniMaxH3AddGuide
@@ -115,10 +181,10 @@ def build_graph(wf: str, img_name: str, length: int, steps: int,
         # autogrow 输入必须是嵌套 dict（写成扁平的 ref_image_0 会过校验、跑起来才炸）
         n["ref_images"] = {"ref_image_0": ["110", 0]}
         g["105"]["inputs"]["noise_seed"] = SEED
-        g["107"]["inputs"]["steps"] = steps
+        g["107"]["inputs"]["steps"] = steps or 4
     else:
         raise SystemExit(f"未知工作流 {wf}")
-    return g
+    return g, steps
 
 
 class OllamaProbe(threading.Thread):
@@ -158,11 +224,13 @@ class OllamaProbe(threading.Thread):
         self.done = True
 
 
-def run_once(tag: str, wf: str = "turbo", length: int = 124, steps: int = 4,
+def run_once(tag: str, wf: str = "turbo", length: int = 124, steps: int = 0,
              w: int = 768, h: int = 1344, with_ollama: bool = False,
              ollama_model: str = "") -> dict:
     img = upload_first_frame()
-    graph = build_graph(wf, img, length, steps, w, h)
+    graph, steps = build_graph(wf, img, length, steps, w, h)
+    # 长镜（362 帧 = 15s）是按帧数线性涨的，超时要跟着放大，否则会被脚本自己掐断
+    limit_s = VIDEO_TIMEOUT_S * max(1.0, length / 124.0)
     prof = live_profile()
     try:
         with httpx.Client(timeout=30) as c:
@@ -183,12 +251,59 @@ def run_once(tag: str, wf: str = "turbo", length: int = 124, steps: int = 4,
             raise SystemExit(f"提交失败 {r.status_code}: {r.text[:600]}")
         pid = r.json()["prompt_id"]
     samples, done_at, nodes = [], None, ""
-    with httpx.Client(timeout=10) as c:
-        while time.time() - t0 < VIDEO_TIMEOUT_S:
+    part = os.path.join(OUT_DIR, f"_ab429k_video_{tag}.part.json")
+
+    def _queued(p: str) -> bool:
+        """提交 ≠ 开跑。冷启动期 ComfyUI 的 /system_stats 早就能应答（节点还没加载完），
+        此时提交的 prompt 会被吞掉——队列空、history 空、显存全程空闲，看起来像"跑完了没数字"。"""
+        try:
+            with httpx.Client(timeout=8) as cc:
+                q = cc.get(f"{COMFY}/queue").json()
+                for it in (q.get("queue_running") or []) + (q.get("queue_pending") or []):
+                    if len(it) > 1 and it[1] == p:
+                        return True
+                h = cc.get(f"{COMFY}/history/{p}").json()
+                return bool(h)
+        except Exception:
+            return True                     # 查询本身失败时不要误判成"没进队列"
+
+    _tq = time.time()
+    while not _queued(pid) and time.time() - _tq < 60:
+        time.sleep(3)
+    if not _queued(pid):
+        raise SystemExit("提交被吞（60s 内没进队列，多半是 ComfyUI 冷启动没就绪）")
+
+    def _dump_part(extra: dict | None = None) -> None:
+        """边跑边落盘：进程再怎么炸，至少还剩一条显存曲线可用。"""
+        ok = [s for s in samples if s is not None]
+        pr = {"tag": tag, "workflow": wf, "pid": pid, "steps": steps,
+              "length": length, "size": [w, h],
+              "profile": prof["profile"], "launch_args": prof["launch_args"],
+              "free_before_gb": round(base["free_gb"], 2),
+              "elapsed_s": round(time.time() - t0, 1),
+              "samples": len(ok),
+              "free_min_gb": round(min(ok), 2) if ok else None,
+              "free_avg_gb": round(statistics.mean(ok), 2) if ok else None,
+              "series_gb": [round(x, 2) for x in ok],
+              "partial": True,
+              "written_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        if extra:
+            pr.update(extra)
+        with open(part, "w", encoding="utf-8") as f:
+            json.dump(pr, f, ensure_ascii=False, indent=1)
+
+    with httpx.Client(timeout=10) as c:      # 采样全程复用同一条连接
+        while time.time() - t0 < limit_s:
             try:
-                samples.append(vram()["free_gb"])
+                dv = c.get(f"{COMFY}/system_stats").json()["devices"][0]
+                samples.append(dv["vram_free"] / 1024 ** 3)
             except Exception:
-                samples.append(None)
+                pass
+            if len(samples) % 30 == 1:
+                try:
+                    _dump_part()
+                except Exception:
+                    pass
             try:
                 hh = c.get(f"{COMFY}/history/{pid}").json()
             except Exception:
@@ -200,10 +315,12 @@ def run_once(tag: str, wf: str = "turbo", length: int = 124, steps: int = 4,
                     nodes = ",".join(m[0] for m in (st.get("messages") or []) if m)[-160:]
                     break
                 if st.get("status_str") == "error":
+                    _dump_part({"error": json.dumps(st)[:800]})
                     raise SystemExit(f"任务报错：{json.dumps(st)[:800]}")
             time.sleep(SAMPLE_S)
     if done_at is None:
-        raise SystemExit(f"{VIDEO_TIMEOUT_S}s 未完成，放弃")
+        _dump_part({"error": "timeout"})
+        raise SystemExit(f"{limit_s}s 未完成，放弃")
     time.sleep(3)
     after = vram()
     if ol:
@@ -239,6 +356,10 @@ def run_once(tag: str, wf: str = "turbo", length: int = 124, steps: int = 4,
     p = os.path.join(OUT_DIR, f"_ab429k_video_{tag}.json")
     with open(p, "w", encoding="utf-8") as f:
         json.dump(res, f, ensure_ascii=False, indent=1)
+    try:
+        os.remove(part)                    # 正式结果已落盘，半成品不带出去
+    except OSError:
+        pass
     print(json.dumps(res, ensure_ascii=False, indent=1))
     print(f"\n已写入 {p}")
     return res
@@ -306,7 +427,11 @@ if __name__ == "__main__":
         if not wait_ready():
             raise SystemExit("ComfyUI 900s 内没就绪")
         run_once(tag, opts.get("wf", "turbo"), opts.get("length", 124),
-                 opts.get("steps", 4), opts.get("w", 768), opts.get("h", 1344),
+                 opts.get("steps", 0), opts.get("w", 768), opts.get("h", 1344),
                  with_ollama, opts.get("ollama_model", ""))
     else:
         print(__doc__)
+    # 结果已落盘，别让解释器退出阶段（httpx/线程 teardown）再把进程带崩
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)

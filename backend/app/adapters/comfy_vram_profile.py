@@ -63,8 +63,12 @@ PROFILES: dict[str, dict] = {
     },
 }
 
-DEFAULT_PROFILE = "auto"
-# 【#429k A/B】默认 0.5 而不是 1.5：8G 卡上 1.5G 会把 SDXL 挤出驻留临界点，
+# 【#429k4】默认档位 auto → headroom（用户 2027-01-02 拍板）。
+# 单图 A/B（#429k2）只看到"headroom 要多付 9%"，所以当时保守留在 auto；
+# 视频 A/B（#429k3）把账算清了：H3 turbo 耗时持平、ref2va 反而快 7%，
+# 采样期最低空闲 0.31→0.89G，并行 LLM 吞吐 +55%。程序主要产出是视频，这笔交易是赚的。
+DEFAULT_PROFILE = "headroom"
+# 默认 0.5 而不是 1.5：8G 卡上 1.5G 会把 SDXL 挤出驻留临界点，
 # 变成频繁换页——单图 +35%，采样期最低空闲反而从 0.67G 掉到 0.60G。
 # 0.5G 才是"抬高峰值余量、代价可接受"的那个点（+9% 换 0.67→1.07G）。
 DEFAULT_HEADROOM_GB = 0.5

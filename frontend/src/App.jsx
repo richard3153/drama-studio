@@ -6651,7 +6651,7 @@ function SettingsModal({ open, onClose }) {
                     选项与说明全部来自后端 comfy_vram（它读本机 cli_args.py 判断参数支不支持），
                     前端不写死——避免出现"面板显示开了低显存、实际参数本机根本没有"。 */}
                 <CfgField label="ComfyUI 显存档位" hint="只影响下一次拉起 ComfyUI；改完要点「重启 ComfyUI」才生效">
-                  <select className="cfg-select" value={cfg.server?.comfy_vram_profile || 'auto'}
+                  <select className="cfg-select" value={cfg.server?.comfy_vram_profile || 'headroom'}
                     onChange={e => set('server', 'comfy_vram_profile', e.target.value)}>
                     {(data.comfy_vram?.profiles || [{ key: 'auto', label: '自适（默认）' }])
                       .map(p => <option key={p.key} value={p.key}>{p.label}</option>)}
@@ -6670,7 +6670,7 @@ function SettingsModal({ open, onClose }) {
                     })()}
                   </div>
                 </CfgField>
-                {String(cfg.server?.comfy_vram_profile || 'auto') === 'headroom' &&
+                {String(cfg.server?.comfy_vram_profile || 'headroom') === 'headroom' &&
                   <CfgField label="让出多少 GB 给 LLM/系统" hint="headroom 档专用：ComfyUI 会额外保持这么多显存完全空闲（连别的进程占用一起算）。实测 8G 卡上 0.5 最优，1.5 反而更慢、最低空闲还更低">
                     <input className="cfg-input" type="number" step="0.5" min="0" max="8"
                       value={cfg.server?.comfy_vram_headroom_gb ?? 0.5}

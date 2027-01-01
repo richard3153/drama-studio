@@ -68,7 +68,8 @@ check("B5", _fa == [] and any("--fast-disk" in x for x in _fn),
 P._flag_cache.pop(str(P.cli_args_path(_bogus)), None)
 
 # ---- C 非法档位回落 auto，headroom 数值收口 ----
-check("C1", P.normalize("乱写的档") == "auto", "未知档位回落 auto，不会把 ComfyUI 起不来")
+check("C1", P.normalize("乱写的档") == P.DEFAULT_PROFILE,
+      f"未知档位回落到默认档 {P.DEFAULT_PROFILE}，不会把 ComfyUI 起不来")
 a_big, _ = P.args_for("headroom", 99, COMFY)
 check("C2", float(a_big[1]) <= 8.0, f"headroom 超出范围被收口（99 → {a_big[1]}）")
 
@@ -144,7 +145,7 @@ _restore(old)
 check("D5", r5["ok"] is None and "不在线" in r5["note"], "ComfyUI 不在线时不影响主流程")
 
 # ---- E 设置项与启动参数拼装 ----
-check("E1", S.get("server", "comfy_vram_profile", None) == "auto",
+check("E1", S.get("server", "comfy_vram_profile", None) == "headroom",
       f"默认档位 {S.get('server', 'comfy_vram_profile')}")
 check("E2", "comfy_vram_profile" in S._ALLOWED["server"], "白名单放行（否则面板存不进）")
 
@@ -169,6 +170,12 @@ check("G1", P.DEFAULT_HEADROOM_GB == 0.5,
       f"headroom 默认值 {P.DEFAULT_HEADROOM_GB}（A/B 实测 0.5 有效、1.5 净负）")
 check("G2", S.DEFAULTS["server"]["comfy_vram_headroom_gb"] == 0.5,
       "设置项默认值与档位模块一致（两处别写成不一样）")
+# 【#429k4】默认档位 auto → headroom（用户拍板）。两处默认值必须一致，
+# 否则"设置面板显示 headroom、实际没开"这种事故会静默发生。
+check("G6", getattr(P, "DEFAULT_PROFILE", "") == "headroom"
+      and S.DEFAULTS["server"]["comfy_vram_profile"] == "headroom",
+      f"默认档位 headroom（模块 {getattr(P, 'DEFAULT_PROFILE', '?')} / "
+      f"设置 {S.DEFAULTS['server']['comfy_vram_profile']}）——视频链路实测更快且余量翻倍")
 _ab = {}
 for _t in ("auto_warm", "hr05_warm", "hr15_warm"):
     _p = os.path.join(ROOT, "data", f"_ab429k_{_t}.json")

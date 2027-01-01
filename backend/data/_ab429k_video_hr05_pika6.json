@@ -1,0 +1,27 @@
+{
+ "tag": "hr05_pika6",
+ "workflow": "pika6",
+ "profile": "headroom",
+ "headroom_gb": 0.5,
+ "launch_args": [
+  "--vram-headroom",
+  "0.5"
+ ],
+ "size": [
+  768,
+  1344
+ ],
+ "length": 124,
+ "steps": 6,
+ "seed": 20270102,
+ "free_before_gb": 6.83,
+ "total_gb": 8.0,
+ "seconds": 558.4,
+ "free_min_gb": 1.28,
+ "free_avg_gb": 1.5,
+ "free_after_gb": 2.65,
+ "samples": 545,
+ "nodes": "execution_start,execution_cached,execution_success",
+ "ollama": null,
+ "measured_at": "2027-01-02 05:26:08"
+}

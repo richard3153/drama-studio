@@ -1,4 +1,38 @@
-## 最新（#429l，2027-01-02）：运镜建议器 —— `camera_move2` 从死字段变成点一下就能用
+## 最新（#429k4，2027-01-02）：默认档位改 `headroom 0.5` + 四条"没测过"的场景实测
+
+上一轮证明"视频链路留 0.5G 是净收益"，但默认档位还停在 `auto`。这一轮把它改成 **`headroom 0.5`**
+（模块默认值、设置默认值、前端兜底三处同改，探针 G6 把三处钉在一起），并把当时写进"未测"的
+四条场景真跑了一遍。
+
+**这台 8G 卡（RTX 4070 Laptop / 768×1344 / 124 帧 / seed 20270102 / headroom 0.5）的实测账：**
+
+| 场景 | 结果 | 耗时 | 采样期最低空闲 |
+|---|---|---|---|
+| H3 turbo 4 步 | ✅ | 427.6s | 0.86G |
+| H3 ref2va 4 步 | ✅ | 408.1s | 0.89G |
+| pika6（+pika LoRA，6 步 lcm） | ✅ | 558.4s | 1.28G |
+| pika6_ref2va（+pika LoRA，6 步 lcm） | ✅ | 516.0s | **0.63G（最薄）** |
+| `vid_h3_r2v` 纯 r2v 25 步 | ✅ | **1841.7s（30.7 分钟）** | 0.90G |
+| turbo **362 帧（15s）** | ❌ `CUDA error: out of memory`，ComfyUI 被打崩 | — | 崩前 0.52G |
+| turbo + **qwen4:35b-a3b-iq2xs** 并行 | ❌ ComfyUI 被打崩重拉 | — | — |
+
+三条可以拿去做决策的结论：
+
+1. **"步数少"不等于"更快"**：pika6 家族 6 步反而比 turbo 4 步慢 20~30%（LoRA 要在 int8 底模上
+   在线融合，每步更贵）。而纯 r2v 25 步要 30.7 分钟一镜——**只适合少量关键镜，不适合整集铺量**。
+2. **pika6_ref2va 余量只剩 0.63G**：参考图 + 参考生视频是当前最吃显存的一档，要往上加任何东西
+   （更高分辨率、更长帧数、后台并行 LLM）都得先看这个数。
+3. **长镜和真并行都还没到"能开"的程度**：362 帧自接 OOM（latent 按帧数线性涨，8G 装不下），
+   22.8G 的 qwen4 只把 6.12G 放上卡、其余走内存，照样把 ComfyUI 打崩。15s 长镜只能走
+   "分段生成再拼"，那是独立的功能改动。
+
+探针这轮还修了三个"数据拿不到"的坑：`video_h3_pika6_ref2va.json` 顶部的 `_note` 字符串会让
+ComfyUI 的 `on_prompt_handler` 抛 `AttributeError`（→ 提交 500）；冷启动期 `/system_stats`
+已应答但节点没加载完，提交会被吞（改用 `/object_info` 就绪判据 + 入队确认）；探针自己跑到
+20 分钟以上会以访问冲突静默退出（改复用连接 + 边跑边落盘 `.part.json` + 新增
+`_watch_pid.py` 盯已提交任务）。`_probe_vram429k.py` **34/34 PASS**。
+
+## 上一版（#429l，2027-01-02）：运镜建议器 —— `camera_move2` 从死字段变成点一下就能用
 
 `camera_move2`（组合运镜第二段）是 #429j 开的位，位开好了、校验通了，**但模型两轮 26 镜一次没填**。
 逐条查过派生源（`camera_move` 是单值、`framing` 只说景别在变、`blocking` 是站位），
@@ -60,10 +94,11 @@ int8 底模 + 32B 文本编码器 + 视频 VAE + 音频 VAE。实测同一张 8G
 吞吐掉到 1/3.6。并行期间还真崩过一次 `CUDA error: out of memory`（ComfyUI 被 supervisor 重拉，
 冷启动 7~14 分钟所有出图任务全停）。**所以串行锁是这台机器能出片的前提，不是优化。**
 
-落地：默认档位仍 `auto`（单图要多付 9%）；主要跑视频或要和 LLM 并行时切 `headroom 0.5`，
-档位文案已写清这组数字。探针 `_probe_vram429k.py` 补 H1~H5 把视频结论钉住，**33/33 PASS**。
+落地：**默认档位已改成 `headroom 0.5`**（#429k4，见顶部最新一节）；单图会多付约 9%，但本机
+主要产出是视频，且只有留了余量才可能和 LLM 并行。档位文案已写清这组数字。
+探针 `_probe_vram429k.py` 补 H1~H5 把视频结论钉住，**33/33 PASS**。
 
-未测：362 帧（15s）长镜、`vid_h3_r2v`（纯 r2v）与 pika6 家族、22.8G 的 qwen4 并行形态。
+未测（#429k4 已补）：362 帧（15s）长镜、`vid_h3_r2v`（纯 r2v）与 pika6 家族、22.8G 的 qwen4 并行形态。
 
 ## 上一版（#429k，2027-01-02）：ComfyUI 显存档位 + 选档前先腾显存
 
@@ -81,7 +116,7 @@ GPU 串行锁、`free_budget_gb` 按实况选档），vLLM 的 KV offload 与页
 ### 改了什么
 
 - **ComfyUI 显存档位**（`adapters/comfy_vram_profile.py`，接在 `_launch_spec()` 上）：
-  `auto`（默认，现状）/ `headroom`（`--vram-headroom N`，留显存给 Ollama 与系统）/
+  `auto`（现状）/ `headroom`（**默认**，`--vram-headroom N`，留显存给 Ollama 与系统）/
   `disk`（`--fast-disk`，内存也紧时走 NVMe）/ `nodynamic`（`--disable-dynamic-vram --lowvram`，
   排障对照档——`--lowvram` 只有关掉 DynamicVRAM 后才有意义）。
   **参数自检**：每次拉起都读本机 `cli_args.py` 抽真实 flag，不支持的不传、记日志，
