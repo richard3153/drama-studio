@@ -4727,6 +4727,7 @@ function AssetsPage({ project, refreshTasks, setStage }) {
   const [anchorFor, setAnchorFor] = useState(null)       // 正在配锚点/上传设计图的资产（#422）
   const [costumeOpen, setCostumeOpen] = useState(false)   // 服装拆解卡面板（#423-①）
   const [slotsOpen, setSlotsOpen] = useState(false)       // 场景结构槽位面板（G4 #429r）
+  const [extraSlotOpen, setExtraSlotOpen] = useState(false) // 道具用途 / 角色人设建议（#429s）
 
   // 串行号防串页：切项目时上一条请求可能后到，把旧项目的角色/场景盖到新项目页上
   // （点了立刻切走 → 页面标题是项目 B、卡片却是项目 A 的）。
@@ -4937,6 +4938,9 @@ function AssetsPage({ project, refreshTasks, setStage }) {
             默认只记录不改画面，点「采用」才进提示词（派生值也会错，得人看一眼） */}
         <button className="small ghost" onClick={() => setSlotsOpen(true)}
           title="从镜头账本派生场景的「室内外 / 时段 / 光向」，默认只记录不改画面；点「采用」才进提示词">🧭 场景结构槽位</button>
+        {/* 【G4 #429s】道具用途 / 角色人设：两个字段模型从不填，改用镜头账本与台词提示做纯规则建议 */}
+        <button className="small ghost" onClick={() => setExtraSlotOpen(true)}
+          title="道具「怎么被使用」← 出现镜头的动作原句；角色「什么脾气」← 台词里的表演提示。只出建议，点「写回」才落库">🧩 用途 / 人设建议</button>
         <span className="page-sub" style={{ fontSize: 11 }}>当前：{project.style_preset}｜切完风格请按方案重渲，旧图不会自己变</span>
       </div>
       {notice && <div className="card" style={{ borderColor: 'var(--ok)' }}>{notice}</div>}
@@ -4955,6 +4959,8 @@ function AssetsPage({ project, refreshTasks, setStage }) {
         onClose={() => setCostumeOpen(false)} />}
       {slotsOpen && <SceneSlotsModal pid={project.id} projectName={project.name}
         onClose={() => { setSlotsOpen(false); load() }} />}
+      {extraSlotOpen && <ExtraSlotModal pid={project.id} projectName={project.name}
+        onClose={() => { setExtraSlotOpen(false); load() }} />}
       {editing && <AssetEditor asset={editing} models={models} refreshTasks={refreshTasks}
         onDeleted={load}
         onTextEdit={a => { const et = editing._etype; setEditing(null); openTextEdit(a, et) }}
@@ -5081,6 +5087,113 @@ function SceneSlotsModal({ pid, projectName, onClose }) {
             </tbody>
           </table>
           {!rows.length && <div className="page-sub" style={{ padding: 10 }}>这个项目还没有场景资产。</div>}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function ExtraSlotModal({ pid, projectName, onClose }) {
+  const [tab, setTab] = useState('prop')
+  const [data, setData] = useState({ props: [], characters: [] })
+  const [busy, setBusy] = useState('')
+  const [msg, setMsg] = useState('')
+  const [edit, setEdit] = useState({})          // `${etype}:${id}` → 手改中的文本
+  const load = () => get(`/projects/${pid}/slot-suggest`)
+    .then(r => setData({ props: r.props || [], characters: r.characters || [] }))
+    .catch(e => setMsg(`读取失败：${e.message}`))
+  useEffect(() => { load() }, [pid])
+
+  const rows = tab === 'prop' ? data.props : data.characters
+  const etype = tab === 'prop' ? 'prop' : 'character'
+  const key = tab === 'prop' ? 'usage' : 'persona'
+
+  const save = async (row, useSuggest) => {
+    const k = `${etype}:${row.id}`
+    setBusy(k)
+    try {
+      const text = edit[k] !== undefined ? edit[k] : (useSuggest ? '' : row.current)
+      const r = await post(`/assets/${etype}/${row.id}/extra-slot`, { key, text, use_suggest: useSuggest })
+      setMsg(r.changed
+        ? `「${row.name}」已写回：${r.after ? `「${r.after}」` : '（已清空）'}`
+        : `「${row.name}」${key} 无变化`)
+      setEdit(e => { const n = { ...e }; delete n[k]; return n })
+      await load()
+    } catch (e) { setMsg(`写回失败：${e.message}`) } finally { setBusy('') }
+  }
+
+  const filled = rows.filter(r => r.current).length
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="modal" style={{ width: 'min(1120px, 96vw)' }} onClick={e => e.stopPropagation()}>
+        <div className="modal-head">
+          <div className="page-title">🧩 用途 / 人设建议 · {projectName}</div>
+          <button className="modal-x" onClick={onClose}>✕</button>
+        </div>
+        <div className="page-sub" style={{ marginBottom: 8 }}>
+          这两个字段拆解从来不给，但<b>都有确定性来源</b>：道具「怎么被使用」来自它出现镜头的动作原句
+          （`shots.props_json` 定位 + `subject_action` 提接触动词）；角色「什么脾气」来自台词里的表演提示
+          （<code>林越（自嘲）：…</code> 括号里的词）加人物描述里的外形词。<b>不调模型、不占显存</b>。
+        </div>
+        <div className="row" style={{ gap: 8, alignItems: 'center', marginBottom: 6 }}>
+          <button className={tab === 'prop' ? 'small' : 'small ghost'} onClick={() => setTab('prop')}>
+            道具用途 {data.props.length}
+          </button>
+          <button className={tab === 'character' ? 'small' : 'small ghost'} onClick={() => setTab('character')}>
+            角色人设 {data.characters.length}
+          </button>
+          <span className="page-sub" style={{ fontSize: 11.5 }}>已填 {filled}/{rows.length}</span>
+          <button className="ghost small" onClick={load} disabled={!!busy}>↻ 重新算</button>
+          <span className="page-sub" style={{ fontSize: 11.5, marginLeft: 'auto', color: busy ? '#f5a623' : '' }}>{msg}</span>
+        </div>
+        <div className="anchor-tip" style={{ marginTop: 6 }}>
+          💡 建议只显示、不自动落库：规则只做词表命中，命中不等于准确（比如灵枢AI是投影，动作原句里
+          既有「手指点按」也有「光影包裹」）。要哪一条就点旁边的「写回」，也可以直接在框里改字再写。
+          <b>写回只进槽位、不进外观提示词</b>——人设是表演口径，塞进设计图只会污染画面。
+        </div>
+        <div style={{ marginTop: 10, maxHeight: '58vh', overflow: 'auto' }}>
+          <table className="cand-table">
+            <thead>
+              <tr><th>名称</th><th style={{ width: '22%' }}>当前</th><th style={{ width: '30%' }}>建议</th><th>依据</th><th style={{ width: 150 }}>操作</th></tr>
+            </thead>
+            <tbody>
+              {rows.map(r => {
+                const k = `${etype}:${r.id}`
+                const s = r.suggest || {}
+                const val = edit[k] !== undefined ? edit[k] : (r.current || '')
+                return (
+                  <tr key={k}>
+                    <td>{r.name}</td>
+                    <td>
+                      <input value={val} placeholder="（空）"
+                        onChange={e => setEdit(x => ({ ...x, [k]: e.target.value }))}
+                        style={{ width: '100%' }} />
+                    </td>
+                    <td style={{ fontSize: 11.5 }}>
+                      {s.text ? <span style={{ color: 'var(--ok)' }}>{s.text}</span> : <span className="page-sub">无建议</span>}
+                    </td>
+                    <td style={{ fontSize: 11 }} title={(s.evidence || []).map(e => e.text || e.line).join('\n')}>
+                      <div>{(s.why || '').slice(0, 90)}</div>
+                      {(s.evidence || []).length > 0 && (
+                        <div className="page-sub" style={{ marginTop: 2 }}>
+                          证据：{(s.evidence || []).map(e => e.idx ? `#${e.idx}` : '台词').join('、')}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <button className="small" disabled={!!busy || !s.text}
+                        title="把建议值写进槽位" onClick={() => save(r, true)}>写回建议</button>
+                      <button className="small ghost" disabled={!!busy || edit[k] === undefined}
+                        title="把框里手改的文本写进去" onClick={() => save(r, false)}>存手改</button>
+                      <button className="small ghost" disabled={!!busy || !r.current}
+                        onClick={() => save({ ...r, current: '' }, false)}>清空</button>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+          {!rows.length && <div className="page-sub" style={{ padding: 10 }}>这个项目还没有{tab === 'prop' ? '道具' : '角色'}资产。</div>}
         </div>
       </div>
     </div>

@@ -81,6 +81,12 @@ DEFAULTS: dict[str, Any] = {
         # 【#385】"其余一律 turbo"：普通分镜视频（i2v）/ 续写 / 批量的默认档就是 H3 turbo。
         # 原来是 vid_wan21_480p（Wan2.1 480P），画质与音画同步都弱一档。
         "default_video": "vid_h3_turbo",
+        # 【#429s】长镜分段：想要的时长超过模型单段上限（H3 10s / Wan 5s）时，
+        # 拆成 N 段生成 + 末帧接力 + ffmpeg 无损拼接，而不是悄悄截短。
+        # **代价：总耗时 ≈ 段数 × 单段耗时**（15s = 三次采样）。默认 on，因为关掉
+        # 的后果不是"更快"，是"15s 变 10s 而没人告诉你"。
+        "h3_long_segment": "on",
+        "h3_seg_seconds": 5,
         # 【#385】"带参考图"档默认 ref2va（参考图专用底模）；其余链路一律 turbo。
         # 转场/首尾帧与分镜参考生视频共用这一个设置项。
         "ref_video": "vid_h3_ref2va",
@@ -288,7 +294,9 @@ _ALLOWED = {
                # 【#370/#371/#372】H3 模型补齐落地新增的三个开关
                "h3_vae", "h3_upscale", "h3_embeds",
                "previz_control", "previz_control_patch", "previz_control_strength",
-               "previz_control_end"},
+               "previz_control_end",
+               # 【#429s】长镜分段：漏进白名单 = PUT 返 200 但 yaml 一直是默认值
+               "h3_long_segment", "h3_seg_seconds"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
     "accel": {"attention", "video_steps", "image_distill_lora", "hand_lock"},
     "fx": {"enabled", "allow_fire", "rain_density", "fog_density", "strip_video_prompt",

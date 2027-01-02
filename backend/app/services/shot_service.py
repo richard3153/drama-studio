@@ -640,6 +640,55 @@ def _h3_length(duration: int) -> int:
     return min(362, n + (5 - n % 17) % 17)
 
 
+# ---------------------------------------------------------------- 长镜分段（#429s）
+# 15s / 362 帧这条需求在 8G 卡上一直走不通：方言层 `MAX_SECONDS["minimax_h3"]=10`
+# 会把 15s 悄悄截成 10s（241 帧），而硬提上限直接 362 帧单条提交实测 OOM / 20 分钟不出片。
+# 换个做法：**同一镜拆成 N 段 ≤5s 分别生成，段间用末帧接力，最后 ffmpeg 无损拼接**——
+# 链路全部复用既有 `generate_shot_video`（首段）与 `extend_shot_video`（后续段），
+# 不新写采样逻辑，所以显存、档位回落、sidecar 记账都和单段一致。
+def plan_segments(want: int, cap: int, seg: int) -> dict:
+    """把"想拍 want 秒"拆成每段 ≤ min(seg, cap) 的段列表（纯函数，便于自检）。
+
+    · want ≤ cap：不用拆（need=False），照单段走，行为与以前完全一致；
+    · 否则按 seg 切，最后一段放余数（13s/5s → [5,5,3]，不会出现 0.5s 的碎片段）。
+    """
+    want = max(1, int(want))
+    cap = max(1, int(cap))
+    seg = max(1, min(int(seg or cap), cap))
+    if want <= cap:
+        return {"need": False, "total": want, "cap": cap, "seg": seg, "n": 1,
+                "seconds": [want]}
+    seconds = []
+    left = want
+    while left > 0:
+        s = min(seg, left)
+        seconds.append(s)
+        left -= s
+    # 尾巴太短（<2s）就把上一段切一点给它，避免最后一段只是两帧的抖动
+    if len(seconds) > 1 and seconds[-1] < 2 and seconds[-2] > 2:
+        _borrow = 2 - seconds[-1]
+        seconds[-2] -= _borrow
+        seconds[-1] += _borrow
+    return {"need": True, "total": want, "cap": cap, "seg": seg,
+            "n": len(seconds), "seconds": seconds}
+
+
+def _segment_plan(shot, params: dict, family: str):
+    """要不要分段：开关在 settings `models.h3_long_segment`（默认 on）+ 单段秒数。
+
+    只有"想要的时长超过模型单段上限"才会触发；正常 4–5s 的镜头一条路都不变。
+    """
+    if params.get("_seg_part"):
+        return None
+    if not app_settings.as_bool("models", "h3_long_segment", True):
+        return None
+    want = int(params.get("duration") or getattr(shot, "duration", 0) or 5)
+    cap = clamp_duration(999, family)        # 方言层的单段上限
+    seg = int(app_settings.get("models", "h3_seg_seconds", 5) or 5)
+    plan = plan_segments(want, cap, seg)
+    return plan if plan["need"] else None
+
+
 def _previz_control_on(shot: Shot) -> bool:
     """【#310】这一镜要不要走 previz 深度硬控制。
 
@@ -10721,6 +10770,11 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     wf_name = VIDEO_WF_BY_MODEL.get(model_key, VIDEO_WF)
     is_h3 = family == "minimax_h3"
     is_ltx = family == "ltx"
+    # 【#429s】想要的时长超过模型单段上限（如 15s > H3 的 10s）时走分段：
+    # 不再悄悄截短，而是拆成 N 段生成 + 末帧接力 + 无损拼接。
+    _plan = _segment_plan(shot, params, family)
+    if _plan:
+        return await _generate_shot_video_segments(db, task, params, _plan)
     # 两套模板的采样键名不同：Wan2.2 双模型用两个 KSamplerAdvanced，Wan2.1 单段用 KSampler
     samp_prefix = "KSamplerAdvanced" if wf_name == "i2v_first_last.json" else "KSampler"
 
@@ -11362,6 +11416,44 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     db.commit()
     update_progress(db, task, 1.0, "成片写入镜头卡")
     return {"shot_id": shot.id, "video_path": str(out[0]), "frames": length}
+
+
+async def _generate_shot_video_segments(db, task, params: dict, plan: dict) -> dict:
+    """【#429s】长镜分段生成：首段走 generate_shot_video，后续段走 extend_shot_video。
+
+    为什么这么拼而不是新写一个采样器：`extend_shot_video` 已经是"取本镜末帧 → i2v →
+    concat demuxer 无损拼接"的成熟链路（参数不一致还会回退重编码），分段只要把
+    "每段几秒"喂进去即可。显存占用、档位回落、sidecar 记账、进度文案全都沿用同一套。
+
+    代价要说清：**总耗时 ≈ 段数 × 单段耗时**，15s 三段就是三次采样，不是一次。
+    """
+    shot = db.get(Shot, params["shot_id"])
+    seconds = list(plan["seconds"])
+    n = len(seconds)
+    logger.info("[#429s] s%s 长镜分段：%ss → %d 段 %s", getattr(shot, "idx", "?"),
+                plan["total"], n, seconds)
+
+    first = seconds[0]
+    update_progress(db, task, 0.05, f"长镜分段 1/{n}（{first}s，共 {plan['total']}s）")
+    await generate_shot_video(db, task, {**params, "duration": first, "_seg_part": True})
+    model_key = task.model_key
+
+    for i, sec in enumerate(seconds[1:], start=2):
+        update_progress(db, task, min(0.95, 0.05 + 0.9 * (i - 1) / max(1, n)),
+                        f"长镜分段 {i}/{n}（续写 {sec}s，末帧接力）")
+        await extend_shot_video(db, task, {"shot_id": shot.id, "seconds": sec,
+                                          "model_key": model_key, "_seg_part": True})
+
+    db.refresh(shot)
+    # 账本跟着成片走：出的是 15.5s 的片子，`shots.duration` 还写着 3s 就自相矛盾
+    # （#429s 冒烟实测：shot 609 duration=3、成片 15.53s，靠 EDL 兜底才没被切短）。
+    if int(shot.duration or 0) != int(plan["total"]):
+        shot.duration = int(plan["total"])
+        db.flush()
+    update_progress(db, task, 1.0, f"长镜 {plan['total']}s 完成（{n} 段拼接）")
+    return {"shot_id": shot.id, "video_path": shot.video_path, "segments": n,
+            "segment_seconds": seconds, "seconds": plan["total"],
+            "clamped_from": plan["total"], "model_key": model_key}
 
 
 GRID_SHOTS = [

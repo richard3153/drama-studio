@@ -5508,6 +5508,58 @@ def scene_slots_apply(sid: int, body: SceneSlotsBody | None = None):
     return res
 
 
+class ExtraSlotBody(BaseModel):
+    """usage=道具怎么被使用；persona=角色什么脾气。text 给空串=清空该键。"""
+    key: str
+    text: str = ""
+    use_suggest: bool = False
+
+
+@router.get("/projects/{pid}/slot-suggest")
+def slot_suggest_preview(pid: int):
+    """道具用途 / 角色人设建议（只读、零 LLM）。
+
+    两个字段拆解从来不给（模型不填），但**都有可用的确定性来源**：
+    `usage` ← 镜头账本里这个道具出现镜头的 subject_action；`persona` ← 台词里的
+    表演提示（`林越（自嘲）：…`）+ 人物描述里的外形词。规则只负责"词表命中"，
+    命中不等于准确，所以默认只出建议，人点「写回」才落库。
+    """
+    from .services import asset_suggest as suggest
+    with SessionLocal() as db:
+        p = db.get(Project, pid)
+        if not p:
+            raise HTTPException(404, "项目不存在")
+        res = suggest.preview(db, pid)
+    return {"project_id": pid, "props": res["props"], "characters": res["characters"],
+            "n_filled": sum(1 for x in res["props"] + res["characters"] if x["current"]),
+            "n": len(res["props"]) + len(res["characters"])}
+
+
+@router.post("/assets/{etype}/{eid}/extra-slot")
+def asset_extra_slot(etype: str, eid: int, body: ExtraSlotBody):
+    """把 usage / persona 写回资产槽位。
+
+    **只动 prompt_json，不动 base_prompt**：persona 是表演口径、usage 是操作口径，
+    塞进外观提示词只会污染设计图。text 传空串=清空；use_suggest=True 取建议值。
+    """
+    from .services import asset_suggest as suggest
+    with SessionLocal() as db:
+        if etype == "prop":
+            obj = db.get(Prop, eid)
+        elif etype == "character":
+            obj = db.get(Character, eid)
+        else:
+            raise HTTPException(400, "etype 只能是 prop / character")
+        if not obj:
+            raise HTTPException(404, "资产不存在")
+        try:
+            res = suggest.apply(db, obj, body.key, body.text, body.use_suggest)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        db.commit()
+    return res
+
+
 @router.post("/episodes/{eid}/scene-angles")
 async def episode_scene_angles(eid: int, body: SceneAnglesBody | None = None):
     """整集三空景定标：给本集用到的每个场景各派一条任务（已齐的跳过）。"""
