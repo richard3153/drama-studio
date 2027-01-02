@@ -26,6 +26,7 @@ from .scheduler.vram import comfy_free_vram_gb, registry
 from .services.asset_service import (generate_asset, generate_portrait,
                                      generate_portrait_composed, refine_asset)
 from .services import asset_service, pipeline_service, script_service, shot_service, voice_service, text_edit_service, cutout_service, cutout_cpu, asr_service, face_restore_service
+from .services import asset_slots    # 【G4 #429r】场景结构化槽位（从镜头账本派生）
 from .services import image_story
 from .services import costume_card, orbit_check   # 【B1/B3】服装拆解卡 + 360° 环绕验收
 from .services import edit_edl, edit_render, edit_bgm, edit_tracks, edit_fx, video_retake
@@ -5461,6 +5462,50 @@ async def scene_angles_get(sid: int):
                       "ok": bool(p and Path(p).is_file())}
         return {"scene_id": sid, "angles": out,
                 "missing": [a for a, v in out.items() if not v["ok"]]}
+
+
+class SceneSlotsBody(BaseModel):
+    """G4：adopt=人点「采用」（才会改画面）；revert=摘掉派生键回到原样。"""
+    adopt: bool = False
+    revert: bool = False
+
+
+@router.get("/projects/{pid}/asset-slots")
+def asset_slots_preview(pid: int):
+    """场景结构化槽位预览（只读）。
+
+    三个字段全部**从镜头账本派生**（不是模型填的）：space_type ← shots.int_ext、
+    tod ← shots.tod、light_dir ← shots.light。带 support/sources/conflicts，
+    冲突的键不给值——硬凑的值会直接进提示词，等于往资产图里塞错的光和空间。
+    """
+    with SessionLocal() as db:
+        p = db.get(Project, pid)
+        if not p:
+            raise HTTPException(404, "项目不存在")
+        rows = asset_slots.preview(db, pid)
+    return {"project_id": pid,
+            "scenes": rows,
+            "n": len(rows),
+            "n_derive": sum(1 for r in rows if r["support"] > 0),
+            "n_conflict": sum(1 for r in rows if r["conflicts"]),
+            "n_lock": sum(1 for r in rows if r["space_lock"] or r["light_lock"])}
+
+
+@router.post("/scenes/{sid}/asset-slots")
+def scene_slots_apply(sid: int, body: SceneSlotsBody | None = None):
+    """写回场景派生槽位。默认只记录（不改画面），adopt=True 才让提示词用结构值。
+
+    返回 `added`（提示词里新增的段），人可以直接核对"点了采用到底加了什么"，
+    不满意就 revert=1 摘掉。
+    """
+    b = body or SceneSlotsBody()
+    with SessionLocal() as db:
+        sc = db.get(Scene, sid)
+        if not sc:
+            raise HTTPException(404, "场景不存在")
+        res = asset_slots.apply_scene(db, sc, adopt=b.adopt, revert=b.revert)
+        db.commit()
+    return res
 
 
 @router.post("/episodes/{eid}/scene-angles")

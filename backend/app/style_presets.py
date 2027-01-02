@@ -2211,7 +2211,17 @@ def assemble_scene_prompt(slots: dict, preset_key: str, lifelike: bool = True,
     _IN_DOOR = ("interior", "indoor", "room", "studio", "office", "apartment", "loft",
                 "warehouse", "storage", "classroom", "hospital", "corridor", "hallway",
                 "basement", "室内", "屋里", "房间", "画室", "办公室", "仓库", "走廊", "教室")
-    if any(w in _era_l for w in _IN_DOOR):
+    # 【G4 #429r】结构化槽位：场景的室内外原来只能从 space 文本里猜关键词，猜错就是上面那个
+    # "露天屋顶平台"事故的根因。镜头账本里其实有确定值（shots.int_ext），由
+    # services/asset_slots.py 派生后**等人点「采用」**才写 space_lock —— 派生值也会错
+    # （P48「虚空界面」镜头标的是"内"，但它是个数据虚空，补天花板反而毁画面），所以这里
+    # 只认人确认过的 lock，没有 lock 就完全按原来的关键词判断，行为不变。
+    _lock = str(slots.get("space_lock") or "").strip().lower()
+    if _lock in ("interior", "exterior"):
+        _is_indoor = _lock == "interior"
+    else:
+        _is_indoor = any(w in _era_l for w in _IN_DOOR)
+    if _is_indoor:
         parts.append("a fully enclosed interior space, a solid continuous ceiling overhead "
                      "covering the whole room, camera standing inside the room looking "
                      "across it at eye level, window openings set into solid walls")
@@ -2220,6 +2230,24 @@ def assemble_scene_prompt(slots: dict, preset_key: str, lifelike: bool = True,
         # 模型就没有空位塞石头。
         parts.append("the floor is kept clear, all set dressing stands on easels, shelves, "
                      "tables or leans against the walls, a plain sealed concrete floor")
+    # 【G4 #429r】光向：镜头 `light` 里写的是"侧光+冷色调"，场景资产图里却一个字都没有，
+    # 于是每个场景的出图光向随 seed 漂。同样只认人点过「采用」的 lock。
+    _llock = str(slots.get("light_lock") or "").strip()
+    if _llock:
+        _ldir = _llock.lower()
+        if ("侧" in _llock) or ("side" in _ldir):
+            parts.append("single dominant key light from the side, clear falloff across the "
+                         "space, shadows falling away from the camera in one consistent "
+                         "direction")
+        elif ("逆" in _llock) or ("back" in _ldir):
+            parts.append("backlit from the far end of the space, silhouetted foreground, "
+                         "glowing haze around objects, shadows coming toward the camera")
+        elif ("顶" in _llock) or ("top" in _ldir):
+            parts.append("overhead light straight down from ceiling fixtures, pools of light "
+                         "on the floor, shadows directly under objects")
+        elif ("顺" in _llock):
+            parts.append("flat frontal light from the camera side, minimal shadow, even "
+                         "illumination across the space")
     # 场景里出现的牌匾/招牌/门额文字：把字写进提示词，生成时就争取写对，
     # 写不对再用资产卡「📝 改字」局部重绘（中文/英文都支持）。
     text_content = (_take(slots, "text_content") or _take(slots, "text") or "").strip()

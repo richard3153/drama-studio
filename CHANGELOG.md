@@ -1,3 +1,92 @@
+## 2027-01-02 场景结构槽位：从镜头账本派生 + 一键采用（G4 / #429r）
+
+第 1 项（G4）。原口径：`scenes` 缺 `tod` / `light_dir` / `space_type`，`props` 缺 `usage`，
+`characters` 缺 `persona`。约束：**只在 P48 验证，不动 P47**（P47 已有出好的首帧/成片，动资产 prompt 组装等于让已出的片子失联）。
+
+### 一、先判"有没有可信派生源"，这一轮只做有源的三个
+
+| 字段 | 结论 | 依据 |
+|---|---|---|
+| `scenes.space_type` | **有源** → 从镜头账本派生 | `shots.int_ext`（内/外）同场景内高度一致（P48：9/9、6/6、5/5、4/4） |
+| `scenes.tod` | **有源** → 从镜头账本派生 | `shots.tod`（日/夜）同上 |
+| `scenes.light_dir` | **有源但需护栏** → 派生 + 采用时挡一道 | `shots.light` 短语里能词表命中"侧光/逆光/顶光…" |
+| `props.usage` | **无源，本轮不做** | `props.prompt_json.interaction` 在所有实例上都等于 `category`（都是 "core"），是复制品；"怎么被使用"只存在于镜头 `image_prompt` 自由文本 |
+| `characters.persona` | **无源，本轮不做** | 只在 `characters.description` 自由文本里，拆解阶段没有结构化落点 |
+
+派生的三条规矩：
+
+1. **不调模型**，纯统计（众数 + 样本数），拆解 prompt 一个字没改——避免"模型又不填"的老问题重复一遍。
+2. **冲突就不给值**：内与外混（`{interior:2, exterior:1}`）、日夜混、光向混 → 该键留空并把冲突原因带出来。
+   硬凑的值会直接进提示词，等于往资产图里塞错的光和空间。
+3. **默认只记录、不改画面**：派生值写进 `scene.prompt_json` 但不参与组装；只有人点「采用」才写
+   `space_lock` / `light_lock`，`assemble_scene_prompt` 只认这两个 lock。无 lock 时行为与以前逐字一致。
+
+### 二、为什么不干脆全自动（P48 自己的反例）
+
+「虚空界面」的镜头 `int_ext=内`（9/9），但它是"Abstract Data Void Interface"——按室内补
+"fully enclosed interior space + 天花板 + 清空地板"6 段，等于毁画面（提示词 1434 → 1904 字符）。
+派生值本身会错，所以"派生"只能当建议，"要不要用"必须有人看一眼。
+
+### 三、真机验收抓到的第二个反例：光向锁跟场景自带照明抢主光
+
+P48 病房（interior / night / 侧光，4 镜支撑）采用后 2001 → 2140 字符，多出 3 段侧光描述
+（`single dominant key light from the side` / `falloff across the space` / `shadows falling away from the camera`），
+重出资产图对比（旧 = v1，新 = 采用后）：
+
+- 旧图：左近景病床 + 走廊向纵深，画面整体均匀，看不出主光。
+- 新图：构图翻成正对（机器重排，属正常随机性），天花板灯盘**亮且抢眼**，床/柜下方是软阴影，
+  画面读起来是"顶灯盘照明"，不是"单一侧向主光"——加的 3 段被内置光源压住了。
+
+结论：`shots.light` 描述的是**镜头光位**，不一定是**场景设计图里的环境光**。房间里自带
+顶灯盘/吊灯/灯管时，补"侧光"是互相打架的两句话。所以新增 `_FIXTURE_WORDS` 词表
+（ceiling panel / panel light / light fixture / fluorescent / chandelier / 顶灯 / 吊灯 / 灯盘 / 日光灯…）：
+命中则**采用时只写 `space_lock`，不写 `light_lock`**，并在返回里回 `notes` 说明原因；
+面板判定列显示「⚠ 自带照明」，顶部统计写"自带照明 N（采用时不写光向锁）"。
+
+这条守卫是在看到图之后才补的，所以 P48 病房的采用已**撤销**（提示词逐字回到 2001 字符），
+改成只记录；那张"采用后"的图留在版本历史里当证据（资产页可切回 v1，未删除任何版本）。
+
+### 四、代码落点
+
+| 文件 | 改动 |
+|---|---|
+| `backend/app/services/asset_slots.py`（新） | `SCENE_DERIVED_KEYS`、`parse_light()`（方向/色温/对比度词表）、`guess_space_type()`、`derive_scene()`（众数/冲突/一致性/自带照明）、`preview()`（只读）、`apply_scene(adopt=, revert=)`（写回 + 重算 `base_prompt` + 回 `changed`/`added`/`notes`） |
+| `backend/app/style_presets.py` | `assemble_scene_prompt()` 新增 `space_lock` / `light_lock` 两处分支；`_IN_DOOR` 关键词猜测原位保留当兜底 |
+| `backend/app/api.py` | `GET /api/projects/{pid}/asset-slots`、`POST /api/scenes/{sid}/asset-slots`（`SceneSlotsBody(adopt, revert)`） |
+| `frontend/src/App.jsx` | 资产库页新增「🧭 场景结构槽位」按钮 + `SceneSlotsModal`（场景/室内外/时段/光向/支撑/判定/操作[采用·只记录·撤销]，操作后回显新增段） |
+
+### 五、自检与 P48 实测
+
+`backend/data/_probe_slots429r.py` **13/13 PASS**：
+
+| 条 | 断言 | 结果 |
+|---|---|---|
+| A | 内 2 外 1、日夜混、光向混 → 三键全空、conflicts ≥2（冲突不硬凑） | PASS |
+| B | 全内全夜逆光 → interior/night/逆光，support=3，sources 写来源 | PASS |
+| C | 只记录：写派生值、无 lock、`base_prompt` 不变 | PASS |
+| D | 采用：写 lock、提示词变化、`added` 非空 | PASS |
+| E | 撤销：派生键与 lock 全摘、提示词逐字回原样 | PASS |
+| F | 无 lock 不补天花板 / 有 lock 才补（1301 → 1632 字符） | PASS |
+| G | 真库 P48：病房 interior/night/侧光(support 4)、宗门外院 exterior/day | PASS |
+| H | 真库 P47：3 个场景全未写 lock（本轮不动 P47） | PASS |
+| I | 外景采用不制造噪音（added=[]，结构值与原关键词判断等价） | PASS |
+| J | 自带照明：采用只写 `space_lock`、不写 `light_lock`、回 notes | PASS |
+
+P48 四个场景现状（全部只记录）：病房 interior/night/侧光（⚠自带照明）、虚空界面 interior/night/侧光
+（关键词猜错：space 是 "Abstract Data Void Interface"，采用会补天花板 → 应人工否决）、
+宗门外院与宗门训练场边缘 exterior/day（采用后提示词零变化）。
+
+**两次探针自身的假失败留档**：① 临时场景是直接 `insert` 的，`base_prompt` 为空串，拿空串当基线会把
+"第一次组装"误判成"提示词被改" → 改成先按现状真组一遍再快照；② 临时场景插了 `light` 槽之后
+`assemble_scene_prompt` 会把 `ceiling panel lights` 写进 `base_prompt`，于是自带照明判定为真——
+这是设计如此（画面上真有灯），不是 bug。
+
+### 六、已知缺口
+
+- `props.usage` / `characters.persona` **没有可信派生源**，本轮不做。可选路线：改"规则建议器 + 人工一键写回"
+  （与场景同款），但建议源得先有——现在连自由文本里的"怎么用"都要靠猜，先记为缺口不动。
+- 采用后没有做"整集重出"验证（只重出了一张病房场景图）：P48 目前 2 张首帧、0 条视频，重出成本低但没必要在文本层还没定稿时烧卡。
+
 ## 2027-01-02 pika6 两档从候选摘掉 + 余量不足先说清"会慢 50%+"（#429q）
 
 第 4 项收尾。口径在 #429p 之后由用户改写为两句：**① pika 两档从候选里摘掉；② 余量不足时警告慢 50%+**。

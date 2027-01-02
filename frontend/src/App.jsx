@@ -4726,6 +4726,7 @@ function AssetsPage({ project, refreshTasks, setStage }) {
   const [libraryFor, setLibraryFor] = useState(null)     // 正在看锚点库的角色（#381）
   const [anchorFor, setAnchorFor] = useState(null)       // 正在配锚点/上传设计图的资产（#422）
   const [costumeOpen, setCostumeOpen] = useState(false)   // 服装拆解卡面板（#423-①）
+  const [slotsOpen, setSlotsOpen] = useState(false)       // 场景结构槽位面板（G4 #429r）
 
   // 串行号防串页：切项目时上一条请求可能后到，把旧项目的角色/场景盖到新项目页上
   // （点了立刻切走 → 页面标题是项目 B、卡片却是项目 A 的）。
@@ -4932,6 +4933,10 @@ function AssetsPage({ project, refreshTasks, setStage }) {
       <div className="row" style={{ margin: '8px 0 12px' }}>
         <button className="small ghost" onClick={() => setStyleLib(true)}
           title="对齐 RunningHub RHTV 的风格库：分类 + 搜索 + 缩略卡片，点卡片整体切换全片画风">🎨 风格库</button>
+        {/* 【G4 #429r】场景结构槽位：室内外/时段/光向三个字段从镜头账本派生，
+            默认只记录不改画面，点「采用」才进提示词（派生值也会错，得人看一眼） */}
+        <button className="small ghost" onClick={() => setSlotsOpen(true)}
+          title="从镜头账本派生场景的「室内外 / 时段 / 光向」，默认只记录不改画面；点「采用」才进提示词">🧭 场景结构槽位</button>
         <span className="page-sub" style={{ fontSize: 11 }}>当前：{project.style_preset}｜切完风格请按方案重渲，旧图不会自己变</span>
       </div>
       {notice && <div className="card" style={{ borderColor: 'var(--ok)' }}>{notice}</div>}
@@ -4948,6 +4953,8 @@ function AssetsPage({ project, refreshTasks, setStage }) {
         onClose={() => { setAnchorFor(null); load() }} />}
       {costumeOpen && <CostumeCardsModal pid={project.id} projectName={project.name}
         onClose={() => setCostumeOpen(false)} />}
+      {slotsOpen && <SceneSlotsModal pid={project.id} projectName={project.name}
+        onClose={() => { setSlotsOpen(false); load() }} />}
       {editing && <AssetEditor asset={editing} models={models} refreshTasks={refreshTasks}
         onDeleted={load}
         onTextEdit={a => { const et = editing._etype; setEditing(null); openTextEdit(a, et) }}
@@ -4973,6 +4980,112 @@ const CARD_KEYS_UI = [
   ['主色', '一句话主色'], ['辅色', '配色'], ['纹样', '有无、什么纹'],
   ['配饰', '腰带 / 玉佩 / 簪'], ['禁止', '时代错位清单（拉链/印花/运动鞋…）'],
 ]
+
+/* ---------- G4 #429r 场景结构槽位 ----------
+   室内外/时段/光向三个字段不靠模型填（连 camera_move2 这种都两轮 0 填），而是从镜头账本
+   统计：shots.int_ext → 室内外、shots.tod → 时段、shots.light → 光向。带支撑样本数与冲突判定，
+   冲突的键不给值。默认「只记录」不改画面，点「采用」才让 assemble_scene_prompt 用结构值
+   替换关键词猜测（这一下会改提示词，所以会把新增段回显出来给人看）。 */
+const SLOT_VAL_ZH = { interior: '室内', exterior: '室外', day: '日', night: '夜', dusk: '黄昏' }
+
+function SceneSlotsModal({ pid, projectName, onClose }) {
+  const [rows, setRows] = useState([])
+  const [busy, setBusy] = useState('')
+  const [msg, setMsg] = useState('')
+  const load = () => get(`/projects/${pid}/asset-slots`)
+    .then(r => setRows(r.scenes || []))
+    .catch(e => setMsg(`读取失败：${e.message}`))
+  useEffect(() => { load() }, [pid])
+
+  const act = async (row, mode) => {
+    setBusy(`${row.scene_id}:${mode}`)
+    try {
+      const body = mode === 'revert' ? { revert: true } : { adopt: mode === 'adopt' }
+      const r = await post(`/scenes/${row.scene_id}/asset-slots`, body)
+      const add = (r.added || []).slice(0, 3).map(x => `「${x}」`).join('')
+      setMsg(mode === 'revert'
+        ? `「${row.name}」已撤销结构槽位，提示词回到原样`
+        : mode === 'adopt'
+          ? `「${row.name}」已采用：${r.changed ? `提示词 ${r.before_len} → ${r.after_len} 字符，新增 ${add || '（若干段）'}` : '提示词无变化（结构值与原关键词判断等价）'}${(r.notes || []).length ? `（${r.notes[0]}）` : ''}`
+          : `「${row.name}」已记录派生值（未改画面）；要进提示词请点「采用」`)
+      await load()
+    } catch (e) { setMsg(`操作失败：${e.message}`) } finally { setBusy('') }
+  }
+
+  const nDerive = rows.filter(r => r.support > 0).length
+  const nConflict = rows.filter(r => (r.conflicts || []).length).length
+  const nLock = rows.filter(r => r.space_lock || r.light_lock).length
+
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="modal" style={{ width: 'min(1080px, 96vw)' }} onClick={e => e.stopPropagation()}>
+        <div className="modal-head">
+          <div className="page-title">🧭 场景结构槽位 · {projectName}</div>
+          <button className="modal-x" onClick={onClose}>✕</button>
+        </div>
+        <div className="page-sub" style={{ marginBottom: 8 }}>
+          三个字段<b>全部来自镜头账本</b>，不是模型填的：室内外 ← 镜头的「内/外」、时段 ← 镜头的「日/夜」、
+          光向 ← 镜头的「侧光/逆光…」。带支撑样本数与冲突判定，<b>冲突的键不给值</b>（硬凑的值会直接进提示词，
+          等于往资产图里塞错的光和空间）。
+        </div>
+        <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+          <button className="ghost" onClick={load} disabled={!!busy}>↻ 重新派生</button>
+          <span className="page-sub" style={{ fontSize: 11.5 }}>
+            可派生 {nDerive}/{rows.length} · 有冲突 {nConflict} · 已采用 {nLock}
+            {rows.filter(r => (r.notes || []).length).length > 0 && ` · 自带照明 ${rows.filter(r => (r.notes || []).length).length}（采用时不写光向锁）`}
+          </span>
+          <span className="page-sub" style={{ fontSize: 11.5, marginLeft: 'auto', color: busy ? '#f5a623' : '' }}>{msg}</span>
+        </div>
+        <div className="anchor-tip" style={{ marginTop: 10 }}>
+          💡 默认「只记录」：派生值写进场景槽位但不改提示词，出图与以前完全一样。<b>点「采用」才会改</b>——
+          室内外决定要不要补「封闭室内 + 完整天花板」那一大段（P24 把画室画成露天屋顶平台就是这段猜错的），
+          光向决定加哪一句打光描述。采用后返回新增段，可当场核对，不满意点「撤销」。
+        </div>
+        <div style={{ marginTop: 12, maxHeight: '56vh', overflow: 'auto' }}>
+          <table className="cand-table">
+            <thead>
+              <tr>
+                <th>场景</th><th>室内外</th><th>时段</th><th>光向</th><th>支撑</th><th>判定</th><th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(r => {
+                const bad = (r.conflicts || []).length > 0
+                const mismatch = r.agree && r.agree.space_type === false
+                return (
+                  <tr key={r.scene_id}>
+                    <td>{r.name}</td>
+                    <td>{SLOT_VAL_ZH[r.space_type] || (r.space_type || '—')}</td>
+                    <td>{SLOT_VAL_ZH[r.tod] || (r.tod || '—')}</td>
+                    <td>{r.light_dir || '—'}</td>
+                    <td title={(r.sources && Object.values(r.sources).join('；')) || ''}>{r.support} 镜</td>
+                    <td style={{ fontSize: 11.5 }}>
+                      {bad && <span style={{ color: '#f5a623' }} title={(r.conflicts || []).join('；')}>⚠ 冲突</span>}
+                      {!bad && (r.notes || []).length > 0 && <span style={{ color: '#f5a623' }} title={(r.notes || []).join('；')}>⚠ 自带照明</span>}
+                      {!bad && !(r.notes || []).length && mismatch && <span style={{ color: '#f5a623' }} title="镜头说室内/室外，但场景名里没有对应关键词——这类场景最容易被画成露天或室内带屋顶">关键词猜错</span>}
+                      {!bad && !(r.notes || []).length && !mismatch && r.support > 0 && <span style={{ color: 'var(--ok)' }}>一致</span>}
+                      {r.support === 0 && <span className="page-sub">无镜头</span>}
+                      {(r.space_lock || r.light_lock) && <span className="tag" style={{ marginLeft: 6 }}>已采用</span>}
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <button className="small" disabled={!!busy || r.support === 0}
+                        onClick={() => act(r, 'adopt')}>采用</button>
+                      <button className="small ghost" disabled={!!busy || r.support === 0}
+                        onClick={() => act(r, 'record')}>只记录</button>
+                      <button className="small ghost" disabled={!!busy}
+                        onClick={() => act(r, 'revert')}>撤销</button>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+          {!rows.length && <div className="page-sub" style={{ padding: 10 }}>这个项目还没有场景资产。</div>}
+        </div>
+      </div>
+    </div>
+  )
+}
 
 function CostumeCardsModal({ pid, projectName, onClose }) {
   const [cards, setCards] = useState([])
