@@ -1,0 +1,42 @@
+{
+  "video": "p48_s14_video_ext1798891681.mp4",
+  "duration": 15.53,
+  "frames": 373,
+  "fps": 24.13,
+  "size": "544x960",
+  "diff_median": 5.26,
+  "diff_p90": 14.73,
+  "seg_seconds": 5.0,
+  "seams": [
+    {
+      "frame": 125,
+      "t": 5.18,
+      "diff": 15.36,
+      "ratio_vs_p90": 1.04
+    },
+    {
+      "frame": 241,
+      "t": 9.99,
+      "diff": 7.13,
+      "ratio_vs_p90": 0.48
+    },
+    {
+      "frame": 368,
+      "t": 15.25,
+      "diff": 3.07,
+      "ratio_vs_p90": 0.21
+    }
+  ],
+  "motion_peaks": [
+    {
+      "frame": 82,
+      "t": 3.4,
+      "diff": 39.12
+    },
+    {
+      "frame": 215,
+      "t": 8.91,
+      "diff": 25.4
+    }
+  ]
+}
