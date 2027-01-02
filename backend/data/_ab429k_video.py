@@ -426,9 +426,18 @@ if __name__ == "__main__":
         with_ollama = "--ollama" in args
         if not wait_ready():
             raise SystemExit("ComfyUI 900s 内没就绪")
-        run_once(tag, opts.get("wf", "turbo"), opts.get("length", 124),
-                 opts.get("steps", 0), opts.get("w", 768), opts.get("h", 1344),
-                 with_ollama, opts.get("ollama_model", ""))
+        # 【#429m】抢整机显卡锁再开跑：后端正在出图时等它，而不是两边同时提交。
+        # 本轮两次把 ComfyUI 打崩（362 帧 OOM、qwen4 并行）以及"探针互相清队列"
+        # 造成的假失败，都是缺这一层——见 app/scheduler/gpu_lockfile.py。
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from app.scheduler import gpu_lockfile as _GL
+        try:
+            with _GL.hold_sync(f"probe:{tag}", kind="probe", wait_s=600):
+                run_once(tag, opts.get("wf", "turbo"), opts.get("length", 124),
+                         opts.get("steps", 0), opts.get("w", 768), opts.get("h", 1344),
+                         with_ollama, opts.get("ollama_model", ""))
+        except _GL.GpuBusy as e:
+            raise SystemExit(f"显卡被占：{e}")
     else:
         print(__doc__)
     # 结果已落盘，别让解释器退出阶段（httpx/线程 teardown）再把进程带崩

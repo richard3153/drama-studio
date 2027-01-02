@@ -36,16 +36,18 @@ from pathlib import Path
 # 档位 → (中文名, 何时用, 代价)
 PROFILES: dict[str, dict] = {
     "auto": {
-        "label": "自适（默认）",
+        # 【#429k4 后的文案校正】默认已改成 headroom，这一档不再标「默认」——
+        # 否则面板上显示 headroom 被选中、而下拉里另一项写着「默认」，自相矛盾。
+        "label": "自适（不额外留余量）",
         "args": [],
         "when": "什么都不加，完全交给 ComfyUI 的 DynamicVRAM 自己调度",
-        "cost": "无。这是本机现状，也是绝大多数情况下最好的选择",
+        "cost": "无。但不出余量给 Ollama/系统——本机实测并行 LLM 时吞吐只有 headroom 档的 65%",
     },
     "headroom": {
-        "label": "让路（留显存给 LLM/系统）",
+        "label": "让路 0.5G 给 LLM/系统（默认）",
         "args": ["--vram-headroom", "{headroom}"],
-        "when": "主要跑视频（H3/ref2va）、或要和 Ollama 并行时：视频链路实测更快且余量翻倍；"
-                "单图会慢约 9%，只出图的日子留在 auto 就行",
+        "when": "默认档。主要跑视频（H3/ref2va）、或要和 Ollama 并行时：视频链路实测更快且余量翻倍；"
+                "单图会慢约 9%，只出图的日子可以切回 auto",
         "cost": "实测（8G 卡）：单图 832×1216 +1.8s（0.5G 时）；H3 turbo 持平、ref2va −7%，"
                 "采样期最低空闲 0.31→0.89G；并行 LLM 吞吐 9.8→15.2 tok/s。1.5G 反而慢 35% 且余量更低，别填大",
     },

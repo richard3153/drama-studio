@@ -368,8 +368,20 @@ def settings_put(body: dict):
             errs.append(f"queue.light_concurrency = {qv!r}：只能是 1–4 的整数"
                         "（CPU 任务同时跑几条；核少时 1 条最快）")
 
-    # ⑤ 档位校验：面板可写任意字符串，写错不该等到任务跑起来才炸。
-    #    参考生图必须落 SDXL 族（首帧走 scene_ipadapter、九宫格走 grid_storyboard，
+    # 【#429m】整机显卡锁的等待上限：0–7200 秒。0 表示"占着就直接失败、不等"。
+    # 不校验的话面板能写进 -5 / 'abc'，锁的轮询判据 `now-t0 >= wait_s` 立刻成立，
+    # 表现成"一提交就报显卡被占"，很难想到是这里写坏了。
+    gv = (patch.get("server") or {}).get("gpu_lock_wait_s")
+    if gv is not None:
+        try:
+            _g = float(str(gv).strip())
+            if not (0 <= _g <= 7200):
+                raise ValueError
+        except Exception:
+            errs.append(f"server.gpu_lock_wait_s = {gv!r}：只能是 0–7200 的秒数"
+                        "（0 = 不等，直接失败；默认 300）")
+
+    # ⑤ 档位校验：面板可写任意字符串，写错不该等到任务跑起来才炸。    #    参考生图必须落 SDXL 族（首帧走 scene_ipadapter、九宫格走 grid_storyboard，
     #    换成 Qwen/Flux 权重工作流里 CheckpointLoader 直接 400）。
     reg = registry().get("models", {})
     # 【#276】`models` 组里混着两类键：**档位名**（default_image / default_video …）与

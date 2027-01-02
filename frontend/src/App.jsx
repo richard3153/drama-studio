@@ -6465,18 +6465,35 @@ function SettingsModal({ open, onClose }) {
                     <button className="cfg-mini" onClick={() => set('queue', 'light_concurrency', 1)}>恢复 1</button>
                   </div>
                 </CfgField>
+                <CfgField label="外部进程占卡时等多久（秒）"
+                  hint="别的进程（手工探针 / 回填脚本 / 另开的后端）正在用显卡时，本程序提交前先等它。等满这个时间还没让出来就报错并标为可「继续」。默认 300 秒；长视频场景想让它继续等就调大（如 3600）">
+                  <div className="cfg-inline">
+                    <input className="cfg-input" type="number" min="0" max="7200" step="30"
+                      value={cfg.server?.gpu_lock_wait_s ?? 300}
+                      onChange={e => set('server', 'gpu_lock_wait_s', Number(e.target.value))} />
+                    <button className="cfg-mini" onClick={() => set('server', 'gpu_lock_wait_s', 300)}>恢复 300</button>
+                  </div>
+                </CfgField>
               </div>
               <div className="cfg-tip">
                 显卡任务始终串行（同一时刻一条，其余按派出顺序排队）；CPU 通道是另一条队列，
                 上限按这里的值，<b>不用等显卡</b>。当前运行时：CPU 通道上限
                 <b> {data.effective?.queue?.light_concurrency ?? cfg.queue?.light_concurrency ?? 1} </b>
                 条、正在跑 <b>{data.effective?.queue?.light_running ?? 0}</b> 条；
-                显卡 <b>{data.effective?.queue?.gpu?.busy
-                  ? `被 #${data.effective?.queue?.gpu?.holder ?? "?"} 占着`
-                  : "空闲"}</b>，
+                显卡 <b>{data.effective?.queue?.gpu?.external
+                  ? `被外部进程占着（pid ${data.effective?.queue?.gpu?.external?.pid}
+                     · ${data.effective?.queue?.gpu?.external?.label || "未命名任务"}
+                     · 已 ${Math.round(data.effective?.queue?.gpu?.external?.age_s || 0)} 秒）`
+                  : data.effective?.queue?.gpu?.busy
+                    ? `被 #${data.effective?.queue?.gpu?.holder ?? "?"} 占着`
+                    : "空闲"}</b>，
                 排队 <b>{data.effective?.queue?.gpu?.queued_count ?? 0}</b> 条。
                 同一镜头的同类任务重复派发会被自动合并成一条，避免两条同时写同一份产物。
                 改完下一条任务派出即生效，已在跑的不受影响。
+                <br />除本程序外，手工脚本（探针 / 回填）也在同一把整机显卡锁上：
+                谁在跑，另一个就等——两个进程同时提交会把 8G 卡换页换到把 ComfyUI 打崩。
+                等满 <b>{cfg.server?.gpu_lock_wait_s ?? 300}</b> 秒还拿不到就报"显卡被另一个进程占着"，
+                任务标为可「继续」，不会闷着一直等。
               </div>
             </div>
 

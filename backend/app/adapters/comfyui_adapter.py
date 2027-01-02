@@ -15,6 +15,7 @@ OverrideSpec 语法（值 = None 表示删除该输入键）：
   "positive_text@1": "..."      # 多个同类节点时按索引
 """
 import asyncio
+import contextlib
 import json
 import random
 import time
@@ -78,6 +79,30 @@ def _gate_for_loop() -> asyncio.Lock:
 def gpu_gate_status() -> dict:
     """闸门状态（面板/排查用）：有没有在跑、谁在跑、等了几次。"""
     return {"busy": any(lk.locked() for lk in _GATES.values()), **_GATE_INFO}
+
+
+@contextlib.asynccontextmanager
+async def _xproc_gpu(label: str = ""):
+    """整机显卡锁（#429m）：跨进程，见 `scheduler/gpu_lockfile` 的说明。
+
+    进程内的两道锁（队列 `_heavy_lock`、本文件的 `_GATES`）都只覆盖本后端进程；
+    本机真实打崩的两次都是**跨进程**的——手工探针脚本与后端任务同时提交，
+    或多个残留探针互相 `queue clear`。这里补上整机那一层。
+
+    等不到就抛 ComfyUIError（→ 队列标 interrupted，可「继续」），
+    不做"等不到也硬上"：硬上正是要防的那件事。
+    """
+    from .. import settings as _S
+    from ..scheduler import gpu_lockfile as _GL
+    try:
+        wait = float(_S.get("server", "gpu_lock_wait_s", 300) or 300)
+    except (TypeError, ValueError):
+        wait = 300.0
+    try:
+        async with _GL.hold(label or "comfy", kind="comfy", wait_s=wait):
+            yield
+    except _GL.GpuBusy as e:
+        raise ComfyUIError(str(e)) from e
 
 
 def latest_preview(max_age: float = 900.0) -> Path | None:
@@ -479,7 +504,9 @@ class ComfyUIAdapter:
             _GATE_INFO["holder"] = str(kwargs.get("filename_prefix") or "comfy")
             _GATE_INFO["since"] = time.time()
             try:
-                return await self._run_locked(*args, **kwargs)
+                # 【#429m】进程内闸门之后再抢整机锁：拦住别的进程（探针脚本、回填脚本）
+                async with _xproc_gpu(str(kwargs.get("filename_prefix") or "comfy")):
+                    return await self._run_locked(*args, **kwargs)
             finally:
                 _GATE_INFO["holder"] = ""
                 _GATE_INFO["since"] = 0.0

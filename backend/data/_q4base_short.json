@@ -1,0 +1,14 @@
+[
+ {
+  "mode": "num_gpu=0",
+  "tokens": 64,
+  "wall_s": 12.1,
+  "first_token_s": 7.0,
+  "load_s": 5.7,
+  "eval_s": 5.1,
+  "pure_tps": 12.49,
+  "wall_tps": 5.27,
+  "size_vram_gb": 0.0,
+  "size_total_gb": 22.64
+ }
+]

@@ -1,4 +1,76 @@
+## 2027-01-02 整机显卡锁：把"GPU 串行"从结论变成跨进程的硬约束（#429m）
+
+### 一、先纠正上一轮的一个说法
+
+上一轮写的是"GPU 串行锁只是结论、没实现"。这不准确：进程内**本来就有两道锁**——
+
+- `scheduler/queue.py` 的 `_heavy_lock` + `_GPU_TYPES` 白名单（`run_task` 里"只升不降"，覆盖逐镜并发漏传 heavy 的情况）；
+- `adapters/comfyui_adapter.py` 的 `_GATES`/`run()` 进程级闸门（兜住"绕过队列直接调 adapter"的路径）。
+
+真正没盖住的是**跨进程**那一层，而本轮三次把 ComfyUI 打崩/造成假失败的事故恰好全在后端进程之外：
+手工探针与后端任务同时提交（362 帧 OOM 那次）、qwen4 并行、以及多个残留探针互相
+`POST /queue {"clear": true}` 把对方任务清掉（"任务跑着跑着消失"）。
+
+### 二、锁文件怎么设计（`backend/app/scheduler/gpu_lockfile.py`）
+
+- 锁文件 `backend/data/_gpu.lock`，内容 `{token, pid, label, kind, since, hb}`——出问题时人能直接看懂是谁占着。
+- `os.O_CREAT|O_EXCL` 原子建，抢不到就等；`HEARTBEAT_S=20` 刷 `hb`，`STALE_S=90` 未刷新即认为持锁方已死、**允许接管**（不会把整机永久锁死）。
+- 坏文件（半写/非 JSON/字段缺失）一律按残留处理，不阻断后续。
+- 两套入口：异步 `hold()`（后端用）+ 同步 `hold_sync()`（带线程心跳，手工脚本用），各自有重入计数 `_OWN`/`_OWN_S`——**内层退出不能把外层的锁一起放掉**（自检 H2 正好抓住过这个 bug）。
+- `GpuBusy` 文案带 pid、label、已等秒数，并直接给出处置办法（等它跑完点「继续」/ 确认死了就删 `_gpu.lock`）。
+
+### 三、接进去的五个位置
+
+1. `ComfyUIAdapter.run()`：在进程内闸门**之内**再包 `async with _xproc_gpu(...)`，`GpuBusy → ComfyUIError`（队列会标 interrupted、可「继续」）。
+2. `queue.gpu_queue_status()`：新增 `external`（别的进程持锁时面板可见，`busy` 也为真）。
+3. `settings.DEFAULTS["server"]["gpu_lock_wait_s"] = 300`。
+4. 前端：队列一行优先显示"被外部进程占着（pid · label · 已 N 秒）"；队列说明补一段整机锁解释；任务队列 tab 新增「外部进程占卡时等多久（秒）」输入框（0–7200，0 = 不等直接失败）。
+5. 探针 `backend/data/_ab429k_video.py` 的 `run` 分支包进 `hold_sync(..., wait_s=600)`，抢不到就 `SystemExit("显卡被占：…")`。
+
+### 四、自检 22 条，以及两个比代码更值钱的坑
+
+`backend/data/_probe_lock429m.py`：A~L 共 22 条断言，**22/22 PASS**。
+
+**坑 1：白名单漏一个键，面板会静默说谎。** `settings.save()` 对 `_ALLOWED` 之外的键是**静默丢弃**，
+`PUT /api/settings` 照样返 200 —— 我在面板上填 6，接口回 `{"ok":true}`，yaml 里却一直是 300，
+锁的等待时间根本改不动。补进 `_ALLOWED["server"]` 后正常，并在 `api.py` 加了 0–7200 的范围校验
+（负值会让 `now-t0 >= wait_s` 立刻成立，表现成"一提交就报显卡被占"）。自检也因此从"只查 DEFAULTS
+有没有这个键"升级为"查白名单 + 真做一次 save 往返"（I2/I3）。
+
+**坑 2：测试写错会反过来冤枉代码。** 我先后三次手工验证"外部进程持锁时 adapter 必须被挡住"，
+三次都"失败"（90.7s / 108.6s / 58.4s 后一路提交到 ComfyUI，拿到 `400 Prompt has no outputs`），
+一度判定"锁没生效"。真实原因是**假持锁进程先退出了**：锁自然空出来，适配器随后合法拿到锁、
+继续去提交，于是看到的是 ComfyUI 的报错而不是锁的报错。把持锁时间拉长到远超等待上限后一次就过：
+`wait=6 → 6.0s 抛错`，文案含 pid 与 label。这条已经固化成自检 L1–L3（起真子进程持锁 40s，
+适配器侧把 wait 临时压到 3s，要求 1.5~12s 内抛 `ComfyUIError`）。
+
+## 2027-01-02 qwen4 自动分层≈不干活：qwen4 并行的真因（#429n）
+
+补的是第 9 项：上一轮只记了"turbo + qwen4 并行把 ComfyUI 打崩"，没有 qwen4 自己的吞吐数字。
+这一轮把基线和病理都测了出来，结论要改判。
+
+| 形态 | 首 token | 吞吐 | 卡上驻留 |
+|---|---|---|---|
+| `qwen4:35b-a3b-iq2xs` 默认**自动分层** | **6 分钟以上不出** | 基本 0 | `size_vram=5.70G` / `size=22.62G` |
+| 同上，`num_gpu=0` 纯 CPU | 7.0s（含 load 5.7s） | **12.49 tok/s** | 0.0G |
+| 历史（2026-12-28，`num_gpu=0 / num_ctx=8192`） | — | **14.39 tok/s**（长 JSON 540 token / 51.74s）、散文 14.78、prefill 66.25 | 0.0G |
+
+读法：
+
+- **自动分层把 5.7G 放上 8G 卡、其余 16.9G 留内存，结果几乎不出字**，同时 `llama-server` 单核跑满
+  （28 分钟吃掉 1128s CPU）。所以上次"qwen4 并行把 ComfyUI 打崩"不该归因为"它太贪显存"，
+  而是"**它把显存占了却不干活**"——对 ComfyUI 来说是最坏的一种邻居。
+- **装不下的模型钉 `num_gpu=0` 是正确的**：12~14 tok/s 虽然慢，但显存占用为 0，可以和出图完全错开，
+  也不会把 ComfyUI 挤崩。`server.ollama_num_gpu` 这个设置本来就是干这个的，**但目前仍需手工填**
+  （"体积超过显存就自动钉 0"是代码改动，尚未实现）。
+- **Ollama 会留下"僵尸生成"**：kill 掉客户端不会停止 `llama-server` 里的生成，后续请求全排在它后面，
+  表现为"永远没有首 token"。`POST /api/generate {"model":M,"keep_alive":0}` 可强制卸载清槽
+  （与 adapter 里的 `_reset_runner` 同一手法）。测吞吐前必须先做这一步，否则数字全是假的。
+- 注意当前 `settings.yaml` 里 `ollama_num_gpu: '0'` 是测 qwen4 时钉下的；日常用 `gemma4:e4b`
+  想让 LLM 回 GPU 就把它清空。
+
 ## 2027-01-02 默认档位改 headroom 0.5 + 四条没测过的场景实测（#429k4）
+
 
 上一轮（#429k3）的结论是"视频链路留 0.5G 是净收益"（ref2va −7%、余量 2.9 倍、并行 LLM +55%），
 但落地时默认档位还停在 `auto`，因为单图要多付 9%。这一轮把默认改成 `headroom 0.5`，并把当时

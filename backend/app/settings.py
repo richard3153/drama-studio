@@ -67,6 +67,12 @@ DEFAULTS: dict[str, Any] = {
         #   代价只有单图 +9%——而这个程序的主要产出是视频，所以这个交易是赚的。
         "comfy_vram_profile": "headroom",
         "comfy_vram_headroom_gb": 0.5,
+        # 【#429m】整机显卡锁的等待上限（秒）。进程内已由队列 + adapter 闸门串行，
+        #   这一层管的是**别的进程**（手工探针 / 回填脚本 / 另开的后端）：见
+        #   scheduler/gpu_lockfile.py。等满这个时间还拿不到就报"显卡被另一个进程占着"
+        #   （任务标 interrupted，可「继续」），不做"等不到也硬上"。
+        #   默认 300s：够一条短视频/一次预热跑完；长视频要等就由用户自己决定继续等。
+        "gpu_lock_wait_s": 300,
     },
     "models": {
         "default_image": "img_qwen_image",
@@ -270,7 +276,11 @@ _ALLOWED = {
                "ollama_num_gpu",
                "qc_model", "blender_exe", "breakdown_mode", "breakdown_plan_model",
                # 【#429k】ComfyUI 显存档位（只影响下一次拉起）
-               "comfy_vram_profile", "comfy_vram_headroom_gb"},
+               "comfy_vram_profile", "comfy_vram_headroom_gb",
+               # 【#429m】整机显卡锁等多久（秒）。漏进白名单的后果很隐蔽：save() 对
+               # 白名单外的键是**静默丢弃**，PUT 照样返 200、面板显示"已保存"，
+               # 而 yaml 里一直是 300——锁的等待时间永远改不动，排查时还会误判成"锁没生效"。
+               "gpu_lock_wait_s"},
     "models": {"default_image", "ref_image_photo", "ref_image_anime",
                "default_video", "ref_video", "talk_video", "upscale_model",
                "h3_long_side", "video_stall_minutes", "video_sampling", "video_shift",

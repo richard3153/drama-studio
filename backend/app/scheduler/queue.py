@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import json
+import os
 import time
 import traceback
 from datetime import datetime, timedelta
@@ -279,10 +280,25 @@ def _dedup_conflict(db, t: TaskRecord, key: tuple[str, int]) -> TaskRecord | Non
 
 
 def gpu_queue_status() -> dict:
-    """队列快照（面板/排查用）：谁在持卡、排了几条、排的是哪些任务。"""
+    """队列快照（面板/排查用）：谁在持卡、排了几条、排的是哪些任务。
+
+    `external` 是【#429m】的跨进程锁：别的进程（手工探针/回填脚本）正在占卡时，
+    这里能看到它是谁、占了多久——本进程的任务会被它挡在提交之前，
+    面板上必须说清"不是卡死，是在等外面那个进程"。
+    """
+    try:
+        from . import gpu_lockfile as _GL
+        ext = _GL.peek()
+        if ext and ext.get("pid") == os.getpid():
+            ext = None                      # 自己持的锁在 adapter 闸门那边已经体现
+        elif ext:
+            ext = {**ext, "age_s": round(_GL.holder_age(), 1)}
+    except Exception:
+        ext = None
     return {"holder": _gpu_holder, "queued": list(_queued_ids),
-            "queued_count": len(_queued_ids), "busy": gpu_busy(),
-            "light_running": _light_running, "light_limit": light_limit()}
+            "queued_count": len(_queued_ids), "busy": gpu_busy() or bool(ext),
+            "light_running": _light_running, "light_limit": light_limit(),
+            "external": ext}
 
 
 def _set_holder(task_id: int | None):
