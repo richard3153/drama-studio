@@ -1,6 +1,7 @@
 """API 路由（M1：系统状态 / 项目 / 角色+定妆照 / 任务与 SSE）。"""
 import asyncio
 import json
+import logging
 import re
 import subprocess
 import time
@@ -40,6 +41,8 @@ from .style_presets import (STYLE_PRESETS, assemble_character_design_prompt,
                             visible_presets)
 
 router = APIRouter(prefix="/api")
+
+logger = logging.getLogger("drama.api")
 
 # 独占类批量任务：同一个 episode 同一时刻只允许一条（它们逐镜写同一批产物，并行会互相碾压）。
 # 发起接口各有自己的去重，这里再给「继续/重试」补一道——旧任务被中断晾几天后点「继续」，
@@ -633,9 +636,14 @@ async def system():
     try:
         stats = await ComfyUIAdapter().system_stats()
         d = stats["devices"][0]
+        _free_gb = d["vram_free"] / 1024**3
         info["comfyui"] = {"url": COMFYUI_URL, "up": True,
                            "vram_total_gb": round(d["vram_total"] / 1024**3, 2),
-                           "vram_free_gb": round(d["vram_free"] / 1024**3, 2)}
+                           "vram_free_gb": round(_free_gb, 2),
+                           # 【#429p】余量不足的告警文案由后端给（前端只管显示）：
+                           # 阈值/口径只在 shot_service 一处，避免前端再抄一遍 0.5G。
+                           "vram_tight": _free_gb < shot_service.VRAM_TIGHT_GB,
+                           "vram_warn": shot_service.vram_cost_warning(_free_gb)}
     except Exception as e:
         info["comfyui"] = {"url": COMFYUI_URL, "up": False, "error": str(e)}
     try:
@@ -6240,6 +6248,15 @@ async def gen_shot_video_api(sid: int, body: ShotGenBody | None = None):
         # 实测判死的档在提交时就挡回去（models.yaml `broken: true`）：
         # 原来只靠 pick_model 在后台任务里抛错，接口先回 200、任务再 failed，
         # 前端看到的是"任务失败"而不是"这档不能用"。ref2va_w6a8 就属于这种情况。
+        # 【#429p】已从候选摘除的档（pika6 两档）不报 400：老前端缓存 / 手工脚本 / 旧任务
+        # 参数里可能还带着这两个键，直接挡回去等于用户对着一个"看不懂的错误"干瞪眼。
+        # 统一换成默认档跑，并把换档原因随响应带回去（前端弹提示）。
+        _note = ""
+        if b.model_key:
+            _resolved, _note = shot_service.resolve_video_model(b.model_key)
+            if _note:
+                logger.warning("[#429p] 视频档 %s 已摘除，回落 %s", b.model_key, _resolved)
+                b.model_key = _resolved
         if b.model_key:
             _bm = (registry().get("models") or {}).get(b.model_key) or {}
             if _bm.get("broken"):
@@ -6249,6 +6266,7 @@ async def gen_shot_video_api(sid: int, body: ShotGenBody | None = None):
                        params_json=json.dumps({"shot_id": sid, "prefer_tier": b.prefer_tier,
                                                "duration": b.duration,
                                                "model_key": b.model_key,
+                                               "model_note": _note,
                                                "video_refs": bool(b.video_refs),
                                                "seed": b.seed}, ensure_ascii=False))
         db.add(t)
@@ -6256,7 +6274,7 @@ async def gen_shot_video_api(sid: int, body: ShotGenBody | None = None):
         db.refresh(t)
         tid = t.id
     task_queue.spawn_bg(_run_bg(tid))
-    return {"task_id": tid, "task_type": "shot_video"}
+    return {"task_id": tid, "task_type": "shot_video", "note": _note}
 
 
 class ShotRetakeBody(BaseModel):

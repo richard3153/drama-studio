@@ -79,7 +79,10 @@ VIDEO_WF_BY_MODEL = {
     # 【#373】Pika H3 Flex：Pika 在 H3 上后训练的 6 步蒸馏 LoRA（PDMD 蒸馏 + ReFL/DPO），
     # 走官方模板口径：lcm 采样器 + 手动 sigma 表（1.0→0.0 七个断点）+ fl2va LoRA。
     # 与 turbo 档同一份 int8 底模，只是 LoRA 与调度不同，缓存可复用。
-    "vid_h3_pika6": "video_h3_pika6.json",
+    # 【#429p 摘除】vid_h3_pika6 / vid_h3_pika6_r2va 已从本表和 models.yaml 一并摘掉：
+    # 768×1344/124 帧正式参数下仍是颜色反转 + 噪点、90 帧后退化成色块（抽帧见
+    # docs/img/_acc429n/），加上 2026-12-24 在 544×960 上的同形态判读，两轮结论一致。
+    # 工作流与 LoRA 权重留在盘上；老脚本点名这两个键时由 resolve_video_model() 回落 turbo。
     # 【#374】H3 参考生视频（ref2va）正式档位：模板是 `video_h3_r2v.json`
     # （MiniMaxH3ReferenceToVideo，最多 9 图参考）。这里登记 i2v 模板而不是 r2v 模板，
     # 是因为 r2v 模板**没有** ImageToVideo 节点：参考图凑不出来时硬套 i2v 的
@@ -101,10 +104,8 @@ VIDEO_WF_BY_MODEL = {
     # 同样先按 i2v 装模板，真模板在 r2v 分支里换。
     "vid_h3_ref2va_lora4": "video_h3_i2v.json",
     "vid_h3_ref2va_w6a8": "video_h3_i2v.json",
-    # 【#383】Pika Flex 6 步 × ref2va：官方模板 video_pika_h3_flex_ref2va 的同款配方——
-    # ref2va 底模 + **ref2va 专用**的 pika_h3_flex_ref2va LoRA（与 fl2va 那只不是一份权重）
-    # + lcm + 6 段手动 sigma。同样先按 i2v 装模板，真模板在 r2v 分支里换。
-    "vid_h3_pika6_r2va": "video_h3_i2v.json",
+    # 【#383】Pika Flex 6 步 × ref2va（ref2va 专用 6 步蒸馏 LoRA）——【#429p 摘除】同 vid_h3_pika6，
+    # 不再登记；工作流 video_h3_pika6_ref2va.json 与 LoRA 权重仍在盘上。
     # 【#375】w6a8 6bit 底模档：模板与 turbo 完全一致，只把 UNETLoader 的权重换成
     # `minimax_h3_fl2va_pruned_w6a8.safetensors`（14.89 GiB，比 int8 小 24%）。
     "vid_h3_w6a8": "video_h3_w6a8.json",
@@ -133,12 +134,59 @@ DEFAULT_VIDEO_MODEL = "vid_h3_turbo"   # 兜底常量；实际以 settings.model
 # 【#385】用户拍板：**"带参考图"这档默认就用 ref2va**（参考图专用底模，身份/场景保真度
 # 比 turbo 高），其余（普通分镜视频 / 口型 / 续写）一律 turbo。转场链路 `_h3_dims` +
 # `MiniMaxH3ImageToVideo` 节点名与 turbo 完全一致，所以 ref2va 直接可以顶上去。
+# 【#429p】已摘除的视频档：不在 models.yaml 登记、不在任何映射表里，只留在这里做"老请求回落"。
+# 为什么留着这层：前端缓存 / 手工脚本 / 旧任务参数里可能还带着这两个键，直接 KeyError 或
+# 静默回落到 VIDEO_WF（Wan2.1 模板）都会变成难查的现场；这里统一改成"回落默认档 + 一句人话"。
+REMOVED_VIDEO_MODELS = {
+    "vid_h3_pika6": "Pika Flex 6 步（i2v）",
+    "vid_h3_pika6_r2va": "Pika Flex 6 步 × ref2va",
+}
+REMOVED_VIDEO_REASON = ("实测出片损坏：768×1344 正式参数下颜色反转 + 噪点、90 帧后退化成色块，"
+                        "抽帧见 docs/img/_acc429n/")
+
+
+def resolve_video_model(key: str | None) -> tuple[str, str]:
+    """把"可能已摘除的档位"换成可用档。返回 (实际用的档, 给用户看的提示)。
+
+    - 空 → 默认档，无提示；
+    - 已摘除的两档 → 默认档，附一句"已从候选摘除、本次改用 X"；
+    - 其它 → 原样返回，无提示。
+    """
+    k = (key or "").strip()
+    if not k:
+        return "", ""
+    if k in REMOVED_VIDEO_MODELS:
+        fallback = default_video_model()
+        return fallback, (f"{REMOVED_VIDEO_MODELS[k]} 已从候选里摘除（{REMOVED_VIDEO_REASON}），"
+                          f"本次改用 {fallback}")
+    return k, ""
+
+
+# 显存余量告警（#429p）：headroom 0.5 档下同一档 turbo 的实测——
+# 124 帧 427.6s（采样期最低空闲 0.86G）vs 56 帧 290.1s（最低 0.37G），按帧算慢 53%。
+# 也就是说"标称耗时"只在机器空载时成立；余量被桌面/后台吃掉后，一镜的时间会翻倍。
+VRAM_TIGHT_GB = 0.5          # 低于这个余量就告警（headroom 档位留的就是 0.5G）
+VRAM_TIGHT_RATIO = 1.5       # 提示口径：慢 50% 以上
+
+
+def vram_cost_warning(free_gb: float | None, model_label: str = "") -> str:
+    """余量不足时给一句可读的告警；余量正常返回空串。"""
+    if free_gb is None:
+        return ""
+    if free_gb >= VRAM_TIGHT_GB:
+        return ""
+    return (f"当前显卡只剩 {free_gb:.2f}G（低于 {VRAM_TIGHT_GB:.1f}G）：实测同档会比标称慢 "
+            f"{int((VRAM_TIGHT_RATIO - 1) * 100)}% 以上{('（' + model_label + '）') if model_label else ''}。"
+            "关掉占显存的程序能明显提速；不着急可以照跑。")
+
+
 REF_VIDEO_MODELS = ("vid_h3_ref2va", "vid_h3_turbo", "vid_h3_turbo8", "vid_wan22_flf_q4")
+
 
 # 走 `MiniMaxH3ReferenceToVideo`（<Picture N> 多参考图，**无 first/last_frame 输入**）的档位家族。
 # 这些档只能做"纯参考图生视频"，不能做首尾帧约束；转场链路遇到它们要改派 turbo。
 _R2V_FAMILY = ("vid_h3_r2v", "vid_h3_ref2va", "vid_h3_ref2va_lora4",
-               "vid_h3_ref2va_w6a8", "vid_h3_pika6_r2va")
+               "vid_h3_ref2va_w6a8")
 
 # 【#397】TI2V-5B 档位常量 + 统一的 fps 口径。
 TI2V5B_MODEL = "vid_wan22_ti2v5b_4s"
@@ -10649,6 +10697,13 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     project = db.get(Project, shot.project_id)
     model_key, model = await pick_model("video", params.get("prefer_tier"),
                                         _auto_video_model(shot, params))
+    # 【#429p】队列里可能还躺着"摘除前提交"的旧任务（params.model_key 还指着 pika6 档）。
+    # 这类键已经不在一张表里，pick_model 会直接抛"档位不存在"或悄悄回落到 Wan 模板，
+    # 两种都不能接受：这里统一换成默认档，并留一条日志说明换档原因。
+    if model_key in REMOVED_VIDEO_MODELS:
+        _fb = default_video_model()
+        logger.warning("[#429p] 任务里的档 %s 已摘除，本次改用 %s", model_key, _fb)
+        model_key, model = await pick_model("video", None, _fb)
     # 【#385】"带参考图"这档定死在 ref2va：本镜被显式要求要参考图（params.video_refs / r2v）
     # 而档位还停在默认 i2v（turbo 等）时，自动升格到 ref_video_model()（默认 vid_h3_ref2va）。
     # 不升格的话下面 r2v 分支会退回 `video_h3_r2v.json`（fl2va 主模型硬吃参考图）——
@@ -10919,7 +10974,7 @@ async def generate_shot_video(db, task, params: dict) -> dict:
                         # 【#385c】同一份 guide 拓扑 + ref2v 官方 4 步 LoRA（steps=4）
                         "vid_h3_ref2va_lora4": "video_h3_ref2va_guide_lora4.json",
                         "vid_h3_ref2va_w6a8": "video_h3_ref2va_w6a8.json",
-                        "vid_h3_pika6_r2va": "video_h3_pika6_ref2va.json",
+                        # 【#429p】vid_h3_pika6_r2va 已摘除（出片损坏），不再进这张表
                     }
                     wf = comfy.load_template(_R2V_TPL.get(model_key, "video_h3_r2v.json"))
                     _sent_prompt = _vrefs.prompt_prefix(refs) + prompt
@@ -11015,19 +11070,18 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     # 耗时提示按模型档动态：turbo LoRA 4 步热态 2-4min/条；但 ComfyUI 刚重启时 20GB 底模
     # 要从磁盘 staged + 8G 卡换页，首条实测能到 15-30min（2026-11-26 #365 现场），别写"2-4 分钟"骗人
     if is_h3:
-        # 【#377】按档位给耗时提示。旧代码只有 turbo / 其它两档，于是 pika6（6 步）、
+        # 【#377】按档位给耗时提示。旧代码只有 turbo / 其它两档，于是 6 步档（已摘除）、
         # turbo8（8 步）、w6a8、ref2va 全被写成"int8 全量 25 步" —— 与实际步数不符，
         # 用户在进度条上看到的说明是错的。这里按 key 分开写。
+        # 【#429p】原 pika6 两档的条目已随档位一起摘掉（留着会让人以为还能选）。
         _EST = {
             "vid_h3_turbo": "turbo 4 步，热态 2-4 分钟/条；冷启换页时 15-40 分钟",
             "vid_h3_turbo8": "turbo 8 步，约 turbo 的 2 倍耗时（收敛更稳）",
-            "vid_h3_pika6": "Pika 6 步蒸馏（lcm + 手动 sigma），步数比 turbo 多 2 步但每步更短",
             "vid_h3_w6a8": "w6a8 6bit 底模（14.9G，比 int8 少换页）",
             "vid_h3_r2v": "参考生视频：多 8 张参考图的 VAE 编码，比 i2v 慢一档",
             "vid_h3_ref2va": "参考生视频（ref2va 专用底模 + AddGuide 锁首帧）：多参考图编码，比 i2v 慢一档",
             "vid_h3_ref2va_lora4": "参考生视频（ref2va 底模 + 官方 4 步蒸馏 LoRA + 锁首帧）：约 2-4 分钟/条（#385c 实测 2 分 40 秒）",
             "vid_h3_ref2va_w6a8": "参考生视频（ref2va 6bit 底模）：省 24% 权重量，速度与 int8 同量级",
-            "vid_h3_pika6_r2va": "参考生视频（Pika 6 步蒸馏 + ref2va 底模）：参考图编码照旧，采样只 6 步",
             "vid_h3_pi2": "pi-H3 二步 DWD（草稿档，最快）",
             "vid_h3_pi4": "pi-H3 四步 DWD（质量档）",
         }
@@ -11040,13 +11094,26 @@ async def generate_shot_video(db, task, params: dict) -> dict:
             "vid_ltx23_distilled": "LTX-2.3 22B distilled（25fps，原生音频 latent）",
         }
         est = _EST.get(model_key, "单条 30-60 分钟，低显存换页，无总时长上限")
-    update_progress(db, task, 0.3, f"{model_key} 推理中（8G 显存{est}）")
+    # 【#429p】余量告警：标称耗时只在机器空载时成立。同一档 turbo 实测 124 帧 427.6s
+    # （采样期最低空闲 0.86G）vs 56 帧 290.1s（最低 0.37G），按帧算慢 53%。
+    # 这里读一次 vram_free，余量不足就把告警挂进进度文案——比事后"怎么这么慢"有用。
+    _vw = ""
+    try:
+        _st = await comfy.system_stats()
+        _free_gb = float((_st.get("devices") or [{}])[0].get("vram_free") or 0) / 1024 ** 3
+        _vw = vram_cost_warning(_free_gb, model_key)
+        if _vw:
+            logger.warning("[#429p] %s", _vw)
+    except Exception as e:
+        logger.info("[#429p] 读显存余量失败（不影响出片）：%s", e)
+    _vw_s = f"｜{_vw}" if _vw else ""
+    update_progress(db, task, 0.3, f"{model_key} 推理中（8G 显存{est}）{_vw_s}")
 
     def _vid_progress(value: int, max_step: int):
         """采样步进（ComfyUI /ws）：0.30 → 0.85，界面不再整段不动。"""
         frac = min(1.0, value / max_step) if max_step else 0.0
         update_progress(db, task, 0.3 + 0.55 * frac,
-                        f"{model_key} 采样 {value}/{max_step}（8G 显存{est}）")
+                        f"{model_key} 采样 {value}/{max_step}（8G 显存{est}）{_vw_s}")
 
     save_root = ASSETS_ROOT / str(shot.project_id) / "shots"
     try:
@@ -11083,9 +11150,9 @@ async def generate_shot_video(db, task, params: dict) -> dict:
         _ms_sig = ((_ms or {}).get("inputs") or {}).get("sigmas") or ""
         _steps = (_bs or _ps).get("inputs", {}).get("steps")
         if _steps is None and _ms_sig:
-            # 【#383】ManualSigmas 档（Pika Flex 6 步这类）没有 BasicScheduler，
-            # 步数 = sigma 断点数 - 1。不补这一段，sidecar 会按默认 25 步记账，
-            # 区间重拍据此复现就会走出完全不同的 sigma 链。
+            # 【#383】ManualSigmas 档没有 BasicScheduler，步数 = sigma 断点数 - 1。
+            # 【#429p】pika6 两档摘除后暂时没有档位走这条分支，但 sidecar 记账逻辑与
+            # 区间重拍复现都靠它（以后接别的死步数蒸馏档还得用），保留不删。
             _steps = max(1, len([x for x in str(_ms_sig).replace(",", " ").split() if x]) - 1)
         _recipe = {
             "model_key": model_key,
@@ -11645,6 +11712,11 @@ async def extend_shot_video(db, task, params: dict) -> dict:
     project = db.get(Project, shot.project_id)
     model_key, model = await pick_model("video", params.get("prefer_tier"),
                                         params.get("model_key") or default_video_model())
+    # 【#429p】同 generate_shot_video：旧任务里带摘除档时换默认档，不让它卡住续写
+    if model_key in REMOVED_VIDEO_MODELS:
+        _fb = default_video_model()
+        logger.warning("[#429p] 续写任务里的档 %s 已摘除，本次改用 %s", model_key, _fb)
+        model_key, model = await pick_model("video", None, _fb)
     if (model.get("family") or "") == "ltx":
         # 【#204】LTX 单阶段模板没有尾帧输入，续写靠"末帧接力"接不上它；
         # 回退到单帧 i2v 默认档（Wan2.1 480P），而不是让用户看到一个

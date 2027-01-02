@@ -1,3 +1,103 @@
+## 2027-01-02 pika6 两档从候选摘掉 + 余量不足先说清"会慢 50%+"（#429q）
+
+第 4 项收尾。口径在 #429p 之后由用户改写为两句：**① pika 两档从候选里摘掉；② 余量不足时警告慢 50%+**。
+（原计划的"把 pika6 三档接进 `shot_service` 正式选档"随 #429p 的判废结论作废。）
+
+### 一、摘档：五张表一起摘，权重一个不删
+
+`vid_h3_pika6` / `vid_h3_pika6_r2va` 从以下五处摘除：
+
+| 位置 | 原来 | 现在 |
+|---|---|---|
+| `models.yaml` | 两条档位登记 | 注释块（判废依据 + "权重/工作流仍在盘上"） |
+| `VIDEO_WF_BY_MODEL` | `video_h3_pika6.json` / `video_h3_i2v.json` | 注释说明 |
+| `_R2V_FAMILY` | 含 `vid_h3_pika6_r2va` | 只剩 r2v / ref2va / lora4 / w6a8 |
+| `_R2V_TPL` | 映射 `video_h3_pika6_ref2va.json` | 注释说明 |
+| `_EST`（耗时文案） | 两条 pika 说明 | 删除 |
+
+**不删的东西**：`video_h3_pika6.json`、`video_h3_pika6_ref2va.json`、`pika_h3_flex_fl2va_v1_bf16.safetensors`
+全部留在盘上——#429p 只证明了"768×1344 正式参数下坏"，没做单变量拆解（换回 res_multistep / 换 turbo LoRA /
+去 ManualSigmas 各一条），将来满分辨率或换 sigma 链还有复用可能。`ManualSigmas` 的步数记账分支同理保留
+（现在没档位走它，但 sidecar 记账与区间重拍复现依赖它）。
+
+### 二、老请求回落，不报 400
+
+判废档有两种历史来源：前端缓存的下拉值、手工脚本 / 摘除前提交的旧任务参数。这两种都可能带着
+`vid_h3_pika6*`，而键已经不在任何映射表里——`pick_model` 会抛"档位不存在"，`VIDEO_WF_BY_MODEL.get(...)`
+会悄悄回落到 `VIDEO_WF`（Wan2.1 模板），两种都是难查的现场。
+
+新增 `REMOVED_VIDEO_MODELS` / `REMOVED_VIDEO_REASON` / `resolve_video_model(key) -> (key, note)`，三处消费：
+
+1. `api.py` 的 `gen_shot_video_api`：命中 → 换 `default_video_model()`，任务参数里记 `model_note`，
+   响应体回 `note`；前端 `regenVideo` 优先显示这条 note。
+2. `shot_service.generate_shot_video`：队列里躺着的旧任务（`params.model_key` 还是 pika6）在选档后统一换默认档，日志留痕。
+3. `shot_service.extend_shot_video`：续写路径同一处兜底。
+
+**为什么不对这两档报 400**：`broken: true` 的 400 是给"档还在注册表、只是实测坏了"（`vid_h3_ref2va_w6a8`）
+用的，用户能在下拉里看到它、需要知道为什么不能用；而 pika6 两档已从注册表消失，用户根本没得选，
+400 只会变成一句看不懂的报错。两者语义不同，行为也就该不同。
+
+### 三、余量告警：标称耗时只在空载时成立
+
+#429p 的代价重估：同档 turbo，凌晨 124 帧 427.6s（采样期最低 `vram_free` 0.86G）vs 上午 56 帧 290.1s
+（最低 0.37G），**按帧算慢 53%**。所以"2–4 分钟/条"这种标称值在余量被桌面/后台吃掉后直接失真。
+
+新增 `VRAM_TIGHT_GB = 0.5` / `VRAM_TIGHT_RATIO = 1.5` / `vram_cost_warning(free_gb, label)`，两处消费：
+
+- **任务进度文案**：出片前读一次 `/system_stats`，余量 <0.5G 时把告警挂到"推理中/采样 n/N"后面
+  （读失败只记 info、不影响出片）。
+- **`GET /api/system`**：`comfyui.vram_tight` / `comfyui.vram_warn`（口径只在 shot_service 一处，
+  前端不抄阈值），顶栏显示"⚠ 余量不足，会慢 50%+"，hover 给出完整说明（含当前余量与"关掉占显存的程序能明显提速"）。
+
+实测当前机器 `vram_free 0.84G` → `vram_tight: false`、`vram_warn: ""`（正确不告警）；真正触发要到出片阶段
+（#429p 实测采样期会掉到 0.37G），这条是"按设计会亮"而非"已看到亮"，记录在此不算已验证。
+
+### 四、一次自己造的破坏（值得留档）
+
+插入新常量块时，`Edit` 的替换目标把
+`REF_VIDEO_MODELS = ("vid_h3_ref2va", "vid_h3_turbo", "vid_h3_turbo8", "vid_wan22_flf_q4")` **整行覆盖掉了**——
+新块末尾是两个空行，常量凭空消失。全文件有 6 处引用它（`api.py` 4 处、`shot_service` 2 处），后端 import
+即 `NameError`，而且这种错误**不会**被"只跑单个函数"的自检发现。
+
+修法：补回常量，并把"常量还在"写成自检的一条（C 条查元组内容、K 条查 `app.api` 能否 import）。
+
+### 五、第二个坑：只在"真提交一个已摘除档"时才炸的 `NameError`
+
+回落分支里写了 `logger.warning(...)`，而 `api.py` **原本一行 logging 都没有**（整个文件没有
+`import logging`、没有模块级 logger）。语法检查过、`import app.api` 过、11 条自检全过——
+因为 Python 的名字解析发生在运行时，只有真的走这条分支才 `NameError: name 'logger' is not defined`。
+
+是端到端 POST 抓到的：`POST /api/shots/558/video {"model_key":"vid_h3_pika6_r2va"}` → 500。
+修法是给 `api.py` 补 `import logging` + `logger = logging.getLogger("drama.api")`，
+并把"`api.logger` 存在"加成自检 L 条（**12/12 PASS**）。
+
+**端到端证据**（同一个请求，修好后）：响应 `note` 原样带回
+「Pika Flex 6 步 × ref2va 已从候选里摘除（实测出片损坏…），本次改用 vid_h3_turbo」；
+任务 380 的 `params_json` 里 `model_key` 已是 `vid_h3_turbo`、`model_note` 记着换档原因；
+后端日志一行 `[#429p] 视频档 vid_h3_pika6_r2va 已摘除，回落 vid_h3_turbo`。
+故意挑 s558（片头集数卡）做这条测试——它在选档后立刻以"集数卡不做视频生成"快速失败，
+**不占卡、不烧显存**，跑完把这条测试任务删掉，不留脏记录。
+
+### 六、自检清单（`backend/data/_probe_429q.py`，12 条）
+
+| 条 | 断言 | 结果 |
+|---|---|---|
+| A | `models.yaml` 无 pika6 两档（26 档） | PASS |
+| B | `VIDEO_WF_BY_MODEL` 无两档 | PASS |
+| C | `REF_VIDEO_MODELS` 原样 4 档、首项 ref2va | PASS |
+| D | `_R2V_FAMILY` 无 pika6_r2va | PASS |
+| E | `_R2V_TPL` 不再映射 pika6 模板 | PASS |
+| F | `resolve_video_model` 空/已摘除/正常 三态 | PASS |
+| G | `vram_cost_warning`：None 静默、0.49 告警含"50%"、0.5 静默 | PASS |
+| H | 默认档仍是 `vid_h3_turbo` | PASS |
+| I | 面板下拉 video 13 档 / ref_video 4 档，都不含两档 | PASS |
+| J | `_EST` 段内无 pika 文案 | PASS |
+| K | `app.api` 可 import（`REF_VIDEO_MODELS` 存在） | PASS |
+| L | `api.logger` 存在（回落分支不是裸名） | PASS |
+
+（J 条第一次跑是 FAIL，原因是我把删档说明写进了 `_EST` 字典内部、注释里有 "pika6" 三个字——
+注释挪到字典上方即过。这类"自检比代码更严"的假失败留着，说明断言是真在扫文本。）
+
 ## 2027-01-02 整机显卡锁：把"GPU 串行"从结论变成跨进程的硬约束（#429m）
 
 ### 一、先纠正上一轮的一个说法

@@ -5719,6 +5719,12 @@ function TaskBar({ tasks, vram, refreshTasks }) {
         const busy = nRun > 0 || (tot > 0 && free / tot < 0.15)
         return `GPU ${busy ? '占用' : '空闲'} ${vram?.vram_free_gb ?? '—'} / ${vram?.vram_total_gb ?? '—'} GB`
       })()}</span>
+      {/* 【#429p】余量不足提示：文案由后端 /api/system 给（vram_warn），前端只管显示。
+          实测同档 turbo 余量 0.37G 比 0.86G 慢 53%，不提示的话用户只会觉得"程序卡了"。 */}
+      {vram?.vram_tight && vram?.vram_warn && (
+        <span style={{ color: '#e0a030', fontSize: 12, cursor: 'help' }}
+              title={vram.vram_warn}>⚠ 余量不足，会慢 50%+</span>
+      )}
       <span style={{ color: 'var(--dim)' }}>任务队列：</span>
       {active.length > 0 && (
         <span style={{ color: 'var(--dim)', fontSize: 12 }}
@@ -7771,7 +7777,10 @@ function CanvasPage({ project }) {
     setBusy('v' + n.id)
     try {
       const r = await post(`/shots/${n.shotId}/video`, {})
-      setMsg(`已派视频任务 #${r.task_id}（低显存单条可能 30-60 分钟）`)
+      // 【#429p】后端把已摘除档位换成默认档时会回一条 note（pika6 两档），原样转给用户
+      setMsg(r.note
+        ? `${r.note}；已派视频任务 #${r.task_id}`
+        : `已派视频任务 #${r.task_id}（低显存单条可能 30-60 分钟）`)
     } catch (e) { setMsg('派任务失败：' + e.message) }
     setBusy(null)
   }
