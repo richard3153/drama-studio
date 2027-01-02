@@ -10808,7 +10808,18 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     # 不再悄悄截短，而是拆成 N 段生成 + 末帧接力 + 无损拼接。
     _plan = _segment_plan(shot, params, family)
     if _plan:
-        return await _generate_shot_video_segments(db, task, params, _plan)
+        # 【#429t】分段是"边出段边回写 video_path"，所以取消/失败会把账本留在半成品上
+        # （实测：取消 task 384 后 shot 609 指向段1 的 5s 文件，原来那条 15.53s 成片被顶掉，
+        # 得手工改库才还原）。这里兜住：任何异常/取消都把成片账本回滚到"上一版成片"，
+        # 半成品只留在磁盘上，不再被账本指向。
+        _prev_video = {"video_path": shot.video_path or "",
+                       "duration": shot.duration,
+                       "status": shot.status}
+        try:
+            return await _generate_shot_video_segments(db, task, params, _plan)
+        except BaseException:
+            _rollback_video_ledger(db, shot.id, _prev_video)
+            raise
     # 两套模板的采样键名不同：Wan2.2 双模型用两个 KSamplerAdvanced，Wan2.1 单段用 KSampler
     samp_prefix = "KSamplerAdvanced" if wf_name == "i2v_first_last.json" else "KSampler"
 
@@ -11450,6 +11461,32 @@ async def generate_shot_video(db, task, params: dict) -> dict:
     db.commit()
     update_progress(db, task, 1.0, "成片写入镜头卡")
     return {"shot_id": shot.id, "video_path": str(out[0]), "frames": length}
+
+
+def _rollback_video_ledger(db, shot_id: int, prev: dict) -> None:
+    """【#429t】分段中断（异常或取消）后，把镜头卡的成片账本还原成上一版。
+
+    只还原 `video_path` / `duration` / `status` 三个字段——提示词、首帧这些分段没碰过。
+    半成品文件**不删**：它在磁盘上还能人工翻看，只是不再被账本指向；
+    真正的"删文件"属于清理动作，不该藏在异常收尾里悄悄做。
+    """
+    try:
+        db.rollback()                 # 先丢掉中断时未提交的半成品写
+        db.expire_all()
+        s = db.get(Shot, shot_id)
+        if s is None:
+            return
+        if (s.video_path or "") != (prev.get("video_path") or ""):
+            s.video_path = prev.get("video_path") or ""
+            if prev.get("duration") is not None:
+                s.duration = prev["duration"]
+            if prev.get("status"):
+                s.status = prev["status"]
+            db.commit()
+            logger.warning("[#429t] 分段中断：shot %s 的成片账本回滚为 %s",
+                           shot_id, s.video_path or "（空）")
+    except Exception as e:            # 回滚失败不能掩盖原始异常
+        logger.exception("[#429t] 分段中断回滚失败：%s", e)
 
 
 async def _generate_shot_video_segments(db, task, params: dict, plan: dict) -> dict:

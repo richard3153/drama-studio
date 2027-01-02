@@ -114,6 +114,33 @@ def main() -> int:
     ck("P 锚里有地点与服装锁",
        "same location" in p_clause and "same costume" in p_clause, p_clause[-80:])
 
+    # Q 【取消/失败回滚】分段是"边出段边回写 video_path"，取消 task 384 后 shot 609 被写成
+    #   段1 的 5s 文件、15.53s 成片被顶掉。源码层守：分发点必须兜住 BaseException 并调回滚。
+    gsv_src = inspect.getsource(__import__("app.services.shot_service", fromlist=["x"]).generate_shot_video)
+    ck("Q 分段分发点兜住取消/异常",
+       "except BaseException" in gsv_src and "_rollback_video_ledger" in gsv_src,
+       "generate_shot_video 里 try/except BaseException → 回滚")
+
+    # R 回滚本身要真能还原（内存库，不碰真库）：半成品 5s → 回滚回上一版 15s
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.db import Base
+    from app.db import Shot as _Shot
+    from app.services.shot_service import _rollback_video_ledger
+    eng = create_engine("sqlite://")
+    Base.metadata.create_all(eng)
+    Sess = sessionmaker(bind=eng)
+    with Sess() as d:
+        d.add(_Shot(project_id=1, episode_id=1, idx=1, video_path="half_5s.mp4",
+                    duration=5, status="video_ready"))
+        d.commit()
+        _rollback_video_ledger(d, 1, {"video_path": "full_15s.mp4", "duration": 15,
+                                      "status": "video_ready"})
+        got = d.get(_Shot, 1)
+        ck("R 回滚还原上一版成片",
+           got.video_path == "full_15s.mp4" and got.duration == 15,
+           f"{got.video_path} / {got.duration}s")
+
     print(f"\n[#429s-seg] {PASS}/{PASS + FAIL} PASS")
     return 0 if FAIL == 0 else 1
 
