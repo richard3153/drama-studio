@@ -35,6 +35,7 @@ from . import director_thinking   # #332 导演思维：写本集/结构化拆�
 from . import prompt_optimizer as _po0   # #350 接地比例句的唯一真源（无反向导入，不会循环）
 from . import consistency_lib   # #420/#421 人物一致性：三锚点/识别点/三段式/姿态三轴
 from . import direction_rules as _dr  # #428 轴线/视线/顺接：视线方向由轴位确定性派生
+from . import asset_consume as _ac   # #429t persona/usage 接进提示词（闭集映射，空值零影响）
 
 LLM_TEMP = 0.3
 
@@ -10963,6 +10964,15 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         # 和"滑坐在地"直接对抗（s14 的腿就是这么被拉长的）。
         # 这里就地换成接地版：体重压在接触面、折叠姿态保持真实体长。
         r.image_prompt = _grounded_anchor_fix(r.image_prompt or "", r)
+        # 【#429t】把资产库两个"人写的"槽位接进画面：persona 的体态/气场 → `bearing:`，
+        # 本镜真出场的道具 usage → `interaction:`。空值什么都不追加（P47 实测逐字不变）。
+        if _ac.enabled():
+            _bear = _ac.bearings_of(db, project_id, d.get("characters") or [])
+            if _bear and _bear.lower() not in (r.image_prompt or "").lower():
+                r.image_prompt = f"{r.image_prompt}, {_bear}"
+            _use = _ac.usages_of_shot(db, r)
+            if _use and _use.lower() not in (r.image_prompt or "").lower():
+                r.image_prompt = f"{r.image_prompt}, {_use}"
         # 重组装同样回写每人外观短句（顺序同 characters_json）
         r.char_looks_json = json.dumps(char_looks or [], ensure_ascii=False)
         if len(d.get("characters") or []) == 2:
@@ -11080,6 +11090,12 @@ def reassemble_episode_prompts(db, episode_id: int, project_id: int, preset: str
         r.video_prompt = director_pass.fit_framing(
             r.video_prompt, r.shot_size or "",
             n_cast=len(d.get("characters") or []))
+        # 【#429t】表演口径落在最后：`persona` → `performance: ...`（微表情，别做戏）。
+        # 放在 fit_framing 之后，免得被景别收口改写；空 persona 不追加任何东西。
+        if _ac.enabled():
+            _perf = _ac.personas_of(db, project_id, d.get("characters") or [])
+            if _perf and "performance:" not in (r.video_prompt or "").lower():
+                r.video_prompt = f"{r.video_prompt}, {_perf}"
 
         r.action_beats_json = json.dumps(d["action_beats"], ensure_ascii=False)
         r.screen_direction = d.get("screen_direction", "")

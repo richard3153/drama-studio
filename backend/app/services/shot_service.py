@@ -689,6 +689,40 @@ def _segment_plan(shot, params: dict, family: str):
     return plan if plan["need"] else None
 
 
+_MOVE_EN = {
+    "推": "slow push-in", "拉": "slow pull-back", "摇": "pan", "移": "lateral truck",
+    "跟": "follow", "升": "crane up", "降": "crane down", "环绕": "arc around the subject",
+    "升降": "crane", "甩": "whip pan",
+}
+
+
+def segment_continuity_clause(shot) -> str:
+    """【#429t】段间连续性锚：告诉模型"这是同一条长镜的一截"，别自己重新构图。
+
+    为什么需要它：#429s 冒烟里 s14（中景、推、`camera_motivation` 写着"从中景推到近景"）
+    段1/段2 正常推进到脸部特写，**段3 却拉回到"全身抱桶"的原始动作镜**——模型只拿到
+    "同一句提示词 + 上一段末帧"，读到"中景/推"就自己把画面重新构图了一次。
+    景别锁不是靠加更多形容词，而是明确三件事：一条长镜、不许切、**不许往后退**。
+    """
+    move = (getattr(shot, "camera_move", "") or "").strip()
+    move_en = _MOVE_EN.get(move, "")
+    bits = ["single continuous take, no cut, no scene change, same camera and same lens"]
+    if move_en:
+        bits.append(f"continue the {move_en} with the same slow speed as the opening of this shot")
+    # 地点/服装也要锁：#429s 基线联系表里段3 不只把景别拉回全身，连**背景地点**
+    # （宗门土路 → 山景宫门）和**服装**（灰褐粗布 → 浅黄袍）都换了——"no scene change"
+    # 一句话压不住，得把"跟本段第一帧同一处景、同一身衣"说明白。
+    bits.append("stay in the same location, same background and same costume as the first frame of this segment")
+    if move == "拉":
+        # 拉镜本来就要往后退，禁"后退"会跟本体要求打架；这里守的是"别反着推回来"
+        bits.append("keep pulling back in the same direction, never push back in")
+        bits.append("the subject stays the same size or slightly smaller than at the start of this segment")
+    else:
+        bits.append("do not pull back, do not zoom out, do not reframe")
+        bits.append("the subject stays the same size or slightly larger than at the start of this segment")
+    return ", ".join(bits)
+
+
 def _previz_control_on(shot: Shot) -> bool:
     """【#310】这一镜要不要走 previz 深度硬控制。
 
@@ -11438,11 +11472,16 @@ async def _generate_shot_video_segments(db, task, params: dict, plan: dict) -> d
     await generate_shot_video(db, task, {**params, "duration": first, "_seg_part": True})
     model_key = task.model_key
 
+    # 【#429t】段间连续性锚：每段都显式声明"同一条长镜、不许切、不许往后退"。
+    # 上一轮冒烟的景别漂移（段3 从特写拉回全身）就是缺这句话。
+    cont = segment_continuity_clause(shot) if n > 1 else ""
+
     for i, sec in enumerate(seconds[1:], start=2):
         update_progress(db, task, min(0.95, 0.05 + 0.9 * (i - 1) / max(1, n)),
                         f"长镜分段 {i}/{n}（续写 {sec}s，末帧接力）")
         await extend_shot_video(db, task, {"shot_id": shot.id, "seconds": sec,
-                                          "model_key": model_key, "_seg_part": True})
+                                          "model_key": model_key, "_seg_part": True,
+                                          "continuity": cont})
 
     db.refresh(shot)
     # 账本跟着成片走：出的是 15.5s 的片子，`shots.duration` 还写着 3s 就自相矛盾
@@ -11846,6 +11885,15 @@ async def extend_shot_video(db, task, params: dict) -> dict:
     mtok = _motion_video_tokens(shot)
     if mtok and "no morphing" not in prompt:
         prompt = f"{prompt}, {mtok}"
+    # 【#429t】分段续写时由调用方传入连续性锚（一条长镜、不许切、不许往后退）；
+    # 手动点「续写」不带这个参数，行为与以前逐字一致。
+    _cont = (params.get("continuity") or "").strip()
+    # 【#429t 真机踩到】这里原来是"拿锚的第一个短语去 prompt 里查重"（照抄 vtok 的写法），
+    # 但锚是以 `single continuous take` 开头的，而成片模板里本来就有这句 —— 于是查重永远命中，
+    # 锚被整段吃掉，task 384 的段2 推给 ComfyUI 的 prompt 里一句连续性都没有。
+    # 改成整段包含判断：只有整条锚真的在，才算已有。
+    if _cont and _cont not in prompt:
+        prompt = f"{prompt}, {_cont}"
     _hm, _hh = _vf_hook(shot)
     vtok = _vocab_positive(preset, genre, shot.idx, max_hooks=_hm, hook_hint=_hh,
                               preset_kinds=_vocab_kinds(shot))

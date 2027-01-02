@@ -1,3 +1,106 @@
+## 2027-01-02 长镜景别漂移 + persona/usage 接进提示词（#429t）
+
+接 `#429s` 收尾。上一轮真机冒烟暴露两件事：分段拼接的第 3 段"自己把镜头重新构图了"，
+以及 `props.usage` / `characters.persona` 写回库里之后**只是躺着给人看**，没进提示词。
+
+### 一、景别漂移：不是加形容词，是"明确这是一条不许切、不许往后退的长镜"
+
+先厘清"谁漂了"：shot 609 账本 `shot_size=中景`、`camera_move=推`、`camera_dir=in`，
+`camera_motivation` 写的是「开场先把这场戏的空间立住，再从中景推到近景带进人物」——
+所以段1/段2 推进到特写是**符合意图**的，**段3 拉回"全身抱桶"才是漂移**：
+模型每段只拿到"同一句提示词 + 上一段末帧"，读到"中景/推"就重新构图了一次。
+
+修法 `segment_continuity_clause(shot)`（`shot_service.py`，接在 `_previz_control_on` 之前）：
+
+| 要素 | 措辞 | 理由 |
+|---|---|---|
+| 不切 | `single continuous take, no cut, no scene change, same camera and same lens` | 段与段之间是同一镜 |
+| 继速 | `continue the {move} with the same slow speed as the opening of this shot` | 推/摇/移/跟/升/降/环绕/甩 全部映射（`_MOVE_EN`） |
+| 禁回退 | `do not pull back, do not zoom out, do not reframe` | 段3 拉回全身的直接原因 |
+| 尺寸锚 | `the subject stays the same size or slightly larger than at the start of this segment` | 段内不许缩，段间只许微增 |
+| 同景同装 | `stay in the same location, same background and same costume as the first frame of this segment` | 基线里段3 连背景地点和服装都换了 |
+
+**拉镜要特例**：往后退本来就是要求，"禁止后退"会和它打架。`拉` 改成
+`keep pulling back in the same direction, never push back in` + "保持同尺寸或略小"。
+
+**看基线联系表才知道还漏了地点和服装**。把 #429s 那条成片按 0.5s 抽帧拼成时间线
+（`docs/img/_seg429s/timeline_baseline_noanchor.png`）：0.1–5.1s 是"全身抱桶 → 中景推进"，
+5.6–10.1s 是脸部特写（符合"从中景推到近景"的动机），但 **11.8s 之后不只景别拉回全身，
+背景从宗门土路换成山景宫门，12.6s 起衣服从灰褐粗布变成浅黄袍**。
+所以一句 `no scene change` 压不住，锚里再补一条
+`stay in the same location, same background and same costume as the first frame of this segment`。
+
+**真机抓到的坑（这轮最值钱的一条）**：锚写好了、探针也过了，真机却没生效——
+task 384 的段2 推给 ComfyUI 的 prompt 里一句连续性都没有。原因在 `extend_shot_video` 的查重写法：
+
+```python
+if _cont and _cont.split(",")[0].strip().lower() not in prompt.lower():
+```
+
+它是照抄 `vtok` 的"拿第一个短语查重"，而锚恰好以 `single continuous take` 开头，
+**成片模板里本来就有这句** → 查重永远命中 → 整条锚被静默吃掉。改成整段包含判断
+（`if _cont and _cont not in prompt:`），并加探针 O 专门守这条：模板已含首短语时锚仍必须原样追加。
+探针因此从 14 条扩到 **16/16 PASS**（O 查重口径、P 地点与服装锁）。
+
+这条只有真机能发现：探针 N 只校验"代码里读了 `continuity`"——**读到 ≠ 用上**。
+task 384 因此作废（它跑的是没有锚的版本），取消后按修复版重提 task 385。
+
+消费点只有一处：`extend_shot_video` 读 `params["continuity"]`，命中才追加；
+`_generate_shot_video_segments` 在 `n > 1` 时算一次锚、循环里传进去。
+**手动点「续写」不带这个参数，行为逐字不变**。
+
+自检 `_probe_seg429s.py` 扩到 **16/16 PASS**（新增 K 推镜锚 / L 拉镜不误禁后退 / M 无运镜也有锚 /
+N 续写接口真的消费锚 / O 查重不吃掉锚 / P 地点与服装锁）。
+
+### 二、persona / usage 接进表演与分镜提示词
+
+新增模块 `backend/app/services/asset_consume.py`，三条设计判断：
+
+1. **闭集映射**。建议器出的词本来就在 `asset_suggest` 的 `TIP_TRAITS`/`DESC_TRAITS` 闭集里，
+   所以中英表能一一对上（`PERSONA_EN` 34 条、`USAGE_EN` 22 条）；对不上的中文**宁可丢掉**
+   也不塞进英文提示词——中英混排会让 SDXL/H3 把中文当纹理画。
+2. **现象类不进分镜**。`光影包裹主体/屏幕显示文字/在画面中浮现/投影成像/文字闪烁` 是外观不是"被使用"。
+3. **空值零影响**。字段为空返回空串，调用方不追加；P47 两字段全空，实测零影响。
+
+落点分工（都在 `reassemble_episode_prompts` 里）：
+
+| 来源 | 去向 | 追加点 | 理由 |
+|---|---|---|---|
+| persona 表演类 | 视频层 `performance: …`（含 `subtle micro-expressions, no exaggerated pantomime`） | `director_pass.fit_framing(...)` **之后** | 免得被景别收口改写 |
+| persona 姿态/气场类 | 首帧层 `bearing: …`（端着架子/精瘦/一丝不苟/干惯力气活/压场…） | `_grounded_anchor_fix(...)` **之后** | 是"人物怎么站着"的外观 |
+| props.usage | 首帧层 `interaction: …`，且**只在本镜账本 `props_json` 真有该道具时**才挂 | 同上 | 没出现的道具写"怎么被拿"是幻觉 |
+
+开关 `accel.persona_usage`（默认 True，已进 `settings.save()` 白名单）。
+
+#### 端到端取证：单变量 A/B（关 vs 开，翻译跳过，只隔离这一项）
+
+| 镜头 | 角色/道具 | 图像提示词 | 视频提示词 | 追加内容 |
+|---|---|---|---|---|
+| 610 | 裴无咎 | 1589 → 1715 | 2063 → 2173 | `bearing: stiff, formal bearing, never slouches, immaculate…` / `performance: commands the room without raising his voice…` |
+| 616 | 林越 + 灵枢AI | 994 → 1032 | 2172 → 2380 | `interaction: tapped with a fingertip` / `performance: sardonic, talks tough even when cornered…` |
+| 609 | 年轻弟子 + 水桶 | 1008 → 1133 | 3194 → 3194 | `bearing: moves like someone used to heavy manual labor…` + `interaction: held firmly by its handle with both hands`；**视频层 0 变化**（该人设只有体态词、没有表演词） |
+
+第三行是这次最想要的一条证据：**该加的地方加、不该加的层一个字都不多**。
+
+自检 `_probe_consume429t.py` **11/11 PASS**（含"表外中文只进 skipped"、"现象类不进分镜"、
+"无道具镜不挂 interaction"、"P47 零影响"、"开关在白名单"、"消费点确实在 reassemble 里"）。
+
+#### 一个现场坑：整集 rebuild 撞上"显卡被视频任务占着"
+
+`POST /api/episodes/195/rebuild-prompts`（26 镜）在 task 384 正出片时**超时未返回、也没有落库**
+（库里 26 镜提示词逐字未变）；而单镜重组装在翻译缓存命中时 **0.2s** 就回来了。
+差别在链路：重组装的翻译环节缓存未命中时会调本地 LLM，此时 GPU 被 ComfyUI 占满就去排队。
+这条是**间接证据**——同一时刻关/开对照里，616（缓存命中）瞬间返回，610（命中不到、要真翻译）
+同样卡住不返回。**结论：改提示词类的批量操作挑 GPU 空闲时做**；
+单镜入口（`only_shot_id`）在缓存命中时不受影响。本轮取证因此改用单镜 + 关/开对照，不花一次采样。
+
+### 三、已知缺口（记档，不在本轮）
+
+- **persona 进 `bearing:` 会改首帧提示词**。当前只有 P48 有 persona，P47 全空所以零影响；
+  将来给 P47 补 persona 再重建，会改动它已出成片那批首帧的提示词，**需要单独拍板**。
+- **15s 长镜只证链路、未证剧本合理性**。shot 609 是靠 `duration=15` 强制的，P48 没有真实的 15s 编排镜。
+- 景别锚在"拉镜"上的措辞只有探针级验证，真机未跑过拉镜长镜。
+
 ## 2027-01-02 用途 / 人设建议器 + 长镜分段生成（#429s）
 
 这一轮三件事，按用户拍板的顺序：① 补 `props.usage` / `characters.persona`（走"规则建议器 + 人工一键写回"）；

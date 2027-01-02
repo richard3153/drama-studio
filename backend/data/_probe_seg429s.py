@@ -77,6 +77,43 @@ def main() -> int:
     ck("J 成片时长回写账本", 'shot.duration = int(plan["total"])' in seg_src,
        "_generate_shot_video_segments 含 duration 回写")
 
+    # K/L/M 段间连续性锚（#429t 修景别漂移）：纯文本函数，零成本
+    from app.services.shot_service import segment_continuity_clause
+    class _Push:
+        camera_move = "推"
+    class _Pull:
+        camera_move = "拉"
+    class _NoMove:
+        camera_move = ""
+    k = segment_continuity_clause(_Push())
+    ck("K 推镜锚含推进且禁后退",
+       "slow push-in" in k and "do not pull back" in k and "no cut" in k, k[:60] + "…")
+
+    l = segment_continuity_clause(_Pull())
+    ck("L 拉镜不误禁后退",
+       "keep pulling back" in l and "do not pull back" not in l and "never push back in" in l,
+       l[:60] + "…")
+
+    m = segment_continuity_clause(_NoMove())
+    ck("M 无运镜也有连续锚", "no cut" in m and "do not reframe" in m, m[:60] + "…")
+
+    ck("N 续写接口消费锚", 'params.get("continuity")' in
+       inspect.getsource(__import__("app.services.shot_service", fromlist=["x"]).extend_shot_video),
+       "extend_shot_video 读 continuity")
+
+    # O 【task 384 真机踩到】锚以 `single continuous take` 开头，而成片模板里本来就有这句；
+    #   原来"拿锚的第一个短语查重"直接把整条锚吃掉。这里守的是：模板里已有该短语时，
+    #   锚仍必须原样追加进去（判重按整条锚，而不是第一个短语）。
+    ext_src = inspect.getsource(__import__("app.services.shot_service", fromlist=["x"]).extend_shot_video)
+    _cont_line = next((x for x in ext_src.splitlines() if "if _cont" in x), "")
+    ck("O 模板已含首短语也不吃掉锚",
+       "_cont not in prompt" in _cont_line, _cont_line.strip())
+
+    # P 地点/服装锁（基线联系表：段3 连背景地点和服装都换了）
+    p_clause = segment_continuity_clause(_Push())
+    ck("P 锚里有地点与服装锁",
+       "same location" in p_clause and "same costume" in p_clause, p_clause[-80:])
+
     print(f"\n[#429s-seg] {PASS}/{PASS + FAIL} PASS")
     return 0 if FAIL == 0 else 1
 

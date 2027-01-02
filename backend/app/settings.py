@@ -180,6 +180,12 @@ DEFAULTS: dict[str, Any] = {
         # 套成 5 指"这类几何上抓不到的手补的，它不改变 hand_qc 的 ok（不触发重出）。
         # 只有手框短边 ≥30px 的才修（更小的手关键点不可信，重绘等于让模型凭空编指节）。
         "hand_lock": False,
+        # 【#429t】把资产库的 `characters.persona` / `props.usage` 接进提示词
+        # （persona → 视频层 performance 段，persona 里的体态词 → 首帧 bearing 段，
+        # usage → 本镜确有该道具时的 interaction 段）。零 LLM、零显存：只拼字符串。
+        # 关掉 = 回到 #429s 状态（字段只落库、生成链路不读）。默认开，因为只有本镜真带
+        # 这两个字段的镜头才受影响，字段为空的项目（P47 实测）提示词逐字不变。
+        "persona_usage": True,
     },
     # 【#394】本地 LLM 选型（视觉/拆解/剧本各自一档，见 services/llm_router.py）。
     # 留空或 auto = 交给路由按「角色 + 显存 + 实测分」自己挑；填具体模型名 = 钉死这一档。
@@ -298,7 +304,8 @@ _ALLOWED = {
                # 【#429s】长镜分段：漏进白名单 = PUT 返 200 但 yaml 一直是默认值
                "h3_long_segment", "h3_seg_seconds"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
-    "accel": {"attention", "video_steps", "image_distill_lora", "hand_lock"},
+    "accel": {"attention", "video_steps", "image_distill_lora", "hand_lock",
+              "persona_usage"},
     "fx": {"enabled", "allow_fire", "rain_density", "fog_density", "strip_video_prompt",
            "impact_enabled", "impact_hold", "impact_flash", "impact_shake", "impact_smear",
            "light_lock", "light_max_gain", "light_slew", "light_tint", "light_segment",
