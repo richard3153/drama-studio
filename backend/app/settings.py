@@ -157,6 +157,10 @@ DEFAULTS: dict[str, Any] = {
         # 强度拉满会把白模的方头方肩画进成片，0.5-0.8 是"管站位不管造型"的区间。
         "previz_control_strength": 0.7,
         "previz_control_end": 0.75,
+        # 【#429t】长镜分段的接缝柔化：每次 extend 拼完，在新建的那道缝上做 3 帧
+        # 线性过渡（15.36→8.03 实测）。代价是整条重编码一次（544×960 约 2–4 s/条），
+        # 柔化失败会自动退回未柔化的无损拼接版，不影响出片。写 off 完全不碰编码。
+        "seam_soften": "on",
     },
     "lora": {
         "dir": r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\models\loras",
@@ -302,7 +306,9 @@ _ALLOWED = {
                "previz_control", "previz_control_patch", "previz_control_strength",
                "previz_control_end",
                # 【#429s】长镜分段：漏进白名单 = PUT 返 200 但 yaml 一直是默认值
-               "h3_long_segment", "h3_seg_seconds"},
+               "h3_long_segment", "h3_seg_seconds",
+               # 【#429t】接缝柔化开关（同一条坑：不在白名单里就永远改不动）
+               "seam_soften"},
     "lora": {"dir", "video_step_lora", "enable_video_step_lora"},
     "accel": {"attention", "video_steps", "image_distill_lora", "hand_lock",
               "persona_usage"},

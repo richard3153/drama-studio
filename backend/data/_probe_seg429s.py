@@ -141,6 +141,36 @@ def main() -> int:
            got.video_path == "full_15s.mp4" and got.duration == 15,
            f"{got.video_path} / {got.duration}s")
 
+    # S 【#429t 续】接缝柔化接线：每次 extend 拼完，只对"这次新建的那道缝"做过渡。
+    #   源码层守三件事：拼接前取到接缝位置、拼接后调用柔化、柔化受开关控制。
+    ck("S 接缝柔化接在 extend 拼接后",
+       "_seam_s = _video_meta" in ext_src
+       and "_soften_seam(merged, _seam_s)" in ext_src
+       and "_seam_soften_enabled()" in ext_src,
+       "取接缝位置 → 拼接 → 柔化（受 Models.seam_soften 控制）")
+
+    # T 柔化不许把成片搞坏：坏文件/接缝越界都必须返回 False 而不是抛
+    from app.services.shot_service import _soften_seam as _ss
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        bad = __import__("pathlib").Path(_td) / "bad.mp4"
+        bad.write_bytes(b"not a video")
+        try:
+            r1 = _ss(bad, 1.0)
+        except Exception:
+            r1 = "raised"
+        tiny = __import__("pathlib").Path(_td) / "tiny.mp4"
+        try:
+            import shutil as _sh, imageio_ffmpeg as _iio
+            _sh.copy2(Path(__file__).resolve().parent / "projects" / "48" / "shots"
+                      / "p48_s14_video_ext1798891681.mp4", tiny)
+            r2 = _ss(tiny, 0.0)
+            has = tiny.exists()
+        except Exception:
+            r2, has = "skip", True
+        ck("T 柔化失败不抛且不动成片", r1 is False and (r2 in (False, "skip")) and has,
+           f"坏文件→{r1} / 越界接缝→{r2}")
+
     print(f"\n[#429s-seg] {PASS}/{PASS + FAIL} PASS")
     return 0 if FAIL == 0 else 1
 

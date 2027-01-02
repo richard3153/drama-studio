@@ -400,7 +400,10 @@ def settings_put(body: dict):
     # 不在这里放行的话，改它们会被当成"models.yaml 里没有这个档"直接 400。
     _STR_MODEL_KEYS = {"previz_control", "previz_control_patch",
                        # 【H3 落地】Sol-H3-VAE 解码器开关与官方镜头语言 embedding 开关
-                       "h3_vae", "h3_embeds"}
+                       "h3_vae", "h3_embeds",
+                       # 【#429s/#429t】长镜分段与接缝柔化：都是 on/off 字符串开关，
+                       # 不放行的话面板改不动（PUT 400 说"models.yaml 里没有这个档"）。
+                       "h3_long_segment", "seam_soften"}
     for k, v in models.items():
         if k not in S._ALLOWED["models"]:
             continue
@@ -425,6 +428,9 @@ def settings_put(body: dict):
                 errs.append("models.h3_vae 只能是 auto / off 或 .safetensors 文件名")
             if k == "previz_control_patch" and s and not s.endswith(".safetensors"):
                 errs.append("models.previz_control_patch 必须是 .safetensors 文件名")
+            # 【#429s/#429t】两个开关只收 on / off（写别的会在运行期被当成"非 off"静默放行）
+            if k in ("h3_long_segment", "seam_soften") and s.lower() not in ("on", "off"):
+                errs.append(f"models.{k} 只能是 on / off")
             continue
         # 【H3 落地】latent 放大倍数：0 = 关；开启必须是 1.01–2.0 之间（节点要求 32 对齐，
         # 由 h3_extras.upscale_factor 夹住），范围外直接报错而不是静默夹。

@@ -11678,6 +11678,144 @@ def _ffmpeg(args: list[str]) -> None:
         raise RuntimeError(f"ffmpeg 失败: {proc.stderr[-300:]}")
 
 
+def _video_meta(path) -> tuple[float, float, int, int]:
+    """解析 (duration, fps, w, h)。本机 ffprobe 不在 PATH，统一从 ffmpeg 的 banner 里抠。"""
+    import subprocess
+    from ..config import FFMPEG as _ff
+    try:
+        p = subprocess.run([str(_ff), "-hide_banner", "-i", str(path)],
+                           capture_output=True, text=True, timeout=60)
+    except Exception:
+        return 0.0, 0.0, 0, 0
+    err = (p.stderr or "") + (p.stdout or "")
+    dur = 0.0
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
+    if m:
+        dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    fps = 0.0
+    m = re.search(r"(\d+(?:\.\d+)?)\s*fps", err)
+    if m:
+        fps = float(m.group(1))
+    w = h = 0
+    m = re.search(r",\s*(\d{2,5})x(\d{2,5})[\s,\[]", err)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+    return dur, fps, w, h
+
+
+def _seam_soften_enabled() -> bool:
+    try:
+        return str(app_settings.get("models.seam_soften", "on")).lower() not in ("off", "0", "false", "no")
+    except Exception:
+        return True
+
+
+def _soften_seam(video: Path, seam_s: float, span: int = 1) -> bool:
+    """【#429t】接缝柔化：在 seam_s 处把 span*2+1 帧向两侧锚帧线性过渡。
+
+    为什么值得做：task 388 真机量化 5.18s 接缝单帧差 15.36（p90 的 1.04 倍，全场最跳），
+    归因脚本证明跳变主要是构图/姿态变化（只补亮度 13.36、逐通道对齐 13.69，都无效）；
+    接缝 3 帧过渡（span=1）实测 15.36→8.03，第二处 7.13→6.61，目视无鬼影。
+    代价：整条重编码一次（544×960 约 2–4 s/条；不做这段就只有一次无损 copy）。
+    任何一步不满足就原样返回 False，调用方继续用未柔化的成片 —— 不许因此失败。
+    """
+    import subprocess
+    dur, fps, W, H = _video_meta(video)
+    if not (dur and fps and W and H):
+        return False
+    # 编码器：优先 imageio-ffmpeg 自带（有 libx264）；否则退回 config.FFMPEG 的 mpeg4
+    from ..config import FFMPEG as _ff
+    exe, venc = str(_ff), ["-c:v", "mpeg4", "-q:v", "3"]
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        venc = ["-c:v", "libx264", "-crf", "16", "-preset", "medium"]
+    except Exception:
+        pass
+    # 【坑】rawvideo 输入默认按 25fps 解释，再给 `-r 24.13` 就会触发一次时间重采样
+    # （ffmpeg 丢/补帧），帧数看着没变、内容却整体错位——实测远端帧差从 0.7 涨到 2.8。
+    # 所以先用真实帧数反推精确帧率，输入端 `-framerate` 与输出端 `-r` 写成同一个数，
+    # 重采样退化成恒等，帧 1:1 通过。
+    n = 0
+    try:
+        pr = subprocess.run([exe, "-hide_banner", "-i", str(video), "-f", "null", "-"],
+                            capture_output=True, text=True, timeout=300)
+        found = re.findall(r"frame=\s*(\d+)", (pr.stderr or "") + (pr.stdout or ""))
+        n = int(found[-1]) if found else 0
+    except Exception:
+        n = 0
+    if n < 4:
+        return False
+    fps = n / dur
+    k = int(round(seam_s * fps))
+    lo, hi = k - span, k + span
+    if lo < 1 or hi > n - 2:
+        return False
+    fsz = (W * H * 3) // 2     # yuv420p 裸帧：直接插值 yuv，省掉 rgb↔yuv 的色域来回（会整体偏色）
+    try:
+        import numpy as np
+    except Exception:
+        np = None
+    tmp = video.with_name(video.stem + "_seam.mp4")
+    rd = wr = None
+    try:
+        rd = subprocess.Popen([exe, "-v", "error", "-i", str(video),
+                               "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        wr = subprocess.Popen([exe, "-y", "-v", "error", "-f", "rawvideo",
+                               "-pix_fmt", "yuv420p", "-s", f"{W}x{H}",
+                               "-framerate", repr(fps), "-i", "-", "-i", str(video),
+                               "-map", "0:v:0", "-map", "1:a?", *venc,
+                               "-r", repr(fps),
+                               "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                               str(tmp)],
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE)
+        i, window = 0, []
+        while True:
+            buf = rd.stdout.read(fsz)
+            if not buf or len(buf) < fsz:
+                break
+            if i < lo or i > hi:
+                wr.stdin.write(buf)
+            else:
+                window.append(buf)
+                if i == hi:
+                    a, b = window[0], window[-1]
+                    cnt = len(window) - 1
+                    if np is not None:
+                        fa = np.frombuffer(a, np.uint8).astype(np.float32)
+                        fb = np.frombuffer(b, np.uint8).astype(np.float32)
+                        for j, _f in enumerate(window):
+                            w = j / cnt
+                            wr.stdin.write((fa * (1 - w) + fb * w).astype(np.uint8).tobytes())
+                    else:
+                        for j, _f in enumerate(window):
+                            w = j / cnt
+                            wr.stdin.write(bytes(int(a[p] * (1 - w) + b[p] * w)
+                                                 for p in range(fsz)))
+                    window = []
+            i += 1
+        wr.stdin.close()
+        rc = wr.wait(timeout=300)
+        if rc != 0 or window:
+            return False
+    except Exception:
+        logger.warning("[#429t] 接缝柔化失败，保留未柔化成片", exc_info=True)
+        return False
+    finally:
+        for pr in (rd, wr):
+            try:
+                if pr and pr.poll() is None:
+                    pr.kill()
+            except Exception:
+                pass
+    if tmp.exists() and tmp.stat().st_size > 0:
+        tmp.replace(video)
+        return True
+    return False
+
+
 def _extract_last_frame(video_path: str, out_png: Path) -> Path:
     """取视频最后一帧（-sseof 从尾部回退 0.3s 保证落在末帧上）。"""
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -11992,6 +12130,7 @@ async def extend_shot_video(db, task, params: dict) -> dict:
 
     update_progress(db, task, 0.8, "ffmpeg 无损拼接原片+续写段")
     merged = save_root / f"p{shot.project_id}_s{shot.idx}_video_ext{int(datetime.now().timestamp())}.mp4"
+    _seam_s = _video_meta(Path(shot.video_path))[0] if shot.video_path else 0.0
     # ComfyUI 自带 ffmpeg 是精简版（无 libx264）：同参数 mp4 走 concat demuxer
     # 无损 copy；万一两段参数不一致 copy 失败，回退内置 mpeg4 重编码。
     list_file = save_root / f"p{shot.project_id}_s{shot.idx}_concat.txt"
@@ -12004,6 +12143,13 @@ async def extend_shot_video(db, task, params: dict) -> dict:
         _ffmpeg(["-f", "concat", "-safe", "0", "-i", str(list_file),
                  "-c:v", "mpeg4", "-q:v", "3", "-an", str(merged)])
     list_file.unlink(missing_ok=True)
+
+    # 【#429t】接缝柔化：只在本次新建的那一道缝上做 3 帧线性过渡（段2 出 5s 缝、
+    # 段3 出 10s 缝，各由自己这次 extend 负责一次），失败只告警、不拦成片。
+    if _seam_s > 0.2 and _seam_soften_enabled():
+        if _soften_seam(merged, _seam_s):
+            logger.info("[#429t] s%s 接缝 %.2fs 已柔化（3 帧过渡）",
+                        getattr(shot, "idx", "?"), _seam_s)
 
     prev = shot.video_path
     shot.video_path = str(merged)
